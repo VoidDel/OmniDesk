@@ -1,0 +1,98 @@
+//! User preferences and appearance settings persisted as TOML.
+
+use omnidesk_proto::ConnectionMode;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppearanceSettings {
+    pub mode: String,
+    pub light_theme: String,
+    pub dark_theme: String,
+    pub accent: String,
+    pub density: String,
+    pub material: bool,
+    pub material_kind: String,
+}
+
+impl Default for AppearanceSettings {
+    fn default() -> Self {
+        Self {
+            mode: "system".to_owned(),
+            light_theme: "aurora".to_owned(),
+            dark_theme: "midnight".to_owned(),
+            accent: "theme".to_owned(),
+            density: "comfortable".to_owned(),
+            material: true,
+            material_kind: "mica".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkSettings {
+    pub connection_mode: ConnectionMode,
+    pub bootstrap_servers: Vec<String>,
+    pub enable_ipv6: bool,
+    pub enable_upnp: bool,
+    pub peer_relay_assist: bool,
+    pub max_peer_relay_mbps: u32,
+}
+
+impl Default for NetworkSettings {
+    fn default() -> Self {
+        Self {
+            connection_mode: ConnectionMode::Auto,
+            bootstrap_servers: vec!["127.0.0.1:21116".to_owned()],
+            enable_ipv6: true,
+            enable_upnp: true,
+            peer_relay_assist: false,
+            max_peer_relay_mbps: 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecuritySettings {
+    pub unattended_enabled: bool,
+    pub auto_lock_on_disconnect: bool,
+    pub privacy_mode_preferred: bool,
+    pub require_2fa: bool,
+}
+
+impl Default for SecuritySettings {
+    fn default() -> Self {
+        Self {
+            unattended_enabled: true,
+            auto_lock_on_disconnect: false,
+            privacy_mode_preferred: false,
+            require_2fa: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    pub schema_version: u32,
+    pub language: String,
+    pub close_to_tray: bool,
+    pub appearance: AppearanceSettings,
+    pub network: NetworkSettings,
+    pub security: SecuritySettings,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            language: "auto".to_owned(),
+            close_to_tray: true,
+            appearance: AppearanceSettings::default(),
+            network: NetworkSettings::default(),
+            security: SecuritySettings::default(),
+        }
+    }
+}

@@ -1,0 +1,55 @@
+import { onSystemThemeChange, type Platform } from 'omni-ui';
+import { useEffect } from 'react';
+import { useTranslation } from 'react-i18next';
+
+import { Toasts } from './components/ui';
+import { HomeView } from './features/home/HomeView';
+import { SettingsView } from './features/settings/SettingsView';
+import { ResizeEdges, Sidebar, StatusBar, TitleBar } from './features/shell/Chrome';
+import { applyTheme } from './lib/theme';
+import { useApp } from './store/app';
+
+export function App({ platform }: { platform: Platform }) {
+  const { t } = useTranslation();
+  const section = useApp((s) => s.section);
+  const appearance = useApp((s) => s.settings.appearance);
+  const toasts = useApp((s) => s.toasts);
+  const dismissToast = useApp((s) => s.dismissToast);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const key = e.key.toLowerCase();
+      if (key === ',') {
+        e.preventDefault();
+        const s = useApp.getState();
+        s.setSection(s.section === 'settings' ? 'remote' : 'settings');
+      } else if (key === 'f' || key === 'k') {
+        e.preventDefault();
+        const box = document.getElementById('quick-connect') as HTMLInputElement | null;
+        box?.focus();
+        box?.select();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  useEffect(() => {
+    if (appearance.mode !== 'system') return;
+    return onSystemThemeChange(() => applyTheme(appearance, platform, true));
+  }, [appearance, platform]);
+
+  return (
+    <div className="window">
+      <Sidebar platform={platform} />
+      <div className="maincol">
+        <TitleBar platform={platform} />
+        <main className="content">{section === 'settings' ? <SettingsView /> : <HomeView />}</main>
+        <StatusBar />
+      </div>
+      <Toasts toasts={toasts} onDismiss={dismissToast} closeLabel={t('common.close')} />
+      <ResizeEdges platform={platform} />
+    </div>
+  );
+}

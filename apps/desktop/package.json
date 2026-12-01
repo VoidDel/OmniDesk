@@ -1,0 +1,39 @@
+{
+  "name": "omnidesk-desktop",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -p tsconfig.json --noEmit && vite build",
+    "preview": "vite preview",
+    "tauri": "tauri",
+    "lint": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@omnidesk/ui-shared": "workspace:*",
+    "@tanstack/react-virtual": "^3.14.26",
+    "@tauri-apps/api": "~2.12.4",
+    "@tauri-apps/plugin-dialog": "~2.8.4",
+    "@xterm/addon-fit": "^0.10.0",
+    "@xterm/xterm": "^5.5.0",
+    "i18next": "^26.7.2",
+    "omni-ui": "github:VoidDel/omni-ui#main",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-i18next": "^17.1.13",
+    "zustand": "^5.1.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "~2.12.4",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.1.2",
+    "typescript": "~5.9.3",
+    "vite": "^6.3.5",
+    "vitest": "^3.0.0"
+  }
+}

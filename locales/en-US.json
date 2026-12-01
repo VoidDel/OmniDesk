@@ -1,0 +1,66 @@
+{
+  "app": {
+    "name": "OmniDesk",
+    "ready": "Ready for connection"
+  },
+  "shell": {
+    "nav": {
+      "remote": "Remote Control",
+      "devices": "Address Book",
+      "recent": "Recent Sessions",
+      "lan": "LAN Discovery",
+      "terminals": "SSH & RDP",
+      "transfers": "File Transfers",
+      "diagnostics": "Network & Nodes",
+      "settings": "Settings"
+    },
+    "settingsTabs": {
+      "general": "General",
+      "appearance": "Appearance",
+      "network": "Network & P2P",
+      "security": "Security & Privacy",
+      "display": "Display & Codecs",
+      "about": "About"
+    },
+    "search": {
+      "placeholder": "Enter Peer ID, IP, ssh:// or rdp:// to connect…"
+    },
+    "theme": {
+      "title": "Appearance & Theme",
+      "light": "Light",
+      "dark": "Dark",
+      "system": "Follow System"
+    },
+    "language": "Interface Language",
+    "window": {
+      "minimize": "Minimize",
+      "maximize": "Maximize",
+      "restore": "Restore",
+      "close": "Close"
+    }
+  },
+  "home": {
+    "thisDesk": "Allow Remote Control",
+    "yourId": "Your Desk ID",
+    "oneTimeCode": "One-Time Code",
+    "copyInvite": "Copy Invite",
+    "rotateCode": "Refresh Code",
+    "connectRemote": "Control a Remote Device",
+    "targetPlaceholder": "Partner 9-digit ID or host address",
+    "connectNow": "Connect",
+    "fileTransfer": "Transfer Files",
+    "openTerminal": "Open Terminal",
+    "mode": {
+      "label": "Route Policy",
+      "auto": "Auto (UDP Punch + Peer Relay)",
+      "forceDirect": "Force Direct UDP",
+      "peerRelay": "Peer Mesh Relay"
+    }
+  },
+  "common": {
+    "close": "Close",
+    "cancel": "Cancel",
+    "save": "Save",
+    "copied": "Copied to clipboard"
+  }
+}

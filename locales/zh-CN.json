@@ -1,0 +1,66 @@
+{
+  "app": {
+    "name": "OmniDesk",
+    "ready": "网络就绪，允许连接"
+  },
+  "shell": {
+    "nav": {
+      "remote": "远程控制",
+      "devices": "设备与地址簿",
+      "recent": "最近会话",
+      "lan": "局域网发现",
+      "terminals": "SSH 与 RDP",
+      "transfers": "文件传输",
+      "diagnostics": "节点与网络诊断",
+      "settings": "设置"
+    },
+    "settingsTabs": {
+      "general": "常规",
+      "appearance": "外观与主题",
+      "network": "网络与打洞",
+      "security": "安全与隐私桌面",
+      "display": "画面与编解码",
+      "about": "关于"
+    },
+    "search": {
+      "placeholder": "输入伙伴识别码、IP、ssh:// 或 rdp:// 回车直连…"
+    },
+    "theme": {
+      "title": "外观与主题",
+      "light": "浅色",
+      "dark": "深色",
+      "system": "跟随系统"
+    },
+    "language": "界面语言",
+    "window": {
+      "minimize": "最小化",
+      "maximize": "最大化",
+      "restore": "向下还原",
+      "close": "关闭"
+    }
+  },
+  "home": {
+    "thisDesk": "允许控制本设备",
+    "yourId": "本机识别码",
+    "oneTimeCode": "临时验证码",
+    "copyInvite": "复制邀请",
+    "rotateCode": "刷新验证码",
+    "connectRemote": "控制远程设备",
+    "targetPlaceholder": "输入对方 9 位识别码或主机地址",
+    "connectNow": "立即连接",
+    "fileTransfer": "传输文件",
+    "openTerminal": "远程终端",
+    "mode": {
+      "label": "连接策略",
+      "auto": "智能自动（UDP 打洞 + 节点互助）",
+      "forceDirect": "强制 UDP 直连",
+      "peerRelay": "客户端互联盲中继"
+    }
+  },
+  "common": {
+    "close": "关闭",
+    "cancel": "取消",
+    "save": "保存",
+    "copied": "已复制到剪贴板"
+  }
+}

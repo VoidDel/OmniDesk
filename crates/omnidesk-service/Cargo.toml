@@ -1,0 +1,26 @@
+[package]
+name = "omnidesk-service"
+description = "Privileged OS daemon for unattended access, session tracking, and input/display guards."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "omnidesk-service"
+path = "src/main.rs"
+
+[dependencies]
+omnidesk-core.workspace = true
+omnidesk-privacy.workspace = true
+omnidesk-proto.workspace = true
+clap.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

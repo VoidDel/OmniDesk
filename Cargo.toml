@@ -1,0 +1,114 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/omnidesk-proto",
+    "crates/omnidesk-crypto",
+    "crates/omnidesk-net",
+    "crates/omnidesk-media",
+    "crates/omnidesk-input",
+    "crates/omnidesk-privacy",
+    "crates/omnidesk-fs",
+    "crates/omnidesk-ssh",
+    "crates/omnidesk-rdp",
+    "crates/omnidesk-core",
+    "crates/omnidesk-service",
+    "crates/omnidesk-server",
+    "crates/omnidesk-ffi",
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+authors = ["OmniDesk Contributors"]
+publish = false
+
+[workspace.dependencies]
+omnidesk-proto = { path = "crates/omnidesk-proto" }
+omnidesk-crypto = { path = "crates/omnidesk-crypto" }
+omnidesk-net = { path = "crates/omnidesk-net" }
+omnidesk-media = { path = "crates/omnidesk-media" }
+omnidesk-input = { path = "crates/omnidesk-input" }
+omnidesk-privacy = { path = "crates/omnidesk-privacy" }
+omnidesk-fs = { path = "crates/omnidesk-fs" }
+omnidesk-ssh = { path = "crates/omnidesk-ssh" }
+omnidesk-rdp = { path = "crates/omnidesk-rdp" }
+omnidesk-core = { path = "crates/omnidesk-core" }
+
+tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
+tauri-build = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-deep-link = "2"
+tauri-plugin-window-state = "2"
+tauri-plugin-autostart = "2"
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-notification = "2"
+
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["codec", "io"] }
+async-trait = "0.1"
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+bytes = { version = "1", features = ["serde"] }
+parking_lot = "0.12"
+dashmap = "6"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+bincode = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+directories = "6"
+sys-locale = "0.3"
+clap = { version = "4", features = ["derive", "env"] }
+url = { version = "2", features = ["serde"] }
+
+ed25519-dalek = { version = "2", features = ["rand_core", "serde"] }
+x25519-dalek = { version = "2", features = ["static_secrets", "serde"] }
+chacha20poly1305 = "0.10"
+aes-gcm = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
+sha1 = "0.10"
+hmac = "0.12"
+blake3 = "1"
+argon2 = "0.5"
+rand = "0.8"
+zeroize = { version = "1", features = ["derive"] }
+base64 = "0.22"
+hex = "0.4"
+
+lz4_flex = "0.11"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+filetime = "0.2"
+tempfile = "3"
+
+socket2 = { version = "0.5", features = ["all"] }
+if-addrs = "0.13"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = "0.13"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+
+portable-pty = "0.8"
+arboard = { version = "3.4", default-features = false }
+x11rb = { version = "0.13", features = ["shm", "randr", "xtest", "xfixes", "composite", "shape"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"
+
+[profile.dev.package."*"]
+opt-level = 2

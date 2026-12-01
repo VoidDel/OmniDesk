@@ -1,0 +1,20 @@
+{
+  "name": "omnidesk-workspace",
+  "private": true,
+  "license": "MIT",
+  "packageManager": "pnpm@12.23.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "pnpm --filter omnidesk-desktop tauri dev",
+    "dev:web": "pnpm --filter omnidesk-web dev",
+    "build": "pnpm --filter omnidesk-desktop build && pnpm --filter omnidesk-web build",
+    "build:desktop": "pnpm --filter omnidesk-desktop tauri build",
+    "lint": "pnpm -r lint",
+    "test": "pnpm -r test",
+    "sync:omni-ui": "node scripts/sync-omni-ui.mjs",
+    "check:locales": "node scripts/check-locales.mjs",
+    "icons": "pnpm --filter omnidesk-desktop tauri icon ../../icons/app-icon.svg -o src-tauri/icons"
+  }
+}

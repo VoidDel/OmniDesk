@@ -1,0 +1,25 @@
+[package]
+name = "omnidesk-ffi"
+description = "UI-agnostic mobile and embedded C-ABI / trait contracts for OmniDesk."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+name = "omnidesk_ffi"
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+omnidesk-core.workspace = true
+omnidesk-crypto.workspace = true
+omnidesk-net.workspace = true
+omnidesk-proto.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true

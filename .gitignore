@@ -1,0 +1,40 @@
+# Local reference codebases and internal planning docs (never committed to GitHub)
+/doc/
+/rustdesk/
+
+# Rust
+/target/
+**/target/
+*.pdb
+
+# Node / frontend
+node_modules/
+dist/
+**/dist/
+.vite/
+*.tsbuildinfo
+coverage/
+
+# End-to-end test artifacts
+apps/desktop/test-results/
+apps/desktop/playwright-report/
+
+# Tauri generated schemas and sidecars
+apps/desktop/src-tauri/gen/schemas/
+apps/desktop/src-tauri/binaries/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.openidea/
+*.swp
+
+# Local secrets & keys
+.env
+.env.local
+*.pfx
+*.key
+*.db
+*.db-shm
+*.db-wal

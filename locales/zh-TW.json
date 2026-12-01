@@ -1,0 +1,66 @@
+{
+  "app": {
+    "name": "OmniDesk",
+    "ready": "網路就緒，允許連線"
+  },
+  "shell": {
+    "nav": {
+      "remote": "遠端控制",
+      "devices": "裝置與通訊錄",
+      "recent": "最近工作階段",
+      "lan": "區域網路探索",
+      "terminals": "SSH 與 RDP",
+      "transfers": "檔案傳輸",
+      "diagnostics": "節點與網路診斷",
+      "settings": "設定"
+    },
+    "settingsTabs": {
+      "general": "一般",
+      "appearance": "外觀與主題",
+      "network": "網路與打洞",
+      "security": "安全與隱私桌面",
+      "display": "畫面與編解碼",
+      "about": "關於"
+    },
+    "search": {
+      "placeholder": "輸入夥伴識別碼、IP、ssh:// 或 rdp:// 按 Enter 連線…"
+    },
+    "theme": {
+      "title": "外觀與主題",
+      "light": "淺色",
+      "dark": "深色",
+      "system": "跟隨系統"
+    },
+    "language": "介面語言",
+    "window": {
+      "minimize": "最小化",
+      "maximize": "最大化",
+      "restore": "還原",
+      "close": "關閉"
+    }
+  },
+  "home": {
+    "thisDesk": "允許控制此裝置",
+    "yourId": "本機識別碼",
+    "oneTimeCode": "臨時驗證碼",
+    "copyInvite": "複製邀請",
+    "rotateCode": "重新整理驗證碼",
+    "connectRemote": "控制遠端裝置",
+    "targetPlaceholder": "輸入對方 9 位識別碼或主機位址",
+    "connectNow": "立即連線",
+    "fileTransfer": "傳輸檔案",
+    "openTerminal": "遠端終端機",
+    "mode": {
+      "label": "連線策略",
+      "auto": "智慧自動（UDP 打洞 + 節點互助）",
+      "forceDirect": "強制 UDP 直連",
+      "peerRelay": "用戶端互聯盲中繼"
+    }
+  },
+  "common": {
+    "close": "關閉",
+    "cancel": "取消",
+    "save": "儲存",
+    "copied": "已複製到剪貼簿"
+  }
+}

@@ -1,0 +1,66 @@
+{
+  "app": {
+    "name": "OmniDesk",
+    "ready": "接続準備完了"
+  },
+  "shell": {
+    "nav": {
+      "remote": "リモート操作",
+      "devices": "アドレス帳",
+      "recent": "最近の接続",
+      "lan": "LAN 検出",
+      "terminals": "SSH と RDP",
+      "transfers": "ファイル転送",
+      "diagnostics": "ノード・ネットワーク診断",
+      "settings": "設定"
+    },
+    "settingsTabs": {
+      "general": "一般",
+      "appearance": "外観とテーマ",
+      "network": "ネットワーク・P2P",
+      "security": "セキュリティ・プライバシー画面",
+      "display": "表示・コーデック",
+      "about": "OmniDesk について"
+    },
+    "search": {
+      "placeholder": "パートナー ID、IP、ssh:// または rdp:// を入力…"
+    },
+    "theme": {
+      "title": "外観とテーマ",
+      "light": "ライト",
+      "dark": "ダーク",
+      "system": "システムに従う"
+    },
+    "language": "表示言語",
+    "window": {
+      "minimize": "最小化",
+      "maximize": "最大化",
+      "restore": "元に戻す",
+      "close": "閉じる"
+    }
+  },
+  "home": {
+    "thisDesk": "このデバイスの操作を許可",
+    "yourId": "このデバイスの ID",
+    "oneTimeCode": "ワンタイムコード",
+    "copyInvite": "招待をコピー",
+    "rotateCode": "コードを更新",
+    "connectRemote": "リモートデバイスを操作",
+    "targetPlaceholder": "相手の 9 桁 ID またはホストアドレス",
+    "connectNow": "接続",
+    "fileTransfer": "ファイル転送",
+    "openTerminal": "ターミナル",
+    "mode": {
+      "label": "接続ポリシー",
+      "auto": "自動（UDP ホールパンチ + ピアリレー）",
+      "forceDirect": "強制 UDP 直接接続",
+      "peerRelay": "ピア相互暗号化リレー"
+    }
+  },
+  "common": {
+    "close": "閉じる",
+    "cancel": "キャンセル",
+    "save": "保存",
+    "copied": "クリップボードにコピーしました"
+  }
+}

@@ -1,0 +1,52 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "OmniDesk",
+  "mainBinaryName": "omnidesk-desktop",
+  "version": "0.1.0",
+  "identifier": "app.omnidesk.desktop",
+  "build": {
+    "frontendDist": "../dist",
+    "devUrl": "http://localhost:1440",
+    "beforeDevCommand": "pnpm dev",
+    "beforeBuildCommand": "pnpm build"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "macOSPrivateApi": true,
+    "windows": [],
+    "security": {
+      "csp": {
+        "default-src": "'self'",
+        "script-src": "'self'",
+        "style-src": "'self' 'unsafe-inline'",
+        "img-src": "'self' data: blob:",
+        "font-src": "'self' data:",
+        "connect-src": "ipc: http://ipc.localhost ws: wss: http: https:"
+      },
+      "freezePrototype": true
+    }
+  },
+  "bundle": {
+    "active": true,
+    "publisher": "OmniDesk Contributors",
+    "copyright": "Copyright (c) 2026 OmniDesk Contributors. MIT License.",
+    "category": "Productivity",
+    "shortDescription": "Cross-platform P2P remote desktop, RDP, SSH and file transfer client",
+    "longDescription": "OmniDesk is an open-source, cross-platform remote desktop, RDP, SSH/SFTP terminal, and congestion-aware file transfer application built with Rust, Tauri 2, and omni-ui.",
+    "licenseFile": "../../../LICENSE",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["omnidesk"]
+      }
+    }
+  }
+}
