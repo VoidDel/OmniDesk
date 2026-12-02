@@ -1,9 +1,21 @@
-//! Core host runtime, session orchestrator, zero-knowledge address book vault, and LAN discovery.
+//! Core host runtime, session orchestrator, audit log, collaboration, and LAN discovery/WoL.
 
+pub mod audit;
+pub mod collaboration;
+pub mod lan_discovery;
 pub mod session_loopback;
 
 use serde::{Deserialize, Serialize};
 
+pub use audit::{AuditEvent, AuditKind, AuditLogRing};
+pub use collaboration::{
+    ChatMessage, RecordedChunk, RecordingError, RecordingMetadata, SessionRecorder,
+    WhiteboardStroke, read_recording,
+};
+pub use lan_discovery::{
+    LanBeacon, LanDiscoveryNode, LanError, LanPeerRecord, build_wol_magic_packet,
+    parse_mac_address, send_wol_magic_packet,
+};
 pub use session_loopback::{EncryptedSessionPipeline, SessionTelemetry};
 
 /// Generates a formatted 9-digit human-readable device ID from a public key digest.

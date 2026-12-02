@@ -2,7 +2,14 @@ import { useEffect, useRef, useState } from 'react';
 
 import { Icon } from '../../components/Icon';
 import { Select } from '../../components/ui';
-import { api, type CodecFormat, type ChromaSubsampling, type KeyboardMode, type SessionTelemetry } from '../../lib/api';
+import {
+  api,
+  type ChatMessage,
+  type ChromaSubsampling,
+  type CodecFormat,
+  type KeyboardMode,
+  type SessionTelemetry,
+} from '../../lib/api';
 
 export function SessionView({
   sessionId,
@@ -18,6 +25,10 @@ export function SessionView({
   const [codec, setCodec] = useState<CodecFormat>('h265');
   const [chroma, setChroma] = useState<ChromaSubsampling>('yuv420');
   const [kbMode, setKbMode] = useState<KeyboardMode>('auto');
+  const [privacyOn, setPrivacyOn] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatInput, setChatInput] = useState('');
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
 
   useEffect(() => {
     let active = true;
@@ -26,6 +37,7 @@ export function SessionView({
         const frame = await api.pollSessionFrame(sessionId);
         if (!active) return;
         setTelemetry(frame.telemetry);
+        setPrivacyOn(frame.privacyActive);
         const canvas = canvasRef.current;
         if (!canvas) return;
         const ctx = canvas.getContext('2d');
@@ -52,6 +64,18 @@ export function SessionView({
     setChroma(nextChroma);
     setKbMode(nextKb);
     void api.configureSessionMedia(sessionId, nextCodec, nextChroma, nextKb);
+  };
+
+  const togglePrivacy = async () => {
+    const next = await api.setSessionPrivacy(sessionId, !privacyOn);
+    setPrivacyOn(next);
+  };
+
+  const submitChat = async () => {
+    if (!chatInput.trim()) return;
+    const updated = await api.sendSessionChat(sessionId, chatInput.trim());
+    setMessages(updated);
+    setChatInput('');
   };
 
   return (
@@ -98,6 +122,24 @@ export function SessionView({
             ['translate', 'Keymap: Translate'],
           ]}
         />
+        <button
+          type="button"
+          className={privacyOn ? 'btn primary' : 'btn'}
+          onClick={() => void togglePrivacy()}
+          title="Toggle controlled-side privacy desktop curtain"
+        >
+          <Icon name="eyeOff" />
+          <span>{privacyOn ? 'Privacy On' : 'Privacy'}</span>
+        </button>
+        <button
+          type="button"
+          className={chatOpen ? 'btn primary' : 'btn'}
+          onClick={() => setChatOpen((v) => !v)}
+          title="In-session encrypted chat"
+        >
+          <Icon name="chat" />
+          <span>Chat</span>
+        </button>
         <button type="button" className="btn danger" onClick={onClose}>
           <Icon name="x" />
           <span>Disconnect</span>
@@ -118,6 +160,41 @@ export function SessionView({
             void api.sendSessionPointer(sessionId, x, y);
           }}
         />
+        {chatOpen && (
+          <aside className="desk-card" style={{ width: '260px', marginLeft: '12px' }}>
+            <div className="desk-card-head">
+              <Icon name="chat" />
+              <h2>Session Chat</h2>
+            </div>
+            <div className="desk-node-list" style={{ maxHeight: '180px', overflowY: 'auto' }}>
+              {messages.length === 0 ? (
+                <span className="desk-muted">No messages yet.</span>
+              ) : (
+                messages.map((m, idx) => (
+                  <div key={idx} className="desk-node-row">
+                    <span>{m.body}</span>
+                  </div>
+                ))
+              )}
+            </div>
+            <form
+              className="desk-connect-form"
+              style={{ marginTop: '8px' }}
+              onSubmit={(e) => {
+                e.preventDefault();
+                void submitChat();
+              }}
+            >
+              <input
+                type="text"
+                className="desk-input"
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                placeholder="Send message…"
+              />
+            </form>
+          </aside>
+        )}
       </div>
     </div>
   );

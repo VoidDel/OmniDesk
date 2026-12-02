@@ -23,6 +23,30 @@ export interface SessionTelemetry {
 export interface SessionFramePayload {
   rgbaBase64: string;
   telemetry: SessionTelemetry;
+  privacyActive: boolean;
+}
+
+export interface LanPeerRecord {
+  deviceId: string;
+  hostname: string;
+  platform: string;
+  addr: string;
+  macAddress: string | null;
+  lastSeenMs: number;
+}
+
+export interface AuditEvent {
+  seq: number;
+  timestampMs: number;
+  kind: string;
+  peerId: string;
+  summary: string;
+}
+
+export interface ChatMessage {
+  senderId: string;
+  body: string;
+  timestampMs: number;
 }
 
 export interface BootstrapPayload {
@@ -116,8 +140,64 @@ export const api = {
     return invoke<void>('send_session_pointer', { sessionId, x, y });
   },
 
+  async setSessionPrivacy(sessionId: string, enabled: boolean): Promise<boolean> {
+    if (!isTauri()) return enabled;
+    return invoke<boolean>('set_session_privacy', { sessionId, enabled });
+  },
+
   async closeRemoteSession(sessionId: string): Promise<void> {
     if (!isTauri()) return;
     return invoke<void>('close_remote_session', { sessionId });
+  },
+
+  async listLanPeers(): Promise<LanPeerRecord[]> {
+    if (!isTauri()) {
+      return [
+        {
+          deviceId: '310482915',
+          hostname: 'workstation-render-01',
+          platform: 'linux',
+          addr: '192.168.1.42:21118',
+          macAddress: '00:1A:2B:3C:4D:5E',
+          lastSeenMs: Date.now(),
+        },
+        {
+          deviceId: '749201638',
+          hostname: 'mac-studio-edit',
+          platform: 'mac',
+          addr: '192.168.1.68:21118',
+          macAddress: 'AC:DE:48:00:11:22',
+          lastSeenMs: Date.now(),
+        },
+      ];
+    }
+    return invoke<LanPeerRecord[]>('list_lan_peers');
+  },
+
+  async sendWakeOnLan(macAddress: string, broadcastAddr: string): Promise<number> {
+    if (!isTauri()) return 102;
+    return invoke<number>('send_wake_on_lan', { macAddress, broadcastAddr });
+  },
+
+  async listAuditEvents(): Promise<AuditEvent[]> {
+    if (!isTauri()) {
+      return [
+        {
+          seq: 1,
+          timestampMs: Date.now() - 12_000,
+          kind: 'session_accepted',
+          peerId: '829401552',
+          summary: 'Unattended runtime initialized and ready for P2P discovery',
+        },
+      ];
+    }
+    return invoke<AuditEvent[]>('list_audit_events');
+  },
+
+  async sendSessionChat(sessionId: string, body: string): Promise<ChatMessage[]> {
+    if (!isTauri()) {
+      return [{ senderId: 'local', body, timestampMs: Date.now() }];
+    }
+    return invoke<ChatMessage[]>('send_session_chat', { sessionId, body });
   },
 };

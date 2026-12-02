@@ -5,6 +5,8 @@ import { useTranslation } from 'react-i18next';
 import { Toasts } from './components/ui';
 import { DiagnosticsView } from './features/diagnostics/DiagnosticsView';
 import { HomeView } from './features/home/HomeView';
+import { LanView } from './features/lan/LanView';
+import { RecentAuditView } from './features/recent/RecentAuditView';
 import { SessionView } from './features/session/SessionView';
 import { SettingsView } from './features/settings/SettingsView';
 import { ResizeEdges, Sidebar, StatusBar, TitleBar } from './features/shell/Chrome';
@@ -60,6 +62,10 @@ export function App({ platform }: { platform: Platform }) {
             <SettingsView />
           ) : section === 'diagnostics' ? (
             <DiagnosticsView />
+          ) : section === 'lan' ? (
+            <LanView />
+          ) : section === 'recent' ? (
+            <RecentAuditView />
           ) : (
             <HomeView />
           )}
