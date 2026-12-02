@@ -54,9 +54,9 @@ jobs:
           git config --global url."$base".insteadOf "ssh://git@github.com/"
           git config --global --add url."$base".insteadOf "git@github.com:"
       - run: pnpm install --frozen-lockfile
-      - name: Build signaling server and unattended service binaries
+      - name: Build unattended background service binary
         if: matrix.args == ''
-        run: cargo build --release -p omnidesk-server -p omnidesk-service
+        run: cargo build --release -p omnidesk-service
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -64,7 +64,7 @@ jobs:
           projectPath: apps/desktop
           tagName: v__VERSION__
           releaseName: "OmniDesk v__VERSION__"
-          releaseBody: "Cross-platform desktop installers, multi-node signaling server, and WebRTC/WebCodecs web client."
+          releaseBody: "Cross-platform desktop installers, unattended service daemon, and WebRTC/WebCodecs web client."
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}

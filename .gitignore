@@ -1,6 +1,7 @@
-# Local reference codebases and internal planning docs (never committed to GitHub)
+# Local reference codebases, standalone server repo, and internal planning docs
 /doc/
 /rustdesk/
+/omnidesk-server/
 
 # Rust
 /target/

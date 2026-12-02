@@ -2,7 +2,7 @@
 
 Cross-platform, low-latency peer-to-peer remote desktop, RDP, SSH/SFTP terminal, and high-speed file transfer client built with **Rust**, **Tauri 2**, **React 19**, and the shared [**omni-ui**](https://github.com/VoidDel/omni-ui) design system.
 
-Part of the Omni desktop family alongside [OmniZip](https://github.com/VoidDel/OmniZip) and [Omni Download](https://github.com/VoidDel/OmniDownloadeManager).
+Part of the Omni desktop family alongside [OmniZip](https://github.com/VoidDel/OmniZip) and [Omni Download](https://github.com/VoidDel/OmniDownloadeManager). For self-hosting the multi-node signaling, dual-port STUN, and signed `NetMap` coordinator cluster, see [**OmniDesk-Server**](https://github.com/VoidDel/OmniDesk-Server).
 
 ## Features
 
@@ -39,12 +39,12 @@ omnidesk/
 │  ├─ omnidesk-rdp/         # Dual-mode RDP session bridge & multiplexed port forwarding
 │  ├─ omnidesk-core/        # Host runtime, session manager, encrypted address book & LAN discovery
 │  ├─ omnidesk-service/     # Privileged OS daemon (systemd / Session 0 / LaunchDaemon)
-│  ├─ omnidesk-server/      # Multi-node signaling, dual-port STUN & NetMap coordinator server
 │  └─ omnidesk-ffi/         # UI-agnostic mobile interface contracts
 ├─ themes/                  # Built-in theme JSONs synced from omni-ui
-├─ locales/                 # Localization catalogs (zh-CN, en-US, zh-TW, ja-JP)
-└─ deploy/                  # Multi-node server Docker Compose & cluster templates
+└─ locales/                 # Localization catalogs (zh-CN, en-US, zh-TW, ja-JP)
 ```
+
+> **Server Repository**: The signaling, dual-port RFC 5780 STUN, and `SignedNetMap` server is maintained separately at [`VoidDel/OmniDesk-Server`](https://github.com/VoidDel/OmniDesk-Server).
 
 ## Development
 
@@ -67,9 +67,6 @@ pnpm test
 
 # Launch desktop client in development mode
 pnpm dev
-
-# Run standalone signaling & STUN server node
-cargo run -p omnidesk-server -- --listen 0.0.0.0:21116
 ```
 
 ## License
