@@ -33,6 +33,9 @@ export interface PrivateRelayServer {
   stunAltPort: number;
   relayPort: number;
   wsPort: number;
+  preferredPort: number | null;
+  portFixed: boolean;
+  lastPortError: string | null;
   nodePubkeyHex: string;
   relayEnabled: boolean;
   maxRelayMbps: number;
@@ -205,6 +208,7 @@ export const accountServerApi = {
     patch: {
       alias?: string;
       regionId?: string;
+      preferredPort?: number;
       relayEnabled?: boolean;
       maxRelayMbps?: number;
       weight?: number;

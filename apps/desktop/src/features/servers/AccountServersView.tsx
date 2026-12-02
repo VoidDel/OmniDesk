@@ -8,6 +8,7 @@ import { useApp } from '../../store/app';
 interface ServerConfigDraft {
   alias: string;
   regionId: string;
+  preferredPort: string;
   maxRelayMbps: string;
   weight: string;
 }
@@ -80,7 +81,7 @@ export function AccountServersView() {
           <section className="desk-card">
             <header className="desk-card-hd">
               <Icon name="globe" />
-              <h2>Sign In to Sync Account & Private Relay Servers</h2>
+              <h2>Sign In to Sync Account & Single-Port Relay Servers</h2>
             </header>
             <p className="desk-k">
               Sign in with your OmniDesk account to receive your unique Customer UID (
@@ -153,7 +154,7 @@ export function AccountServersView() {
     );
   }
 
-  const deployCmd = `omnidesk-server --owner-id "${accountUser.serverDeployKey}" --console-url "${consoleUrl}" --public-host "<SERVER_IP>:21116"`;
+  const deployCmd = `omnidesk-server --owner-id "${accountUser.serverDeployKey}" --console-url "${consoleUrl}"`;
 
   const copyText = (label: string, text: string) => {
     void navigator.clipboard?.writeText(text);
@@ -170,6 +171,7 @@ export function AccountServersView() {
     drafts[srv.serverId] ?? {
       alias: srv.alias,
       regionId: srv.regionId,
+      preferredPort: srv.preferredPort ? String(srv.preferredPort) : '',
       maxRelayMbps: String(srv.maxRelayMbps),
       weight: String(srv.weight),
     };
@@ -181,14 +183,22 @@ export function AccountServersView() {
 
   const applyServerPatch = async (srv: PrivateRelayServer) => {
     const d = getDraft(srv);
+    const trimmedPort = d.preferredPort.trim();
+    const parsedPort = trimmedPort === '' ? 0 : Math.min(65535, Math.max(0, Number(trimmedPort) || 0));
     await accountServerApi.updatePrivateServer(consoleUrl, accountToken, srv.serverId, {
       alias: d.alias.trim() || srv.alias,
       regionId: d.regionId.trim() || srv.regionId,
+      preferredPort: srv.portFixed ? undefined : parsedPort,
       maxRelayMbps: Math.max(1, Number(d.maxRelayMbps) || srv.maxRelayMbps),
       weight: Math.max(1, Number(d.weight) || srv.weight),
     });
     await syncAccountNodes();
-    notify(`Updated private server ${d.alias || srv.alias}`, 'success');
+    notify(
+      parsedPort > 0 && !srv.portFixed
+        ? `Pushed port :${parsedPort} & policy to ${d.alias || srv.alias}`
+        : `Updated private server ${d.alias || srv.alias}`,
+      'success',
+    );
   };
 
   const toggleRelay = async (srv: PrivateRelayServer, relayEnabled: boolean) => {
@@ -238,11 +248,13 @@ export function AccountServersView() {
             </div>
             <div>
               <span className="desk-k">Enrolled Private Servers</span>
-              <strong>{privateServers.length} Dedicated Node(s)</strong>
+              <strong>{privateServers.length} Single-Port Node(s)</strong>
             </div>
           </div>
           <div style={{ margin: '10px 0' }}>
-            <span className="desk-k">1-Line Private Server Auto-Enroll Command</span>
+            <span className="desk-k">
+              1-Line Native Deploy (Random Boot Port → Remote Console Port Control)
+            </span>
             <code style={{ display: 'block', wordBreak: 'break-all', fontSize: '0.8rem' }}>
               {deployCmd}
             </code>
@@ -277,14 +289,16 @@ export function AccountServersView() {
               <header className="desk-card-hd">
                 <span className={`desk-dot ${srv.online ? 'ok' : ''}`} />
                 <h2>
-                  {srv.alias} ({srv.online ? srv.status.toUpperCase() : 'OFFLINE'})
+                  {srv.alias} ({srv.portFixed ? 'DOCKER FIXED' : 'DYNAMIC PORT'} ·{' '}
+                  {srv.online ? srv.status.toUpperCase() : 'OFFLINE'})
                 </h2>
               </header>
               <div className="desk-kv">
                 <div>
-                  <span className="desk-k">Signal / Relay Endpoint</span>
+                  <span className="desk-k">Unified UDP/TCP Endpoint</span>
                   <strong>
-                    {srv.publicAddr} · Relay :{srv.relayPort}
+                    {srv.publicAddr}
+                    {srv.preferredPort && !srv.portFixed ? ` (Target :${srv.preferredPort})` : ''}
                   </strong>
                 </div>
                 <div>
@@ -294,10 +308,15 @@ export function AccountServersView() {
                   </strong>
                 </div>
               </div>
+              {srv.lastPortError && (
+                <p className="desk-k" style={{ color: 'var(--danger, #ff6b6b)' }}>
+                  Port hot-rebind notice: {srv.lastPortError}
+                </p>
+              )}
               <div className="desk-setting-row">
-                <span>Dedicated E2EE Blind Relay (UDP 21117)</span>
+                <span>Single-Port E2EE Blind Relay Forwarding</span>
                 <Switch
-                  label="Dedicated E2EE Blind Relay"
+                  label="Single-Port E2EE Blind Relay"
                   checked={srv.relayEnabled}
                   onChange={(v) => void toggleRelay(srv, v)}
                 />
@@ -308,28 +327,41 @@ export function AccountServersView() {
                   value={draft.alias}
                   onChange={(e) => setDraft(srv, { alias: e.target.value })}
                   placeholder="Alias"
-                  style={{ width: 140 }}
+                  style={{ width: 135 }}
                 />
                 <input
                   className="inp"
                   value={draft.regionId}
                   onChange={(e) => setDraft(srv, { regionId: e.target.value })}
                   placeholder="Region"
-                  style={{ width: 110 }}
+                  style={{ width: 100 }}
+                />
+                <input
+                  className="inp"
+                  value={draft.preferredPort}
+                  disabled={srv.portFixed}
+                  onChange={(e) => setDraft(srv, { preferredPort: e.target.value })}
+                  placeholder={srv.portFixed ? 'Fixed' : 'Auto Port'}
+                  title={
+                    srv.portFixed
+                      ? 'Bridged Docker uses fixed container port mapping'
+                      : 'Assign specific UDP/TCP port (blank or 0 = auto)'
+                  }
+                  style={{ width: 100 }}
                 />
                 <input
                   className="inp"
                   value={draft.maxRelayMbps}
                   onChange={(e) => setDraft(srv, { maxRelayMbps: e.target.value })}
                   placeholder="Max Mbps"
-                  style={{ width: 95 }}
+                  style={{ width: 90 }}
                 />
                 <input
                   className="inp"
                   value={draft.weight}
                   onChange={(e) => setDraft(srv, { weight: e.target.value })}
                   placeholder="Weight"
-                  style={{ width: 85 }}
+                  style={{ width: 80 }}
                 />
                 <button
                   type="button"
