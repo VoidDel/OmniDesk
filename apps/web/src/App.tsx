@@ -118,8 +118,8 @@ function WebRemoteCanvasStage({
     const player = new WebCodecsCanvasPlayer(canvas);
     const connector = new WebRtcSessionConnector();
     const offer = connector.createPeerOffer({
-      stunUrls: ['stun:127.0.0.1:21116'],
-      wssRelayUrl: 'wss://127.0.0.1:21117/ws',
+      stunUrls: ['stun:127.0.0.1:36580'],
+      wssRelayUrl: 'wss://127.0.0.1:36580/ws',
     });
     setRtcPath(offer.supported ? 'WebRTC STUN P2P' : 'WSS Blind PeerRelay');
 
@@ -326,14 +326,14 @@ export function App() {
                 <div className="web-row">
                   <div>
                     <strong>ap-east-1 (Primary Home)</strong>
-                    <div className="web-muted">wss://ap-east-1.omnidesk.local:21117/ws</div>
+                    <div className="web-muted">wss://ap-east-1.omnidesk.local:36580/ws</div>
                   </div>
                   <span>14 ms · 0% loss</span>
                 </div>
                 <div className="web-row">
                   <div>
                     <strong>us-west-2 (Standby Backup)</strong>
-                    <div className="web-muted">wss://us-west-2.omnidesk.local:21117/ws</div>
+                    <div className="web-muted">wss://us-west-2.omnidesk.local:36580/ws</div>
                   </div>
                   <span>38 ms · 0% loss</span>
                 </div>

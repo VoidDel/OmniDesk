@@ -178,7 +178,7 @@ mod tests {
                 device_id: "111222333".to_owned(),
                 hostname: "workstation-alpha".to_owned(),
                 platform: "linux".to_owned(),
-                direct_port: 21118,
+                direct_port: 36588,
                 mac_address: Some("AA:BB:CC:DD:EE:01".to_owned()),
                 timestamp_ms: 0,
             },
@@ -192,7 +192,7 @@ mod tests {
                 device_id: "444555666".to_owned(),
                 hostname: "studio-beta".to_owned(),
                 platform: "mac".to_owned(),
-                direct_port: 21119,
+                direct_port: 36589,
                 mac_address: Some("AA:BB:CC:DD:EE:02".to_owned()),
                 timestamp_ms: 0,
             },
@@ -210,7 +210,7 @@ mod tests {
             .expect("recv")
             .expect("peer record");
         assert_eq!(found.device_id, "111222333");
-        assert_eq!(found.addr.port(), 21118);
+        assert_eq!(found.addr.port(), 36588);
         assert_eq!(node_b.list_peers().len(), 1);
 
         // Send real WoL UDP packet to node_b's ephemeral socket and verify 102 bytes arrive!

@@ -126,7 +126,7 @@ export const useApp = create<AppStore>((set, get) => ({
     },
     network: {
       connectionMode: 'auto',
-      bootstrapServers: ['127.0.0.1:21116'],
+      bootstrapServers: ['127.0.0.1:36580'],
       enableIpv6: true,
       enableUpnp: true,
       peerRelayAssist: false,
@@ -153,7 +153,7 @@ export const useApp = create<AppStore>((set, get) => ({
       selected: true,
     },
   ],
-  consoleUrl: storedAccount?.consoleUrl ?? 'http://127.0.0.1:21120',
+  consoleUrl: storedAccount?.consoleUrl ?? 'http://127.0.0.1:36590',
   accountToken: storedAccount?.accountToken ?? null,
   accountUser: storedAccount?.accountUser ?? null,
   privateServers: [],

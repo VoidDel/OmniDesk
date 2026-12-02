@@ -77,7 +77,7 @@ mod tests {
     #[test]
     fn lossy_direct_udp_is_bypassed_for_screen_but_reused_for_bulk_file_transfer() {
         let direct: SocketAddr = "198.51.100.10:45000".parse().unwrap();
-        let relay: SocketAddr = "203.0.113.99:21117".parse().unwrap();
+        let relay: SocketAddr = "203.0.113.99:36580".parse().unwrap();
         let rt_tag = [1u8; 16];
         let token = [9u8; 16];
 

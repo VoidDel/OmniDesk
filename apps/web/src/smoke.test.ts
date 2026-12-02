@@ -13,8 +13,8 @@ describe('omnidesk-web client', () => {
   it('falls back gracefully to WSS blind PeerRelay when RTCPeerConnection is absent in Node test env', () => {
     const conn = new WebRtcSessionConnector();
     const res = conn.createPeerOffer({
-      stunUrls: ['stun:127.0.0.1:21116'],
-      wssRelayUrl: 'wss://127.0.0.1:21117/ws',
+      stunUrls: ['stun:127.0.0.1:36580'],
+      wssRelayUrl: 'wss://127.0.0.1:36580/ws',
     });
     expect(res.supported).toBe(false);
     expect(conn.getPath()).toBe('wss-blind-peer-relay');

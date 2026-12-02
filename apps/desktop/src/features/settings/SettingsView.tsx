@@ -119,7 +119,7 @@ export function SettingsView() {
               className="inp"
               value={bootstrapText}
               onChange={(e) => setBootstrapText(e.target.value)}
-              placeholder="203.0.113.10:21116, 127.0.0.1:21116"
+              placeholder="203.0.113.10:36580, 127.0.0.1:36580"
               style={{ width: 260 }}
             />
             <button type="button" className="btn" onClick={applyBootstrapList}>

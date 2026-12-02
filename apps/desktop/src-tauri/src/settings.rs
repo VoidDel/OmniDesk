@@ -44,7 +44,7 @@ impl Default for NetworkSettings {
     fn default() -> Self {
         Self {
             connection_mode: ConnectionMode::Auto,
-            bootstrap_servers: vec!["127.0.0.1:21116".to_owned()],
+            bootstrap_servers: vec!["127.0.0.1:36580".to_owned()],
             enable_ipv6: true,
             enable_upnp: true,
             peer_relay_assist: false,

@@ -12,8 +12,8 @@ describe('account server NetMap & WSS helpers', () => {
     expect(buildAccountWsUrl('https://acct.example.com/', 'tok_123')).toBe(
       'wss://acct.example.com/api/v1/console/ws?token=tok_123',
     );
-    expect(buildAccountWsUrl('http://127.0.0.1:21120', 'tok_abc')).toBe(
-      'ws://127.0.0.1:21120/api/v1/console/ws?token=tok_abc',
+    expect(buildAccountWsUrl('http://127.0.0.1:36590', 'tok_abc')).toBe(
+      'ws://127.0.0.1:36590/api/v1/console/ws?token=tok_abc',
     );
   });
 
@@ -26,7 +26,7 @@ describe('account server NetMap & WSS helpers', () => {
       hostname: 'hk-vm',
       regionId: 'ap-east',
       hostDomain: '203.0.113.50',
-      publicAddr: '203.0.113.50:21116',
+      publicAddr: '203.0.113.50:48219',
       stunAltPort: 48219,
       relayPort: 48219,
       wsPort: 48219,
@@ -57,10 +57,10 @@ describe('account server NetMap & WSS helpers', () => {
             node_id: 'pub-eu-01',
             region_id: 'eu-central',
             host_domain: 'eu.example.org',
-            ipv4_addrs: ['198.51.100.10:21116'],
+            ipv4_addrs: ['198.51.100.10:36580'],
             ipv6_addrs: [],
-            stun_alt_port: 21115,
-            ws_port: 21118,
+            stun_alt_port: 36581,
+            ws_port: 36580,
             status: 'online',
             weight: 100,
           },
@@ -68,10 +68,10 @@ describe('account server NetMap & WSS helpers', () => {
             node_id: 'priv-hk-01',
             region_id: 'ap-east',
             host_domain: '203.0.113.50',
-            ipv4_addrs: ['203.0.113.50:21116'],
+            ipv4_addrs: ['203.0.113.50:48219'],
             ipv6_addrs: [],
-            stun_alt_port: 21115,
-            ws_port: 21118,
+            stun_alt_port: 48219,
+            ws_port: 48219,
             status: 'online',
             weight: 250,
             telemetry: {

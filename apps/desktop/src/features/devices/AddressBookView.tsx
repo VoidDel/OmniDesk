@@ -27,7 +27,7 @@ export function AddressBookView() {
 
   const handleAdd = async () => {
     if (!alias.trim() || !target.trim()) return;
-    const defaultPort = proto === 'rdp' ? 3389 : proto === 'ssh' ? 22 : 21118;
+    const defaultPort = proto === 'rdp' ? 3389 : proto === 'ssh' ? 22 : 36588;
     const updated = await api.upsertVaultEntry({
       id: `${proto}-${Date.now()}`,
       alias: alias.trim(),
