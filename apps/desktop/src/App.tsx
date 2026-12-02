@@ -3,6 +3,7 @@ import { useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { Toasts } from './components/ui';
+import { DiagnosticsView } from './features/diagnostics/DiagnosticsView';
 import { HomeView } from './features/home/HomeView';
 import { SessionView } from './features/session/SessionView';
 import { SettingsView } from './features/settings/SettingsView';
@@ -57,6 +58,8 @@ export function App({ platform }: { platform: Platform }) {
             />
           ) : section === 'settings' ? (
             <SettingsView />
+          ) : section === 'diagnostics' ? (
+            <DiagnosticsView />
           ) : (
             <HomeView />
           )}

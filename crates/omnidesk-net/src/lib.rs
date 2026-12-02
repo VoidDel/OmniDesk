@@ -1,8 +1,25 @@
-//! Multi-server NetMap sync, 4D node scheduler, 5-stage UDP punch, PeerRelay, and DualPlane transport.
+//! Multi-server NetMap sync, 4D node scheduler, 5-stage UDP hole punching,
+//! Syncthing-style blind PeerRelay mesh, and DualPlane transport.
+
+pub mod dual_plane;
+pub mod netmap;
+pub mod peer_relay;
+pub mod punch;
+pub mod scheduler;
 
 use omnidesk_proto::ConnectionMode;
 
-/// Network engine configuration.
+pub use dual_plane::{BulkUdpRouteKind, DualPlaneRoutes, RtRouteKind, plan_dual_plane_routes};
+pub use netmap::{DnsBootstrapHint, NetMapError, NetMapStore, parse_dns_bootstrap_txt};
+pub use peer_relay::{BlindPeerRelayNode, RelayProvider};
+pub use punch::{
+    birthday_collision_probability, build_punch_candidates, classify_nat_mapping,
+    gather_lan_candidates, punch_udp_pair,
+};
+pub use scheduler::{
+    ClientProbeSample, NodeScheduler, NodeSelection, estimate_packet_pair_mbps, evaluate_node_cost,
+};
+
 #[derive(Debug, Clone)]
 pub struct NetConfig {
     pub preferred_mode: ConnectionMode,
