@@ -1,0 +1,32 @@
+services:
+  sig-node-alpha:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.server
+    command:
+      - "--node-id=sig-alpha-01"
+      - "--region=ap-east"
+      - "--listen=0.0.0.0:21116"
+      - "--http-ws=0.0.0.0:21117"
+      - "--stun-alt=0.0.0.0:21118"
+    ports:
+      - "21116:21116/udp"
+      - "21117:21117/tcp"
+      - "21118:21118/udp"
+    restart: unless-stopped
+
+  sig-node-beta:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.server
+    command:
+      - "--node-id=sig-beta-02"
+      - "--region=eu-central"
+      - "--listen=0.0.0.0:22116"
+      - "--http-ws=0.0.0.0:22117"
+      - "--stun-alt=0.0.0.0:22118"
+    ports:
+      - "22116:22116/udp"
+      - "22117:22117/tcp"
+      - "22118:22118/udp"
+    restart: unless-stopped

@@ -1,0 +1,16 @@
+# Multi-stage build for OmniDesk multi-node signaling, dual-port RFC 5780 STUN, and NetMap server.
+FROM rust:1.85-bookworm AS builder
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY apps/desktop/src-tauri ./apps/desktop/src-tauri
+
+RUN cargo build --release --locked -p omnidesk-server
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /src/target/release/omnidesk-server /usr/local/bin/omnidesk-server
+
+EXPOSE 21116/udp 21117/tcp 21118/udp
+ENTRYPOINT ["/usr/local/bin/omnidesk-server"]

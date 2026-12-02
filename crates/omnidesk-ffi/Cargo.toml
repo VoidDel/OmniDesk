@@ -15,8 +15,10 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 [dependencies]
 omnidesk-core.workspace = true
 omnidesk-crypto.workspace = true
+omnidesk-input.workspace = true
 omnidesk-net.workspace = true
 omnidesk-proto.workspace = true
+ed25519-dalek.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true

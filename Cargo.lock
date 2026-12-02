@@ -3164,8 +3164,10 @@ dependencies = [
 name = "omnidesk-ffi"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "omnidesk-core",
  "omnidesk-crypto",
+ "omnidesk-input",
  "omnidesk-net",
  "omnidesk-proto",
  "parking_lot",
