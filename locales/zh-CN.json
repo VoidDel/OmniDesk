@@ -7,6 +7,7 @@
     "nav": {
       "remote": "远程控制",
       "devices": "设备与地址簿",
+      "servers": "账户与中继节点",
       "recent": "最近会话",
       "lan": "局域网发现",
       "terminals": "SSH 与 RDP",

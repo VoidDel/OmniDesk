@@ -8,11 +8,13 @@ import { DiagnosticsView } from './features/diagnostics/DiagnosticsView';
 import { HomeView } from './features/home/HomeView';
 import { LanView } from './features/lan/LanView';
 import { RecentAuditView } from './features/recent/RecentAuditView';
+import { AccountServersView } from './features/servers/AccountServersView';
 import { SessionView } from './features/session/SessionView';
 import { SettingsView } from './features/settings/SettingsView';
 import { ResizeEdges, Sidebar, StatusBar, TitleBar } from './features/shell/Chrome';
 import { TerminalView } from './features/terminals/TerminalView';
 import { FileTransferView } from './features/transfers/FileTransferView';
+import { buildAccountWsUrl, type AccountWsEvent } from './lib/consoleClient';
 import { applyTheme } from './lib/theme';
 import { useApp } from './store/app';
 
@@ -22,8 +24,38 @@ export function App({ platform }: { platform: Platform }) {
   const activeSession = useApp((s) => s.activeSession);
   const endRemoteSession = useApp((s) => s.endRemoteSession);
   const appearance = useApp((s) => s.settings.appearance);
+  const consoleUrl = useApp((s) => s.consoleUrl);
+  const accountToken = useApp((s) => s.accountToken);
+  const syncAccountNodes = useApp((s) => s.syncAccountNodes);
+  const handleAccountWsEvent = useApp((s) => s.handleAccountWsEvent);
+  const setAccountWsConnected = useApp((s) => s.setAccountWsConnected);
   const toasts = useApp((s) => s.toasts);
   const dismissToast = useApp((s) => s.dismissToast);
+
+  useEffect(() => {
+    if (!accountToken) return;
+    void syncAccountNodes();
+    if (typeof globalThis.WebSocket === 'undefined') return;
+    let ws: WebSocket | null = null;
+    try {
+      ws = new WebSocket(buildAccountWsUrl(consoleUrl, accountToken));
+      ws.onopen = () => setAccountWsConnected(true);
+      ws.onclose = () => setAccountWsConnected(false);
+      ws.onmessage = (ev) => {
+        try {
+          handleAccountWsEvent(JSON.parse(String(ev.data)) as AccountWsEvent);
+        } catch {
+          // Ignore malformed frames
+        }
+      };
+    } catch {
+      setAccountWsConnected(false);
+    }
+    return () => {
+      ws?.close();
+      setAccountWsConnected(false);
+    };
+  }, [accountToken, consoleUrl, syncAccountNodes, handleAccountWsEvent, setAccountWsConnected]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -65,6 +97,8 @@ export function App({ platform }: { platform: Platform }) {
             <SettingsView />
           ) : section === 'devices' ? (
             <AddressBookView />
+          ) : section === 'servers' ? (
+            <AccountServersView />
           ) : section === 'terminals' ? (
             <TerminalView />
           ) : section === 'transfers' ? (

@@ -7,6 +7,7 @@
     "nav": {
       "remote": "遠端控制",
       "devices": "裝置與通訊錄",
+      "servers": "帳戶與中繼節點",
       "recent": "最近工作階段",
       "lan": "區域網路探索",
       "terminals": "SSH 與 RDP",

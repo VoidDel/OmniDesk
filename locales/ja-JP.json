@@ -7,6 +7,7 @@
     "nav": {
       "remote": "リモート操作",
       "devices": "アドレス帳",
+      "servers": "アカウント・リレー",
       "recent": "最近の接続",
       "lan": "LAN 検出",
       "terminals": "SSH と RDP",

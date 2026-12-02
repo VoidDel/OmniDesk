@@ -1,0 +1,228 @@
+import type { SignalNodeMetrics } from '@omnidesk/ui-shared';
+
+export interface AccountUserProfile {
+  id: string;
+  customerUid: string;
+  serverDeployKey: string;
+  username: string;
+  email: string;
+  displayName: string;
+  groupHashHex: string;
+}
+
+export interface AccountAuthTokens {
+  accessToken: string;
+  refreshToken: string;
+  sessionId: string;
+  user: AccountUserProfile;
+}
+
+export type AccountLoginResult =
+  | ({ status: 'authenticated' } & AccountAuthTokens)
+  | { status: 'mfa_required'; mfaTicket: string; username: string };
+
+export interface PrivateRelayServer {
+  serverId: string;
+  ownerUserId: string;
+  customerUid: string;
+  alias: string;
+  hostname: string;
+  regionId: string;
+  hostDomain: string;
+  publicAddr: string;
+  stunAltPort: number;
+  relayPort: number;
+  wsPort: number;
+  nodePubkeyHex: string;
+  relayEnabled: boolean;
+  maxRelayMbps: number;
+  weight: number;
+  status: 'online' | 'draining' | 'offline';
+  activeRelays: number;
+  activePeers: number;
+  usedBandwidthBps: number;
+  cpuUsageRatio: number;
+  online: boolean;
+  lastSeenAt: number;
+  createdAt: number;
+}
+
+export interface NetMapNodeWire {
+  node_id: string;
+  region_id: string;
+  host_domain: string;
+  ipv4_addrs: string[];
+  ipv6_addrs: string[];
+  stun_alt_port: number;
+  ws_port: number;
+  status: 'online' | 'draining' | 'offline';
+  weight: number;
+  telemetry?: {
+    active_users: number;
+    max_users: number;
+    used_bandwidth_bps: number;
+    max_bandwidth_bps: number;
+    server_egress_loss: number;
+  };
+}
+
+export interface SignedNetMapWire {
+  payload: {
+    revision: number;
+    issued_at_unix: number;
+    expires_at_unix: number;
+    signal_nodes: NetMapNodeWire[];
+  };
+  signature: number[];
+}
+
+export type AccountWsEvent =
+  | { type: 'connected'; user_id: string; online_devices: number }
+  | { type: 'user_server_updated'; server: PrivateRelayServer }
+  | { type: 'user_server_removed'; server_id: string }
+  | { type: 'account_netmap_updated'; netmap: SignedNetMapWire };
+
+export function normalizeBaseUrl(raw: string): string {
+  return raw.trim().replace(/\/+$/, '');
+}
+
+export function buildAccountWsUrl(baseUrl: string, accessToken: string): string {
+  const clean = normalizeBaseUrl(baseUrl);
+  const wsBase = clean.startsWith('https://')
+    ? `wss://${clean.slice('https://'.length)}`
+    : clean.startsWith('http://')
+      ? `ws://${clean.slice('http://'.length)}`
+      : `ws://${clean}`;
+  return `${wsBase}/api/v1/console/ws?token=${encodeURIComponent(accessToken)}`;
+}
+
+export function mapNetMapToMetrics(
+  netmap: SignedNetMapWire,
+  privateServers: PrivateRelayServer[],
+): SignalNodeMetrics[] {
+  const privById = new Map(privateServers.map((s) => [s.serverId, s]));
+  const activeNodes = netmap.payload.signal_nodes.filter((n) => n.status !== 'offline');
+  if (activeNodes.length === 0) return [];
+
+  const sorted = [...activeNodes].sort((a, b) => {
+    const aOnline = a.status === 'online' ? 1 : 0;
+    const bOnline = b.status === 'online' ? 1 : 0;
+    if (bOnline !== aOnline) return bOnline - aOnline;
+    return b.weight - a.weight;
+  });
+
+  return sorted.map((n, idx) => {
+    const priv = privById.get(n.node_id);
+    const maxBps = n.telemetry?.max_bandwidth_bps ?? (priv ? priv.maxRelayMbps * 1_000_000 : 1_000_000_000);
+    const usedBps = n.telemetry?.used_bandwidth_bps ?? (priv ? priv.usedBandwidthBps : 0);
+    const availMbps = Math.max(1, Math.round(Math.max(0, maxBps - usedBps) / 1_000_000));
+    const label = priv ? `${priv.alias} (${n.region_id})` : n.region_id;
+    return {
+      nodeId: n.node_id,
+      region: label,
+      rttMs: priv ? 8 : 16,
+      jitterMs: 1.1,
+      lossRatio: n.telemetry?.server_egress_loss ?? 0,
+      availableMbps: availMbps,
+      activeUsers: n.telemetry?.active_users ?? (priv ? priv.activePeers + priv.activeRelays : 0),
+      maxUsers: n.telemetry?.max_users ?? 10_000,
+      selected: idx === 0,
+    };
+  });
+}
+
+async function fetchAccountJson<T>(
+  baseUrl: string,
+  path: string,
+  options: RequestInit = {},
+  token?: string | null,
+): Promise<T> {
+  const headers = new Headers(options.headers);
+  if (!headers.has('Content-Type') && options.body) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+  const resp = await fetch(`${normalizeBaseUrl(baseUrl)}${path}`, {
+    ...options,
+    headers,
+  });
+  if (resp.status === 204) {
+    return undefined as T;
+  }
+  const body = await resp.json().catch(() => ({ error: resp.statusText }));
+  if (!resp.ok) {
+    throw new Error(body?.error ?? `HTTP ${resp.status}`);
+  }
+  return body as T;
+}
+
+export const accountServerApi = {
+  login: (baseUrl: string, identifier: string, password: string, deviceName: string) =>
+    fetchAccountJson<AccountLoginResult>(baseUrl, '/api/v1/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({
+        identifier,
+        password,
+        clientKind: 'desktop_client',
+        deviceName,
+      }),
+    }),
+
+  verify2fa: (baseUrl: string, mfaTicket: string, code: string, deviceName: string) =>
+    fetchAccountJson<AccountAuthTokens>(baseUrl, '/api/v1/auth/verify-2fa', {
+      method: 'POST',
+      body: JSON.stringify({
+        mfaTicket,
+        code,
+        clientKind: 'desktop_client',
+        deviceName,
+      }),
+    }),
+
+  getProfile: (baseUrl: string, token: string) =>
+    fetchAccountJson<AccountUserProfile>(baseUrl, '/api/v1/account/profile', {}, token),
+
+  rotateDeployKey: (baseUrl: string, token: string) =>
+    fetchAccountJson<AccountUserProfile>(
+      baseUrl,
+      '/api/v1/account/rotate-deploy-key',
+      { method: 'POST' },
+      token,
+    ),
+
+  getAccountNetMap: (baseUrl: string, token: string) =>
+    fetchAccountJson<SignedNetMapWire>(baseUrl, '/api/v1/account/netmap', {}, token),
+
+  listPrivateServers: (baseUrl: string, token: string) =>
+    fetchAccountJson<PrivateRelayServer[]>(baseUrl, '/api/v1/user-servers', {}, token),
+
+  updatePrivateServer: (
+    baseUrl: string,
+    token: string,
+    serverId: string,
+    patch: {
+      alias?: string;
+      regionId?: string;
+      relayEnabled?: boolean;
+      maxRelayMbps?: number;
+      weight?: number;
+      status?: 'online' | 'draining' | 'offline';
+    },
+  ) =>
+    fetchAccountJson<PrivateRelayServer>(
+      baseUrl,
+      `/api/v1/user-servers/${encodeURIComponent(serverId)}`,
+      { method: 'PATCH', body: JSON.stringify(patch) },
+      token,
+    ),
+
+  deletePrivateServer: (baseUrl: string, token: string, serverId: string) =>
+    fetchAccountJson<void>(
+      baseUrl,
+      `/api/v1/user-servers/${encodeURIComponent(serverId)}`,
+      { method: 'DELETE' },
+      token,
+    ),
+};

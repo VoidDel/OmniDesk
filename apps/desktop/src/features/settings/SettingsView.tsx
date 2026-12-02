@@ -1,5 +1,6 @@
 import type { Density, ThemeMode } from '@omnidesk/ui-shared';
 import { builtinThemes, summarize } from 'omni-ui';
+import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { Segmented, Select, Switch } from '../../components/ui';
@@ -15,6 +16,11 @@ export function SettingsView() {
   const tab = useApp((s) => s.settingsTab);
   const settings = useApp((s) => s.settings);
   const save = useApp((s) => s.saveSettings);
+  const setSection = useApp((s) => s.setSection);
+  const notify = useApp((s) => s.notify);
+  const [bootstrapText, setBootstrapText] = useState(
+    settings.network.bootstrapServers.join(', '),
+  );
 
   if (tab === 'appearance') {
     const lightThemes = ALL_THEMES.filter((x) => x.appearance === 'light');
@@ -85,9 +91,42 @@ export function SettingsView() {
   }
 
   if (tab === 'network') {
+    const applyBootstrapList = () => {
+      const parsed = bootstrapText
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (parsed.length === 0) return;
+      void save((s) => {
+        s.network.bootstrapServers = parsed;
+      });
+      notify('Saved bootstrap signaling & relay server endpoints', 'success');
+    };
+
     return (
       <div className="desk-settings">
         <h2>{t('shell.settingsTabs.network')}</h2>
+        <div className="desk-setting-row">
+          <span>Account-Bound Private Relay Servers (--owner-id)</span>
+          <button type="button" className="btn primary" onClick={() => setSection('servers')}>
+            <span>Manage Account & Relay Servers</span>
+          </button>
+        </div>
+        <div className="desk-setting-row" style={{ gap: 8 }}>
+          <span>Bootstrap Server Endpoints</span>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <input
+              className="inp"
+              value={bootstrapText}
+              onChange={(e) => setBootstrapText(e.target.value)}
+              placeholder="203.0.113.10:21116, 127.0.0.1:21116"
+              style={{ width: 260 }}
+            />
+            <button type="button" className="btn" onClick={applyBootstrapList}>
+              <span>{t('common.save')}</span>
+            </button>
+          </div>
+        </div>
         <div className="desk-setting-row">
           <span>Dual-Stack IPv6 Direct Hole Punching</span>
           <Switch

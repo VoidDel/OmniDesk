@@ -14,6 +14,7 @@ import { useApp, type NavSection, type SettingsTab } from '../../store/app';
 const NAV_ITEMS: readonly { id: Exclude<NavSection, 'settings'>; icon: IconName }[] = [
   { id: 'remote', icon: 'monitor' },
   { id: 'devices', icon: 'grid' },
+  { id: 'servers', icon: 'globe' },
   { id: 'recent', icon: 'history' },
   { id: 'lan', icon: 'radar' },
   { id: 'terminals', icon: 'terminal' },

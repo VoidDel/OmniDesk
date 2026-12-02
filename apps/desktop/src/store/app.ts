@@ -4,11 +4,19 @@ import { create } from 'zustand';
 
 import i18n, { systemLang } from '../i18n';
 import { api } from '../lib/api';
+import {
+  accountServerApi,
+  mapNetMapToMetrics,
+  type AccountUserProfile,
+  type AccountWsEvent,
+  type PrivateRelayServer,
+} from '../lib/consoleClient';
 import { applyTheme } from '../lib/theme';
 
 export type NavSection =
   | 'remote'
   | 'devices'
+  | 'servers'
   | 'recent'
   | 'lan'
   | 'terminals'
@@ -25,6 +33,31 @@ export type SettingsTab =
   | 'about';
 
 let nextToastId = 1;
+const ACCOUNT_STORAGE_KEY = 'omnidesk.desktop.account.v1';
+
+interface PersistedAccountSession {
+  consoleUrl: string;
+  accountToken: string;
+  accountUser: AccountUserProfile;
+}
+
+function readStoredAccount(): PersistedAccountSession | null {
+  try {
+    const raw = globalThis.localStorage?.getItem(ACCOUNT_STORAGE_KEY);
+    return raw ? (JSON.parse(raw) as PersistedAccountSession) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredAccount(data: PersistedAccountSession | null) {
+  try {
+    if (!data) globalThis.localStorage?.removeItem(ACCOUNT_STORAGE_KEY);
+    else globalThis.localStorage?.setItem(ACCOUNT_STORAGE_KEY, JSON.stringify(data));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 export interface ActiveSession {
   sessionId: string;
@@ -43,10 +76,22 @@ export interface AppStore {
   settings: Settings;
   peers: PeerBookEntry[];
   nodes: SignalNodeMetrics[];
+  consoleUrl: string;
+  accountToken: string | null;
+  accountUser: AccountUserProfile | null;
+  privateServers: PrivateRelayServer[];
+  accountWsConnected: boolean;
   toasts: ToastItem[];
   setSection: (section: NavSection) => void;
   setSettingsTab: (tab: SettingsTab) => void;
   setQuickTarget: (text: string) => void;
+  setConsoleUrl: (url: string) => void;
+  applyAccountSession: (consoleUrl: string, token: string, user: AccountUserProfile) => Promise<void>;
+  setAccountUser: (user: AccountUserProfile) => void;
+  syncAccountNodes: () => Promise<void>;
+  handleAccountWsEvent: (evt: AccountWsEvent) => void;
+  setAccountWsConnected: (connected: boolean) => void;
+  signOutAccount: () => void;
   startRemoteSession: (targetId: string) => Promise<void>;
   endRemoteSession: () => Promise<void>;
   saveSettings: (mutator: (draft: Settings) => void) => Promise<void>;
@@ -54,6 +99,8 @@ export interface AppStore {
   notify: (text: string, tone?: ToastTone) => void;
   dismissToast: (id: number) => void;
 }
+
+const storedAccount = readStoredAccount();
 
 export const useApp = create<AppStore>((set, get) => ({
   version: __APP_VERSION__,
@@ -106,11 +153,97 @@ export const useApp = create<AppStore>((set, get) => ({
       selected: true,
     },
   ],
+  consoleUrl: storedAccount?.consoleUrl ?? 'http://127.0.0.1:21120',
+  accountToken: storedAccount?.accountToken ?? null,
+  accountUser: storedAccount?.accountUser ?? null,
+  privateServers: [],
+  accountWsConnected: false,
   toasts: [],
 
   setSection: (section) => set({ section }),
   setSettingsTab: (settingsTab) => set({ section: 'settings', settingsTab }),
   setQuickTarget: (quickTarget) => set({ quickTarget }),
+  setConsoleUrl: (consoleUrl) => set({ consoleUrl }),
+
+  applyAccountSession: async (consoleUrl, accountToken, accountUser) => {
+    writeStoredAccount({ consoleUrl, accountToken, accountUser });
+    set({ consoleUrl, accountToken, accountUser });
+    await get().syncAccountNodes();
+  },
+
+  setAccountUser: (accountUser) => {
+    const { consoleUrl, accountToken } = get();
+    if (accountToken) {
+      writeStoredAccount({ consoleUrl, accountToken, accountUser });
+    }
+    set({ accountUser });
+  },
+
+  syncAccountNodes: async () => {
+    const { consoleUrl, accountToken } = get();
+    if (!accountToken) return;
+    try {
+      const [privateServers, netmap] = await Promise.all([
+        accountServerApi.listPrivateServers(consoleUrl, accountToken),
+        accountServerApi.getAccountNetMap(consoleUrl, accountToken),
+      ]);
+      const mapped = mapNetMapToMetrics(netmap, privateServers);
+      set((s) => ({
+        privateServers,
+        nodes: mapped.length > 0 ? mapped : s.nodes,
+      }));
+
+      // Automatically push active private server endpoints into local bootstrapServers!
+      const activeAddrs = privateServers
+        .filter((srv) => srv.status !== 'offline')
+        .map((srv) => srv.publicAddr);
+      if (activeAddrs.length > 0) {
+        await get().saveSettings((draft) => {
+          const merged = Array.from(new Set([...activeAddrs, ...draft.network.bootstrapServers]));
+          draft.network.bootstrapServers = merged;
+        });
+      }
+    } catch {
+      // Ignore transient network errors when offline
+    }
+  },
+
+  handleAccountWsEvent: (evt) => {
+    if (evt.type === 'user_server_updated') {
+      set((s) => {
+        const exists = s.privateServers.some((x) => x.serverId === evt.server.serverId);
+        const next = exists
+          ? s.privateServers.map((x) => (x.serverId === evt.server.serverId ? evt.server : x))
+          : [evt.server, ...s.privateServers];
+        return { privateServers: next };
+      });
+    } else if (evt.type === 'user_server_removed') {
+      set((s) => ({
+        privateServers: s.privateServers.filter((x) => x.serverId !== evt.server_id),
+      }));
+    } else if (evt.type === 'account_netmap_updated') {
+      set((s) => {
+        const mapped = mapNetMapToMetrics(evt.netmap, s.privateServers);
+        return mapped.length > 0 ? { nodes: mapped } : {};
+      });
+      get().notify(
+        `Synced AccountNetMap rev #${evt.netmap.payload.revision} (${evt.netmap.payload.signal_nodes.length} nodes)`,
+        'info',
+      );
+    }
+  },
+
+  setAccountWsConnected: (accountWsConnected) => set({ accountWsConnected }),
+
+  signOutAccount: () => {
+    writeStoredAccount(null);
+    set({
+      accountToken: null,
+      accountUser: null,
+      privateServers: [],
+      accountWsConnected: false,
+    });
+  },
 
   startRemoteSession: async (targetId) => {
     const sessionId = await api.openRemoteSession(targetId);
