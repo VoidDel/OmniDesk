@@ -26,6 +26,11 @@ export type SettingsTab =
 
 let nextToastId = 1;
 
+export interface ActiveSession {
+  sessionId: string;
+  targetId: string;
+}
+
 export interface AppStore {
   version: string;
   platform: Platform;
@@ -34,6 +39,7 @@ export interface AppStore {
   section: NavSection;
   settingsTab: SettingsTab;
   quickTarget: string;
+  activeSession: ActiveSession | null;
   settings: Settings;
   peers: PeerBookEntry[];
   nodes: SignalNodeMetrics[];
@@ -41,6 +47,8 @@ export interface AppStore {
   setSection: (section: NavSection) => void;
   setSettingsTab: (tab: SettingsTab) => void;
   setQuickTarget: (text: string) => void;
+  startRemoteSession: (targetId: string) => Promise<void>;
+  endRemoteSession: () => Promise<void>;
   saveSettings: (mutator: (draft: Settings) => void) => Promise<void>;
   rotateCode: () => Promise<void>;
   notify: (text: string, tone?: ToastTone) => void;
@@ -55,6 +63,7 @@ export const useApp = create<AppStore>((set, get) => ({
   section: 'remote',
   settingsTab: 'general',
   quickTarget: '',
+  activeSession: null,
   settings: {
     schemaVersion: 1,
     language: 'auto',
@@ -102,6 +111,19 @@ export const useApp = create<AppStore>((set, get) => ({
   setSection: (section) => set({ section }),
   setSettingsTab: (settingsTab) => set({ section: 'settings', settingsTab }),
   setQuickTarget: (quickTarget) => set({ quickTarget }),
+
+  startRemoteSession: async (targetId) => {
+    const sessionId = await api.openRemoteSession(targetId);
+    set({ activeSession: { sessionId, targetId } });
+  },
+
+  endRemoteSession: async () => {
+    const cur = get().activeSession;
+    set({ activeSession: null });
+    if (cur) {
+      await api.closeRemoteSession(cur.sessionId);
+    }
+  },
 
   saveSettings: async (mutator) => {
     const prev = get().settings;

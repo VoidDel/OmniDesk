@@ -1,6 +1,10 @@
 //! Core host runtime, session orchestrator, zero-knowledge address book vault, and LAN discovery.
 
+pub mod session_loopback;
+
 use serde::{Deserialize, Serialize};
+
+pub use session_loopback::{EncryptedSessionPipeline, SessionTelemetry};
 
 /// Generates a formatted 9-digit human-readable device ID from a public key digest.
 pub fn derive_device_id(pubkey_bytes: &[u8]) -> String {

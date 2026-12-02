@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 
 import { Toasts } from './components/ui';
 import { HomeView } from './features/home/HomeView';
+import { SessionView } from './features/session/SessionView';
 import { SettingsView } from './features/settings/SettingsView';
 import { ResizeEdges, Sidebar, StatusBar, TitleBar } from './features/shell/Chrome';
 import { applyTheme } from './lib/theme';
@@ -12,6 +13,8 @@ import { useApp } from './store/app';
 export function App({ platform }: { platform: Platform }) {
   const { t } = useTranslation();
   const section = useApp((s) => s.section);
+  const activeSession = useApp((s) => s.activeSession);
+  const endRemoteSession = useApp((s) => s.endRemoteSession);
   const appearance = useApp((s) => s.settings.appearance);
   const toasts = useApp((s) => s.toasts);
   const dismissToast = useApp((s) => s.dismissToast);
@@ -45,7 +48,19 @@ export function App({ platform }: { platform: Platform }) {
       <Sidebar platform={platform} />
       <div className="maincol">
         <TitleBar platform={platform} />
-        <main className="content">{section === 'settings' ? <SettingsView /> : <HomeView />}</main>
+        <main className="content">
+          {activeSession ? (
+            <SessionView
+              sessionId={activeSession.sessionId}
+              targetId={activeSession.targetId}
+              onClose={() => void endRemoteSession()}
+            />
+          ) : section === 'settings' ? (
+            <SettingsView />
+          ) : (
+            <HomeView />
+          )}
+        </main>
         <StatusBar />
       </div>
       <Toasts toasts={toasts} onDismiss={dismissToast} closeLabel={t('common.close')} />

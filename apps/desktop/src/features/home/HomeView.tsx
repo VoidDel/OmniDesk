@@ -13,6 +13,7 @@ export function HomeView() {
   const mode = useApp((s) => s.settings.network.connectionMode);
   const saveSettings = useApp((s) => s.saveSettings);
   const rotateCode = useApp((s) => s.rotateCode);
+  const startRemoteSession = useApp((s) => s.startRemoteSession);
   const notify = useApp((s) => s.notify);
   const [target, setTarget] = useState('');
   const [revealCode, setRevealCode] = useState(true);
@@ -100,9 +101,7 @@ export function HomeView() {
                 type="button"
                 className="btn primary"
                 disabled={!parsed.target}
-                onClick={() =>
-                  notify(`Opening ${parsed.protocol.toUpperCase()} session to ${parsed.target}`)
-                }
+                onClick={() => void startRemoteSession(parsed.target)}
               >
                 <Icon name="play" />
                 <span>{t('home.connectNow')}</span>

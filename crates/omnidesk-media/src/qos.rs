@@ -1,0 +1,140 @@
+//! Queuing-delay-driven adaptive bitrate and frame rate controller (`VideoQoS`).
+
+use std::collections::VecDeque;
+
+const WINDOW_SAMPLES: usize = 20;
+
+#[derive(Debug, Clone)]
+pub struct VideoQosSnapshot {
+    pub base_rtt_ms: f64,
+    pub queuing_delay_ms: f64,
+    pub target_fps: u32,
+    pub target_bitrate_kbps: u32,
+    pub needs_quality_refresh: bool,
+}
+
+#[derive(Debug)]
+pub struct VideoQosController {
+    rtt_samples_ms: VecDeque<f64>,
+    ratio: f64,
+    max_fps: u32,
+    current_fps: u32,
+    width: u32,
+    height: u32,
+    consecutive_congested: u32,
+    idle_ms: u64,
+    refreshed_since_idle: bool,
+}
+
+impl VideoQosController {
+    pub fn new(width: u32, height: u32, max_fps: u32) -> Self {
+        let clamped_max = max_fps.clamp(5, 144);
+        Self {
+            rtt_samples_ms: VecDeque::with_capacity(WINDOW_SAMPLES),
+            ratio: 1.0,
+            max_fps: clamped_max,
+            current_fps: clamped_max.min(30),
+            width: width.max(320),
+            height: height.max(240),
+            consecutive_congested: 0,
+            idle_ms: 0,
+            refreshed_since_idle: true,
+        }
+    }
+
+    pub fn set_dimensions(&mut self, width: u32, height: u32) {
+        self.width = width.max(320);
+        self.height = height.max(240);
+    }
+
+    pub fn base_bitrate_kbps(&self) -> u32 {
+        let pixels = u64::from(self.width) * u64::from(self.height);
+        let baseline = ((pixels * 3000) / (1920 * 1080)).clamp(600, 24_000);
+        baseline as u32
+    }
+
+    pub fn min_rtt_ms(&self) -> f64 {
+        self.rtt_samples_ms
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min)
+            .min(1000.0)
+    }
+
+    /// Updates QoS targets from an observed round-trip sample and frame motion state.
+    pub fn on_delay_sample(
+        &mut self,
+        rtt_ms: f64,
+        had_motion: bool,
+        elapsed_ms: u64,
+    ) -> VideoQosSnapshot {
+        let sample = rtt_ms.max(0.5);
+        if self.rtt_samples_ms.len() >= WINDOW_SAMPLES {
+            self.rtt_samples_ms.pop_front();
+        }
+        self.rtt_samples_ms.push_back(sample);
+
+        let base_rtt = self.min_rtt_ms();
+        let queuing_delay = (sample - base_rtt).max(0.0);
+
+        if queuing_delay > 120.0 {
+            self.consecutive_congested += 1;
+            self.ratio = (self.ratio * 0.65).max(0.15);
+            if self.consecutive_congested >= 2 {
+                self.current_fps = (self.current_fps * 2 / 3).max(10);
+            }
+        } else if queuing_delay > 45.0 {
+            self.consecutive_congested += 1;
+            self.ratio = (self.ratio * 0.88).max(0.20);
+        } else {
+            self.consecutive_congested = 0;
+            if had_motion {
+                self.ratio = (self.ratio * 1.08).min(8.0);
+            }
+            if queuing_delay < 15.0 {
+                self.current_fps = (self.current_fps + 5).min(self.max_fps);
+            }
+        }
+
+        if had_motion {
+            self.idle_ms = 0;
+            self.refreshed_since_idle = false;
+        } else {
+            self.idle_ms = self.idle_ms.saturating_add(elapsed_ms);
+        }
+
+        let needs_quality_refresh = !self.refreshed_since_idle && self.idle_ms >= 250;
+        if needs_quality_refresh {
+            self.refreshed_since_idle = true;
+        }
+
+        let target_bitrate_kbps =
+            ((f64::from(self.base_bitrate_kbps()) * self.ratio) as u32).clamp(300, 100_000);
+
+        VideoQosSnapshot {
+            base_rtt_ms: base_rtt,
+            queuing_delay_ms: queuing_delay,
+            target_fps: self.current_fps,
+            target_bitrate_kbps,
+            needs_quality_refresh,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backs_off_under_congestion_and_triggers_idle_quality_boost() {
+        let mut qos = VideoQosController::new(1920, 1080, 60);
+        let initial = qos.on_delay_sample(12.0, true, 16);
+        let congested = qos.on_delay_sample(180.0, true, 16);
+        assert!(congested.target_bitrate_kbps < initial.target_bitrate_kbps);
+        assert!(congested.queuing_delay_ms > 150.0);
+
+        let _ = qos.on_delay_sample(14.0, false, 150);
+        let settled = qos.on_delay_sample(14.0, false, 150);
+        assert!(settled.needs_quality_refresh);
+    }
+}
