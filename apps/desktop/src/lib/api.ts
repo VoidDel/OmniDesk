@@ -5,6 +5,7 @@ import type { Platform } from 'omni-ui';
 export type CodecFormat = 'h265' | 'av1' | 'h264' | 'vp9' | 'tilelz4';
 export type ChromaSubsampling = 'yuv420' | 'yuv444';
 export type KeyboardMode = 'auto' | 'map' | 'translate' | 'legacy';
+export type VaultProtocol = 'desk' | 'rdp' | 'ssh';
 
 export interface SessionTelemetry {
   seq: number;
@@ -49,6 +50,50 @@ export interface ChatMessage {
   timestampMs: number;
 }
 
+export interface VaultEntry {
+  id: string;
+  alias: string;
+  protocol: VaultProtocol;
+  target: string;
+  port: number;
+  username: string;
+  tags: string[];
+  favorite: boolean;
+}
+
+export interface PtyChunkPayload {
+  text: string;
+  nextCursor: number;
+}
+
+export interface DirectoryEntryInfo {
+  name: string;
+  path: string;
+  isDir: boolean;
+  sizeBytes: number;
+  modifiedMs: number;
+}
+
+export type PacerModeWire =
+  | { mode: 'auto_scavenger' }
+  | { mode: 'fixed_cap_kbps'; kbps: number }
+  | { mode: 'unlimited' };
+
+export interface PacerTelemetryInput {
+  estimatedLinkKbps: number;
+  videoTargetKbps: number;
+  rtQueuingDelayMs: number;
+  bulkQueuingDelayMs: number;
+  screenInMotion: boolean;
+}
+
+export interface PacerSnapshot {
+  mode: PacerModeWire;
+  allowedBulkKbps: number;
+  yieldingToScreen: boolean;
+  observedQueueMs: number;
+}
+
 export interface BootstrapPayload {
   version: string;
   platform: Platform;
@@ -87,6 +132,39 @@ const FALLBACK_SETTINGS: Settings = {
     require2fa: false,
   },
 };
+
+let mockVault: VaultEntry[] = [
+  {
+    id: 'desk-01',
+    alias: 'Design Workstation',
+    protocol: 'desk',
+    target: '310482915',
+    port: 21118,
+    username: 'designer',
+    tags: ['lan', 'gpu'],
+    favorite: true,
+  },
+  {
+    id: 'rdp-01',
+    alias: 'Windows Build Host (P2P Mux)',
+    protocol: 'rdp',
+    target: '10.20.4.18',
+    port: 3389,
+    username: 'Administrator',
+    tags: ['rdp', 'ci'],
+    favorite: true,
+  },
+  {
+    id: 'ssh-01',
+    alias: 'Core Signaling Node',
+    protocol: 'ssh',
+    target: '192.168.1.10',
+    port: 22,
+    username: 'devops',
+    tags: ['ssh', 'infra'],
+    favorite: false,
+  },
+];
 
 export const api = {
   async bootstrap(): Promise<BootstrapPayload> {
@@ -199,5 +277,89 @@ export const api = {
       return [{ senderId: 'local', body, timestampMs: Date.now() }];
     }
     return invoke<ChatMessage[]>('send_session_chat', { sessionId, body });
+  },
+
+  async listVaultEntries(): Promise<VaultEntry[]> {
+    if (!isTauri()) return [...mockVault];
+    return invoke<VaultEntry[]>('list_vault_entries');
+  },
+
+  async upsertVaultEntry(entry: VaultEntry): Promise<VaultEntry[]> {
+    if (!isTauri()) {
+      const idx = mockVault.findIndex((e) => e.id === entry.id);
+      if (idx >= 0) mockVault[idx] = entry;
+      else mockVault.push(entry);
+      return [...mockVault];
+    }
+    return invoke<VaultEntry[]>('upsert_vault_entry', { entry });
+  },
+
+  async deleteVaultEntry(id: string): Promise<VaultEntry[]> {
+    if (!isTauri()) {
+      mockVault = mockVault.filter((e) => e.id !== id);
+      return [...mockVault];
+    }
+    return invoke<VaultEntry[]>('delete_vault_entry', { id });
+  },
+
+  async openPtySession(cols: number, rows: number): Promise<string> {
+    if (!isTauri()) return 'mock-pty-01';
+    return invoke<string>('open_pty_session', { cols, rows });
+  },
+
+  async writePtyInput(sessionId: string, data: string): Promise<void> {
+    if (!isTauri()) return;
+    return invoke<void>('write_pty_input', { sessionId, data });
+  },
+
+  async readPtyOutput(sessionId: string, cursor: number): Promise<PtyChunkPayload> {
+    if (!isTauri()) {
+      if (cursor === 0) {
+        return {
+          text: 'OmniDesk Persistent PTY (1 MiB Ring Scrollback)\r\nomnidesk@host:~$ ',
+          nextCursor: 64,
+        };
+      }
+      return { text: '', nextCursor: cursor };
+    }
+    return invoke<PtyChunkPayload>('read_pty_output', { sessionId, cursor });
+  },
+
+  async resizePtySession(sessionId: string, cols: number, rows: number): Promise<void> {
+    if (!isTauri()) return;
+    return invoke<void>('resize_pty_session', { sessionId, cols, rows });
+  },
+
+  async closePtySession(sessionId: string): Promise<boolean> {
+    if (!isTauri()) return true;
+    return invoke<boolean>('close_pty_session', { sessionId });
+  },
+
+  async listDirectoryEntries(path?: string): Promise<DirectoryEntryInfo[]> {
+    if (!isTauri()) {
+      return [
+        { name: 'Documents', path: '/home/user/Documents', isDir: true, sizeBytes: 0, modifiedMs: Date.now() },
+        { name: 'Downloads', path: '/home/user/Downloads', isDir: true, sizeBytes: 0, modifiedMs: Date.now() },
+        { name: 'deploy-bundle.tar.zst', path: '/home/user/deploy-bundle.tar.zst', isDir: false, sizeBytes: 84_219_904, modifiedMs: Date.now() },
+        { name: 'cluster-netmap.json', path: '/home/user/cluster-netmap.json', isDir: false, sizeBytes: 4_812, modifiedMs: Date.now() },
+      ];
+    }
+    return invoke<DirectoryEntryInfo[]>('list_directory_entries', { path: path ?? null });
+  },
+
+  async evaluateScavengerPacer(
+    mode: PacerModeWire,
+    input: PacerTelemetryInput,
+  ): Promise<PacerSnapshot> {
+    if (!isTauri()) {
+      const yielding = mode.mode === 'auto_scavenger' && (input.screenInMotion || input.rtQueuingDelayMs > 8);
+      return {
+        mode,
+        allowedBulkKbps: yielding ? 8_200 : 42_000,
+        yieldingToScreen: yielding,
+        observedQueueMs: Math.max(input.rtQueuingDelayMs, input.bulkQueuingDelayMs),
+      };
+    }
+    return invoke<PacerSnapshot>('evaluate_scavenger_pacer', { mode, input });
   },
 };

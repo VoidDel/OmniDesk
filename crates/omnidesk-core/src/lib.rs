@@ -4,6 +4,7 @@ pub mod audit;
 pub mod collaboration;
 pub mod lan_discovery;
 pub mod session_loopback;
+pub mod vault;
 
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +18,7 @@ pub use lan_discovery::{
     parse_mac_address, send_wol_magic_packet,
 };
 pub use session_loopback::{EncryptedSessionPipeline, SessionTelemetry};
+pub use vault::{AddressBookVault, VaultEntry, VaultProtocol};
 
 /// Generates a formatted 9-digit human-readable device ID from a public key digest.
 pub fn derive_device_id(pubkey_bytes: &[u8]) -> String {

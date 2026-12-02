@@ -1,0 +1,280 @@
+//! Persistent host PTY session service with 1 MiB circular scrollback replay and resize redraw.
+
+use parking_lot::Mutex;
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Write};
+use std::sync::Arc;
+use std::thread;
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::DEFAULT_PTY_RING_BYTES;
+
+#[derive(Debug, Error)]
+pub enum PtyError {
+    #[error("PTY session not found: {0}")]
+    SessionNotFound(String),
+    #[error("PTY operation failed: {0}")]
+    Backend(String),
+}
+
+/// Bounded circular byte buffer retaining the latest `capacity` bytes of terminal output.
+pub struct RingScrollback {
+    capacity: usize,
+    buf: VecDeque<u8>,
+    total_written: u64,
+}
+
+impl RingScrollback {
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1024);
+        Self {
+            capacity: cap,
+            buf: VecDeque::with_capacity(cap.min(65_536)),
+            total_written: 0,
+        }
+    }
+
+    pub fn push_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.buf.len() >= self.capacity {
+                self.buf.pop_front();
+            }
+            self.buf.push_back(b);
+        }
+        self.total_written += bytes.len() as u64;
+    }
+
+    pub fn snapshot(&self) -> (Vec<u8>, u64) {
+        let out: Vec<u8> = self.buf.iter().copied().collect();
+        (out, self.total_written)
+    }
+
+    /// Reads only new bytes appended since `cursor_offset`; if cursor fell behind the ring,
+    /// returns the entire retained 1 MiB scrollback buffer.
+    pub fn read_since(&self, cursor_offset: u64) -> (Vec<u8>, u64) {
+        let oldest_offset = self.total_written.saturating_sub(self.buf.len() as u64);
+        if cursor_offset <= oldest_offset {
+            return self.snapshot();
+        }
+        if cursor_offset >= self.total_written {
+            return (Vec::new(), self.total_written);
+        }
+        let skip = (cursor_offset - oldest_offset) as usize;
+        let out: Vec<u8> = self.buf.iter().skip(skip).copied().collect();
+        (out, self.total_written)
+    }
+}
+
+struct PtySessionHandle {
+    master: Mutex<Box<dyn MasterPty + Send>>,
+    writer: Mutex<Box<dyn Write + Send>>,
+    child: Mutex<Box<dyn Child + Send + Sync>>,
+    scrollback: Arc<Mutex<RingScrollback>>,
+}
+
+/// Manages persistent host shell PTY sessions that survive transient network disconnects.
+#[derive(Default)]
+pub struct PersistentPtyManager {
+    sessions: Mutex<HashMap<String, Arc<PtySessionHandle>>>,
+}
+
+impl PersistentPtyManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn spawn_shell(
+        &self,
+        cols: u16,
+        rows: u16,
+        custom_program: Option<(&str, &[&str])>,
+    ) -> Result<String, PtyError> {
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: rows.max(10),
+                cols: cols.max(20),
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| PtyError::Backend(e.to_string()))?;
+
+        let cmd = match custom_program {
+            Some((prog, args)) => {
+                let mut c = CommandBuilder::new(prog);
+                c.args(args);
+                c
+            }
+            None => {
+                let default_shell = if cfg!(windows) {
+                    "powershell.exe".to_owned()
+                } else {
+                    std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned())
+                };
+                CommandBuilder::new(default_shell)
+            }
+        };
+
+        let child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|e| PtyError::Backend(e.to_string()))?;
+        drop(pair.slave);
+
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| PtyError::Backend(e.to_string()))?;
+        let writer = pair
+            .master
+            .take_writer()
+            .map_err(|e| PtyError::Backend(e.to_string()))?;
+
+        let scrollback = Arc::new(Mutex::new(RingScrollback::new(DEFAULT_PTY_RING_BYTES)));
+        let ring_clone = Arc::clone(&scrollback);
+        thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                ring_clone.lock().push_bytes(&buf[..n]);
+            }
+        });
+
+        let session_id = Uuid::new_v4().to_string();
+        self.sessions.lock().insert(
+            session_id.clone(),
+            Arc::new(PtySessionHandle {
+                master: Mutex::new(pair.master),
+                writer: Mutex::new(writer),
+                child: Mutex::new(child),
+                scrollback,
+            }),
+        );
+        Ok(session_id)
+    }
+
+    pub fn write_input(&self, session_id: &str, data: &[u8]) -> Result<(), PtyError> {
+        let handle = self
+            .sessions
+            .lock()
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| PtyError::SessionNotFound(session_id.to_owned()))?;
+        let mut w = handle.writer.lock();
+        w.write_all(data)
+            .and_then(|()| w.flush())
+            .map_err(|e| PtyError::Backend(e.to_string()))
+    }
+
+    pub fn read_output(&self, session_id: &str, cursor: u64) -> Result<(Vec<u8>, u64), PtyError> {
+        let handle = self
+            .sessions
+            .lock()
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| PtyError::SessionNotFound(session_id.to_owned()))?;
+        let ring = handle.scrollback.lock();
+        Ok(ring.read_since(cursor))
+    }
+
+    /// Two-phase resize redraw so full-screen TUIs (`htop`, `vim`, `tmux`) repaint cleanly on reattach.
+    pub fn resize_with_redraw(
+        &self,
+        session_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), PtyError> {
+        let handle = self
+            .sessions
+            .lock()
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| PtyError::SessionNotFound(session_id.to_owned()))?;
+        let master = handle.master.lock();
+        let temp_cols = cols.saturating_sub(1).max(20);
+        master
+            .resize(PtySize {
+                rows: rows.max(10),
+                cols: temp_cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| PtyError::Backend(e.to_string()))?;
+        master
+            .resize(PtySize {
+                rows: rows.max(10),
+                cols: cols.max(20),
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| PtyError::Backend(e.to_string()))
+    }
+
+    pub fn close_session(&self, session_id: &str) -> bool {
+        if let Some(handle) = self.sessions.lock().remove(session_id) {
+            let _ = handle.child.lock().kill();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn ring_scrollback_caps_at_capacity_and_tracks_cursor() {
+        let mut ring = RingScrollback::new(1024);
+        ring.push_bytes(&vec![b'A'; 800]);
+        let (first, cur1) = ring.read_since(0);
+        assert_eq!(first.len(), 800);
+        assert_eq!(cur1, 800);
+
+        ring.push_bytes(&vec![b'B'; 500]);
+        let (delta, cur2) = ring.read_since(cur1);
+        assert_eq!(delta.len(), 500);
+        assert_eq!(cur2, 1300);
+
+        // Reconnecting from cursor 0 replays the retained 1024-byte tail!
+        let (replay, _) = ring.read_since(0);
+        assert_eq!(replay.len(), 1024);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persistent_pty_spawns_command_and_replays_scrollback() {
+        let mgr = PersistentPtyManager::new();
+        let sid = mgr
+            .spawn_shell(
+                80,
+                24,
+                Some(("/bin/sh", &["-c", "printf omnidesk-pty-ready"])),
+            )
+            .expect("spawn pty");
+
+        let mut collected = String::new();
+        let mut cursor = 0;
+        for _ in 0..30 {
+            let (bytes, next) = mgr.read_output(&sid, cursor).expect("read");
+            cursor = next;
+            collected.push_str(&String::from_utf8_lossy(&bytes));
+            if collected.contains("omnidesk-pty-ready") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(collected.contains("omnidesk-pty-ready"));
+
+        // Reconnecting from cursor 0 replays full output even after process finished!
+        let (replayed, _) = mgr.read_output(&sid, 0).expect("replay");
+        assert!(String::from_utf8_lossy(&replayed).contains("omnidesk-pty-ready"));
+        assert!(mgr.close_session(&sid));
+    }
+}

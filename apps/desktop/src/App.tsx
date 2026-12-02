@@ -3,6 +3,7 @@ import { useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { Toasts } from './components/ui';
+import { AddressBookView } from './features/devices/AddressBookView';
 import { DiagnosticsView } from './features/diagnostics/DiagnosticsView';
 import { HomeView } from './features/home/HomeView';
 import { LanView } from './features/lan/LanView';
@@ -10,6 +11,8 @@ import { RecentAuditView } from './features/recent/RecentAuditView';
 import { SessionView } from './features/session/SessionView';
 import { SettingsView } from './features/settings/SettingsView';
 import { ResizeEdges, Sidebar, StatusBar, TitleBar } from './features/shell/Chrome';
+import { TerminalView } from './features/terminals/TerminalView';
+import { FileTransferView } from './features/transfers/FileTransferView';
 import { applyTheme } from './lib/theme';
 import { useApp } from './store/app';
 
@@ -60,6 +63,12 @@ export function App({ platform }: { platform: Platform }) {
             />
           ) : section === 'settings' ? (
             <SettingsView />
+          ) : section === 'devices' ? (
+            <AddressBookView />
+          ) : section === 'terminals' ? (
+            <TerminalView />
+          ) : section === 'transfers' ? (
+            <FileTransferView />
           ) : section === 'diagnostics' ? (
             <DiagnosticsView />
           ) : section === 'lan' ? (

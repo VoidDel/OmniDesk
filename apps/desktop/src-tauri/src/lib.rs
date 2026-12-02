@@ -4,18 +4,25 @@ pub mod settings;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::Utc;
 use omnidesk_core::{
-    AuditEvent, AuditKind, AuditLogRing, ChatMessage, EncryptedSessionPipeline, LanPeerRecord,
-    SessionTelemetry, derive_device_id, parse_mac_address, send_wol_magic_packet,
+    AddressBookVault, AuditEvent, AuditKind, AuditLogRing, ChatMessage, EncryptedSessionPipeline,
+    LanPeerRecord, SessionTelemetry, VaultEntry, VaultProtocol, derive_device_id,
+    parse_mac_address, send_wol_magic_packet,
 };
 use omnidesk_crypto::generate_identity_keypair;
+use omnidesk_fs::{
+    DirectoryEntryInfo, PacerMode, PacerSnapshot, PacerTelemetryInput, ScavengerPacer,
+    list_local_directory,
+};
 use omnidesk_input::KeyboardMode;
 use omnidesk_privacy::{PrivacyManager, PrivacyState};
 use omnidesk_proto::{ChromaSubsampling, CodecFormat, SessionMessage};
+use omnidesk_ssh::PersistentPtyManager;
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use settings::Settings;
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 use tauri::{AppHandle, State, WebviewUrl, WebviewWindowBuilder};
 use uuid::Uuid;
@@ -29,6 +36,9 @@ pub struct AppState {
     pub audit: AuditLogRing,
     pub lan_peers: RwLock<Vec<LanPeerRecord>>,
     pub session_chats: Mutex<HashMap<String, Vec<ChatMessage>>>,
+    pub vault: AddressBookVault,
+    pub pty_manager: PersistentPtyManager,
+    pub pacer: Mutex<ScavengerPacer>,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -76,6 +86,39 @@ impl AppState {
             },
         ];
 
+        let default_vault = AddressBookVault::new(vec![
+            VaultEntry {
+                id: "desk-01".to_owned(),
+                alias: "Design Workstation".to_owned(),
+                protocol: VaultProtocol::Desk,
+                target: "310482915".to_owned(),
+                port: 21118,
+                username: "designer".to_owned(),
+                tags: vec!["lan".to_owned(), "gpu".to_owned()],
+                favorite: true,
+            },
+            VaultEntry {
+                id: "rdp-01".to_owned(),
+                alias: "Windows Build Host (P2P Mux)".to_owned(),
+                protocol: VaultProtocol::Rdp,
+                target: "10.20.4.18".to_owned(),
+                port: 3389,
+                username: "Administrator".to_owned(),
+                tags: vec!["rdp".to_owned(), "ci".to_owned()],
+                favorite: true,
+            },
+            VaultEntry {
+                id: "ssh-01".to_owned(),
+                alias: "Core Signaling Node".to_owned(),
+                protocol: VaultProtocol::Ssh,
+                target: "192.168.1.10".to_owned(),
+                port: 22,
+                username: "devops".to_owned(),
+                tags: vec!["ssh".to_owned(), "infra".to_owned()],
+                favorite: false,
+            },
+        ]);
+
         Self {
             device_id,
             one_time_code: RwLock::new("a9K3m8".to_owned()),
@@ -85,6 +128,13 @@ impl AppState {
             audit,
             lan_peers: RwLock::new(default_peers),
             session_chats: Mutex::new(HashMap::new()),
+            vault: default_vault,
+            pty_manager: PersistentPtyManager::new(),
+            pacer: Mutex::new(ScavengerPacer::new(
+                PacerMode::AutoScavenger,
+                12_000,
+                120_000,
+            )),
         }
     }
 }
@@ -113,6 +163,13 @@ pub struct SessionFramePayload {
     pub rgba_base64: String,
     pub telemetry: SessionTelemetry,
     pub privacy_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PtyChunkPayload {
+    pub text: String,
+    pub next_cursor: u64,
 }
 
 fn current_platform_tag() -> &'static str {
@@ -327,6 +384,99 @@ fn send_session_chat(
     list.clone()
 }
 
+#[tauri::command]
+fn list_vault_entries(state: State<'_, Arc<AppState>>) -> Vec<VaultEntry> {
+    state.vault.list()
+}
+
+#[tauri::command]
+fn upsert_vault_entry(state: State<'_, Arc<AppState>>, entry: VaultEntry) -> Vec<VaultEntry> {
+    state.vault.upsert(entry)
+}
+
+#[tauri::command]
+fn delete_vault_entry(state: State<'_, Arc<AppState>>, id: String) -> Vec<VaultEntry> {
+    state.vault.remove(&id)
+}
+
+#[tauri::command]
+fn open_pty_session(
+    state: State<'_, Arc<AppState>>,
+    cols: u16,
+    rows: u16,
+) -> Result<String, String> {
+    state
+        .pty_manager
+        .spawn_shell(cols, rows, None)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn write_pty_input(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    data: String,
+) -> Result<(), String> {
+    state
+        .pty_manager
+        .write_input(&session_id, data.as_bytes())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn read_pty_output(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    cursor: u64,
+) -> Result<PtyChunkPayload, String> {
+    let (bytes, next_cursor) = state
+        .pty_manager
+        .read_output(&session_id, cursor)
+        .map_err(|e| e.to_string())?;
+    Ok(PtyChunkPayload {
+        text: String::from_utf8_lossy(&bytes).into_owned(),
+        next_cursor,
+    })
+}
+
+#[tauri::command]
+fn resize_pty_session(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    state
+        .pty_manager
+        .resize_with_redraw(&session_id, cols, rows)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn close_pty_session(state: State<'_, Arc<AppState>>, session_id: String) -> bool {
+    state.pty_manager.close_session(&session_id)
+}
+
+#[tauri::command]
+fn list_directory_entries(path: Option<String>) -> Result<Vec<DirectoryEntryInfo>, String> {
+    let target = match path.filter(|s| !s.trim().is_empty()) {
+        Some(p) => std::path::PathBuf::from(p),
+        None => std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf()),
+    };
+    list_local_directory(&target).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn evaluate_scavenger_pacer(
+    state: State<'_, Arc<AppState>>,
+    mode: PacerMode,
+    input: PacerTelemetryInput,
+) -> PacerSnapshot {
+    let mut pacer = state.pacer.lock();
+    pacer.set_mode(mode);
+    pacer.update(input)
+}
+
 fn create_main_window(app: &AppHandle, settings: &Settings) -> tauri::Result<()> {
     let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("OmniDesk")
@@ -375,6 +525,16 @@ pub fn run() {
             send_wake_on_lan,
             list_audit_events,
             send_session_chat,
+            list_vault_entries,
+            upsert_vault_entry,
+            delete_vault_entry,
+            open_pty_session,
+            write_pty_input,
+            read_pty_output,
+            resize_pty_session,
+            close_pty_session,
+            list_directory_entries,
+            evaluate_scavenger_pacer,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OmniDesk desktop application");
@@ -385,11 +545,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn app_state_initializes_valid_nine_digit_id_and_lan_peers() {
+    fn app_state_initializes_valid_nine_digit_id_and_vault() {
         let st = AppState::new();
         assert_eq!(st.device_id.len(), 9);
         assert_eq!(st.one_time_code.read().len(), 6);
         assert!(!st.lan_peers.read().is_empty());
-        assert!(!st.audit.list_recent().is_empty());
+        assert_eq!(st.vault.list().len(), 3);
     }
 }

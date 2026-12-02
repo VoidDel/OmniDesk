@@ -1,7 +1,15 @@
 //! SSHv2/SFTP client manager and persistent host PTY terminal service.
 
+pub mod pty_service;
+pub mod ssh_client;
+
 /// Default ring buffer capacity (in bytes) for persistent host PTY sessions.
 pub const DEFAULT_PTY_RING_BYTES: usize = 1024 * 1024;
+
+pub use pty_service::{PersistentPtyManager, PtyError, RingScrollback};
+pub use ssh_client::{
+    HostKeyPolicy, KnownHostsStore, SshAuthMethod, SshClientError, SshConnectionProfile,
+};
 
 #[cfg(test)]
 mod tests {
