@@ -32,6 +32,56 @@ export interface DualPlaneSessionKeys {
   transcriptHash: Uint8Array;
 }
 
+export function deriveDeviceIdFromPubkey(pubkey: Uint8Array): string {
+  let acc = 14695981039346656037n;
+  const mask = (1n << 64n) - 1n;
+  for (const b of pubkey) {
+    acc ^= BigInt(b);
+    acc = (acc * 1099511628211n) & mask;
+  }
+  const nine = 100_000_000n + (acc % 900_000_000n);
+  return nine.toString().padStart(9, '0');
+}
+
+export function buildClientKxTranscript(
+  hostDeviceId: string,
+  clientDeviceId: string,
+  transcriptNonce: Uint8Array,
+  hostEphemeralPk: Uint8Array,
+  clientEphemeralPk: Uint8Array,
+): Uint8Array {
+  return concatBytes(
+    enc.encode('OMNIDESK_CLIENT_KX_V1:'),
+    enc.encode(hostDeviceId),
+    new Uint8Array([0]),
+    enc.encode(clientDeviceId),
+    new Uint8Array([0]),
+    transcriptNonce,
+    hostEphemeralPk,
+    clientEphemeralPk,
+  );
+}
+
+export function computeSessionTranscriptHash(
+  hostDeviceId: string,
+  clientDeviceId: string,
+  transcriptNonce: Uint8Array,
+  hostEphemeralPk: Uint8Array,
+  clientEphemeralPk: Uint8Array,
+): Uint8Array {
+  return blake3(
+    concatBytes(
+      enc.encode(hostDeviceId),
+      new Uint8Array([0]),
+      enc.encode(clientDeviceId),
+      new Uint8Array([0]),
+      transcriptNonce,
+      hostEphemeralPk,
+      clientEphemeralPk,
+    ),
+  );
+}
+
 function concatBytes(...chunks: Uint8Array[]): Uint8Array {
   let total = 0;
   for (const c of chunks) total += c.length;
@@ -179,7 +229,14 @@ export function clientCompleteHandshake(
   expectedHostId: string,
   hello: SignedHelloWire,
   observedDtlsFp?: Uint8Array,
-): { keys: DualPlaneSessionKeys; clientEphemeralPk: Uint8Array } {
+  clientIdentitySk?: Uint8Array,
+): {
+  keys: DualPlaneSessionKeys;
+  clientDeviceId: string;
+  clientIdentityPk: Uint8Array;
+  clientEphemeralPk: Uint8Array;
+  clientSignature: Uint8Array;
+} {
   if (observedDtlsFp) {
     if (!hello.dtlsFingerprint || !constantTimeEquals(hello.dtlsFingerprint, observedDtlsFp)) {
       throw new Error('WebRTC DTLS certificate fingerprint mismatch');
@@ -196,14 +253,36 @@ export function clientCompleteHandshake(
     throw new Error('Invalid ephemeral host signature in SignedHello');
   }
 
+  const idSk = clientIdentitySk ?? ed25519.utils.randomPrivateKey();
+  const clientIdentityPk = ed25519.getPublicKey(idSk);
+  const clientDeviceId = deriveDeviceIdFromPubkey(clientIdentityPk);
+
   const clientSk = x25519.utils.randomPrivateKey();
   const clientPk = x25519.getPublicKey(clientSk);
   const shared = x25519.getSharedSecret(clientSk, hello.hostEphemeralPk);
-  const transcriptHash = blake3(
-    concatBytes(hello.transcriptNonce, hello.hostEphemeralPk, clientPk),
+  const kxTranscript = buildClientKxTranscript(
+    hello.cert.deviceId,
+    clientDeviceId,
+    hello.transcriptNonce,
+    hello.hostEphemeralPk,
+    clientPk,
+  );
+  const clientSignature = ed25519.sign(kxTranscript, idSk);
+  const transcriptHash = computeSessionTranscriptHash(
+    hello.cert.deviceId,
+    clientDeviceId,
+    hello.transcriptNonce,
+    hello.hostEphemeralPk,
+    clientPk,
   );
   const keys = deriveDualPlaneKeys(shared, transcriptHash, true);
-  return { keys, clientEphemeralPk: clientPk };
+  return {
+    keys,
+    clientDeviceId,
+    clientIdentityPk,
+    clientEphemeralPk: clientPk,
+    clientSignature,
+  };
 }
 
 /** 64-packet sliding window replay detector matching `omnidesk_crypto::ReplayWindow`. */

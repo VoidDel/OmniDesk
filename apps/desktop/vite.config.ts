@@ -10,6 +10,12 @@ export default defineConfig({
   esbuild: {
     jsx: 'automatic',
   },
+  optimizeDeps: {
+    include: ['react/jsx-runtime', 'react/jsx-dev-runtime'],
+    esbuildOptions: {
+      jsx: 'automatic',
+    },
+  },
   clearScreen: false,
   define: {
     __APP_VERSION__: JSON.stringify(pkg.version),

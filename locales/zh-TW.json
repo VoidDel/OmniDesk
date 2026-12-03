@@ -1,38 +1,37 @@
 {
   "app": {
     "name": "OmniDesk",
-    "ready": "網路就緒，允許連線"
+    "ready": "已就緒，本機可被連線"
   },
   "shell": {
     "nav": {
       "remote": "遠端控制",
-      "devices": "裝置與通訊錄",
-      "servers": "帳戶與中繼節點",
-      "recent": "最近工作階段",
-      "lan": "區域網路探索",
-      "terminals": "SSH 與 RDP",
+      "devices": "裝置",
+      "terminals": "終端機",
       "transfers": "檔案傳輸",
-      "diagnostics": "節點與網路診斷",
+      "network": "網路",
       "settings": "設定"
     },
     "settingsTabs": {
       "general": "一般",
-      "appearance": "外觀與主題",
-      "network": "網路與打洞",
-      "security": "安全與隱私桌面",
-      "display": "畫面與編解碼",
+      "appearance": "外觀",
+      "network": "網路",
+      "security": "安全性與隱私",
       "about": "關於"
     },
+    "mainNav": "主導覽",
     "search": {
-      "placeholder": "輸入夥伴識別碼、IP、ssh:// 或 rdp:// 按 Enter 連線…"
+      "label": "快速連線",
+      "placeholder": "輸入裝置 ID 或位址快速連線"
     },
     "theme": {
-      "title": "外觀與主題",
+      "title": "主題",
       "light": "淺色",
       "dark": "深色",
       "system": "跟隨系統"
     },
     "language": "介面語言",
+    "languageAuto": "自動（{{name}}）",
     "window": {
       "minimize": "最小化",
       "maximize": "最大化",
@@ -40,28 +39,387 @@
       "close": "關閉"
     }
   },
-  "home": {
-    "thisDesk": "允許控制此裝置",
-    "yourId": "本機識別碼",
-    "oneTimeCode": "臨時驗證碼",
-    "copyInvite": "複製邀請",
-    "rotateCode": "重新整理驗證碼",
-    "connectRemote": "控制遠端裝置",
-    "targetPlaceholder": "輸入對方 9 位識別碼或主機位址",
-    "connectNow": "立即連線",
-    "fileTransfer": "傳輸檔案",
-    "openTerminal": "遠端終端機",
-    "mode": {
-      "label": "連線策略",
-      "auto": "智慧自動（UDP 打洞 + 節點互助）",
-      "forceDirect": "強制 UDP 直連",
-      "peerRelay": "用戶端互聯盲中繼"
-    }
+  "status": {
+    "inSession": "已連線至 {{id}}",
+    "node": "{{region}} · {{rtt}} ms · 封包遺失 {{loss}}%",
+    "e2ee": "端對端加密"
   },
   "common": {
-    "close": "關閉",
+    "apply": "套用",
+    "back": "返回",
     "cancel": "取消",
-    "save": "儲存",
-    "copied": "已複製到剪貼簿"
+    "close": "關閉",
+    "copied": "已複製到剪貼簿",
+    "copy": "複製",
+    "hide": "隱藏",
+    "show": "顯示",
+    "on": "已開啟",
+    "off": "已關閉",
+    "remove": "移除",
+    "save": "儲存"
+  },
+  "connect": {
+    "mode": {
+      "auto": "自動（建議）",
+      "forceDirect": "僅直接連線",
+      "peerRelay": "透過中繼"
+    },
+    "toast": {
+      "ssh": "正在為 {{target}} 開啟終端機",
+      "rdp": "正在建立至 {{target}} 的 RDP 通道",
+      "failed": "連線失敗：{{reason}}"
+    }
+  },
+  "home": {
+    "local": {
+      "title": "本機",
+      "desc": "將 ID 與驗證碼提供給你信任的人，對方即可連線到這台電腦。",
+      "ready": "可被連線",
+      "attendedOnly": "每次需確認",
+      "yourId": "本機 ID",
+      "oneTimeCode": "臨時驗證碼",
+      "rotateCode": "產生新驗證碼",
+      "copyInvite": "複製邀請資訊",
+      "inviteText": "使用 OmniDesk 連線到我的電腦 —— ID：{{id}}，驗證碼：{{code}}",
+      "codeHint": "每次工作階段結束後驗證碼會自動更換。"
+    },
+    "remote": {
+      "title": "控制其他裝置",
+      "desc": "輸入對方的裝置 ID 或主機位址。",
+      "placeholder": "例如 123 456 789",
+      "accessCode": "驗證碼",
+      "accessCodePlaceholder": "對方 6 位驗證碼（已信任裝置可留空）",
+      "connect": "連線",
+      "mode": "連線方式",
+      "hint": "也支援 ssh://使用者@主機 與 rdp://主機。"
+    },
+    "favorites": {
+      "title": "常用裝置",
+      "desc": "在「裝置」中加上星號的裝置。",
+      "manage": "所有裝置",
+      "connectTo": "連線至 {{name}}",
+      "emptyTitle": "尚無常用裝置",
+      "emptyDesc": "在「裝置」頁為裝置加上星號，即可在此一鍵連線。"
+    }
+  },
+  "devices": {
+    "search": "搜尋裝置",
+    "filter": "依類型篩選",
+    "add": "新增裝置",
+    "connect": "連線",
+    "openTerminal": "終端機",
+    "favorite": "加入常用",
+    "unfavorite": "移出常用",
+    "removeNamed": "移除 {{name}}",
+    "proto": {
+      "all": "全部",
+      "desk": "OmniDesk",
+      "rdp": "RDP",
+      "ssh": "SSH"
+    },
+    "saved": {
+      "title": "我的裝置",
+      "desc": "儲存在本機的加密保險庫中。",
+      "count": "共 {{count}} 台",
+      "noMatch": "沒有符合的裝置",
+      "emptyTitle": "尚無裝置",
+      "emptyDesc": "儲存經常連線的電腦，下次一鍵直達。"
+    },
+    "lan": {
+      "title": "附近的裝置",
+      "desc": "同一區域網路中執行 OmniDesk 的裝置。",
+      "wake": "喚醒",
+      "wakeByMac": "依 MAC 喚醒",
+      "emptyTitle": "附近未發現裝置",
+      "emptyDesc": "同一網路中的裝置會自動出現在這裡。"
+    },
+    "addDialog": {
+      "title": "新增裝置",
+      "protocol": "類型",
+      "alias": "名稱",
+      "aliasPh": "例如 辦公室電腦",
+      "deviceId": "裝置 ID",
+      "host": "主機或 IP",
+      "port": "連接埠",
+      "username": "使用者名稱",
+      "vaultHint": "僅加密儲存在本機。"
+    },
+    "wol": {
+      "title": "喚醒裝置",
+      "desc": "向區域網路傳送網路喚醒（Wake-on-LAN）訊號，開啟處於睡眠或關機狀態的電腦。",
+      "mac": "MAC 位址",
+      "broadcast": "廣播位址",
+      "broadcastHint": "一般維持預設即可。",
+      "send": "喚醒"
+    },
+    "toast": {
+      "saved": "已儲存 {{name}}",
+      "removed": "已移除 {{name}}",
+      "woken": "已向 {{mac}} 傳送喚醒訊號",
+      "wakeFailed": "喚醒訊號傳送失敗：{{reason}}"
+    }
+  },
+  "session": {
+    "title": "遠端工作階段",
+    "toolbar": "工作階段控制",
+    "encrypted": "已加密",
+    "stats": "{{rtt}} ms · {{fps}} 幀 · {{mbps}} Mbps",
+    "screen": "{{id}} 的畫面",
+    "display": "顯示器",
+    "displayItem": "顯示器 {{index}}（{{w}}×{{h}}）",
+    "codec": "視訊編碼",
+    "codecLossless": "無損（區域網路）",
+    "quality": "畫質",
+    "chroma420": "流暢優先",
+    "chroma444": "文字清晰",
+    "keyboard": "鍵盤",
+    "kb": {
+      "auto": "鍵盤：自動",
+      "map": "鍵盤：依實體按鍵",
+      "translate": "鍵盤：依輸入字元"
+    },
+    "privacyOn": "開啟隱私螢幕",
+    "privacyOff": "關閉隱私螢幕",
+    "chat": "聊天",
+    "chatDesc": "訊息經端對端加密。",
+    "chatEmpty": "尚無訊息。",
+    "chatPlaceholder": "輸入訊息",
+    "send": "傳送",
+    "disconnect": "中斷連線"
+  },
+  "terminal": {
+    "title": "終端機",
+    "desc": "本機命令列，切換頁面後仍會持續執行。",
+    "connected": "執行中",
+    "starting": "正在啟動…",
+    "restart": "重新啟動",
+    "hint": "若要連線伺服器，可在頂部位址列輸入 ssh://使用者@主機。"
+  },
+  "transfers": {
+    "speed": {
+      "title": "傳輸速度",
+      "desc": {
+        "auto": "利用閒置頻寬傳輸，遠端操作時自動讓行，確保畫面流暢。",
+        "cap20": "傳輸速度不超過 20 Mbps。",
+        "unlimited": "盡可能佔滿頻寬，遠端畫面可能出現延遲。"
+      },
+      "auto": "智慧",
+      "cap20": "限速 20 Mbps",
+      "unlimited": "不限速",
+      "rate": "可用 {{mbps}} Mbps",
+      "yielding": "正在為畫面讓行",
+      "full": "全速傳輸",
+      "simulate": "模擬畫面繁忙"
+    },
+    "local": {
+      "title": "本機",
+      "count": "共 {{count}} 項"
+    },
+    "remote": {
+      "title": "遠端裝置",
+      "connected": "已連線至 {{id}}",
+      "idle": "未連線",
+      "emptyTitle": "請先連線一台裝置",
+      "emptyDesc": "開始遠端工作階段後即可瀏覽與互傳檔案。",
+      "connect": "前往遠端控制"
+    },
+    "col": {
+      "name": "名稱",
+      "size": "大小"
+    },
+    "send": "傳送",
+    "pull": "下載",
+    "up": "上一層",
+    "openDir": "開啟",
+    "refresh": "重新整理",
+    "needSession": "請先連線一台裝置",
+    "toast": {
+      "queued": "正在傳送 {{name}}",
+      "sent": "已傳送 {{name}}",
+      "pulling": "正在下載 {{name}}",
+      "pulled": "已下載 {{name}}",
+      "failed": "傳輸失敗：{{reason}}"
+    }
+  },
+  "network": {
+    "tabs": {
+      "status": "網路狀態",
+      "relay": "私有中繼"
+    },
+    "stat": {
+      "latency": "延遲",
+      "jitter": "抖動 ±{{value}} ms",
+      "nat": "路由器類型",
+      "natOpen": "容易直接連線",
+      "natHint": "通常可以直接連線對方",
+      "natLan": "區域網路就緒",
+      "natLanHint": "正在接聽連接埠 {{port}}",
+      "natOffline": "未連線伺服器",
+      "ipv6": "IPv6",
+      "upnpOn": "連接埠對應已開啟",
+      "upnpOff": "連接埠對應已關閉",
+      "assist": "協助其他使用者",
+      "assistOn": "最多分享 {{mbps}} Mbps",
+      "assistOff": "未分享頻寬"
+    },
+    "nodes": {
+      "title": "伺服器",
+      "desc": "OmniDesk 會自動選擇最快的伺服器。",
+      "settings": "網路設定",
+      "current": "使用中",
+      "metrics": "{{rtt}} ms · 封包遺失 {{loss}}% · 閒置 {{mbps}} Mbps",
+      "load": "負載",
+      "emptyTitle": "尚無線上伺服器",
+      "emptyDesc": "無需連線伺服器仍可在區域網路內直接連線。"
+    },
+    "account": {
+      "signInTitle": "登入以使用自己的中繼伺服器",
+      "signInDesc": "私有伺服器會自動同步到你登入的所有裝置。",
+      "mfaTitle": "兩步驟驗證",
+      "mfaDesc": "請輸入驗證器中的驗證碼或復原碼。",
+      "server": "管理伺服器",
+      "identifier": "使用者名稱或電子郵件",
+      "password": "密碼",
+      "mfaCode": "驗證碼",
+      "signIn": "登入",
+      "verify": "驗證",
+      "working": "請稍候…",
+      "why": "非必要：不登入也能正常使用 OmniDesk。",
+      "live": "即時同步",
+      "polling": "未連線",
+      "sync": "重新整理",
+      "signOut": "登出",
+      "deployTitle": "為此帳戶新增伺服器",
+      "deployHint": "在伺服器上執行此命令，上線後會自動顯示於下方。",
+      "rotateKey": "重設金鑰",
+      "rotateHint": "使用舊金鑰部署的伺服器在移除前仍可正常運作。",
+      "toast": {
+        "signedIn": "已登入為 {{name}}",
+        "keyRotated": "部署金鑰已重設"
+      }
+    },
+    "relay": {
+      "emptyTitle": "尚無私有伺服器",
+      "emptyDesc": "使用上方命令新增第一台伺服器。",
+      "status": {
+        "online": "線上",
+        "draining": "暫停中",
+        "offline": "離線"
+      },
+      "portFixed": "固定連接埠",
+      "portDynamic": "自動連接埠",
+      "portAuto": "自動",
+      "relays": "目前連線數",
+      "bandwidth": "頻寬",
+      "port": "連接埠",
+      "portError": "連接埠切換失敗：{{error}}",
+      "relayToggle": "中繼轉送",
+      "relayToggleDesc": "無法直接連線時，為雙方轉送加密資料。",
+      "edit": "編輯",
+      "drain": "暫停",
+      "resume": "恢復",
+      "unbind": "移除",
+      "field": {
+        "alias": "名稱",
+        "region": "地區",
+        "port": "連接埠",
+        "portHint": "留空則自動選擇。",
+        "portFixedHint": "由 Docker 連接埠對應決定。",
+        "maxMbps": "最大頻寬（Mbps）",
+        "weight": "優先順序",
+        "weightHint": "數值越大越優先使用。"
+      },
+      "toast": {
+        "updated": "已更新 {{name}}",
+        "unbound": "已從帳戶中移除 {{name}}"
+      }
+    },
+    "toast": {
+      "netmapSynced": "伺服器清單已更新（版本 {{rev}}，共 {{count}} 台）"
+    }
+  },
+  "settings": {
+    "general": {
+      "language": "介面語言",
+      "languageDesc": "用於選單與提示訊息。",
+      "closeToTray": "關閉視窗時保留在系統匣",
+      "closeToTrayDesc": "關閉主視窗後仍可接受遠端連線。",
+      "connection": "連線",
+      "mode": "預設連線方式",
+      "modeDesc": "「自動」會優先嘗試直接連線，失敗時再透過中繼。"
+    },
+    "appearance": {
+      "mode": "顯示模式",
+      "lightTheme": "淺色主題",
+      "darkTheme": "深色主題",
+      "density": "介面密度",
+      "densityDesc": "清單與控制項的間距。",
+      "compact": "緊湊",
+      "comfortable": "標準",
+      "spacious": "寬鬆",
+      "material": "半透明視窗",
+      "materialDesc": "Windows 上使用雲母效果，macOS 上使用毛玻璃效果。"
+    },
+    "network": {
+      "servers": "伺服器",
+      "bootstrap": "連線伺服器",
+      "bootstrapDesc": "用於探索其他裝置的伺服器位址，多個位址以逗號分隔。",
+      "serversSaved": "伺服器位址已儲存",
+      "private": "私有中繼伺服器",
+      "privateDesc": "透過 OmniDesk 帳戶使用自己的伺服器。",
+      "manage": "管理",
+      "traversal": "連通性",
+      "ipv6": "使用 IPv6",
+      "ipv6Desc": "在支援 IPv6 的網路中提高直接連線成功率。",
+      "upnp": "自動連接埠對應",
+      "upnpDesc": "請求路由器自動開放連接埠（UPnP / NAT-PMP / PCP）。",
+      "assist": "協助其他使用者連線",
+      "assistDesc": "閒置時為他人轉送加密資料，任何人都無法檢視內容。",
+      "assistLimit": "分享頻寬上限",
+      "assistLimitDesc": "最多與他人分享的頻寬。"
+    },
+    "security": {
+      "access": "存取本機",
+      "unattended": "無人值守存取",
+      "unattendedDesc": "無需本機有人確認即可接受連線。",
+      "require2fa": "需要兩步驟驗證",
+      "require2faDesc": "無人值守工作階段開始前需輸入驗證器中的驗證碼。",
+      "autoLock": "工作階段結束時鎖定",
+      "autoLockDesc": "遠端使用者中斷後自動鎖定本機。",
+      "privacy": "預設開啟隱私螢幕",
+      "privacyDesc": "有人連線時關閉本機顯示器畫面。",
+      "permissions": "遠端使用者可以",
+      "allowInput": "控制滑鼠與鍵盤",
+      "allowInputDesc": "本機的滑鼠鍵盤操作永遠優先。",
+      "allowClipboard": "共用剪貼簿",
+      "allowClipboardDesc": "在裝置間複製貼上文字與檔案。",
+      "allowFiles": "傳輸檔案",
+      "allowFilesDesc": "在工作階段中傳送與接收檔案。",
+      "audit": "活動記錄",
+      "auditEmpty": "尚無活動記錄"
+    },
+    "about": {
+      "tagline": "快速、安全、人人可用的遠端桌面。",
+      "deviceId": "裝置 ID",
+      "platform": "作業系統",
+      "license": "授權條款",
+      "family": "Omni 系列成員，與 OmniZip、Omni Download 共用同一設計語言。",
+      "platforms": {
+        "win": "Windows",
+        "mac": "macOS",
+        "linux": "Linux"
+      }
+    }
+  },
+  "audit": {
+    "kind": {
+      "incoming_session_requested": "收到連線請求",
+      "session_accepted": "工作階段開始",
+      "session_rejected": "已拒絕連線",
+      "session_ended": "工作階段結束",
+      "privacy_mode_changed": "隱私螢幕狀態變更",
+      "wake_on_lan_sent": "已傳送喚醒訊號",
+      "file_transfer_completed": "檔案傳輸完成"
+    }
   }
 }

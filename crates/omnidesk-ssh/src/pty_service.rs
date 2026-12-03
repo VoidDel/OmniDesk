@@ -227,7 +227,6 @@ impl PersistentPtyManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn ring_scrollback_caps_at_capacity_and_tracks_cursor() {

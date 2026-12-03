@@ -4,7 +4,7 @@ use lz4_flex::{compress_prepend_size, decompress_size_prepended};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, FileTimes, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 use thiserror::Error;
@@ -143,6 +143,84 @@ pub fn build_chunks_for_bytes(
     Ok((manifest, chunks))
 }
 
+/// Streams a file from disk in `chunk_size` blocks, computing per-chunk and full-file BLAKE3 digests
+/// without loading a second uncompressed copy of the entire file.
+pub fn build_chunks_for_file(
+    transfer_id: impl Into<String>,
+    relative_path: &str,
+    file_path: &Path,
+    chunk_size: usize,
+) -> Result<(FileTransferManifest, Vec<TransferChunkWire>), FsError> {
+    let clean = sanitize_relative_path(relative_path)?;
+    let clean_str = clean.to_string_lossy().into_owned();
+    let compress = should_compress_extension(&clean_str);
+    let step = chunk_size.max(4096);
+
+    let meta = fs::metadata(file_path)?;
+    let mtime_unix = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    let mut f = File::open(file_path)?;
+    let mut full_hasher = blake3::Hasher::new();
+    let mut chunks = Vec::new();
+    let mut buf = vec![0u8; step];
+    let mut idx = 0u32;
+
+    loop {
+        let mut filled = 0;
+        while filled < step {
+            let n = f.read(&mut buf[filled..])?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled == 0 {
+            break;
+        }
+        let slice = &buf[..filled];
+        full_hasher.update(slice);
+        let chunk_digest = *blake3::hash(slice).as_bytes();
+        let (payload, used_lz4) = if compress {
+            let c = compress_prepend_size(slice);
+            if c.len() < slice.len() {
+                (c, true)
+            } else {
+                (slice.to_vec(), false)
+            }
+        } else {
+            (slice.to_vec(), false)
+        };
+        chunks.push(TransferChunkWire {
+            chunk_index: idx,
+            uncompressed_len: filled as u32,
+            chunk_blake3: chunk_digest,
+            compressed: used_lz4,
+            payload,
+        });
+        idx += 1;
+        if filled < step {
+            break;
+        }
+    }
+
+    let manifest = FileTransferManifest {
+        transfer_id: transfer_id.into(),
+        relative_path: clean_str,
+        total_bytes: meta.len(),
+        chunk_size: step as u32,
+        total_chunks: chunks.len() as u32,
+        mtime_unix,
+        file_blake3_hex: full_hasher.finalize().to_hex().to_string(),
+        compressed: compress,
+    };
+    Ok((manifest, chunks))
+}
+
 /// Manages `.omnipart` + `.omnipart.digest` resumable writes and atomic completion.
 pub struct ResumableReceiver {
     manifest: FileTransferManifest,
@@ -226,18 +304,31 @@ impl ResumableReceiver {
     }
 
     pub fn finalize(self) -> Result<PathBuf, FsError> {
-        let bytes = fs::read(&self.part_path)?;
-        let actual_hex = blake3::hash(&bytes).to_hex().to_string();
+        let mut f = File::open(&self.part_path)?;
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = [0u8; 65_536];
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        drop(f);
+        let actual_hex = hasher.finalize().to_hex().to_string();
         if actual_hex != self.manifest.file_blake3_hex {
             return Err(FsError::FileDigestMismatch);
+        }
+        if self.final_path.exists() {
+            let _ = fs::remove_file(&self.final_path);
         }
         fs::rename(&self.part_path, &self.final_path)?;
         let _ = fs::remove_file(&self.digest_path);
         if let Ok(secs) = u64::try_from(self.manifest.mtime_unix)
-            && let Ok(f) = OpenOptions::new().write(true).open(&self.final_path)
+            && let Ok(f_out) = OpenOptions::new().write(true).open(&self.final_path)
         {
             let mtime = UNIX_EPOCH + Duration::from_secs(secs);
-            let _ = f.set_times(FileTimes::new().set_modified(mtime));
+            let _ = f_out.set_times(FileTimes::new().set_modified(mtime));
         }
         Ok(self.final_path)
     }

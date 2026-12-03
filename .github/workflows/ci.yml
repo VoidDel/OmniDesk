@@ -55,8 +55,14 @@ jobs:
         run: |
           pnpm sync:omni-ui
           git diff --exit-code -- themes
-      - name: Translations check
-        run: pnpm check:locales
+      - name: Translations & shared crate check
+        run: |
+          pnpm check:locales
+          pnpm check:crates
+      - name: License & advisory audit (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          arguments: check licenses bans sources
       - name: TypeScript
         run: pnpm lint
       - name: rustfmt

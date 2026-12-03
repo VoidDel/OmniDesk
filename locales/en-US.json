@@ -1,38 +1,37 @@
 {
   "app": {
     "name": "OmniDesk",
-    "ready": "Ready for connection"
+    "ready": "Ready — this device can accept connections"
   },
   "shell": {
     "nav": {
       "remote": "Remote Control",
-      "devices": "Address Book",
-      "servers": "Account & Relays",
-      "recent": "Recent Sessions",
-      "lan": "LAN Discovery",
-      "terminals": "SSH & RDP",
-      "transfers": "File Transfers",
-      "diagnostics": "Network & Nodes",
+      "devices": "Devices",
+      "terminals": "Terminal",
+      "transfers": "File Transfer",
+      "network": "Network",
       "settings": "Settings"
     },
     "settingsTabs": {
       "general": "General",
       "appearance": "Appearance",
-      "network": "Network & P2P",
+      "network": "Network",
       "security": "Security & Privacy",
-      "display": "Display & Codecs",
       "about": "About"
     },
+    "mainNav": "Main navigation",
     "search": {
-      "placeholder": "Enter Peer ID, IP, ssh:// or rdp:// to connect…"
+      "label": "Quick connect",
+      "placeholder": "Device ID or address to connect"
     },
     "theme": {
-      "title": "Appearance & Theme",
+      "title": "Theme",
       "light": "Light",
       "dark": "Dark",
-      "system": "Follow System"
+      "system": "System"
     },
-    "language": "Interface Language",
+    "language": "Language",
+    "languageAuto": "Automatic ({{name}})",
     "window": {
       "minimize": "Minimize",
       "maximize": "Maximize",
@@ -40,28 +39,387 @@
       "close": "Close"
     }
   },
-  "home": {
-    "thisDesk": "Allow Remote Control",
-    "yourId": "Your Desk ID",
-    "oneTimeCode": "One-Time Code",
-    "copyInvite": "Copy Invite",
-    "rotateCode": "Refresh Code",
-    "connectRemote": "Control a Remote Device",
-    "targetPlaceholder": "Partner 9-digit ID or host address",
-    "connectNow": "Connect",
-    "fileTransfer": "Transfer Files",
-    "openTerminal": "Open Terminal",
-    "mode": {
-      "label": "Route Policy",
-      "auto": "Auto (UDP Punch + Peer Relay)",
-      "forceDirect": "Force Direct UDP",
-      "peerRelay": "Peer Mesh Relay"
-    }
+  "status": {
+    "inSession": "Connected to {{id}}",
+    "node": "{{region}} · {{rtt}} ms · {{loss}}% loss",
+    "e2ee": "End-to-end encrypted"
   },
   "common": {
-    "close": "Close",
+    "apply": "Apply",
+    "back": "Back",
     "cancel": "Cancel",
-    "save": "Save",
-    "copied": "Copied to clipboard"
+    "close": "Close",
+    "copied": "Copied to clipboard",
+    "copy": "Copy",
+    "hide": "Hide",
+    "show": "Show",
+    "on": "On",
+    "off": "Off",
+    "remove": "Remove",
+    "save": "Save"
+  },
+  "connect": {
+    "mode": {
+      "auto": "Automatic (recommended)",
+      "forceDirect": "Direct only",
+      "peerRelay": "Via relay"
+    },
+    "toast": {
+      "ssh": "Opening a terminal for {{target}}",
+      "rdp": "Opening an RDP tunnel to {{target}}",
+      "failed": "Couldn't connect: {{reason}}"
+    }
+  },
+  "home": {
+    "local": {
+      "title": "This device",
+      "desc": "Share your ID and code with someone you trust so they can connect.",
+      "ready": "Accepting connections",
+      "attendedOnly": "Confirm each request",
+      "yourId": "Your ID",
+      "oneTimeCode": "One-time code",
+      "rotateCode": "Generate a new code",
+      "copyInvite": "Copy invitation",
+      "inviteText": "Connect to my computer with OmniDesk — ID: {{id}}, code: {{code}}",
+      "codeHint": "The code changes after each session."
+    },
+    "remote": {
+      "title": "Control another device",
+      "desc": "Enter the partner's ID or a host address.",
+      "placeholder": "e.g. 123 456 789",
+      "accessCode": "Access code",
+      "accessCodePlaceholder": "6-character code (optional if trusted)",
+      "connect": "Connect",
+      "mode": "Route",
+      "hint": "Also accepts ssh://user@host and rdp://host."
+    },
+    "favorites": {
+      "title": "Favorites",
+      "desc": "Devices you starred in Devices.",
+      "manage": "All devices",
+      "connectTo": "Connect to {{name}}",
+      "emptyTitle": "No favorites yet",
+      "emptyDesc": "Star a device on the Devices page to reach it here in one click."
+    }
+  },
+  "devices": {
+    "search": "Search devices",
+    "filter": "Filter by type",
+    "add": "Add device",
+    "connect": "Connect",
+    "openTerminal": "Terminal",
+    "favorite": "Add to favorites",
+    "unfavorite": "Remove from favorites",
+    "removeNamed": "Remove {{name}}",
+    "proto": {
+      "all": "All",
+      "desk": "OmniDesk",
+      "rdp": "RDP",
+      "ssh": "SSH"
+    },
+    "saved": {
+      "title": "My devices",
+      "desc": "Saved in an encrypted vault on this computer.",
+      "count": "{{count}} saved",
+      "noMatch": "No devices match your search",
+      "emptyTitle": "No devices yet",
+      "emptyDesc": "Save the computers you connect to often."
+    },
+    "lan": {
+      "title": "Nearby",
+      "desc": "OmniDesk devices on your local network.",
+      "wake": "Wake up",
+      "wakeByMac": "Wake by MAC",
+      "emptyTitle": "Nothing found nearby",
+      "emptyDesc": "Devices on the same network appear here automatically."
+    },
+    "addDialog": {
+      "title": "Add device",
+      "protocol": "Type",
+      "alias": "Name",
+      "aliasPh": "e.g. Office PC",
+      "deviceId": "Device ID",
+      "host": "Host or IP",
+      "port": "Port",
+      "username": "Username",
+      "vaultHint": "Stored only on this device and encrypted."
+    },
+    "wol": {
+      "title": "Wake a device",
+      "desc": "Send a Wake-on-LAN packet to turn on a sleeping computer on your network.",
+      "mac": "MAC address",
+      "broadcast": "Broadcast address",
+      "broadcastHint": "Usually leave this as is.",
+      "send": "Wake up"
+    },
+    "toast": {
+      "saved": "Saved {{name}}",
+      "removed": "Removed {{name}}",
+      "woken": "Wake-up signal sent to {{mac}}",
+      "wakeFailed": "Couldn't send the wake-up signal: {{reason}}"
+    }
+  },
+  "session": {
+    "title": "Remote session",
+    "toolbar": "Session controls",
+    "encrypted": "Encrypted",
+    "stats": "{{rtt}} ms · {{fps}} fps · {{mbps}} Mbps",
+    "screen": "Screen of {{id}}",
+    "display": "Display",
+    "displayItem": "Display {{index}} ({{w}}×{{h}})",
+    "codec": "Video codec",
+    "codecLossless": "Lossless (LAN)",
+    "quality": "Image quality",
+    "chroma420": "Smooth",
+    "chroma444": "Sharp text",
+    "keyboard": "Keyboard",
+    "kb": {
+      "auto": "Keyboard: auto",
+      "map": "Keyboard: physical keys",
+      "translate": "Keyboard: characters"
+    },
+    "privacyOn": "Turn on privacy screen",
+    "privacyOff": "Turn off privacy screen",
+    "chat": "Chat",
+    "chatDesc": "Messages are end-to-end encrypted.",
+    "chatEmpty": "No messages yet.",
+    "chatPlaceholder": "Type a message",
+    "send": "Send",
+    "disconnect": "Disconnect"
+  },
+  "terminal": {
+    "title": "Terminal",
+    "desc": "A shell on this computer that keeps running when you switch pages.",
+    "connected": "Running",
+    "starting": "Starting…",
+    "restart": "Restart",
+    "hint": "To connect to a server, use ssh://user@host in the address bar."
+  },
+  "transfers": {
+    "speed": {
+      "title": "Transfer speed",
+      "desc": {
+        "auto": "Uses spare bandwidth and slows down automatically while you control a screen.",
+        "cap20": "Never uses more than 20 Mbps.",
+        "unlimited": "Uses as much bandwidth as possible; remote control may lag."
+      },
+      "auto": "Smart",
+      "cap20": "Limit 20 Mbps",
+      "unlimited": "Unlimited",
+      "rate": "{{mbps}} Mbps available",
+      "yielding": "Giving way to screen",
+      "full": "Full speed",
+      "simulate": "Simulate busy screen"
+    },
+    "local": {
+      "title": "This computer",
+      "count": "{{count}} items"
+    },
+    "remote": {
+      "title": "Remote device",
+      "connected": "Connected to {{id}}",
+      "idle": "Not connected",
+      "emptyTitle": "Connect to a device first",
+      "emptyDesc": "Start a remote session to browse and exchange files.",
+      "connect": "Go to Remote Control"
+    },
+    "col": {
+      "name": "Name",
+      "size": "Size"
+    },
+    "send": "Send",
+    "pull": "Download",
+    "up": "Parent folder",
+    "openDir": "Open",
+    "refresh": "Refresh",
+    "needSession": "Connect to a device first",
+    "toast": {
+      "queued": "Sending {{name}}",
+      "sent": "Sent {{name}}",
+      "pulling": "Downloading {{name}}",
+      "pulled": "Downloaded {{name}}",
+      "failed": "Transfer failed: {{reason}}"
+    }
+  },
+  "network": {
+    "tabs": {
+      "status": "Status",
+      "relay": "Private relays"
+    },
+    "stat": {
+      "latency": "Latency",
+      "jitter": "Jitter ±{{value}} ms",
+      "nat": "Router type",
+      "natOpen": "Easy to connect",
+      "natHint": "Direct connections usually work",
+      "natLan": "Local network ready",
+      "natLanHint": "Listening on port {{port}}",
+      "natOffline": "Offline",
+      "ipv6": "IPv6",
+      "upnpOn": "Port mapping on",
+      "upnpOff": "Port mapping off",
+      "assist": "Help other users",
+      "assistOn": "Sharing up to {{mbps}} Mbps",
+      "assistOff": "Not sharing bandwidth"
+    },
+    "nodes": {
+      "title": "Servers",
+      "desc": "OmniDesk picks the fastest server automatically.",
+      "settings": "Network settings",
+      "current": "In use",
+      "metrics": "{{rtt}} ms · {{loss}}% loss · {{mbps}} Mbps free",
+      "load": "Load",
+      "emptyTitle": "No servers online",
+      "emptyDesc": "Local network connections still work without a server."
+    },
+    "account": {
+      "signInTitle": "Sign in to use your own relay servers",
+      "signInDesc": "Your private servers are shared automatically with all devices you sign in on.",
+      "mfaTitle": "Two-step verification",
+      "mfaDesc": "Enter the code from your authenticator app or a recovery code.",
+      "server": "Management server",
+      "identifier": "Username or email",
+      "password": "Password",
+      "mfaCode": "Verification code",
+      "signIn": "Sign in",
+      "verify": "Verify",
+      "working": "Please wait…",
+      "why": "Not required: OmniDesk works without an account.",
+      "live": "Live",
+      "polling": "Offline",
+      "sync": "Refresh",
+      "signOut": "Sign out",
+      "deployTitle": "Add a server to this account",
+      "deployHint": "Run this command on your server. It will appear below once it's online.",
+      "rotateKey": "Reset key",
+      "rotateHint": "Servers set up with the old key keep working until removed.",
+      "toast": {
+        "signedIn": "Signed in as {{name}}",
+        "keyRotated": "Deployment key reset"
+      }
+    },
+    "relay": {
+      "emptyTitle": "No private servers yet",
+      "emptyDesc": "Use the command above to add your first server.",
+      "status": {
+        "online": "Online",
+        "draining": "Pausing",
+        "offline": "Offline"
+      },
+      "portFixed": "Fixed port",
+      "portDynamic": "Auto port",
+      "portAuto": "Auto",
+      "relays": "Active connections",
+      "bandwidth": "Bandwidth",
+      "port": "Port",
+      "portError": "Port change failed: {{error}}",
+      "relayToggle": "Relay traffic",
+      "relayToggleDesc": "Forward encrypted connections when a direct route isn't possible.",
+      "edit": "Edit",
+      "drain": "Pause",
+      "resume": "Resume",
+      "unbind": "Remove",
+      "field": {
+        "alias": "Name",
+        "region": "Region",
+        "port": "Port",
+        "portHint": "Leave empty to choose automatically.",
+        "portFixedHint": "Set by the Docker port mapping.",
+        "maxMbps": "Max bandwidth (Mbps)",
+        "weight": "Priority",
+        "weightHint": "Higher numbers are used first."
+      },
+      "toast": {
+        "updated": "Updated {{name}}",
+        "unbound": "Removed {{name}} from your account"
+      }
+    },
+    "toast": {
+      "netmapSynced": "Server list updated (revision {{rev}}, {{count}} servers)"
+    }
+  },
+  "settings": {
+    "general": {
+      "language": "Language",
+      "languageDesc": "Used for menus and messages.",
+      "closeToTray": "Keep running in the tray",
+      "closeToTrayDesc": "Closing the window keeps OmniDesk available for incoming connections.",
+      "connection": "Connection",
+      "mode": "Default route",
+      "modeDesc": "Automatic tries a direct connection first and falls back to a relay."
+    },
+    "appearance": {
+      "mode": "Mode",
+      "lightTheme": "Light theme",
+      "darkTheme": "Dark theme",
+      "density": "Density",
+      "densityDesc": "Spacing of lists and controls.",
+      "compact": "Compact",
+      "comfortable": "Standard",
+      "spacious": "Spacious",
+      "material": "Translucent window",
+      "materialDesc": "Mica on Windows, vibrancy on macOS."
+    },
+    "network": {
+      "servers": "Servers",
+      "bootstrap": "Connection servers",
+      "bootstrapDesc": "Addresses used to find other devices, separated by commas.",
+      "serversSaved": "Server addresses saved",
+      "private": "Private relay servers",
+      "privateDesc": "Use your own servers through your OmniDesk account.",
+      "manage": "Manage",
+      "traversal": "Connectivity",
+      "ipv6": "Use IPv6",
+      "ipv6Desc": "Improves direct connections on networks that support it.",
+      "upnp": "Automatic port mapping",
+      "upnpDesc": "Asks your router to open a port (UPnP / NAT-PMP / PCP).",
+      "assist": "Help other users connect",
+      "assistDesc": "Relay encrypted traffic for others while idle. Nobody can read it.",
+      "assistLimit": "Bandwidth limit",
+      "assistLimitDesc": "Maximum bandwidth shared with others."
+    },
+    "security": {
+      "access": "Access to this device",
+      "unattended": "Unattended access",
+      "unattendedDesc": "Allow connections without someone at this computer accepting them.",
+      "require2fa": "Require two-step verification",
+      "require2faDesc": "Ask for an authenticator code before an unattended session starts.",
+      "autoLock": "Lock when a session ends",
+      "autoLockDesc": "Locks this computer after the remote user disconnects.",
+      "privacy": "Privacy screen by default",
+      "privacyDesc": "Blank this computer's monitor while someone is connected.",
+      "permissions": "What remote users can do",
+      "allowInput": "Control mouse and keyboard",
+      "allowInputDesc": "Your own input always takes priority.",
+      "allowClipboard": "Share clipboard",
+      "allowClipboardDesc": "Copy and paste text and files between devices.",
+      "allowFiles": "Transfer files",
+      "allowFilesDesc": "Send and receive files during a session.",
+      "audit": "Activity log",
+      "auditEmpty": "No activity yet"
+    },
+    "about": {
+      "tagline": "Fast, secure remote desktop for everyone.",
+      "deviceId": "Device ID",
+      "platform": "System",
+      "license": "License",
+      "family": "Part of the Omni family together with OmniZip and Omni Download.",
+      "platforms": {
+        "win": "Windows",
+        "mac": "macOS",
+        "linux": "Linux"
+      }
+    }
+  },
+  "audit": {
+    "kind": {
+      "incoming_session_requested": "Connection request",
+      "session_accepted": "Session started",
+      "session_rejected": "Connection rejected",
+      "session_ended": "Session ended",
+      "privacy_mode_changed": "Privacy screen changed",
+      "wake_on_lan_sent": "Wake-up signal sent",
+      "file_transfer_completed": "File transfer completed"
+    }
   }
 }

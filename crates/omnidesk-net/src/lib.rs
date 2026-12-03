@@ -6,6 +6,7 @@ pub mod netmap;
 pub mod peer_relay;
 pub mod punch;
 pub mod scheduler;
+pub mod signaling;
 
 use omnidesk_proto::ConnectionMode;
 
@@ -18,6 +19,10 @@ pub use punch::{
 };
 pub use scheduler::{
     ClientProbeSample, NodeScheduler, NodeSelection, estimate_packet_pair_mbps, evaluate_node_cost,
+};
+pub use signaling::{
+    PeerCandidateResolution, RegistrationResult, RelayAllocation, StunProbeResult, probe_stun_node,
+    register_peer_authenticated, request_relay_slot, resolve_peer_candidates,
 };
 
 #[derive(Debug, Clone)]

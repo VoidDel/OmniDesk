@@ -46,16 +46,227 @@ pub trait PrivacyBackend: Send + Sync {
     fn release_curtain(&self) -> Result<(), PrivacyError>;
 }
 
-/// Default cross-platform adapter supporting Windows DisplayAffinity, macOS WindowSharingNone,
-/// and Linux X11/Wayland composite curtain states.
-#[derive(Debug, Default)]
+#[cfg(windows)]
+mod win_curtain {
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::sync::mpsc;
+
+    type Hwnd = *mut c_void;
+    type Hinstance = *mut c_void;
+    type Hbrush = *mut c_void;
+    type Lresult = isize;
+
+    const WS_POPUP: u32 = 0x8000_0000;
+    const WS_VISIBLE: u32 = 0x1000_0000;
+    const WS_EX_TOPMOST: u32 = 0x0000_0008;
+    const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+    const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
+    const WS_EX_LAYERED: u32 = 0x0008_0000;
+    const LWA_ALPHA: u32 = 0x0000_0002;
+    const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
+    const WM_CLOSE: u32 = 0x0010;
+    const WM_DESTROY: u32 = 0x0002;
+    const BLACK_BRUSH: i32 = 4;
+
+    const SM_XVIRTUALSCREEN: i32 = 76;
+    const SM_YVIRTUALSCREEN: i32 = 77;
+    const SM_CXVIRTUALSCREEN: i32 = 78;
+    const SM_CYVIRTUALSCREEN: i32 = 79;
+
+    #[repr(C)]
+    struct WndClassW {
+        style: u32,
+        lpfn_wnd_proc: unsafe extern "system" fn(Hwnd, u32, usize, isize) -> Lresult,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: Hinstance,
+        h_icon: *mut c_void,
+        h_cursor: *mut c_void,
+        hbr_background: Hbrush,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+    }
+
+    #[repr(C)]
+    struct Msg {
+        hwnd: Hwnd,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        pt_x: i32,
+        pt_y: i32,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn RegisterClassW(wc: *const WndClassW) -> u16;
+        fn CreateWindowExW(
+            dw_ex_style: u32,
+            lp_class_name: *const u16,
+            lp_window_name: *const u16,
+            dw_style: u32,
+            x: i32,
+            y: i32,
+            n_width: i32,
+            n_height: i32,
+            h_wnd_parent: Hwnd,
+            h_menu: *mut c_void,
+            h_instance: Hinstance,
+            lp_param: *mut c_void,
+        ) -> Hwnd;
+        fn DefWindowProcW(hwnd: Hwnd, msg: u32, w_param: usize, l_param: isize) -> Lresult;
+        fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
+        fn TranslateMessage(msg: *const Msg) -> i32;
+        fn DispatchMessageW(msg: *const Msg) -> Lresult;
+        fn PostMessageW(hwnd: Hwnd, msg: u32, w_param: usize, l_param: isize) -> i32;
+        fn PostQuitMessage(exit_code: i32);
+        fn SetWindowDisplayAffinity(hwnd: Hwnd, affinity: u32) -> i32;
+        fn SetLayeredWindowAttributes(hwnd: Hwnd, cr_key: u32, b_alpha: u8, dw_flags: u32) -> i32;
+        fn GetSystemMetrics(n_index: i32) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn GetStockObject(i: i32) -> Hbrush;
+    }
+
+    unsafe extern "system" fn curtain_wnd_proc(
+        hwnd: Hwnd,
+        msg: u32,
+        w_param: usize,
+        l_param: isize,
+    ) -> Lresult {
+        if msg == WM_DESTROY {
+            unsafe { PostQuitMessage(0) };
+            return 0;
+        }
+        unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
+    }
+
+    pub struct CurtainHandle {
+        hwnd_raw: isize,
+    }
+
+    impl CurtainHandle {
+        pub fn spawn() -> Option<Self> {
+            let (tx, rx) = mpsc::channel::<isize>();
+            std::thread::spawn(move || unsafe {
+                let cls_name: Vec<u16> = "OmniDeskPrivacyCurtainClass\0".encode_utf16().collect();
+                let title: Vec<u16> = "OmniDesk Privacy Curtain\0".encode_utf16().collect();
+                let wc = WndClassW {
+                    style: 0,
+                    lpfn_wnd_proc: curtain_wnd_proc,
+                    cb_cls_extra: 0,
+                    cb_wnd_extra: 0,
+                    h_instance: ptr::null_mut(),
+                    h_icon: ptr::null_mut(),
+                    h_cursor: ptr::null_mut(),
+                    hbr_background: GetStockObject(BLACK_BRUSH),
+                    lpsz_menu_name: ptr::null(),
+                    lpsz_class_name: cls_name.as_ptr(),
+                };
+                let _ = RegisterClassW(&wc);
+
+                let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+                let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+
+                let hwnd = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                    cls_name.as_ptr(),
+                    title.as_ptr(),
+                    WS_POPUP | WS_VISIBLE,
+                    vx,
+                    vy,
+                    vw,
+                    vh,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                );
+                if hwnd.is_null() {
+                    let _ = tx.send(0);
+                    return;
+                }
+                let _ = SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+                let _ = tx.send(hwnd as isize);
+
+                let mut msg = Msg {
+                    hwnd: ptr::null_mut(),
+                    message: 0,
+                    w_param: 0,
+                    l_param: 0,
+                    time: 0,
+                    pt_x: 0,
+                    pt_y: 0,
+                };
+                while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+                    let _ = TranslateMessage(&msg);
+                    let _ = DispatchMessageW(&msg);
+                }
+            });
+
+            match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                Ok(raw) if raw != 0 => Some(Self { hwnd_raw: raw }),
+                _ => None,
+            }
+        }
+
+        pub fn close(self) {
+            unsafe {
+                let _ = PostMessageW(self.hwnd_raw as Hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+    }
+}
+
+/// Cross-platform adapter supporting Windows DisplayAffinity (`WDA_EXCLUDEFROMCAPTURE`),
+/// macOS WindowSharingNone, and Linux X11/Wayland composite curtain states.
 pub struct SystemPrivacyAdapter {
+    live_os_window: bool,
     engaged: Mutex<bool>,
+    #[cfg(windows)]
+    curtain: Mutex<Option<win_curtain::CurtainHandle>>,
+}
+
+impl Default for SystemPrivacyAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for SystemPrivacyAdapter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SystemPrivacyAdapter")
+            .field("live_os_window", &self.live_os_window)
+            .finish()
+    }
 }
 
 impl SystemPrivacyAdapter {
+    /// Headless-safe constructor used by unit tests.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            live_os_window: false,
+            engaged: Mutex::new(false),
+            #[cfg(windows)]
+            curtain: Mutex::new(None),
+        }
+    }
+
+    /// Live OS display curtain constructor used by the desktop runtime.
+    pub fn new_live_os() -> Self {
+        Self {
+            live_os_window: true,
+            engaged: Mutex::new(false),
+            #[cfg(windows)]
+            curtain: Mutex::new(None),
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -80,6 +291,14 @@ impl PrivacyBackend for SystemPrivacyAdapter {
         session_id: u64,
     ) -> Result<(PrivacyStrategy, Option<String>), PrivacyError> {
         *self.engaged.lock() = true;
+
+        #[cfg(windows)]
+        if self.live_os_window {
+            let mut guard = self.curtain.lock();
+            if guard.is_none() {
+                *guard = win_curtain::CurtainHandle::spawn();
+            }
+        }
 
         #[cfg(target_os = "linux")]
         {
@@ -108,6 +327,11 @@ impl PrivacyBackend for SystemPrivacyAdapter {
     }
 
     fn release_curtain(&self) -> Result<(), PrivacyError> {
+        #[cfg(windows)]
+        if let Some(handle) = self.curtain.lock().take() {
+            handle.close();
+        }
+
         let mut engaged = self.engaged.lock();
         if *engaged {
             *engaged = false;
@@ -147,7 +371,7 @@ impl PrivacyManager {
     }
 
     pub fn with_system_adapter() -> Self {
-        Self::new(Box::new(SystemPrivacyAdapter::new()), 5_000)
+        Self::new(Box::new(SystemPrivacyAdapter::new_live_os()), 5_000)
     }
 
     pub fn state(&self) -> PrivacyState {
@@ -258,7 +482,6 @@ mod tests {
             }
         ));
 
-        // Another session cannot hijack or deactivate session 101's curtain.
         assert!(matches!(
             mgr.activate(202, 1_500),
             Err(PrivacyError::OwnedByOtherSession(101))
@@ -268,16 +491,13 @@ mod tests {
             Err(PrivacyError::OwnedByOtherSession(101))
         ));
 
-        // Heartbeat extends the deadline.
         assert!(mgr.heartbeat(101, 3_500));
         assert!(!mgr.poll_watchdog(5_500));
         assert!(matches!(mgr.state(), PrivacyState::Active { .. }));
 
-        // Exceeding timeout_ms (3_000 ms after 3_500 -> > 6_500) triggers auto-recovery!
         assert!(mgr.poll_watchdog(6_800));
         assert_eq!(mgr.state(), PrivacyState::Inactive);
 
-        // Re-activate and verify local emergency restore clears unconditionally.
         mgr.activate(202, 7_000).expect("re-activate");
         mgr.trigger_local_emergency_restore()
             .expect("emergency restore");

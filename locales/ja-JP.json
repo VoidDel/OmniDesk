@@ -1,38 +1,37 @@
 {
   "app": {
     "name": "OmniDesk",
-    "ready": "接続準備完了"
+    "ready": "準備完了 — このデバイスに接続できます"
   },
   "shell": {
     "nav": {
       "remote": "リモート操作",
-      "devices": "アドレス帳",
-      "servers": "アカウント・リレー",
-      "recent": "最近の接続",
-      "lan": "LAN 検出",
-      "terminals": "SSH と RDP",
+      "devices": "デバイス",
+      "terminals": "ターミナル",
       "transfers": "ファイル転送",
-      "diagnostics": "ノード・ネットワーク診断",
+      "network": "ネットワーク",
       "settings": "設定"
     },
     "settingsTabs": {
       "general": "一般",
-      "appearance": "外観とテーマ",
-      "network": "ネットワーク・P2P",
-      "security": "セキュリティ・プライバシー画面",
-      "display": "表示・コーデック",
-      "about": "OmniDesk について"
+      "appearance": "外観",
+      "network": "ネットワーク",
+      "security": "セキュリティとプライバシー",
+      "about": "バージョン情報"
     },
+    "mainNav": "メインナビゲーション",
     "search": {
-      "placeholder": "パートナー ID、IP、ssh:// または rdp:// を入力…"
+      "label": "クイック接続",
+      "placeholder": "デバイス ID かアドレスで接続"
     },
     "theme": {
-      "title": "外観とテーマ",
+      "title": "テーマ",
       "light": "ライト",
       "dark": "ダーク",
-      "system": "システムに従う"
+      "system": "システムに合わせる"
     },
     "language": "表示言語",
+    "languageAuto": "自動（{{name}}）",
     "window": {
       "minimize": "最小化",
       "maximize": "最大化",
@@ -40,28 +39,387 @@
       "close": "閉じる"
     }
   },
-  "home": {
-    "thisDesk": "このデバイスの操作を許可",
-    "yourId": "このデバイスの ID",
-    "oneTimeCode": "ワンタイムコード",
-    "copyInvite": "招待をコピー",
-    "rotateCode": "コードを更新",
-    "connectRemote": "リモートデバイスを操作",
-    "targetPlaceholder": "相手の 9 桁 ID またはホストアドレス",
-    "connectNow": "接続",
-    "fileTransfer": "ファイル転送",
-    "openTerminal": "ターミナル",
-    "mode": {
-      "label": "接続ポリシー",
-      "auto": "自動（UDP ホールパンチ + ピアリレー）",
-      "forceDirect": "強制 UDP 直接接続",
-      "peerRelay": "ピア相互暗号化リレー"
-    }
+  "status": {
+    "inSession": "{{id}} に接続中",
+    "node": "{{region}} · {{rtt}} ms · 損失 {{loss}}%",
+    "e2ee": "エンドツーエンド暗号化"
   },
   "common": {
-    "close": "閉じる",
+    "apply": "適用",
+    "back": "戻る",
     "cancel": "キャンセル",
-    "save": "保存",
-    "copied": "クリップボードにコピーしました"
+    "close": "閉じる",
+    "copied": "クリップボードにコピーしました",
+    "copy": "コピー",
+    "hide": "隠す",
+    "show": "表示",
+    "on": "オン",
+    "off": "オフ",
+    "remove": "削除",
+    "save": "保存"
+  },
+  "connect": {
+    "mode": {
+      "auto": "自動（推奨）",
+      "forceDirect": "直接接続のみ",
+      "peerRelay": "リレー経由"
+    },
+    "toast": {
+      "ssh": "{{target}} のターミナルを開いています",
+      "rdp": "{{target}} への RDP トンネルを開いています",
+      "failed": "接続できませんでした：{{reason}}"
+    }
+  },
+  "home": {
+    "local": {
+      "title": "このデバイス",
+      "desc": "信頼できる相手に ID とコードを伝えると、このコンピューターに接続できます。",
+      "ready": "接続を受け付け中",
+      "attendedOnly": "毎回確認が必要",
+      "yourId": "あなたの ID",
+      "oneTimeCode": "ワンタイムコード",
+      "rotateCode": "新しいコードを生成",
+      "copyInvite": "招待情報をコピー",
+      "inviteText": "OmniDesk で私のコンピューターに接続してください — ID：{{id}}、コード：{{code}}",
+      "codeHint": "コードはセッションごとに変わります。"
+    },
+    "remote": {
+      "title": "ほかのデバイスを操作",
+      "desc": "相手のデバイス ID またはホストアドレスを入力します。",
+      "placeholder": "例：123 456 789",
+      "accessCode": "アクセスコード",
+      "accessCodePlaceholder": "6 文字のコード（信頼済みなら空欄可）",
+      "connect": "接続",
+      "mode": "接続方法",
+      "hint": "ssh://ユーザー@ホスト や rdp://ホスト も使えます。"
+    },
+    "favorites": {
+      "title": "お気に入り",
+      "desc": "「デバイス」でスターを付けたデバイス。",
+      "manage": "すべてのデバイス",
+      "connectTo": "{{name}} に接続",
+      "emptyTitle": "お気に入りはまだありません",
+      "emptyDesc": "「デバイス」ページでスターを付けると、ここからワンクリックで接続できます。"
+    }
+  },
+  "devices": {
+    "search": "デバイスを検索",
+    "filter": "種類で絞り込み",
+    "add": "デバイスを追加",
+    "connect": "接続",
+    "openTerminal": "ターミナル",
+    "favorite": "お気に入りに追加",
+    "unfavorite": "お気に入りから外す",
+    "removeNamed": "{{name}} を削除",
+    "proto": {
+      "all": "すべて",
+      "desk": "OmniDesk",
+      "rdp": "RDP",
+      "ssh": "SSH"
+    },
+    "saved": {
+      "title": "マイデバイス",
+      "desc": "このコンピューターの暗号化された保管庫に保存されています。",
+      "count": "{{count}} 台",
+      "noMatch": "一致するデバイスはありません",
+      "emptyTitle": "デバイスはまだありません",
+      "emptyDesc": "よく接続するコンピューターを保存しましょう。"
+    },
+    "lan": {
+      "title": "近くのデバイス",
+      "desc": "同じローカルネットワーク上で OmniDesk が動作しているデバイス。",
+      "wake": "起動",
+      "wakeByMac": "MAC で起動",
+      "emptyTitle": "近くにデバイスが見つかりません",
+      "emptyDesc": "同じネットワーク上のデバイスは自動的に表示されます。"
+    },
+    "addDialog": {
+      "title": "デバイスを追加",
+      "protocol": "種類",
+      "alias": "名前",
+      "aliasPh": "例：会社の PC",
+      "deviceId": "デバイス ID",
+      "host": "ホストまたは IP",
+      "port": "ポート",
+      "username": "ユーザー名",
+      "vaultHint": "このデバイスにのみ暗号化して保存されます。"
+    },
+    "wol": {
+      "title": "デバイスを起動",
+      "desc": "Wake-on-LAN 信号を送信して、スリープ中のコンピューターを起動します。",
+      "mac": "MAC アドレス",
+      "broadcast": "ブロードキャストアドレス",
+      "broadcastHint": "通常は変更不要です。",
+      "send": "起動"
+    },
+    "toast": {
+      "saved": "{{name}} を保存しました",
+      "removed": "{{name}} を削除しました",
+      "woken": "{{mac}} に起動信号を送信しました",
+      "wakeFailed": "起動信号を送信できませんでした：{{reason}}"
+    }
+  },
+  "session": {
+    "title": "リモートセッション",
+    "toolbar": "セッション操作",
+    "encrypted": "暗号化済み",
+    "stats": "{{rtt}} ms · {{fps}} fps · {{mbps}} Mbps",
+    "screen": "{{id}} の画面",
+    "display": "ディスプレイ",
+    "displayItem": "ディスプレイ {{index}}（{{w}}×{{h}}）",
+    "codec": "ビデオコーデック",
+    "codecLossless": "ロスレス（LAN）",
+    "quality": "画質",
+    "chroma420": "滑らかさ優先",
+    "chroma444": "文字くっきり",
+    "keyboard": "キーボード",
+    "kb": {
+      "auto": "キーボード：自動",
+      "map": "キーボード：物理キー",
+      "translate": "キーボード：入力文字"
+    },
+    "privacyOn": "プライバシー画面をオン",
+    "privacyOff": "プライバシー画面をオフ",
+    "chat": "チャット",
+    "chatDesc": "メッセージはエンドツーエンドで暗号化されます。",
+    "chatEmpty": "メッセージはまだありません。",
+    "chatPlaceholder": "メッセージを入力",
+    "send": "送信",
+    "disconnect": "切断"
+  },
+  "terminal": {
+    "title": "ターミナル",
+    "desc": "このコンピューターのシェル。ページを切り替えても動作し続けます。",
+    "connected": "実行中",
+    "starting": "起動中…",
+    "restart": "再起動",
+    "hint": "サーバーに接続するには、アドレスバーに ssh://ユーザー@ホスト を入力します。"
+  },
+  "transfers": {
+    "speed": {
+      "title": "転送速度",
+      "desc": {
+        "auto": "空き帯域を使い、リモート操作中は自動で速度を落として画面を滑らかに保ちます。",
+        "cap20": "20 Mbps を超えて使用しません。",
+        "unlimited": "帯域を最大限に使います。リモート画面が遅れることがあります。"
+      },
+      "auto": "スマート",
+      "cap20": "20 Mbps に制限",
+      "unlimited": "無制限",
+      "rate": "{{mbps}} Mbps 利用可能",
+      "yielding": "画面を優先中",
+      "full": "フルスピード",
+      "simulate": "画面負荷をシミュレート"
+    },
+    "local": {
+      "title": "このコンピューター",
+      "count": "{{count}} 項目"
+    },
+    "remote": {
+      "title": "リモートデバイス",
+      "connected": "{{id}} に接続中",
+      "idle": "未接続",
+      "emptyTitle": "まずデバイスに接続してください",
+      "emptyDesc": "リモートセッションを開始すると、ファイルを閲覧・送受信できます。",
+      "connect": "リモート操作へ"
+    },
+    "col": {
+      "name": "名前",
+      "size": "サイズ"
+    },
+    "send": "送信",
+    "pull": "ダウンロード",
+    "up": "上の階層",
+    "openDir": "開く",
+    "refresh": "更新",
+    "needSession": "まずデバイスに接続してください",
+    "toast": {
+      "queued": "{{name}} を送信しています",
+      "sent": "{{name}} を送信しました",
+      "pulling": "{{name}} をダウンロードしています",
+      "pulled": "{{name}} をダウンロードしました",
+      "failed": "転送に失敗しました：{{reason}}"
+    }
+  },
+  "network": {
+    "tabs": {
+      "status": "状態",
+      "relay": "プライベートリレー"
+    },
+    "stat": {
+      "latency": "遅延",
+      "jitter": "ジッター ±{{value}} ms",
+      "nat": "ルーターの種類",
+      "natOpen": "接続しやすい",
+      "natHint": "通常は直接接続できます",
+      "natLan": "LAN 接続可能",
+      "natLanHint": "ポート {{port}} で待機中",
+      "natOffline": "オフライン",
+      "ipv6": "IPv6",
+      "upnpOn": "ポートマッピング オン",
+      "upnpOff": "ポートマッピング オフ",
+      "assist": "ほかのユーザーを支援",
+      "assistOn": "最大 {{mbps}} Mbps を共有中",
+      "assistOff": "帯域を共有していません"
+    },
+    "nodes": {
+      "title": "サーバー",
+      "desc": "OmniDesk は最も速いサーバーを自動的に選びます。",
+      "settings": "ネットワーク設定",
+      "current": "使用中",
+      "metrics": "{{rtt}} ms · 損失 {{loss}}% · 空き {{mbps}} Mbps",
+      "load": "負荷",
+      "emptyTitle": "オンラインのサーバーはありません",
+      "emptyDesc": "サーバーなしでも同じネットワーク内で直接接続できます。"
+    },
+    "account": {
+      "signInTitle": "サインインして自分のリレーサーバーを使う",
+      "signInDesc": "プライベートサーバーは、サインインしたすべてのデバイスに自動で共有されます。",
+      "mfaTitle": "2 段階認証",
+      "mfaDesc": "認証アプリのコードまたはリカバリーコードを入力してください。",
+      "server": "管理サーバー",
+      "identifier": "ユーザー名またはメール",
+      "password": "パスワード",
+      "mfaCode": "確認コード",
+      "signIn": "サインイン",
+      "verify": "確認",
+      "working": "お待ちください…",
+      "why": "任意：アカウントがなくても OmniDesk は使えます。",
+      "live": "リアルタイム",
+      "polling": "オフライン",
+      "sync": "更新",
+      "signOut": "サインアウト",
+      "deployTitle": "このアカウントにサーバーを追加",
+      "deployHint": "サーバーでこのコマンドを実行してください。オンラインになると下に表示されます。",
+      "rotateKey": "キーをリセット",
+      "rotateHint": "古いキーで設定したサーバーは、削除するまで動作し続けます。",
+      "toast": {
+        "signedIn": "{{name}} としてサインインしました",
+        "keyRotated": "デプロイキーをリセットしました"
+      }
+    },
+    "relay": {
+      "emptyTitle": "プライベートサーバーはまだありません",
+      "emptyDesc": "上のコマンドで最初のサーバーを追加しましょう。",
+      "status": {
+        "online": "オンライン",
+        "draining": "一時停止中",
+        "offline": "オフライン"
+      },
+      "portFixed": "固定ポート",
+      "portDynamic": "自動ポート",
+      "portAuto": "自動",
+      "relays": "接続数",
+      "bandwidth": "帯域",
+      "port": "ポート",
+      "portError": "ポートの変更に失敗しました：{{error}}",
+      "relayToggle": "リレー転送",
+      "relayToggleDesc": "直接接続できないとき、暗号化された通信を中継します。",
+      "edit": "編集",
+      "drain": "一時停止",
+      "resume": "再開",
+      "unbind": "削除",
+      "field": {
+        "alias": "名前",
+        "region": "地域",
+        "port": "ポート",
+        "portHint": "空欄にすると自動で選択します。",
+        "portFixedHint": "Docker のポートマッピングで決まります。",
+        "maxMbps": "最大帯域（Mbps）",
+        "weight": "優先度",
+        "weightHint": "数値が大きいほど優先されます。"
+      },
+      "toast": {
+        "updated": "{{name}} を更新しました",
+        "unbound": "{{name}} をアカウントから削除しました"
+      }
+    },
+    "toast": {
+      "netmapSynced": "サーバー一覧を更新しました（リビジョン {{rev}}、{{count}} 台）"
+    }
+  },
+  "settings": {
+    "general": {
+      "language": "表示言語",
+      "languageDesc": "メニューとメッセージに使われます。",
+      "closeToTray": "トレイに常駐",
+      "closeToTrayDesc": "ウィンドウを閉じても接続を受け付けます。",
+      "connection": "接続",
+      "mode": "既定の接続方法",
+      "modeDesc": "「自動」はまず直接接続を試し、失敗したらリレーを使います。"
+    },
+    "appearance": {
+      "mode": "モード",
+      "lightTheme": "ライトテーマ",
+      "darkTheme": "ダークテーマ",
+      "density": "表示密度",
+      "densityDesc": "リストやコントロールの間隔。",
+      "compact": "コンパクト",
+      "comfortable": "標準",
+      "spacious": "ゆったり",
+      "material": "半透明ウィンドウ",
+      "materialDesc": "Windows では Mica、macOS ではすりガラス効果を使います。"
+    },
+    "network": {
+      "servers": "サーバー",
+      "bootstrap": "接続サーバー",
+      "bootstrapDesc": "ほかのデバイスを見つけるためのアドレス。複数はカンマで区切ります。",
+      "serversSaved": "サーバーアドレスを保存しました",
+      "private": "プライベートリレーサーバー",
+      "privateDesc": "OmniDesk アカウントで自分のサーバーを使います。",
+      "manage": "管理",
+      "traversal": "接続性",
+      "ipv6": "IPv6 を使用",
+      "ipv6Desc": "対応ネットワークで直接接続の成功率を高めます。",
+      "upnp": "自動ポートマッピング",
+      "upnpDesc": "ルーターにポートの開放を要求します（UPnP / NAT-PMP / PCP）。",
+      "assist": "ほかのユーザーの接続を支援",
+      "assistDesc": "アイドル時にほかのユーザーの暗号化通信を中継します。内容は誰にも読めません。",
+      "assistLimit": "共有帯域の上限",
+      "assistLimitDesc": "ほかのユーザーと共有する最大帯域。"
+    },
+    "security": {
+      "access": "このデバイスへのアクセス",
+      "unattended": "無人アクセス",
+      "unattendedDesc": "このコンピューターで誰かが承認しなくても接続を受け付けます。",
+      "require2fa": "2 段階認証を必須にする",
+      "require2faDesc": "無人セッション開始前に認証アプリのコードを求めます。",
+      "autoLock": "セッション終了時にロック",
+      "autoLockDesc": "リモートユーザーが切断したらこのコンピューターをロックします。",
+      "privacy": "既定でプライバシー画面",
+      "privacyDesc": "接続中はこのコンピューターのモニター表示を消します。",
+      "permissions": "リモートユーザーに許可すること",
+      "allowInput": "マウスとキーボードの操作",
+      "allowInputDesc": "ローカルの操作が常に優先されます。",
+      "allowClipboard": "クリップボードの共有",
+      "allowClipboardDesc": "デバイス間でテキストやファイルをコピー＆ペーストします。",
+      "allowFiles": "ファイル転送",
+      "allowFilesDesc": "セッション中にファイルを送受信します。",
+      "audit": "アクティビティログ",
+      "auditEmpty": "アクティビティはまだありません"
+    },
+    "about": {
+      "tagline": "誰でも使える、速くて安全なリモートデスクトップ。",
+      "deviceId": "デバイス ID",
+      "platform": "システム",
+      "license": "ライセンス",
+      "family": "OmniZip、Omni Download と同じ Omni ファミリーの一員です。",
+      "platforms": {
+        "win": "Windows",
+        "mac": "macOS",
+        "linux": "Linux"
+      }
+    }
+  },
+  "audit": {
+    "kind": {
+      "incoming_session_requested": "接続リクエスト",
+      "session_accepted": "セッション開始",
+      "session_rejected": "接続を拒否",
+      "session_ended": "セッション終了",
+      "privacy_mode_changed": "プライバシー画面を変更",
+      "wake_on_lan_sent": "起動信号を送信",
+      "file_transfer_completed": "ファイル転送完了"
+    }
   }
 }

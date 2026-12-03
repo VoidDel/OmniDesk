@@ -22,6 +22,19 @@ pub struct PeerCodecSupport {
     pub tile_lz4: bool,
 }
 
+impl PeerCodecSupport {
+    /// Capabilities truthfully backed by the built-in pure-Rust codec engine (`TileLz4`).
+    pub fn implemented_local() -> Self {
+        Self {
+            h265: false,
+            av1: false,
+            h264: false,
+            vp9: false,
+            tile_lz4: true,
+        }
+    }
+}
+
 impl Default for PeerCodecSupport {
     fn default() -> Self {
         Self {

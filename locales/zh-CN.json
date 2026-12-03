@@ -1,38 +1,37 @@
 {
   "app": {
     "name": "OmniDesk",
-    "ready": "网络就绪，允许连接"
+    "ready": "已就绪，本机可被连接"
   },
   "shell": {
     "nav": {
       "remote": "远程控制",
-      "devices": "设备与地址簿",
-      "servers": "账户与中继节点",
-      "recent": "最近会话",
-      "lan": "局域网发现",
-      "terminals": "SSH 与 RDP",
+      "devices": "设备",
+      "terminals": "终端",
       "transfers": "文件传输",
-      "diagnostics": "节点与网络诊断",
+      "network": "网络",
       "settings": "设置"
     },
     "settingsTabs": {
       "general": "常规",
-      "appearance": "外观与主题",
-      "network": "网络与打洞",
-      "security": "安全与隐私桌面",
-      "display": "画面与编解码",
+      "appearance": "外观",
+      "network": "网络",
+      "security": "安全与隐私",
       "about": "关于"
     },
+    "mainNav": "主导航",
     "search": {
-      "placeholder": "输入伙伴识别码、IP、ssh:// 或 rdp:// 回车直连…"
+      "label": "快速连接",
+      "placeholder": "输入设备 ID 或地址快速连接"
     },
     "theme": {
-      "title": "外观与主题",
+      "title": "主题",
       "light": "浅色",
       "dark": "深色",
       "system": "跟随系统"
     },
     "language": "界面语言",
+    "languageAuto": "自动（{{name}}）",
     "window": {
       "minimize": "最小化",
       "maximize": "最大化",
@@ -40,28 +39,387 @@
       "close": "关闭"
     }
   },
-  "home": {
-    "thisDesk": "允许控制本设备",
-    "yourId": "本机识别码",
-    "oneTimeCode": "临时验证码",
-    "copyInvite": "复制邀请",
-    "rotateCode": "刷新验证码",
-    "connectRemote": "控制远程设备",
-    "targetPlaceholder": "输入对方 9 位识别码或主机地址",
-    "connectNow": "立即连接",
-    "fileTransfer": "传输文件",
-    "openTerminal": "远程终端",
-    "mode": {
-      "label": "连接策略",
-      "auto": "智能自动（UDP 打洞 + 节点互助）",
-      "forceDirect": "强制 UDP 直连",
-      "peerRelay": "客户端互联盲中继"
-    }
+  "status": {
+    "inSession": "已连接到 {{id}}",
+    "node": "{{region}} · {{rtt}} ms · 丢包 {{loss}}%",
+    "e2ee": "端到端加密"
   },
   "common": {
-    "close": "关闭",
+    "apply": "应用",
+    "back": "返回",
     "cancel": "取消",
-    "save": "保存",
-    "copied": "已复制到剪贴板"
+    "close": "关闭",
+    "copied": "已复制到剪贴板",
+    "copy": "复制",
+    "hide": "隐藏",
+    "show": "显示",
+    "on": "已开启",
+    "off": "已关闭",
+    "remove": "删除",
+    "save": "保存"
+  },
+  "connect": {
+    "mode": {
+      "auto": "自动（推荐）",
+      "forceDirect": "仅直连",
+      "peerRelay": "通过中继"
+    },
+    "toast": {
+      "ssh": "正在为 {{target}} 打开终端",
+      "rdp": "正在建立到 {{target}} 的 RDP 通道",
+      "failed": "连接失败：{{reason}}"
+    }
+  },
+  "home": {
+    "local": {
+      "title": "本机",
+      "desc": "把 ID 和验证码告诉你信任的人，对方即可连接到这台电脑。",
+      "ready": "可被连接",
+      "attendedOnly": "每次需确认",
+      "yourId": "本机 ID",
+      "oneTimeCode": "临时验证码",
+      "rotateCode": "生成新验证码",
+      "copyInvite": "复制邀请信息",
+      "inviteText": "用 OmniDesk 连接我的电脑 —— ID：{{id}}，验证码：{{code}}",
+      "codeHint": "每次会话结束后验证码会自动更换。"
+    },
+    "remote": {
+      "title": "控制其他设备",
+      "desc": "输入对方的设备 ID 或主机地址。",
+      "placeholder": "例如 123 456 789",
+      "accessCode": "验证码",
+      "accessCodePlaceholder": "对方 6 位验证码（已信任设备可留空）",
+      "connect": "连接",
+      "mode": "连接方式",
+      "hint": "也支持 ssh://用户@主机 和 rdp://主机。"
+    },
+    "favorites": {
+      "title": "常用设备",
+      "desc": "在「设备」中加星标的设备。",
+      "manage": "全部设备",
+      "connectTo": "连接到 {{name}}",
+      "emptyTitle": "还没有常用设备",
+      "emptyDesc": "在「设备」页为设备加星标后，就能在这里一键连接。"
+    }
+  },
+  "devices": {
+    "search": "搜索设备",
+    "filter": "按类型筛选",
+    "add": "添加设备",
+    "connect": "连接",
+    "openTerminal": "终端",
+    "favorite": "加入常用",
+    "unfavorite": "移出常用",
+    "removeNamed": "删除 {{name}}",
+    "proto": {
+      "all": "全部",
+      "desk": "OmniDesk",
+      "rdp": "RDP",
+      "ssh": "SSH"
+    },
+    "saved": {
+      "title": "我的设备",
+      "desc": "保存在本机的加密保险库中。",
+      "count": "共 {{count}} 台",
+      "noMatch": "没有匹配的设备",
+      "emptyTitle": "还没有设备",
+      "emptyDesc": "保存经常连接的电脑，下次一键直达。"
+    },
+    "lan": {
+      "title": "附近的设备",
+      "desc": "同一局域网中运行 OmniDesk 的设备。",
+      "wake": "唤醒",
+      "wakeByMac": "按 MAC 唤醒",
+      "emptyTitle": "附近没有发现设备",
+      "emptyDesc": "同一网络中的设备会自动出现在这里。"
+    },
+    "addDialog": {
+      "title": "添加设备",
+      "protocol": "类型",
+      "alias": "名称",
+      "aliasPh": "例如 办公室电脑",
+      "deviceId": "设备 ID",
+      "host": "主机或 IP",
+      "port": "端口",
+      "username": "用户名",
+      "vaultHint": "仅加密保存在本机。"
+    },
+    "wol": {
+      "title": "唤醒设备",
+      "desc": "向局域网发送网络唤醒（Wake-on-LAN）信号，开启处于睡眠或关机状态的电脑。",
+      "mac": "MAC 地址",
+      "broadcast": "广播地址",
+      "broadcastHint": "一般保持默认即可。",
+      "send": "唤醒"
+    },
+    "toast": {
+      "saved": "已保存 {{name}}",
+      "removed": "已删除 {{name}}",
+      "woken": "已向 {{mac}} 发送唤醒信号",
+      "wakeFailed": "唤醒信号发送失败：{{reason}}"
+    }
+  },
+  "session": {
+    "title": "远程会话",
+    "toolbar": "会话控制",
+    "encrypted": "已加密",
+    "stats": "{{rtt}} ms · {{fps}} 帧 · {{mbps}} Mbps",
+    "screen": "{{id}} 的屏幕",
+    "display": "显示器",
+    "displayItem": "显示器 {{index}}（{{w}}×{{h}}）",
+    "codec": "视频编码",
+    "codecLossless": "无损（局域网）",
+    "quality": "画质",
+    "chroma420": "流畅优先",
+    "chroma444": "文字清晰",
+    "keyboard": "键盘",
+    "kb": {
+      "auto": "键盘：自动",
+      "map": "键盘：按物理键位",
+      "translate": "键盘：按输入字符"
+    },
+    "privacyOn": "开启隐私屏",
+    "privacyOff": "关闭隐私屏",
+    "chat": "聊天",
+    "chatDesc": "消息经端到端加密。",
+    "chatEmpty": "暂无消息。",
+    "chatPlaceholder": "输入消息",
+    "send": "发送",
+    "disconnect": "断开连接"
+  },
+  "terminal": {
+    "title": "终端",
+    "desc": "本机命令行，切换页面后仍会保持运行。",
+    "connected": "运行中",
+    "starting": "正在启动…",
+    "restart": "重新启动",
+    "hint": "要连接服务器，可在顶部地址栏输入 ssh://用户@主机。"
+  },
+  "transfers": {
+    "speed": {
+      "title": "传输速度",
+      "desc": {
+        "auto": "利用空闲带宽传输，远程操作时自动让行，保证画面流畅。",
+        "cap20": "传输速度不超过 20 Mbps。",
+        "unlimited": "尽可能占满带宽，远程画面可能出现卡顿。"
+      },
+      "auto": "智能",
+      "cap20": "限速 20 Mbps",
+      "unlimited": "不限速",
+      "rate": "可用 {{mbps}} Mbps",
+      "yielding": "正在为画面让行",
+      "full": "全速传输",
+      "simulate": "模拟画面繁忙"
+    },
+    "local": {
+      "title": "本机",
+      "count": "共 {{count}} 项"
+    },
+    "remote": {
+      "title": "远程设备",
+      "connected": "已连接到 {{id}}",
+      "idle": "未连接",
+      "emptyTitle": "请先连接一台设备",
+      "emptyDesc": "开始远程会话后即可浏览和互传文件。",
+      "connect": "前往远程控制"
+    },
+    "col": {
+      "name": "名称",
+      "size": "大小"
+    },
+    "send": "发送",
+    "pull": "下载",
+    "up": "上一级",
+    "openDir": "打开",
+    "refresh": "刷新",
+    "needSession": "请先连接一台设备",
+    "toast": {
+      "queued": "正在发送 {{name}}",
+      "sent": "已发送 {{name}}",
+      "pulling": "正在下载 {{name}}",
+      "pulled": "已下载 {{name}}",
+      "failed": "传输失败：{{reason}}"
+    }
+  },
+  "network": {
+    "tabs": {
+      "status": "网络状态",
+      "relay": "私有中继"
+    },
+    "stat": {
+      "latency": "延迟",
+      "jitter": "抖动 ±{{value}} ms",
+      "nat": "路由器类型",
+      "natOpen": "容易直连",
+      "natHint": "通常可以直接连接对方",
+      "natLan": "局域网就绪",
+      "natLanHint": "正在监听端口 {{port}}",
+      "natOffline": "未连接服务器",
+      "ipv6": "IPv6",
+      "upnpOn": "端口映射已开启",
+      "upnpOff": "端口映射已关闭",
+      "assist": "帮助其他用户",
+      "assistOn": "最多共享 {{mbps}} Mbps",
+      "assistOff": "未共享带宽"
+    },
+    "nodes": {
+      "title": "服务器",
+      "desc": "OmniDesk 会自动选择最快的服务器。",
+      "settings": "网络设置",
+      "current": "使用中",
+      "metrics": "{{rtt}} ms · 丢包 {{loss}}% · 空闲 {{mbps}} Mbps",
+      "load": "负载",
+      "emptyTitle": "暂无在线服务器",
+      "emptyDesc": "无需连接服务器仍可在局域网内直连。"
+    },
+    "account": {
+      "signInTitle": "登录以使用自己的中继服务器",
+      "signInDesc": "私有服务器会自动同步到你登录的所有设备。",
+      "mfaTitle": "两步验证",
+      "mfaDesc": "请输入身份验证器中的验证码或恢复码。",
+      "server": "管理服务器",
+      "identifier": "用户名或邮箱",
+      "password": "密码",
+      "mfaCode": "验证码",
+      "signIn": "登录",
+      "verify": "验证",
+      "working": "请稍候…",
+      "why": "可选：不登录也能正常使用 OmniDesk。",
+      "live": "实时同步",
+      "polling": "未连接",
+      "sync": "刷新",
+      "signOut": "退出登录",
+      "deployTitle": "为此账户添加服务器",
+      "deployHint": "在服务器上运行此命令，上线后会自动显示在下方。",
+      "rotateKey": "重置密钥",
+      "rotateHint": "使用旧密钥部署的服务器在移除前仍可正常工作。",
+      "toast": {
+        "signedIn": "已登录为 {{name}}",
+        "keyRotated": "部署密钥已重置"
+      }
+    },
+    "relay": {
+      "emptyTitle": "还没有私有服务器",
+      "emptyDesc": "使用上方命令添加第一台服务器。",
+      "status": {
+        "online": "在线",
+        "draining": "暂停中",
+        "offline": "离线"
+      },
+      "portFixed": "固定端口",
+      "portDynamic": "自动端口",
+      "portAuto": "自动",
+      "relays": "当前连接数",
+      "bandwidth": "带宽",
+      "port": "端口",
+      "portError": "端口切换失败：{{error}}",
+      "relayToggle": "中继转发",
+      "relayToggleDesc": "无法直连时，为双方转发加密数据。",
+      "edit": "编辑",
+      "drain": "暂停",
+      "resume": "恢复",
+      "unbind": "移除",
+      "field": {
+        "alias": "名称",
+        "region": "地区",
+        "port": "端口",
+        "portHint": "留空则自动选择。",
+        "portFixedHint": "由 Docker 端口映射决定。",
+        "maxMbps": "最大带宽（Mbps）",
+        "weight": "优先级",
+        "weightHint": "数值越大越优先使用。"
+      },
+      "toast": {
+        "updated": "已更新 {{name}}",
+        "unbound": "已从账户中移除 {{name}}"
+      }
+    },
+    "toast": {
+      "netmapSynced": "服务器列表已更新（版本 {{rev}}，共 {{count}} 台）"
+    }
+  },
+  "settings": {
+    "general": {
+      "language": "界面语言",
+      "languageDesc": "用于菜单和提示信息。",
+      "closeToTray": "关闭窗口时保留在托盘",
+      "closeToTrayDesc": "关闭主窗口后仍可接受远程连接。",
+      "connection": "连接",
+      "mode": "默认连接方式",
+      "modeDesc": "「自动」会优先尝试直连，失败时再通过中继。"
+    },
+    "appearance": {
+      "mode": "显示模式",
+      "lightTheme": "浅色主题",
+      "darkTheme": "深色主题",
+      "density": "界面密度",
+      "densityDesc": "列表与控件的间距。",
+      "compact": "紧凑",
+      "comfortable": "标准",
+      "spacious": "宽松",
+      "material": "半透明窗口",
+      "materialDesc": "Windows 上使用云母效果，macOS 上使用毛玻璃效果。"
+    },
+    "network": {
+      "servers": "服务器",
+      "bootstrap": "连接服务器",
+      "bootstrapDesc": "用于发现其他设备的服务器地址，多个地址用逗号分隔。",
+      "serversSaved": "服务器地址已保存",
+      "private": "私有中继服务器",
+      "privateDesc": "通过 OmniDesk 账户使用自己的服务器。",
+      "manage": "管理",
+      "traversal": "连通性",
+      "ipv6": "使用 IPv6",
+      "ipv6Desc": "在支持 IPv6 的网络中提高直连成功率。",
+      "upnp": "自动端口映射",
+      "upnpDesc": "请求路由器自动开放端口（UPnP / NAT-PMP / PCP）。",
+      "assist": "帮助其他用户连接",
+      "assistDesc": "空闲时为他人转发加密数据，任何人都无法查看内容。",
+      "assistLimit": "共享带宽上限",
+      "assistLimitDesc": "最多与他人共享的带宽。"
+    },
+    "security": {
+      "access": "访问本机",
+      "unattended": "无人值守访问",
+      "unattendedDesc": "无需本机有人确认即可接受连接。",
+      "require2fa": "要求两步验证",
+      "require2faDesc": "无人值守会话开始前需输入身份验证器中的验证码。",
+      "autoLock": "会话结束时锁定",
+      "autoLockDesc": "远程用户断开后自动锁定本机。",
+      "privacy": "默认开启隐私屏",
+      "privacyDesc": "有人连接时关闭本机显示器画面。",
+      "permissions": "远程用户可以",
+      "allowInput": "控制鼠标和键盘",
+      "allowInputDesc": "本机的鼠标键盘操作始终优先。",
+      "allowClipboard": "共享剪贴板",
+      "allowClipboardDesc": "在设备间复制粘贴文字和文件。",
+      "allowFiles": "传输文件",
+      "allowFilesDesc": "在会话中发送和接收文件。",
+      "audit": "活动记录",
+      "auditEmpty": "暂无活动记录"
+    },
+    "about": {
+      "tagline": "快速、安全、人人可用的远程桌面。",
+      "deviceId": "设备 ID",
+      "platform": "操作系统",
+      "license": "许可证",
+      "family": "Omni 系列成员，与 OmniZip、Omni Download 共享同一设计语言。",
+      "platforms": {
+        "win": "Windows",
+        "mac": "macOS",
+        "linux": "Linux"
+      }
+    }
+  },
+  "audit": {
+    "kind": {
+      "incoming_session_requested": "收到连接请求",
+      "session_accepted": "会话开始",
+      "session_rejected": "已拒绝连接",
+      "session_ended": "会话结束",
+      "privacy_mode_changed": "隐私屏状态变更",
+      "wake_on_lan_sent": "已发送唤醒信号",
+      "file_transfer_completed": "文件传输完成"
+    }
   }
 }

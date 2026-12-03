@@ -126,6 +126,22 @@ impl NetMapStore {
             bincode::deserialize(&bytes).map_err(|e| NetMapError::Io(e.to_string()))?;
         self.apply_update(map, now_unix)
     }
+
+    /// Fetches a `SignedNetMap` JSON document from an HTTP/HTTPS endpoint and verifies its Ed25519 signature.
+    pub async fn fetch_and_apply_http(
+        &self,
+        endpoint_url: &str,
+        now_unix: i64,
+    ) -> Result<bool, NetMapError> {
+        let resp = reqwest::get(endpoint_url)
+            .await
+            .map_err(|e| NetMapError::Io(e.to_string()))?;
+        let incoming: SignedNetMap = resp
+            .json()
+            .await
+            .map_err(|e| NetMapError::Io(e.to_string()))?;
+        self.apply_update(incoming, now_unix)
+    }
 }
 
 #[cfg(test)]

@@ -1,11 +1,12 @@
 import { ed25519, x25519 } from '@noble/curves/ed25519';
-import { blake3 } from '@noble/hashes/blake3';
 import { describe, expect, it } from 'vitest';
 
 import {
   WebAeadSessionCipher,
+  buildClientKxTranscript,
   buildHelloTranscript,
   clientCompleteHandshake,
+  computeSessionTranscriptHash,
   decodeBlindRelayPacket,
   deriveDualPlaneKeys,
   encodeBlindRelayPacket,
@@ -31,7 +32,13 @@ describe('OmniDesk Web E2EE Crypto & Blind PeerRelay', () => {
     const helloTranscript = buildHelloTranscript(hostId, hostEphPk, transcriptNonce, dtlsFp);
     const hostSignature = ed25519.sign(helloTranscript, hostSk);
 
-    const { keys: clientKeys, clientEphemeralPk } = clientCompleteHandshake(
+    const {
+      keys: clientKeys,
+      clientDeviceId,
+      clientIdentityPk,
+      clientEphemeralPk,
+      clientSignature,
+    } = clientCompleteHandshake(
       rootPk,
       hostId,
       {
@@ -44,12 +51,24 @@ describe('OmniDesk Web E2EE Crypto & Blind PeerRelay', () => {
       dtlsFp,
     );
 
+    const expectedKx = buildClientKxTranscript(
+      hostId,
+      clientDeviceId,
+      transcriptNonce,
+      hostEphPk,
+      clientEphemeralPk,
+    );
+    expect(ed25519.verify(clientSignature, expectedKx, clientIdentityPk)).toBe(true);
+
     const hostShared = x25519.getSharedSecret(hostEphSk, clientEphemeralPk);
-    const merged = new Uint8Array(96);
-    merged.set(transcriptNonce, 0);
-    merged.set(hostEphPk, 32);
-    merged.set(clientEphemeralPk, 64);
-    const hostKeys = deriveDualPlaneKeys(hostShared, blake3(merged), false);
+    const transcriptHash = computeSessionTranscriptHash(
+      hostId,
+      clientDeviceId,
+      transcriptNonce,
+      hostEphPk,
+      clientEphemeralPk,
+    );
+    const hostKeys = deriveDualPlaneKeys(hostShared, transcriptHash, false);
 
     expect(clientKeys.txRtKey).toEqual(hostKeys.rxRtKey);
     expect(clientKeys.rxRtKey).toEqual(hostKeys.txRtKey);

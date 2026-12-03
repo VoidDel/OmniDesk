@@ -130,7 +130,7 @@ mod tests {
         AeadSessionCipher, HostHandshake, client_complete_handshake, generate_identity_keypair,
         issue_host_certificate, sign_peer_relay_grant,
     };
-    use omnidesk_proto::{PeerRelayGrantPayload, SessionMessage};
+    use omnidesk_proto::PeerRelayGrantPayload;
     use uuid::Uuid;
 
     #[tokio::test]
@@ -177,19 +177,13 @@ mod tests {
         // Perform full E2EE handshake between A and B; Relay R only sees ChaCha20-Poly1305 ciphertext!
         let (root_sk, root_vk) = generate_identity_keypair();
         let (host_sk, host_vk) = generate_identity_keypair();
-        let cert = issue_host_certificate(&root_sk, "999888777", host_vk.to_bytes(), 100);
+        let (client_sk, _) = generate_identity_keypair();
+        let host_id = omnidesk_crypto::derive_device_id(host_vk.as_bytes());
+        let cert = issue_host_certificate(&root_sk, &host_id, host_vk.to_bytes(), 100);
         let (responder, hello) = HostHandshake::begin(&host_sk, cert, None);
-        let (
-            client_keys,
-            SessionMessage::ClientKeyExchange {
-                client_ephemeral_pk,
-                ..
-            },
-        ) = client_complete_handshake(&root_vk, "999888777", "111222333", &hello, None).unwrap()
-        else {
-            panic!("handshake failed");
-        };
-        let host_keys = responder.finish(client_ephemeral_pk).unwrap();
+        let (client_keys, kx_reply) =
+            client_complete_handshake(&root_vk, &host_id, &client_sk, &hello, None).unwrap();
+        let (host_keys, _) = responder.finish(&kx_reply).unwrap();
 
         let mut c_cipher = AeadSessionCipher::new(&client_keys.tx_rt_key, &client_keys.rx_rt_key);
         let mut h_cipher = AeadSessionCipher::new(&host_keys.tx_rt_key, &host_keys.rx_rt_key);

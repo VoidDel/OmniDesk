@@ -15,8 +15,20 @@ pub use pacer::{
 pub use transfer::{
     ClipboardFileDescriptor, DEFAULT_CHUNK_SIZE, FileTransferManifest, FsError,
     LazyClipboardRegistry, ResumableReceiver, TransferChunkWire, build_chunks_for_bytes,
-    sanitize_relative_path, should_compress_extension,
+    build_chunks_for_file, sanitize_relative_path, should_compress_extension,
 };
+
+/// Reads current UTF-8 text from the native OS clipboard if available.
+pub fn read_system_clipboard_text() -> Option<String> {
+    let mut cb = arboard::Clipboard::new().ok()?;
+    cb.get_text().ok().filter(|s| !s.is_empty())
+}
+
+/// Writes UTF-8 text into the native OS clipboard.
+pub fn write_system_clipboard_text(text: &str) -> Result<(), String> {
+    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    cb.set_text(text.to_owned()).map_err(|e| e.to_string())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

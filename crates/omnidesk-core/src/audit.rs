@@ -41,6 +41,31 @@ impl AuditLogRing {
         }
     }
 
+    /// Restores persisted audit events from a JSONL file, maintaining monotonic sequence numbers.
+    pub fn load_jsonl(capacity: usize, jsonl_text: &str) -> Self {
+        let cap = capacity.max(16);
+        let mut records = VecDeque::with_capacity(cap);
+        let mut max_seq = 0u64;
+        for line in jsonl_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(evt) = serde_json::from_str::<AuditEvent>(trimmed) {
+                max_seq = max_seq.max(evt.seq);
+                if records.len() >= cap {
+                    records.pop_front();
+                }
+                records.push_back(evt);
+            }
+        }
+        Self {
+            capacity: cap,
+            next_seq: Mutex::new(max_seq + 1),
+            records: Mutex::new(records),
+        }
+    }
+
     pub fn record(
         &self,
         timestamp_ms: u64,

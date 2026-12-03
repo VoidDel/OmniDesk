@@ -3,6 +3,7 @@
 pub mod audit;
 pub mod collaboration;
 pub mod lan_discovery;
+pub mod remote_session;
 pub mod session_loopback;
 pub mod vault;
 
@@ -17,19 +18,13 @@ pub use lan_discovery::{
     LanBeacon, LanDiscoveryNode, LanError, LanPeerRecord, build_wol_magic_packet,
     parse_mac_address, send_wol_magic_packet,
 };
+pub use omnidesk_crypto::derive_device_id;
+pub use remote_session::{
+    ClientConnectConfig, DEFAULT_SESSION_PORT, HostAccessPolicy, HostRuntimeDeps,
+    HostSessionServer, RemoteClientSession,
+};
 pub use session_loopback::{EncryptedSessionPipeline, SessionTelemetry};
 pub use vault::{AddressBookVault, VaultEntry, VaultProtocol};
-
-/// Generates a formatted 9-digit human-readable device ID from a public key digest.
-pub fn derive_device_id(pubkey_bytes: &[u8]) -> String {
-    let mut acc: u64 = 14695981039346656037;
-    for &b in pubkey_bytes {
-        acc ^= u64::from(b);
-        acc = acc.wrapping_mul(1099511628211);
-    }
-    let nine = 100_000_000 + (acc % 900_000_000);
-    format!("{:09}", nine)
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostIdentitySummary {

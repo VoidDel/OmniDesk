@@ -27,6 +27,9 @@ export interface SecuritySettings {
   autoLockOnDisconnect: boolean;
   privacyModePreferred: boolean;
   require2fa: boolean;
+  allowRemoteInput: boolean;
+  allowClipboardSync: boolean;
+  allowFileTransfer: boolean;
 }
 
 export interface Settings {
@@ -59,4 +62,5 @@ export interface SignalNodeMetrics {
   activeUsers: number;
   maxUsers: number;
   selected: boolean;
+  online?: boolean;
 }

@@ -3,12 +3,9 @@ import { useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { Toasts } from './components/ui';
-import { AddressBookView } from './features/devices/AddressBookView';
-import { DiagnosticsView } from './features/diagnostics/DiagnosticsView';
+import { DevicesView } from './features/devices/DevicesView';
 import { HomeView } from './features/home/HomeView';
-import { LanView } from './features/lan/LanView';
-import { RecentAuditView } from './features/recent/RecentAuditView';
-import { AccountServersView } from './features/servers/AccountServersView';
+import { NetworkView } from './features/network/NetworkView';
 import { SessionView } from './features/session/SessionView';
 import { SettingsView } from './features/settings/SettingsView';
 import { ResizeEdges, Sidebar, StatusBar, TitleBar } from './features/shell/Chrome';
@@ -27,10 +24,17 @@ export function App({ platform }: { platform: Platform }) {
   const consoleUrl = useApp((s) => s.consoleUrl);
   const accountToken = useApp((s) => s.accountToken);
   const syncAccountNodes = useApp((s) => s.syncAccountNodes);
+  const refreshNetworkStatus = useApp((s) => s.refreshNetworkStatus);
   const handleAccountWsEvent = useApp((s) => s.handleAccountWsEvent);
   const setAccountWsConnected = useApp((s) => s.setAccountWsConnected);
   const toasts = useApp((s) => s.toasts);
   const dismissToast = useApp((s) => s.dismissToast);
+
+  useEffect(() => {
+    void refreshNetworkStatus();
+    const timer = window.setInterval(() => void refreshNetworkStatus(), 10_000);
+    return () => window.clearInterval(timer);
+  }, [refreshNetworkStatus]);
 
   useEffect(() => {
     if (!accountToken) return;
@@ -87,7 +91,7 @@ export function App({ platform }: { platform: Platform }) {
       <div className="maincol">
         <TitleBar platform={platform} />
         <main className="content">
-          {activeSession ? (
+          {activeSession && section === 'remote' ? (
             <SessionView
               sessionId={activeSession.sessionId}
               targetId={activeSession.targetId}
@@ -96,19 +100,13 @@ export function App({ platform }: { platform: Platform }) {
           ) : section === 'settings' ? (
             <SettingsView />
           ) : section === 'devices' ? (
-            <AddressBookView />
-          ) : section === 'servers' ? (
-            <AccountServersView />
+            <DevicesView />
+          ) : section === 'network' ? (
+            <NetworkView />
           ) : section === 'terminals' ? (
             <TerminalView />
           ) : section === 'transfers' ? (
             <FileTransferView />
-          ) : section === 'diagnostics' ? (
-            <DiagnosticsView />
-          ) : section === 'lan' ? (
-            <LanView />
-          ) : section === 'recent' ? (
-            <RecentAuditView />
           ) : (
             <HomeView />
           )}
