@@ -187,46 +187,9 @@ export const accountServerApi = {
   getProfile: (baseUrl: string, token: string) =>
     fetchAccountJson<AccountUserProfile>(baseUrl, '/api/v1/account/profile', {}, token),
 
-  rotateDeployKey: (baseUrl: string, token: string) =>
-    fetchAccountJson<AccountUserProfile>(
-      baseUrl,
-      '/api/v1/account/rotate-deploy-key',
-      { method: 'POST' },
-      token,
-    ),
+  getPublicNetMap: (baseUrl: string) =>
+    fetchAccountJson<SignedNetMapWire>(baseUrl, '/api/v1/netmap', {}),
 
   getAccountNetMap: (baseUrl: string, token: string) =>
     fetchAccountJson<SignedNetMapWire>(baseUrl, '/api/v1/account/netmap', {}, token),
-
-  listPrivateServers: (baseUrl: string, token: string) =>
-    fetchAccountJson<PrivateRelayServer[]>(baseUrl, '/api/v1/user-servers', {}, token),
-
-  updatePrivateServer: (
-    baseUrl: string,
-    token: string,
-    serverId: string,
-    patch: {
-      alias?: string;
-      regionId?: string;
-      preferredPort?: number;
-      relayEnabled?: boolean;
-      maxRelayMbps?: number;
-      weight?: number;
-      status?: 'online' | 'draining' | 'offline';
-    },
-  ) =>
-    fetchAccountJson<PrivateRelayServer>(
-      baseUrl,
-      `/api/v1/user-servers/${encodeURIComponent(serverId)}`,
-      { method: 'PATCH', body: JSON.stringify(patch) },
-      token,
-    ),
-
-  deletePrivateServer: (baseUrl: string, token: string, serverId: string) =>
-    fetchAccountJson<void>(
-      baseUrl,
-      `/api/v1/user-servers/${encodeURIComponent(serverId)}`,
-      { method: 'DELETE' },
-      token,
-    ),
 };

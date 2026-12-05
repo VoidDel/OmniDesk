@@ -44,6 +44,7 @@ function NetworkStatus() {
   const directPort = useApp((s) => s.directPort);
   const network = useApp((s) => s.settings.network);
   const setSettingsTab = useApp((s) => s.setSettingsTab);
+  const syncAccountNodes = useApp((s) => s.syncAccountNodes);
 
   const onlineNodes = nodes.filter((n) => n.online !== false);
   const active = onlineNodes.find((n) => n.selected) ?? onlineNodes[0];
@@ -95,10 +96,16 @@ function NetworkStatus() {
         title={t('network.nodes.title')}
         desc={t('network.nodes.desc')}
         actions={
-          <button type="button" className="btn" onClick={() => setSettingsTab('network')}>
-            <Icon name="gear" />
-            <span>{t('network.nodes.settings')}</span>
-          </button>
+          <>
+            <button type="button" className="btn" onClick={() => void syncAccountNodes()}>
+              <Icon name="refresh" />
+              <span>{t('network.account.sync')}</span>
+            </button>
+            <button type="button" className="btn" onClick={() => setSettingsTab('network')}>
+              <Icon name="gear" />
+              <span>{t('network.nodes.settings')}</span>
+            </button>
+          </>
         }
         list
       >

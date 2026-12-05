@@ -191,27 +191,15 @@ export const useApp = create<AppStore>((set, get) => ({
 
   syncAccountNodes: async () => {
     const { consoleUrl, accountToken } = get();
-    if (!accountToken) return;
     try {
-      const [privateServers, netmap] = await Promise.all([
-        accountServerApi.listPrivateServers(consoleUrl, accountToken),
-        accountServerApi.getAccountNetMap(consoleUrl, accountToken),
-      ]);
-      const mapped = mapNetMapToMetrics(netmap, privateServers);
+      const netmap = accountToken
+        ? await accountServerApi.getAccountNetMap(consoleUrl, accountToken)
+        : await accountServerApi.getPublicNetMap(consoleUrl);
+      const mapped = mapNetMapToMetrics(netmap, []);
       set((s) => ({
-        privateServers,
+        privateServers: [],
         nodes: mapped.length > 0 ? mapped : s.nodes,
       }));
-
-      const activeAddrs = privateServers
-        .filter((srv) => srv.status !== 'offline')
-        .map((srv) => srv.publicAddr);
-      if (activeAddrs.length > 0) {
-        await get().saveSettings((draft) => {
-          const merged = Array.from(new Set([...activeAddrs, ...draft.network.bootstrapServers]));
-          draft.network.bootstrapServers = merged;
-        });
-      }
     } catch {
       // Ignore transient network errors when offline
     }

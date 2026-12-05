@@ -65,12 +65,19 @@ async function init() {
       : {}),
     ...(acct
       ? {
-          consoleUrl: acct.consoleUrl,
+          consoleUrl:
+            acct.consoleUrl && acct.consoleUrl !== 'http://127.0.0.1:36590'
+              ? acct.consoleUrl
+              : 'https://omnidesk.omnikoi.com',
           accountToken: acct.accountToken,
           accountUser: acct.accountUser,
         }
       : {}),
   });
+
+  if (!net || net.nodes.length === 0) {
+    void useApp.getState().syncAccountNodes();
+  }
 
   createRoot(document.getElementById('root')!).render(
     <StrictMode>
