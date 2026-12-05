@@ -29,10 +29,16 @@ impl Default for AppearanceSettings {
     }
 }
 
+fn default_console_url() -> String {
+    "https://omnidesk.omnikoi.com".to_owned()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NetworkSettings {
     pub connection_mode: ConnectionMode,
+    #[serde(default = "default_console_url")]
+    pub console_url: String,
     pub bootstrap_servers: Vec<String>,
     pub enable_ipv6: bool,
     pub enable_upnp: bool,
@@ -44,7 +50,8 @@ impl Default for NetworkSettings {
     fn default() -> Self {
         Self {
             connection_mode: ConnectionMode::Auto,
-            bootstrap_servers: vec!["127.0.0.1:36580".to_owned()],
+            console_url: default_console_url(),
+            bootstrap_servers: Vec::new(),
             enable_ipv6: true,
             enable_upnp: true,
             peer_relay_assist: false,

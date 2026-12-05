@@ -56,7 +56,7 @@ impl EncryptedSessionPipeline {
     pub fn establish_loopback(width: u32, height: u32) -> Result<Self, String> {
         let (root_sk, root_vk) = generate_identity_keypair();
         let (host_sk, host_vk) = generate_identity_keypair();
-        let (_, client_vk) = generate_identity_keypair();
+        let (client_sk, client_vk) = generate_identity_keypair();
 
         let host_id = derive_device_id(host_vk.as_bytes());
         let client_id = derive_device_id(client_vk.as_bytes());
@@ -64,17 +64,10 @@ impl EncryptedSessionPipeline {
 
         let (responder, hello) = HostHandshake::begin(&host_sk, cert, None);
         let (client_keys, kx_reply) =
-            client_complete_handshake(&root_vk, &host_id, &client_id, &hello, None)
+            client_complete_handshake(&root_vk, &host_id, &client_sk, &hello, None)
                 .map_err(|e| e.to_string())?;
-        let SessionMessage::ClientKeyExchange {
-            client_ephemeral_pk,
-            ..
-        } = kx_reply
-        else {
-            return Err("unexpected key exchange message".to_owned());
-        };
-        let host_keys = responder
-            .finish(client_ephemeral_pk)
+        let (host_keys, _) = responder
+            .finish(&kx_reply)
             .map_err(|e| e.to_string())?;
 
         let negotiated_codec =

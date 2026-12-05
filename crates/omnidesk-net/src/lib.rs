@@ -3,6 +3,7 @@
 
 pub mod dual_plane;
 pub mod netmap;
+pub mod p2p_session;
 pub mod peer_relay;
 pub mod punch;
 pub mod scheduler;
@@ -11,6 +12,12 @@ use omnidesk_proto::ConnectionMode;
 
 pub use dual_plane::{BulkUdpRouteKind, DualPlaneRoutes, RtRouteKind, plan_dual_plane_routes};
 pub use netmap::{DnsBootstrapHint, NetMapError, NetMapStore, parse_dns_bootstrap_txt};
+pub use p2p_session::{
+    CLIENT_USER_AGENT, ConsoleAuthSession, ConsoleNetClient, DEFAULT_CONSOLE_URL,
+    DIRECT_E2EE_MAGIC, DiscoveredSignalNode, EncryptedUdpPeerSession, P2pTransportPath,
+    accept_incoming_p2p_session, connect_to_remote_host, load_or_generate_device_identity,
+    register_with_signal_server,
+};
 pub use peer_relay::{BlindPeerRelayNode, RelayProvider};
 pub use punch::{
     birthday_collision_probability, build_punch_candidates, classify_nat_mapping,

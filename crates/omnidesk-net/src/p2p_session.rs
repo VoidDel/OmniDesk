@@ -1,0 +1,742 @@
+//! End-to-end Console NetMap discovery, signed Server signaling, 5-stage UDP hole punching
+//! (with automatic Blind Relay fallback), and X25519 + ChaCha20-Poly1305 E2EE UDP peer session.
+
+use ed25519_dalek::{SigningKey, VerifyingKey};
+use omnidesk_crypto::{
+    AeadSessionCipher, HostHandshake, client_complete_handshake_with_identity, derive_device_id,
+    generate_identity_keypair, sign_connect_intent, sign_register_pop,
+};
+use omnidesk_proto::{
+    ConnectionMode, DiscoPacket, HostCertificateWire, NatMappingKind, NatProfile, NodeLifecycle,
+    PEER_RELAY_MAGIC, SessionMessage, SignalEnvelope, SignedNetMap, decode_blind_relay_packet,
+    decode_frame, encode_blind_relay_packet, encode_frame,
+};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::net::UdpSocket;
+use uuid::Uuid;
+
+use crate::punch::{build_punch_candidates, gather_lan_candidates, punch_udp_pair};
+
+/// Built-in default Console control-plane URL (clients embed only the Console domain;
+/// Server topology is dynamically distributed via `SignedNetMap`).
+pub const DEFAULT_CONSOLE_URL: &str = "https://omnidesk.omnikoi.com";
+/// Standard User-Agent so Cloudflare/WAF never blocks native client HTTP requests.
+pub const CLIENT_USER_AGENT: &str = "OmniDesk-Client/0.1.0";
+/// Magic byte (`'E'`) for direct P2P AEAD-encrypted session datagrams on the shared UDP socket.
+pub const DIRECT_E2EE_MAGIC: u8 = 0x45;
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
+    let s = s.trim();
+    if !s.len().is_multiple_of(2) {
+        return Err("odd hex length".into());
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for i in (0..s.len()).step_by(2) {
+        let byte = u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| e.to_string())?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+/// Loads or generates a persistent Ed25519 identity keypair in `data_dir` so the device keeps a stable 9-digit ID.
+pub fn load_or_generate_device_identity(
+    data_dir: &Path,
+) -> Result<(SigningKey, VerifyingKey, String), String> {
+    fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+    let key_path = data_dir.join("device_ed25519");
+    if key_path.exists() {
+        let raw = fs::read_to_string(&key_path).map_err(|e| e.to_string())?;
+        let bytes = hex_decode(&raw)?;
+        let seed: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| "expected 32-byte Ed25519 seed".to_owned())?;
+        let sk = SigningKey::from_bytes(&seed);
+        let vk = sk.verifying_key();
+        let id = derive_device_id(vk.as_bytes());
+        return Ok((sk, vk, id));
+    }
+    let (sk, vk) = generate_identity_keypair();
+    fs::write(&key_path, format!("{}\n", hex_encode(&sk.to_bytes())))
+        .map_err(|e| e.to_string())?;
+    let id = derive_device_id(vk.as_bytes());
+    Ok((sk, vk, id))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsoleUserInfo {
+    pub id: String,
+    pub customer_uid: String,
+    pub username: String,
+    pub group_hash_hex: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LoginResponseBody {
+    pub status: String,
+    pub access_token: Option<String>,
+    pub user: Option<ConsoleUserInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConsoleAuthSession {
+    pub access_token: String,
+    pub user: ConsoleUserInfo,
+    pub group_hash: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredSignalNode {
+    pub node_id: String,
+    pub addr: SocketAddr,
+    pub node_pubkey: [u8; 32],
+}
+
+/// HTTP client talking to `OmniDesk-Console` for authentication, `SignedNetMap` discovery, and telemetry.
+#[derive(Debug, Clone)]
+pub struct ConsoleNetClient {
+    base_url: String,
+    http: reqwest::Client,
+}
+
+impl ConsoleNetClient {
+    pub fn new(console_url: impl Into<String>) -> Result<Self, String> {
+        let base_url = console_url.into().trim_end_matches('/').to_owned();
+        let http = reqwest::Client::builder()
+            .user_agent(CLIENT_USER_AGENT)
+            .timeout(Duration::from_secs(12))
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(Self { base_url, http })
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub async fn login(
+        &self,
+        identifier: &str,
+        password: &str,
+        device_name: &str,
+    ) -> Result<ConsoleAuthSession, String> {
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/auth/login", self.base_url))
+            .json(&serde_json::json!({
+                "identifier": identifier,
+                "password": password,
+                "clientKind": "desktop_client",
+                "deviceName": device_name,
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("console login request failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("console login rejected ({status}): {text}"));
+        }
+        let body: LoginResponseBody = resp
+            .json()
+            .await
+            .map_err(|e| format!("invalid login response: {e}"))?;
+        if body.status != "authenticated" {
+            return Err(format!("console login requires additional step: {}", body.status));
+        }
+        let access_token = body
+            .access_token
+            .ok_or_else(|| "missing accessToken in login response".to_owned())?;
+        let user = body
+            .user
+            .ok_or_else(|| "missing user in login response".to_owned())?;
+        let group_hash = hex_decode(&user.group_hash_hex)
+            .ok()
+            .and_then(|b| <[u8; 32]>::try_from(b).ok());
+        Ok(ConsoleAuthSession {
+            access_token,
+            user,
+            group_hash,
+        })
+    }
+
+    pub async fn fetch_account_netmap(&self, access_token: &str) -> Result<SignedNetMap, String> {
+        let resp = self
+            .http
+            .get(format!("{}/api/v1/account/netmap", self.base_url))
+            .bearer_auth(access_token)
+            .send()
+            .await
+            .map_err(|e| format!("fetch account netmap failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("fetch account netmap HTTP {}", resp.status()));
+        }
+        resp.json::<SignedNetMap>()
+            .await
+            .map_err(|e| format!("decode SignedNetMap failed: {e}"))
+    }
+
+    pub async fn fetch_public_netmap(&self) -> Result<SignedNetMap, String> {
+        let resp = self
+            .http
+            .get(format!("{}/api/v1/netmap", self.base_url))
+            .send()
+            .await
+            .map_err(|e| format!("fetch public netmap failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("fetch public netmap HTTP {}", resp.status()));
+        }
+        resp.json::<SignedNetMap>()
+            .await
+            .map_err(|e| format!("decode public SignedNetMap failed: {e}"))
+    }
+
+    pub fn select_online_node(netmap: &SignedNetMap) -> Result<DiscoveredSignalNode, String> {
+        let node = netmap
+            .payload
+            .signal_nodes
+            .iter()
+            .find(|n| n.status == NodeLifecycle::Online && (!n.ipv4_addrs.is_empty() || !n.ipv6_addrs.is_empty()))
+            .or_else(|| {
+                netmap
+                    .payload
+                    .signal_nodes
+                    .iter()
+                    .find(|n| !n.ipv4_addrs.is_empty() || !n.ipv6_addrs.is_empty())
+            })
+            .ok_or_else(|| "SignedNetMap contains no reachable signal nodes".to_owned())?;
+        let addr = node
+            .ipv4_addrs
+            .first()
+            .or_else(|| node.ipv6_addrs.first())
+            .copied()
+            .ok_or_else(|| "selected node has no socket address".to_owned())?;
+        Ok(DiscoveredSignalNode {
+            node_id: node.node_id.clone(),
+            addr,
+            node_pubkey: node.node_pubkey,
+        })
+    }
+}
+
+/// Active transport path for an established E2EE UDP peer session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum P2pTransportPath {
+    DirectUdp(SocketAddr),
+    BlindRelay {
+        relay_addr: SocketAddr,
+        session_tag: [u8; 16],
+    },
+}
+
+/// Live end-to-end encrypted (`X25519 + ChaCha20-Poly1305`) UDP peer session.
+pub struct EncryptedUdpPeerSession {
+    pub session_id: Uuid,
+    pub local_device_id: String,
+    pub peer_device_id: String,
+    pub path: P2pTransportPath,
+    pub handshake_rtt_ms: u64,
+    socket: Arc<UdpSocket>,
+    cipher: AeadSessionCipher,
+}
+
+impl EncryptedUdpPeerSession {
+    pub async fn send_message(&mut self, msg: &SessionMessage) -> Result<usize, String> {
+        let framed = encode_frame(msg).map_err(|e| e.to_string())?;
+        let sealed = self.cipher.seal_packet(&framed).map_err(|e| e.to_string())?;
+        match self.path {
+            P2pTransportPath::DirectUdp(peer_addr) => {
+                let mut pkt = Vec::with_capacity(1 + sealed.len());
+                pkt.push(DIRECT_E2EE_MAGIC);
+                pkt.extend_from_slice(&sealed);
+                self.socket
+                    .send_to(&pkt, peer_addr)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(pkt.len())
+            }
+            P2pTransportPath::BlindRelay {
+                relay_addr,
+                session_tag,
+            } => {
+                let wire = encode_blind_relay_packet(&session_tag, &sealed);
+                self.socket
+                    .send_to(&wire, relay_addr)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(wire.len())
+            }
+        }
+    }
+
+    pub async fn recv_message(&mut self, timeout: Duration) -> Result<SessionMessage, String> {
+        let mut buf = vec![0u8; 65_536];
+        let deadline = Instant::now() + timeout;
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err("timed out waiting for encrypted peer message".into());
+            }
+            let (n, _src) = tokio::time::timeout(rem, self.socket.recv_from(&mut buf))
+                .await
+                .map_err(|_| "timed out waiting for encrypted peer message".to_owned())?
+                .map_err(|e| e.to_string())?;
+            let pkt = &buf[..n];
+            let ciphertext = match self.path {
+                P2pTransportPath::DirectUdp(_) => {
+                    if pkt.first() == Some(&DIRECT_E2EE_MAGIC) {
+                        &pkt[1..]
+                    } else {
+                        continue;
+                    }
+                }
+                P2pTransportPath::BlindRelay { session_tag, .. } => {
+                    if pkt.first() == Some(&PEER_RELAY_MAGIC)
+                        && let Ok((tag, body)) = decode_blind_relay_packet(pkt)
+                        && tag == session_tag
+                    {
+                        body
+                    } else {
+                        continue;
+                    }
+                }
+            };
+            let plain = self.cipher.open_packet(ciphertext).map_err(|e| e.to_string())?;
+            let (msg, _) = decode_frame::<SessionMessage>(&plain).map_err(|e| e.to_string())?;
+            return Ok(msg);
+        }
+    }
+}
+
+async fn send_framed_on_path(
+    socket: &UdpSocket,
+    path: &P2pTransportPath,
+    msg: &SessionMessage,
+) -> Result<(), String> {
+    let framed = encode_frame(msg).map_err(|e| e.to_string())?;
+    match *path {
+        P2pTransportPath::DirectUdp(addr) => {
+            socket
+                .send_to(&framed, addr)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        P2pTransportPath::BlindRelay {
+            relay_addr,
+            session_tag,
+        } => {
+            let wire = encode_blind_relay_packet(&session_tag, &framed);
+            socket
+                .send_to(&wire, relay_addr)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+async fn recv_handshake_msg(
+    socket: &UdpSocket,
+    path: &P2pTransportPath,
+    timeout: Duration,
+) -> Result<SessionMessage, String> {
+    let mut buf = vec![0u8; 65_536];
+    let deadline = Instant::now() + timeout;
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err("E2EE handshake timed out".into());
+        }
+        let (n, src) = tokio::time::timeout(rem, socket.recv_from(&mut buf))
+            .await
+            .map_err(|_| "E2EE handshake timed out".to_owned())?
+            .map_err(|e| e.to_string())?;
+        let raw = &buf[..n];
+        // Also answer late Disco::Ping so peer finishes punch cleanly.
+        if let Ok((DiscoPacket::Ping { tx_id, session_id, sent_at_us, .. }, _)) =
+            decode_frame::<DiscoPacket>(raw)
+        {
+            let pong = DiscoPacket::Pong {
+                tx_id,
+                session_id,
+                observed_sender_addr: src,
+                sent_at_us,
+            };
+            if let Ok(b) = encode_frame(&pong) {
+                let _ = socket.send_to(&b, src).await;
+            }
+            continue;
+        }
+        let inner = match *path {
+            P2pTransportPath::DirectUdp(_) => raw,
+            P2pTransportPath::BlindRelay { session_tag, .. } => {
+                if let Ok((tag, body)) = decode_blind_relay_packet(raw)
+                    && tag == session_tag
+                {
+                    body
+                } else {
+                    continue;
+                }
+            }
+        };
+        if let Ok((msg, _)) = decode_frame::<SessionMessage>(inner) {
+            return Ok(msg);
+        }
+    }
+}
+
+/// Registers a peer with `OmniDesk-Server` using an Ed25519 Proof-of-Possession signature
+/// and returns `(observed_public_addr, host_cert)`.
+pub async fn register_with_signal_server(
+    socket: &UdpSocket,
+    server_addr: SocketAddr,
+    identity_sk: &SigningKey,
+    device_id: &str,
+    group_hash: Option<[u8; 32]>,
+) -> Result<(SocketAddr, HostCertificateWire), String> {
+    let now = now_unix();
+    let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
+    let reg = SignalEnvelope::RegisterPeer {
+        device_id: device_id.to_owned(),
+        identity_pubkey: identity_sk.verifying_key().to_bytes(),
+        issued_at_unix: now,
+        pop_signature: sign_register_pop(identity_sk, device_id, now),
+        nat_profile: NatProfile {
+            mapping: NatMappingKind::EndpointIndependent,
+            public_v4: None,
+            public_v6: None,
+            upnp_mapped_v4: None,
+            lan_addrs: gather_lan_candidates(local_port),
+        },
+        peer_relay_assist: true,
+        max_relay_kbps: 10_000,
+        group_hash,
+    };
+    let bytes = encode_frame(&reg).map_err(|e| e.to_string())?;
+    socket
+        .send_to(&bytes, server_addr)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut buf = vec![0u8; 8192];
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(format!("RegisterPeer timed out to {server_addr}"));
+        }
+        let (n, src) = tokio::time::timeout(rem, socket.recv_from(&mut buf))
+            .await
+            .map_err(|_| format!("RegisterPeer timed out to {server_addr}"))?
+            .map_err(|e| e.to_string())?;
+        if src != server_addr {
+            continue;
+        }
+        if let Ok((env, _)) = decode_frame::<SignalEnvelope>(&buf[..n]) {
+            match env {
+                SignalEnvelope::RegisterAck {
+                    observed_addr,
+                    host_cert,
+                    ..
+                } => return Ok((observed_addr, host_cert)),
+                SignalEnvelope::Error { code, message } => {
+                    return Err(format!("RegisterPeer error {code}: {message}"));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Controller-side: connects to a remote `target_device_id` via `server_addr`,
+/// executes UDP hole punching (falling back to E2EE Blind Relay if needed),
+/// completes mutual Ed25519 + X25519 E2EE handshake, and returns an active `EncryptedUdpPeerSession`.
+pub async fn connect_to_remote_host(
+    server_node: &DiscoveredSignalNode,
+    client_sk: &SigningKey,
+    target_device_id: &str,
+    group_hash: Option<[u8; 32]>,
+) -> Result<EncryptedUdpPeerSession, String> {
+    let client_vk = client_sk.verifying_key();
+    let my_device_id = derive_device_id(client_vk.as_bytes());
+    let socket = Arc::new(
+        UdpSocket::bind("0.0.0.0:0")
+            .await
+            .map_err(|e| e.to_string())?,
+    );
+
+    let (my_pub_addr, _) = register_with_signal_server(
+        &socket,
+        server_node.addr,
+        client_sk,
+        &my_device_id,
+        group_hash,
+    )
+    .await?;
+
+    let session_id = Uuid::new_v4();
+    let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
+    let intent = SignalEnvelope::ConnectIntent {
+        session_id,
+        from_device_id: my_device_id.clone(),
+        from_pubkey: client_vk.to_bytes(),
+        intent_signature: sign_connect_intent(client_sk, session_id, &my_device_id, target_device_id),
+        target_device_id: target_device_id.to_owned(),
+        mode: ConnectionMode::Auto,
+        controller_profile: NatProfile {
+            mapping: NatMappingKind::EndpointIndependent,
+            public_v4: my_pub_addr.is_ipv4().then_some(my_pub_addr),
+            public_v6: my_pub_addr.is_ipv6().then_some(my_pub_addr),
+            upnp_mapped_v4: None,
+            lan_addrs: gather_lan_candidates(local_port),
+        },
+        group_hash,
+    };
+    socket
+        .send_to(
+            &encode_frame(&intent).map_err(|e| e.to_string())?,
+            server_node.addr,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // Wait for HostCandidatesAck from server
+    let mut buf = vec![0u8; 8192];
+    let host_profile = loop {
+        let (n, src) = tokio::time::timeout(Duration::from_secs(6), socket.recv_from(&mut buf))
+            .await
+            .map_err(|_| "ConnectIntent timed out waiting for HostCandidatesAck".to_owned())?
+            .map_err(|e| e.to_string())?;
+        if src != server_node.addr {
+            continue;
+        }
+        if let Ok((env, _)) = decode_frame::<SignalEnvelope>(&buf[..n]) {
+            match env {
+                SignalEnvelope::HostCandidatesAck {
+                    session_id: sid,
+                    host_profile,
+                    ..
+                } if sid == session_id => break host_profile,
+                SignalEnvelope::Error { code, message } => {
+                    return Err(format!("ConnectIntent rejected ({code}): {message}"));
+                }
+                _ => {}
+            }
+        }
+    };
+
+    // Attempt direct 5-stage UDP hole punching first
+    let candidates = build_punch_candidates(&host_profile, 64, 42);
+    let punch_start = Instant::now();
+    let path = match punch_udp_pair(
+        Arc::clone(&socket),
+        session_id,
+        my_device_id.clone(),
+        candidates,
+        Duration::from_secs(4),
+    )
+    .await
+    {
+        Ok(peer_addr) => P2pTransportPath::DirectUdp(peer_addr),
+        Err(_) => {
+            // Automatic fallback to E2EE Blind Relay via Server / PeerRelay
+            let req = SignalEnvelope::PeerRelayRequest {
+                session_id,
+                requester_device_id: my_device_id.clone(),
+                target_device_id: target_device_id.to_owned(),
+                group_hash,
+            };
+            socket
+                .send_to(
+                    &encode_frame(&req).map_err(|e| e.to_string())?,
+                    server_node.addr,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let (relay_addr, session_tag) = loop {
+                let (n, src) =
+                    tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut buf))
+                        .await
+                        .map_err(|_| "PeerRelayRequest timed out".to_owned())?
+                        .map_err(|e| e.to_string())?;
+                if src != server_node.addr {
+                    continue;
+                }
+                if let Ok((env, _)) = decode_frame::<SignalEnvelope>(&buf[..n]) {
+                    match env {
+                        SignalEnvelope::PeerRelayReady {
+                            session_id: sid,
+                            relay_addr,
+                            session_tag,
+                            ..
+                        } if sid == session_id => break (relay_addr, session_tag),
+                        SignalEnvelope::Error { code, message } => {
+                            return Err(format!("PeerRelay failed ({code}): {message}"));
+                        }
+                        _ => {}
+                    }
+                }
+            };
+            // Prime relay leg A
+            let prime = encode_blind_relay_packet(&session_tag, b"prime");
+            let _ = socket.send_to(&prime, relay_addr).await;
+            P2pTransportPath::BlindRelay {
+                relay_addr,
+                session_tag,
+            }
+        }
+    };
+
+    // Complete mutual Ed25519 + X25519 E2EE handshake!
+    let server_vk = VerifyingKey::from_bytes(&server_node.node_pubkey)
+        .map_err(|_| "invalid server node_pubkey in SignedNetMap".to_owned())?;
+    let hello = recv_handshake_msg(&socket, &path, Duration::from_secs(6)).await?;
+    let (client_keys, kx_reply) = client_complete_handshake_with_identity(
+        Some(&server_vk),
+        target_device_id,
+        client_sk,
+        &hello,
+        None,
+    )
+    .map_err(|e| format!("E2EE handshake verification failed: {e}"))?;
+    send_framed_on_path(&socket, &path, &kx_reply).await?;
+
+    let handshake_rtt_ms = punch_start.elapsed().as_millis() as u64;
+    Ok(EncryptedUdpPeerSession {
+        session_id,
+        local_device_id: my_device_id,
+        peer_device_id: target_device_id.to_owned(),
+        path,
+        handshake_rtt_ms,
+        socket,
+        cipher: AeadSessionCipher::new(&client_keys.tx_rt_key, &client_keys.rx_rt_key),
+    })
+}
+
+/// Host-side: accepts one incoming `WakeAndPunch` (or `PeerRelayReady`) on a registered UDP socket,
+/// completes UDP hole punching + mutual E2EE handshake, and returns an active `EncryptedUdpPeerSession`.
+pub async fn accept_incoming_p2p_session(
+    socket: Arc<UdpSocket>,
+    server_addr: SocketAddr,
+    host_sk: &SigningKey,
+    host_device_id: &str,
+    host_cert: HostCertificateWire,
+) -> Result<EncryptedUdpPeerSession, String> {
+    let mut buf = vec![0u8; 8192];
+    let (session_id, peer_device_id, controller_profile) = loop {
+        let (n, src) = socket
+            .recv_from(&mut buf)
+            .await
+            .map_err(|e| e.to_string())?;
+        if src != server_addr {
+            continue;
+        }
+        if let Ok((
+            SignalEnvelope::WakeAndPunch {
+                session_id,
+                from_device_id,
+                controller_profile,
+                ..
+            },
+            _,
+        )) = decode_frame::<SignalEnvelope>(&buf[..n])
+        {
+            break (session_id, from_device_id, controller_profile);
+        }
+    };
+
+    let candidates = build_punch_candidates(&controller_profile, 64, 42);
+    let punch_start = Instant::now();
+    let path = match punch_udp_pair(
+        Arc::clone(&socket),
+        session_id,
+        host_device_id.to_owned(),
+        candidates,
+        Duration::from_secs(4),
+    )
+    .await
+    {
+        Ok(peer_addr) => P2pTransportPath::DirectUdp(peer_addr),
+        Err(_) => {
+            // Wait briefly for PeerRelayReady from server if controller fell back to BlindRelay
+            let (relay_addr, session_tag) = loop {
+                let (n, src) =
+                    tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut buf))
+                        .await
+                        .map_err(|_| "Host UDP punch & relay fallback timed out".to_owned())?
+                        .map_err(|e| e.to_string())?;
+                if src != server_addr {
+                    continue;
+                }
+                if let Ok((
+                    SignalEnvelope::PeerRelayReady {
+                        session_id: sid,
+                        relay_addr,
+                        session_tag,
+                        ..
+                    },
+                    _,
+                )) = decode_frame::<SignalEnvelope>(&buf[..n])
+                    && sid == session_id
+                {
+                    break (relay_addr, session_tag);
+                }
+            };
+            let prime = encode_blind_relay_packet(&session_tag, b"prime-host");
+            let _ = socket.send_to(&prime, relay_addr).await;
+            P2pTransportPath::BlindRelay {
+                relay_addr,
+                session_tag,
+            }
+        }
+    };
+
+    // Host initiates E2EE SignedHello and waits for ClientKeyExchange
+    let (responder, hello) = HostHandshake::begin(host_sk, host_cert, None);
+    for _ in 0..3 {
+        send_framed_on_path(&socket, &path, &hello).await?;
+        if let Ok(reply) = recv_handshake_msg(&socket, &path, Duration::from_secs(2)).await
+            && matches!(reply, SessionMessage::ClientKeyExchange { .. })
+        {
+            let (host_keys, verified_client_id) = responder
+                .finish(&reply)
+                .map_err(|e| e.to_string())?;
+            return Ok(EncryptedUdpPeerSession {
+                session_id,
+                local_device_id: host_device_id.to_owned(),
+                peer_device_id: if verified_client_id.is_empty() {
+                    peer_device_id
+                } else {
+                    verified_client_id
+                },
+                path,
+                handshake_rtt_ms: punch_start.elapsed().as_millis() as u64,
+                socket,
+                cipher: AeadSessionCipher::new(&host_keys.tx_rt_key, &host_keys.rx_rt_key),
+            });
+        }
+    }
+    Err("Host E2EE handshake timed out waiting for ClientKeyExchange".into())
+}
