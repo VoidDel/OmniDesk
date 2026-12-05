@@ -1,4 +1,5 @@
 import { formatDeviceId } from '@omnidesk/ui-shared';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -91,63 +92,90 @@ function mapDomButton(button: number): MouseButtonWire | null {
   return null;
 }
 
+type ScaleMode = 'fit' | 'actual';
+
 export function SessionView({
   sessionId,
   targetId,
+  standalone = false,
   onClose,
 }: {
   sessionId: string;
   targetId: string;
+  standalone?: boolean;
   onClose: () => void;
 }) {
   const { t } = useTranslation();
   const localDeviceId = useApp((s) => s.deviceId);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const chatLogRef = useRef<HTMLDivElement>(null);
+  const lastMoveSentRef = useRef<number>(0);
+
   const [telemetry, setTelemetry] = useState<SessionTelemetry | null>(null);
   const [displays, setDisplays] = useState<DisplayInfoWire[]>([]);
   const [selectedDisplay, setSelectedDisplay] = useState('0');
   const [codec, setCodec] = useState<CodecFormat>('tilelz4');
   const [chroma, setChroma] = useState<ChromaSubsampling>('yuv420');
   const [kbMode, setKbMode] = useState<KeyboardMode>('auto');
+  const [scaleMode, setScaleMode] = useState<ScaleMode>('fit');
+  const [fullscreen, setFullscreen] = useState(false);
   const [privacyOn, setPrivacyOn] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
   const [chatInput, setChatInput] = useState('');
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [hudNotice, setHudNotice] = useState<string | null>(null);
+
+  const flashNotice = (msg: string) => {
+    setHudNotice(msg);
+    window.setTimeout(() => {
+      setHudNotice((cur) => (cur === msg ? null : cur));
+    }, 2200);
+  };
 
   useEffect(() => {
     let active = true;
-    const timer = window.setInterval(async () => {
-      try {
-        const frame = await api.pollSessionFrame(sessionId);
-        if (!active) return;
-        setTelemetry(frame.telemetry);
-        setPrivacyOn(frame.privacyActive);
-        if (frame.displays.length > 0) {
-          setDisplays(frame.displays);
+    const pump = async () => {
+      while (active) {
+        try {
+          const frame = await api.pollSessionFrame(sessionId);
+          if (!active) return;
+          setTelemetry(frame.telemetry);
+          setPrivacyOn(frame.privacyActive);
+          if (frame.displays.length > 0) {
+            setDisplays(frame.displays);
+          }
+          setMessages((prev) =>
+            frame.messages.length !== prev.length ? frame.messages : prev,
+          );
+          const canvas = canvasRef.current;
+          if (canvas && frame.rgbaBase64) {
+            if (canvas.width !== frame.telemetry.width) canvas.width = frame.telemetry.width;
+            if (canvas.height !== frame.telemetry.height) canvas.height = frame.telemetry.height;
+            const ctx = canvas.getContext('2d');
+            if (ctx) {
+              const raw = atob(frame.rgbaBase64);
+              if (raw.length === frame.telemetry.width * frame.telemetry.height * 4) {
+                const bytes = new Uint8ClampedArray(raw.length);
+                for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+                ctx.putImageData(
+                  new ImageData(bytes, frame.telemetry.width, frame.telemetry.height),
+                  0,
+                  0,
+                );
+              }
+            }
+          }
+        } catch {
+          // Transient poll error; brief backoff before retry
+          await new Promise((r) => window.setTimeout(r, 150));
+          continue;
         }
-        setMessages((prev) =>
-          frame.messages.length !== prev.length ? frame.messages : prev,
-        );
-        if (!frame.rgbaBase64) return;
-        const ctx = canvasRef.current?.getContext('2d');
-        if (!ctx) return;
-        const raw = atob(frame.rgbaBase64);
-        if (raw.length !== frame.telemetry.width * frame.telemetry.height * 4) return;
-        const bytes = new Uint8ClampedArray(raw.length);
-        for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-        ctx.putImageData(
-          new ImageData(bytes, frame.telemetry.width, frame.telemetry.height),
-          0,
-          0,
-        );
-      } catch {
-        // Transient poll errors while the session closes.
+        await new Promise((r) => window.setTimeout(r, 30));
       }
-    }, 45);
+    };
+    void pump();
     return () => {
       active = false;
-      window.clearInterval(timer);
     };
   }, [sessionId]);
 
@@ -175,6 +203,60 @@ export function SessionView({
     setPrivacyOn(await api.setSessionPrivacy(sessionId, !privacyOn));
   };
 
+  const toggleFullscreen = async () => {
+    const next = !fullscreen;
+    try {
+      await getCurrentWindow().setFullscreen(next);
+      setFullscreen(next);
+    } catch {
+      if (next) {
+        await document.documentElement.requestFullscreen?.().catch(() => {});
+      } else {
+        await document.exitFullscreen?.().catch(() => {});
+      }
+      setFullscreen(next);
+    }
+  };
+
+  const handleRefreshFrame = async () => {
+    await api.requestSessionKeyframe(sessionId).catch(() => {});
+    flashNotice('已请求刷新关键帧');
+  };
+
+  const sendCombo = async (scancodes: number[], label: string) => {
+    for (const sc of scancodes) {
+      await api.sendSessionKey(sessionId, { scancode: sc, keysym: null, text: null, pressed: true });
+    }
+    for (const sc of [...scancodes].reverse()) {
+      await api.sendSessionKey(sessionId, { scancode: sc, keysym: null, text: null, pressed: false });
+    }
+    flashNotice(`已发送 ${label}`);
+  };
+
+  const syncClipboard = async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (!text) {
+        flashNotice('本地剪贴板为空');
+        return;
+      }
+      await api.sendSessionClipboard(sessionId, text);
+      flashNotice(`已同步剪贴板 (${text.length} 字符)`);
+    } catch {
+      flashNotice('无法读取剪贴板');
+    }
+  };
+
+  const takeScreenshot = () => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const a = document.createElement('a');
+    a.href = canvas.toDataURL('image/png');
+    a.download = `omnidesk-${targetId}-${Date.now()}.png`;
+    a.click();
+    flashNotice('已保存远程截图');
+  };
+
   const submitChat = async () => {
     if (!chatInput.trim()) return;
     setMessages(await api.sendSessionChat(sessionId, chatInput.trim()));
@@ -182,6 +264,11 @@ export function SessionView({
   };
 
   const forwardKey = (e: React.KeyboardEvent<HTMLCanvasElement>, pressed: boolean) => {
+    if (e.key === 'F11' && pressed) {
+      e.preventDefault();
+      void toggleFullscreen();
+      return;
+    }
     e.preventDefault();
     e.stopPropagation();
     const scancode = DOM_CODE_TO_SCANCODE[e.code] ?? 0;
@@ -192,14 +279,14 @@ export function SessionView({
 
   const quality = !telemetry
     ? 'muted'
-    : telemetry.rttMs < 40
+    : telemetry.rttMs < 60
       ? 'ok'
-      : telemetry.rttMs < 120
+      : telemetry.rttMs < 180
         ? 'warn'
         : 'danger';
 
   return (
-    <div className="session">
+    <div className={standalone ? 'session standalone' : 'session'}>
       <div className="hud" role="toolbar" aria-label={t('session.toolbar')}>
         <div className="hud-peer">
           <span className="lrow-ico accent" aria-hidden="true">
@@ -213,14 +300,11 @@ export function SessionView({
           {telemetry && (
             <Pill tone={quality} dot>
               <span className="num">
-                {t('session.stats', {
-                  rtt: telemetry.rttMs.toFixed(0),
-                  fps: telemetry.targetFps,
-                  mbps: (telemetry.targetBitrateKbps / 1000).toFixed(1),
-                })}
+                {telemetry.width}×{telemetry.height} · {telemetry.rttMs.toFixed(0)} ms
               </span>
             </Pill>
           )}
+          {hudNotice && <Pill tone="accent">{hudNotice}</Pill>}
         </div>
 
         <div className="hud-group">
@@ -239,11 +323,14 @@ export function SessionView({
               ])}
             />
           )}
-          <Select<CodecFormat>
-            label={t('session.codec')}
-            value={codec}
-            onChange={(v) => applyMedia(v, chroma, kbMode)}
-            options={[['tilelz4', t('session.codecLossless')]]}
+          <Select<ScaleMode>
+            label="显示比例"
+            value={scaleMode}
+            onChange={setScaleMode}
+            options={[
+              ['fit', '适应窗口'],
+              ['actual', '1:1 原始'],
+            ]}
           />
           <Select<ChromaSubsampling>
             label={t('session.quality')}
@@ -267,6 +354,51 @@ export function SessionView({
         </div>
 
         <div className="hud-group">
+          <button
+            type="button"
+            className="btn sm"
+            onClick={() => void sendCombo([0x1d, 0x38, 0xe053], 'Ctrl+Alt+Del')}
+            title="发送 Ctrl+Alt+Del 组合键"
+          >
+            <span>Ctrl+Alt+Del</span>
+          </button>
+          <button
+            type="button"
+            className="iconbtn"
+            onClick={() => void handleRefreshFrame()}
+            title="强制刷新关键帧"
+            aria-label="强制刷新关键帧"
+          >
+            <Icon name="refresh" />
+          </button>
+          <button
+            type="button"
+            className="iconbtn"
+            onClick={() => void syncClipboard()}
+            title="同步本地剪贴板到远端"
+            aria-label="同步本地剪贴板到远端"
+          >
+            <Icon name="copy" />
+          </button>
+          <button
+            type="button"
+            className="iconbtn"
+            onClick={takeScreenshot}
+            title="截取当前远端画面 (PNG)"
+            aria-label="截取当前远端画面"
+          >
+            <Icon name="download" />
+          </button>
+          <button
+            type="button"
+            className="iconbtn"
+            aria-pressed={fullscreen}
+            onClick={() => void toggleFullscreen()}
+            title={fullscreen ? '退出全屏 (F11)' : '全屏显示 (F11)'}
+            aria-label="全屏切换"
+          >
+            <Icon name="monitor" />
+          </button>
           <button
             type="button"
             className="iconbtn"
@@ -295,18 +427,21 @@ export function SessionView({
       </div>
 
       <div className="stage">
-        <div className="stage-canvas">
+        <div className={`stage-canvas ${scaleMode}`}>
           <canvas
             ref={canvasRef}
             tabIndex={0}
-            width={telemetry?.width ?? 640}
-            height={telemetry?.height ?? 360}
+            width={telemetry?.width ?? 800}
+            height={telemetry?.height ?? 450}
             aria-label={t('session.screen', { id: formatDeviceId(targetId) })}
             onContextMenu={(e) => e.preventDefault()}
             onPointerMove={(e) => {
+              const now = performance.now();
+              if (now - lastMoveSentRef.current < 25) return;
+              lastMoveSentRef.current = now;
               const rect = e.currentTarget.getBoundingClientRect();
-              const w = telemetry?.width ?? 640;
-              const h = telemetry?.height ?? 360;
+              const w = telemetry?.width ?? 800;
+              const h = telemetry?.height ?? 450;
               const x = Math.round(((e.clientX - rect.left) / Math.max(1, rect.width)) * w);
               const y = Math.round(((e.clientY - rect.top) / Math.max(1, rect.height)) * h);
               void api.sendSessionPointer(sessionId, x, y);

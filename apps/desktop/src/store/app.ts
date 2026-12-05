@@ -260,13 +260,14 @@ export const useApp = create<AppStore>((set, get) => ({
   },
 
   startRemoteSession: async (targetId, accessCode) => {
-    const { consoleUrl, accountToken, accountUser } = get();
+    const { consoleUrl, accountToken, accountUser, notify } = get();
     const sessionId = await api.openRemoteSession(targetId, accessCode, {
       consoleUrl,
       accessToken: accountToken ?? undefined,
       groupHashHex: accountUser?.groupHashHex ?? undefined,
     });
-    set({ activeSession: { sessionId, targetId }, section: 'remote' });
+    await api.openSessionWindow(sessionId, targetId);
+    notify(`已弹出独立远程控制窗口 (${targetId})`, 'success');
   },
 
   connectTo: async (input, accessCode) => {

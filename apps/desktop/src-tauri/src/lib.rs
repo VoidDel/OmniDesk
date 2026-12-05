@@ -41,6 +41,7 @@ pub struct LiveP2pGuiSession {
     pub width: u32,
     pub height: u32,
     pub seq: u64,
+    pub force_keyframe: bool,
     pub negotiated_codec: CodecFormat,
     pub chroma: ChromaSubsampling,
     pub keyboard_mode: KeyboardMode,
@@ -55,7 +56,7 @@ pub struct AppState {
     pub device_id: String,
     pub one_time_code: RwLock<String>,
     pub settings: RwLock<Settings>,
-    pub sessions: Mutex<HashMap<String, ActiveRemoteSession>>,
+    pub sessions: Mutex<HashMap<String, Arc<tokio::sync::Mutex<ActiveRemoteSession>>>>,
     pub privacy: PrivacyManager,
     pub audit: AuditLogRing,
     pub lan_peers: RwLock<Vec<LanPeerRecord>>,
@@ -380,10 +381,12 @@ async fn open_remote_session(
 
     if trimmed.eq_ignore_ascii_case("demo") || trimmed.eq_ignore_ascii_case("loopback") {
         let pipeline = EncryptedSessionPipeline::establish_loopback(640, 360)?;
-        state
-            .sessions
-            .lock()
-            .insert(session_id.clone(), ActiveRemoteSession::Loopback(pipeline));
+        state.sessions.lock().insert(
+            session_id.clone(),
+            Arc::new(tokio::sync::Mutex::new(ActiveRemoteSession::Loopback(
+                pipeline,
+            ))),
+        );
         return Ok(session_id);
     }
 
@@ -436,16 +439,19 @@ async fn open_remote_session(
     let path_desc = format!("{:?}", p2p.path);
     state.sessions.lock().insert(
         session_id.clone(),
-        ActiveRemoteSession::P2p(Box::new(LiveP2pGuiSession {
-            session: p2p,
-            decoder: None,
-            width: 800,
-            height: 450,
-            seq: 0,
-            negotiated_codec: CodecFormat::TileLz4,
-            chroma: ChromaSubsampling::Yuv420,
-            keyboard_mode: KeyboardMode::Auto,
-        })),
+        Arc::new(tokio::sync::Mutex::new(ActiveRemoteSession::P2p(Box::new(
+            LiveP2pGuiSession {
+                session: p2p,
+                decoder: None,
+                width: 800,
+                height: 450,
+                seq: 0,
+                force_keyframe: true,
+                negotiated_codec: CodecFormat::TileLz4,
+                chroma: ChromaSubsampling::Yuv420,
+                keyboard_mode: KeyboardMode::Auto,
+            },
+        )))),
     );
     state.audit.record(
         now_epoch_ms(),
@@ -454,6 +460,76 @@ async fn open_remote_session(
         format!("Established real E2EE P2P session ({session_id}) via {path_desc}"),
     );
     Ok(session_id)
+}
+
+#[tauri::command]
+fn open_session_window(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    target_id: String,
+) -> Result<(), String> {
+    let label = format!("session-{}", session_id.replace('-', ""));
+    let url = format!("index.html?sessionId={session_id}&targetId={target_id}");
+    let title = format!("OmniDesk — {target_id}");
+    let win = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
+        .title(title)
+        .inner_size(1200.0, 760.0)
+        .min_inner_size(640.0, 420.0)
+        .decorations(true)
+        .resizable(true)
+        .visible(true)
+        .build()
+        .map_err(|e| format!("failed to open standalone session window: {e}"))?;
+
+    let state_clone = Arc::clone(state.inner());
+    let sid_clone = session_id.clone();
+    win.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            let tag = session_numeric_tag(&sid_clone);
+            let _ = state_clone.privacy.deactivate(tag);
+            state_clone.sessions.lock().remove(&sid_clone);
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+async fn request_session_keyframe(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+) -> Result<(), String> {
+    let handle = state
+        .sessions
+        .lock()
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "session not found".to_owned())?;
+    let mut guard = handle.lock().await;
+    if let ActiveRemoteSession::P2p(live) = &mut *guard {
+        live.force_keyframe = true;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn send_session_clipboard(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    text: String,
+) -> Result<(), String> {
+    let handle = state
+        .sessions
+        .lock()
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "session not found".to_owned())?;
+    let mut guard = handle.lock().await;
+    let msg = SessionMessage::ClipboardText { text };
+    match &mut *guard {
+        ActiveRemoteSession::Loopback(pipe) => pipe.send_input(&msg).map(|_| ()),
+        ActiveRemoteSession::P2p(live) => live.session.send_message(&msg).await.map(|_| ()),
+    }
 }
 
 #[tauri::command]
@@ -472,15 +548,17 @@ async fn poll_session_frame(
         } if owner_session_id == tag
     );
 
-    let active = {
-        let mut map = state.sessions.lock();
-        map.remove(&session_id)
-            .ok_or_else(|| "session not found".to_owned())?
-    };
+    let handle = state
+        .sessions
+        .lock()
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "session not found".to_owned())?;
+    let mut guard = handle.lock().await;
 
-    match active {
-        ActiveRemoteSession::Loopback(mut pipe) => {
-            let res = pipe.step_frame(9.5);
+    match &mut *guard {
+        ActiveRemoteSession::Loopback(pipe) => {
+            let (rgba, telemetry) = pipe.step_frame(9.5)?;
             let displays = pipe.displays();
             let messages = state
                 .session_chats
@@ -488,11 +566,6 @@ async fn poll_session_frame(
                 .get(&session_id)
                 .cloned()
                 .unwrap_or_default();
-            state
-                .sessions
-                .lock()
-                .insert(session_id, ActiveRemoteSession::Loopback(pipe));
-            let (rgba, telemetry) = res?;
             Ok(SessionFramePayload {
                 rgba_base64: BASE64.encode(&rgba),
                 telemetry,
@@ -501,104 +574,96 @@ async fn poll_session_frame(
                 messages,
             })
         }
-        ActiveRemoteSession::P2p(mut live) => {
+        ActiveRemoteSession::P2p(live) => {
             let t0 = Instant::now();
-            let is_kf = live.seq == 0;
-            let res = async {
-                live.session
-                    .send_message(&SessionMessage::RequestFrame { keyframe: is_kf })
-                    .await?;
-                match live.session.recv_message(Duration::from_secs(5)).await? {
-                    SessionMessage::VideoFrame {
+            let is_kf = live.seq == 0 || live.force_keyframe;
+            live.force_keyframe = false;
+            live.session
+                .send_message(&SessionMessage::RequestFrame { keyframe: is_kf })
+                .await?;
+            match live.session.recv_message(Duration::from_secs(5)).await? {
+                SessionMessage::VideoFrame {
+                    width,
+                    height,
+                    tiles,
+                    codec,
+                    chroma,
+                    ..
+                } => {
+                    if live.decoder.is_none() || live.width != width || live.height != height {
+                        live.width = width;
+                        live.height = height;
+                        live.decoder = Some(TileDeltaDecoder::new(width, height));
+                    }
+                    let dirty_tiles = tiles.len();
+                    let rgba = live
+                        .decoder
+                        .as_mut()
+                        .unwrap()
+                        .apply_tiles(&tiles)
+                        .map_err(|e| e.to_string())?
+                        .to_vec();
+                    let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let seq = live.seq;
+                    live.seq += 1;
+                    let telemetry = SessionTelemetry {
+                        seq,
                         width,
                         height,
-                        tiles,
                         codec,
                         chroma,
-                        ..
-                    } => {
-                        if live.decoder.is_none() || live.width != width || live.height != height {
-                            live.width = width;
-                            live.height = height;
-                            live.decoder = Some(TileDeltaDecoder::new(width, height));
-                        }
-                        let dirty_tiles = tiles.len();
-                        let rgba = live
-                            .decoder
-                            .as_mut()
-                            .unwrap()
-                            .apply_tiles(&tiles)
-                            .map_err(|e| e.to_string())?
-                            .to_vec();
-                        let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                        let seq = live.seq;
-                        live.seq += 1;
-                        let telemetry = SessionTelemetry {
-                            seq,
-                            width,
-                            height,
-                            codec,
-                            chroma,
-                            target_fps: 30,
-                            target_bitrate_kbps: 4000,
-                            rtt_ms,
-                            queuing_delay_ms: rtt_ms * 0.1,
-                            dirty_tiles,
-                            encrypted_bytes: rgba.len() / 8,
-                        };
-                        Ok((rgba, telemetry))
-                    }
-                    other => Err(format!("unexpected remote frame response: {other:?}")),
+                        target_fps: 30,
+                        target_bitrate_kbps: 4000,
+                        rtt_ms,
+                        queuing_delay_ms: rtt_ms * 0.1,
+                        dirty_tiles,
+                        encrypted_bytes: rgba.len() / 8,
+                    };
+                    let messages = state
+                        .session_chats
+                        .lock()
+                        .get(&session_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    Ok(SessionFramePayload {
+                        rgba_base64: BASE64.encode(&rgba),
+                        telemetry,
+                        privacy_active,
+                        displays: vec![DisplayInfoWire {
+                            id: 0,
+                            name: "Remote Desktop".to_owned(),
+                            x: 0,
+                            y: 0,
+                            width: live.width,
+                            height: live.height,
+                            scale: 1.0,
+                            primary: true,
+                        }],
+                        messages,
+                    })
                 }
+                other => Err(format!("unexpected remote frame response: {other:?}")),
             }
-            .await;
-
-            let messages = state
-                .session_chats
-                .lock()
-                .get(&session_id)
-                .cloned()
-                .unwrap_or_default();
-            let display_w = live.width;
-            let display_h = live.height;
-            state
-                .sessions
-                .lock()
-                .insert(session_id, ActiveRemoteSession::P2p(live));
-            let (rgba, telemetry) = res?;
-            Ok(SessionFramePayload {
-                rgba_base64: BASE64.encode(&rgba),
-                telemetry,
-                privacy_active,
-                displays: vec![DisplayInfoWire {
-                    id: 0,
-                    name: "Remote Desktop".to_owned(),
-                    x: 0,
-                    y: 0,
-                    width: display_w,
-                    height: display_h,
-                    scale: 1.0,
-                    primary: true,
-                }],
-                messages,
-            })
         }
     }
 }
 
 #[tauri::command]
-fn configure_session_media(
+async fn configure_session_media(
     state: State<'_, Arc<AppState>>,
     session_id: String,
     codec: CodecFormat,
     chroma: ChromaSubsampling,
     keyboard_mode: KeyboardMode,
 ) -> Result<(), String> {
-    let mut map = state.sessions.lock();
-    let entry = map
-        .get_mut(&session_id)
+    let handle = state
+        .sessions
+        .lock()
+        .get(&session_id)
+        .cloned()
         .ok_or_else(|| "session not found".to_owned())?;
-    match entry {
+    let mut guard = handle.lock().await;
+    match &mut *guard {
         ActiveRemoteSession::Loopback(pipe) => {
             pipe.negotiated_codec = codec;
             pipe.chroma = chroma;
@@ -620,33 +685,21 @@ async fn send_session_pointer(
     x: i32,
     y: i32,
 ) -> Result<(), String> {
-    let active = {
-        let mut map = state.sessions.lock();
-        map.remove(&session_id)
-            .ok_or_else(|| "session not found".to_owned())?
-    };
+    let handle = state
+        .sessions
+        .lock()
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "session not found".to_owned())?;
+    let mut guard = handle.lock().await;
     let msg = SessionMessage::PointerMove {
         x,
         y,
         relative: false,
     };
-    match active {
-        ActiveRemoteSession::Loopback(mut pipe) => {
-            let res = pipe.send_input(&msg).map(|_| ());
-            state
-                .sessions
-                .lock()
-                .insert(session_id, ActiveRemoteSession::Loopback(pipe));
-            res
-        }
-        ActiveRemoteSession::P2p(mut live) => {
-            let res = live.session.send_message(&msg).await.map(|_| ());
-            state
-                .sessions
-                .lock()
-                .insert(session_id, ActiveRemoteSession::P2p(live));
-            res
-        }
+    match &mut *guard {
+        ActiveRemoteSession::Loopback(pipe) => pipe.send_input(&msg).map(|_| ()),
+        ActiveRemoteSession::P2p(live) => live.session.send_message(&msg).await.map(|_| ()),
     }
 }
 
@@ -662,29 +715,17 @@ async fn send_session_button(
     button: MouseButtonWire,
     pressed: bool,
 ) -> Result<(), String> {
-    let active = {
-        let mut map = state.sessions.lock();
-        map.remove(&session_id)
-            .ok_or_else(|| "session not found".to_owned())?
-    };
+    let handle = state
+        .sessions
+        .lock()
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "session not found".to_owned())?;
+    let mut guard = handle.lock().await;
     let msg = SessionMessage::PointerButton { button, pressed };
-    match active {
-        ActiveRemoteSession::Loopback(mut pipe) => {
-            let res = pipe.send_input(&msg).map(|_| ());
-            state
-                .sessions
-                .lock()
-                .insert(session_id, ActiveRemoteSession::Loopback(pipe));
-            res
-        }
-        ActiveRemoteSession::P2p(mut live) => {
-            let res = live.session.send_message(&msg).await.map(|_| ());
-            state
-                .sessions
-                .lock()
-                .insert(session_id, ActiveRemoteSession::P2p(live));
-            res
-        }
+    match &mut *guard {
+        ActiveRemoteSession::Loopback(pipe) => pipe.send_input(&msg).map(|_| ()),
+        ActiveRemoteSession::P2p(live) => live.session.send_message(&msg).await.map(|_| ()),
     }
 }
 
@@ -695,29 +736,17 @@ async fn send_session_wheel(
     delta_x: i32,
     delta_y: i32,
 ) -> Result<(), String> {
-    let active = {
-        let mut map = state.sessions.lock();
-        map.remove(&session_id)
-            .ok_or_else(|| "session not found".to_owned())?
-    };
+    let handle = state
+        .sessions
+        .lock()
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "session not found".to_owned())?;
+    let mut guard = handle.lock().await;
     let msg = SessionMessage::PointerWheel { delta_x, delta_y };
-    match active {
-        ActiveRemoteSession::Loopback(mut pipe) => {
-            let res = pipe.send_input(&msg).map(|_| ());
-            state
-                .sessions
-                .lock()
-                .insert(session_id, ActiveRemoteSession::Loopback(pipe));
-            res
-        }
-        ActiveRemoteSession::P2p(mut live) => {
-            let res = live.session.send_message(&msg).await.map(|_| ());
-            state
-                .sessions
-                .lock()
-                .insert(session_id, ActiveRemoteSession::P2p(live));
-            res
-        }
+    match &mut *guard {
+        ActiveRemoteSession::Loopback(pipe) => pipe.send_input(&msg).map(|_| ()),
+        ActiveRemoteSession::P2p(live) => live.session.send_message(&msg).await.map(|_| ()),
     }
 }
 
@@ -727,34 +756,22 @@ async fn send_session_key(
     session_id: String,
     key: KeyInputPayload,
 ) -> Result<(), String> {
-    let active = {
-        let mut map = state.sessions.lock();
-        map.remove(&session_id)
-            .ok_or_else(|| "session not found".to_owned())?
-    };
+    let handle = state
+        .sessions
+        .lock()
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "session not found".to_owned())?;
+    let mut guard = handle.lock().await;
     let msg = SessionMessage::KeyEvent {
         scancode: key.scancode,
         keysym: key.keysym,
         text: key.text,
         pressed: key.pressed,
     };
-    match active {
-        ActiveRemoteSession::Loopback(mut pipe) => {
-            let res = pipe.send_input(&msg).map(|_| ());
-            state
-                .sessions
-                .lock()
-                .insert(session_id, ActiveRemoteSession::Loopback(pipe));
-            res
-        }
-        ActiveRemoteSession::P2p(mut live) => {
-            let res = live.session.send_message(&msg).await.map(|_| ());
-            state
-                .sessions
-                .lock()
-                .insert(session_id, ActiveRemoteSession::P2p(live));
-            res
-        }
+    match &mut *guard {
+        ActiveRemoteSession::Loopback(pipe) => pipe.send_input(&msg).map(|_| ()),
+        ActiveRemoteSession::P2p(live) => live.session.send_message(&msg).await.map(|_| ()),
     }
 }
 
@@ -777,60 +794,48 @@ async fn list_remote_directory(
     session_id: String,
     path: Option<String>,
 ) -> Result<RemoteDirListingPayload, String> {
-    let active = {
-        let mut map = state.sessions.lock();
-        map.remove(&session_id)
-            .ok_or_else(|| "session not found".to_owned())?
-    };
-    match active {
-        ActiveRemoteSession::Loopback(pipe) => {
-            state
-                .sessions
-                .lock()
-                .insert(session_id, ActiveRemoteSession::Loopback(pipe));
-            browse_local_directory(path)
-        }
-        ActiveRemoteSession::P2p(mut live) => {
-            let res = async {
-                live.session
-                    .send_message(&SessionMessage::DirectoryListRequest {
-                        request_id: 1,
-                        path: path.clone(),
-                    })
-                    .await?;
-                match live.session.recv_message(Duration::from_secs(5)).await? {
-                    SessionMessage::DirectoryListResponse {
-                        current_path,
-                        entries,
-                        error,
-                        ..
-                    } => {
-                        if let Some(err) = error {
-                            return Err(err);
-                        }
-                        Ok(RemoteDirListingPayload {
-                            current_path,
-                            entries: entries
-                                .into_iter()
-                                .map(|e| DirectoryEntryInfo {
-                                    name: e.name,
-                                    path: e.path,
-                                    is_dir: e.is_dir,
-                                    size_bytes: e.size_bytes,
-                                    modified_ms: e.modified_ms,
-                                })
-                                .collect(),
-                        })
+    let handle = state
+        .sessions
+        .lock()
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "session not found".to_owned())?;
+    let mut guard = handle.lock().await;
+    match &mut *guard {
+        ActiveRemoteSession::Loopback(_) => browse_local_directory(path),
+        ActiveRemoteSession::P2p(live) => {
+            live.session
+                .send_message(&SessionMessage::DirectoryListRequest {
+                    request_id: 1,
+                    path: path.clone(),
+                })
+                .await?;
+            match live.session.recv_message(Duration::from_secs(5)).await? {
+                SessionMessage::DirectoryListResponse {
+                    current_path,
+                    entries,
+                    error,
+                    ..
+                } => {
+                    if let Some(err) = error {
+                        return Err(err);
                     }
-                    other => Err(format!("unexpected remote dir response: {other:?}")),
+                    Ok(RemoteDirListingPayload {
+                        current_path,
+                        entries: entries
+                            .into_iter()
+                            .map(|e| DirectoryEntryInfo {
+                                name: e.name,
+                                path: e.path,
+                                is_dir: e.is_dir,
+                                size_bytes: e.size_bytes,
+                                modified_ms: e.modified_ms,
+                            })
+                            .collect(),
+                    })
                 }
+                other => Err(format!("unexpected remote dir response: {other:?}")),
             }
-            .await;
-            state
-                .sessions
-                .lock()
-                .insert(session_id, ActiveRemoteSession::P2p(live));
-            res
         }
     }
 }
@@ -1091,6 +1096,9 @@ pub fn run() {
             load_account_session,
             save_account_session,
             open_remote_session,
+            open_session_window,
+            request_session_keyframe,
+            send_session_clipboard,
             poll_session_frame,
             configure_session_media,
             select_session_display,

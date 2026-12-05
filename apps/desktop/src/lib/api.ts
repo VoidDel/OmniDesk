@@ -247,6 +247,21 @@ export const api = {
     });
   },
 
+  async openSessionWindow(sessionId: string, targetId: string): Promise<void> {
+    if (!isTauri()) return;
+    return invoke<void>('open_session_window', { sessionId, targetId });
+  },
+
+  async requestSessionKeyframe(sessionId: string): Promise<void> {
+    if (!isTauri()) return;
+    return invoke<void>('request_session_keyframe', { sessionId });
+  },
+
+  async sendSessionClipboard(sessionId: string, text: string): Promise<void> {
+    if (!isTauri()) return;
+    return invoke<void>('send_session_clipboard', { sessionId, text });
+  },
+
   async pollSessionFrame(sessionId: string): Promise<SessionFramePayload> {
     return invoke<SessionFramePayload>('poll_session_frame', { sessionId });
   },

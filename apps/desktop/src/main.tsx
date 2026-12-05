@@ -1,3 +1,4 @@
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 
@@ -5,6 +6,7 @@ import 'omni-ui/styles.css';
 import './styles/app.css';
 
 import { App } from './App';
+import { SessionView } from './features/session/SessionView';
 import i18n, { systemLang } from './i18n';
 import { api } from './lib/api';
 import { applyTheme, setSystemLook } from './lib/theme';
@@ -77,6 +79,30 @@ async function init() {
 
   if (!net || net.nodes.length === 0) {
     void useApp.getState().syncAccountNodes();
+  }
+
+  const params = new URLSearchParams(window.location.search);
+  const popupSessionId = params.get('sessionId');
+  const popupTargetId = params.get('targetId');
+
+  if (popupSessionId && popupTargetId) {
+    const closeStandalone = async () => {
+      await api.closeRemoteSession(popupSessionId).catch(() => {});
+      await getCurrentWindow().close().catch(() => window.close());
+    };
+    createRoot(document.getElementById('root')!).render(
+      <StrictMode>
+        <div className="standalone-session-root">
+          <SessionView
+            sessionId={popupSessionId}
+            targetId={popupTargetId}
+            standalone
+            onClose={() => void closeStandalone()}
+          />
+        </div>
+      </StrictMode>,
+    );
+    return;
   }
 
   createRoot(document.getElementById('root')!).render(
