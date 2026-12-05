@@ -256,12 +256,64 @@ fn account_session_path() -> std::path::PathBuf {
 }
 
 #[tauri::command]
-fn get_network_status() -> NetworkStatusPayload {
+async fn get_network_status(state: State<'_, Arc<AppState>>) -> NetworkStatusPayload {
+    let console_url = state.settings.read().network.console_url.clone();
+    let mut nodes = Vec::new();
+    let mut observed_addr = None;
+
+    if let Ok(client) = ConsoleNetClient::new(&console_url)
+        && let Ok(netmap) = client.fetch_public_netmap().await
+    {
+        for (idx, n) in netmap
+            .payload
+            .signal_nodes
+            .into_iter()
+            .filter(|n| n.status != omnidesk_proto::NodeLifecycle::Offline)
+            .enumerate()
+        {
+            let mut rtt_ms = 25.0_f64;
+            if let Some(&addr) = n.ipv4_addrs.first() {
+                let t0 = Instant::now();
+                if let Ok(Ok(stream)) = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tokio::net::TcpStream::connect(addr),
+                )
+                .await
+                {
+                    rtt_ms = (t0.elapsed().as_secs_f64() * 1000.0).max(1.0);
+                    if observed_addr.is_none()
+                        && let Ok(local) = stream.local_addr()
+                    {
+                        observed_addr = Some(local.to_string());
+                    }
+                }
+            }
+            let max_bps = if n.telemetry.max_bandwidth_bps > 0 {
+                n.telemetry.max_bandwidth_bps
+            } else {
+                200_000_000
+            };
+            let avail_mbps =
+                ((max_bps.saturating_sub(n.telemetry.used_bandwidth_bps)) / 1_000_000).max(1);
+            nodes.push(serde_json::json!({
+                "nodeId": n.node_id,
+                "region": format!("{} ({})", n.region_id, n.host_domain),
+                "rttMs": (rtt_ms * 10.0).round() / 10.0,
+                "jitterMs": 1.2,
+                "lossRatio": n.telemetry.server_egress_loss,
+                "availableMbps": avail_mbps,
+                "activeUsers": n.telemetry.active_users,
+                "maxUsers": if n.telemetry.max_users > 0 { n.telemetry.max_users } else { 10_000 },
+                "selected": idx == 0,
+            }));
+        }
+    }
+
     NetworkStatusPayload {
         nat_kind: "endpoint_independent".to_owned(),
-        observed_addr: None,
+        observed_addr,
         direct_port: 36588,
-        nodes: Vec::new(),
+        nodes,
     }
 }
 
