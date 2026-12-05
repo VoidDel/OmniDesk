@@ -127,6 +127,55 @@ export interface PacerSnapshot {
   observedQueueMs: number;
 }
 
+export interface SessionMonitorEntry {
+  sessionId: string;
+  peerDeviceId: string;
+  transportPath: string;
+  width: number;
+  height: number;
+  rttMs: number;
+  connectedAtMs: number;
+  privacyActive: boolean;
+}
+
+export interface TransferMonitorEntry {
+  transferId: string;
+  sessionId: string;
+  peerDeviceId: string;
+  direction: 'upload' | 'download' | string;
+  fileName: string;
+  sourcePath: string;
+  targetPath: string;
+  bytesTotal: number;
+  bytesTransferred: number;
+  status: string;
+  startedAtMs: number;
+}
+
+export interface SshMonitorEntry {
+  ptyId: string;
+  target: string;
+  command: string;
+  cols: number;
+  rows: number;
+  active: boolean;
+  startedAtMs: number;
+}
+
+export interface ControlledMonitorSnapshot {
+  deviceId: string;
+  oneTimeCode: string;
+  allowIncomingControl: boolean;
+  allowSameAccountDirect: boolean;
+  allowRemoteInput: boolean;
+  allowClipboardSync: boolean;
+  allowFileTransfer: boolean;
+  controllers: SessionMonitorEntry[];
+  transfers: TransferMonitorEntry[];
+  sshSessions: SshMonitorEntry[];
+  recentEvents: AuditEvent[];
+}
+
 export interface BootstrapPayload {
   version: string;
   platform: Platform;
@@ -252,6 +301,58 @@ export const api = {
   async openSessionWindow(sessionId: string, targetId: string): Promise<void> {
     if (!isTauri()) return;
     return invoke<void>('open_session_window', { sessionId, targetId });
+  },
+
+  async openTransferWindow(sessionId?: string, targetId?: string): Promise<boolean> {
+    if (!isTauri()) return false;
+    await invoke<void>('open_transfer_window', {
+      sessionId: sessionId ?? null,
+      targetId: targetId ?? null,
+    });
+    return true;
+  },
+
+  async openSshWindow(target?: string, command?: string): Promise<boolean> {
+    if (!isTauri()) return false;
+    await invoke<void>('open_ssh_window', {
+      target: target ?? null,
+      command: command ?? null,
+    });
+    return true;
+  },
+
+  async openConnectionManagerWindow(): Promise<void> {
+    if (!isTauri()) return;
+    return invoke<void>('open_connection_manager_window');
+  },
+
+  async getControlledMonitorSnapshot(): Promise<ControlledMonitorSnapshot> {
+    if (!isTauri()) {
+      return {
+        deviceId: '829401552',
+        oneTimeCode: 'k7m4p9',
+        allowIncomingControl: true,
+        allowSameAccountDirect: true,
+        allowRemoteInput: true,
+        allowClipboardSync: true,
+        allowFileTransfer: true,
+        controllers: [],
+        transfers: [],
+        sshSessions: [],
+        recentEvents: [],
+      };
+    }
+    return invoke<ControlledMonitorSnapshot>('get_controlled_monitor_snapshot');
+  },
+
+  async disconnectControlledPeer(sessionId: string): Promise<boolean> {
+    if (!isTauri()) return false;
+    return invoke<boolean>('disconnect_controlled_peer', { sessionId });
+  },
+
+  async disconnectAllControlledPeers(): Promise<number> {
+    if (!isTauri()) return 0;
+    return invoke<number>('disconnect_all_controlled_peers');
   },
 
   async setSessionResolution(

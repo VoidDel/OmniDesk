@@ -32,13 +32,55 @@ function parentDirOf(currentPath: string): string | null {
   return parent;
 }
 
-export function FileTransferView() {
+export function FileTransferView({
+  standalone = false,
+  sessionId: propSessionId,
+  targetId: propTargetId,
+}: {
+  standalone?: boolean;
+  sessionId?: string;
+  targetId?: string;
+} = {}) {
   const { t } = useTranslation();
   const notify = useApp((s) => s.notify);
-  const activeSession = useApp((s) => s.activeSession);
+  const storeSession = useApp((s) => s.activeSession);
   const setSection = useApp((s) => s.setSection);
   const localScrollRef = useRef<HTMLDivElement>(null);
   const remoteScrollRef = useRef<HTMLDivElement>(null);
+  const [discoveredSession, setDiscoveredSession] = useState<{
+    sessionId: string;
+    targetId: string;
+  } | null>(null);
+
+  const activeSession =
+    propSessionId && propTargetId
+      ? { sessionId: propSessionId, targetId: propTargetId }
+      : storeSession ?? discoveredSession;
+
+  useEffect(() => {
+    if (propSessionId || storeSession) return;
+    let alive = true;
+    const discover = async () => {
+      try {
+        const snap = await api.getControlledMonitorSnapshot();
+        if (!alive) return;
+        const first = snap.controllers[0];
+        if (first) {
+          setDiscoveredSession({ sessionId: first.sessionId, targetId: first.peerDeviceId });
+        } else {
+          setDiscoveredSession(null);
+        }
+      } catch {
+        // Ignore
+      }
+    };
+    void discover();
+    const timer = window.setInterval(() => void discover(), 2500);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [propSessionId, storeSession]);
 
   const [localPath, setLocalPath] = useState('');
   const [entries, setEntries] = useState<DirectoryEntryInfo[]>([]);
@@ -173,28 +215,46 @@ export function FileTransferView() {
   const remoteParent = parentDirOf(remotePath);
 
   return (
-    <div className="pg fill">
+    <div className={standalone ? 'pg fill standalone-pg' : 'pg fill'}>
       <Panel
         icon="gauge"
-        title={t('transfers.speed.title')}
+        title={
+          activeSession
+            ? `${t('transfers.speed.title')} · ${formatDeviceId(activeSession.targetId)}`
+            : t('transfers.speed.title')
+        }
         desc={t(`transfers.speed.desc.${choice}`)}
         actions={
-          snapshot && (
-            <div className="pacer-stats">
-              <Pill tone="accent" dot={false}>
-                <span className="num">
-                  {t('transfers.speed.rate', {
-                    mbps: (snapshot.allowedBulkKbps / 1000).toFixed(1),
-                  })}
-                </span>
-              </Pill>
-              {snapshot.yieldingToScreen ? (
-                <Pill tone="warn">{t('transfers.speed.yielding')}</Pill>
-              ) : (
-                <Pill tone="ok">{t('transfers.speed.full')}</Pill>
-              )}
-            </div>
-          )
+          <div className="pacer-stats">
+            {snapshot && (
+              <>
+                <Pill tone="accent" dot={false}>
+                  <span className="num">
+                    {t('transfers.speed.rate', {
+                      mbps: (snapshot.allowedBulkKbps / 1000).toFixed(1),
+                    })}
+                  </span>
+                </Pill>
+                {snapshot.yieldingToScreen ? (
+                  <Pill tone="warn">{t('transfers.speed.yielding')}</Pill>
+                ) : (
+                  <Pill tone="ok">{t('transfers.speed.full')}</Pill>
+                )}
+              </>
+            )}
+            {!standalone && (
+              <button
+                type="button"
+                className="btn outline"
+                onClick={() =>
+                  void api.openTransferWindow(activeSession?.sessionId, activeSession?.targetId)
+                }
+              >
+                <Icon name="folderOpen" />
+                <span>独立窗口打开</span>
+              </button>
+            )}
+          </div>
         }
         footer={
           <Segmented<UiPacerChoice>

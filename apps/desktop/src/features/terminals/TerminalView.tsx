@@ -28,21 +28,40 @@ function themeFromTokens(): ITheme {
   };
 }
 
-export function TerminalView() {
+export function TerminalView({
+  standalone = false,
+  initialTarget,
+  initialCommand,
+}: {
+  standalone?: boolean;
+  initialTarget?: string;
+  initialCommand?: string;
+} = {}) {
   const { t } = useTranslation();
   const pendingSshCommand = useApp((s) => s.pendingSshCommand);
   const consumePendingSshCommand = useApp((s) => s.consumePendingSshCommand);
   const hostRef = useRef<HTMLDivElement>(null);
+  const initialCmdSentRef = useRef(false);
   const [ptyId, setPtyId] = useState<string | null>(null);
   const [epoch, setEpoch] = useState(0);
 
   useEffect(() => {
-    if (!ptyId || !pendingSshCommand) return;
-    const cmd = consumePendingSshCommand();
-    if (cmd) {
-      void api.writePtyInput(ptyId, cmd);
+    if (!ptyId) return;
+    if (initialCommand && !initialCmdSentRef.current) {
+      initialCmdSentRef.current = true;
+      const line = initialCommand.endsWith('\r') || initialCommand.endsWith('\n')
+        ? initialCommand
+        : `${initialCommand}\r`;
+      void api.writePtyInput(ptyId, line);
+      return;
     }
-  }, [ptyId, pendingSshCommand, consumePendingSshCommand]);
+    if (pendingSshCommand) {
+      const cmd = consumePendingSshCommand();
+      if (cmd) {
+        void api.writePtyInput(ptyId, cmd);
+      }
+    }
+  }, [ptyId, initialCommand, pendingSshCommand, consumePendingSshCommand]);
 
   useEffect(() => {
     const container = hostRef.current;
@@ -123,11 +142,11 @@ export function TerminalView() {
   }, [epoch]);
 
   return (
-    <div className="pg fill">
+    <div className={standalone ? 'pg fill standalone-pg' : 'pg fill'}>
       <Panel
         className="grow"
         icon="terminal"
-        title={t('terminal.title')}
+        title={initialTarget ? `${t('terminal.title')} · ${initialTarget}` : t('terminal.title')}
         desc={t('terminal.desc')}
         actions={
           <>
@@ -136,7 +155,24 @@ export function TerminalView() {
             ) : (
               <Pill tone="muted">{t('terminal.starting')}</Pill>
             )}
-            <button type="button" className="btn" onClick={() => setEpoch((n) => n + 1)}>
+            {!standalone && (
+              <button
+                type="button"
+                className="btn outline"
+                onClick={() => void api.openSshWindow(initialTarget, initialCommand)}
+              >
+                <Icon name="terminal" />
+                <span>独立窗口打开</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                initialCmdSentRef.current = false;
+                setEpoch((n) => n + 1);
+              }}
+            >
               <Icon name="refresh" />
               <span>{t('terminal.restart')}</span>
             </button>

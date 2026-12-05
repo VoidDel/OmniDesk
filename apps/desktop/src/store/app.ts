@@ -18,7 +18,14 @@ import {
 } from '../lib/consoleClient';
 import { applyTheme } from '../lib/theme';
 
-export type NavSection = 'remote' | 'devices' | 'terminals' | 'transfers' | 'network' | 'settings';
+export type NavSection =
+  | 'remote'
+  | 'devices'
+  | 'terminals'
+  | 'transfers'
+  | 'monitor'
+  | 'network'
+  | 'settings';
 
 export type SettingsTab = 'general' | 'appearance' | 'network' | 'security' | 'about';
 
@@ -287,14 +294,36 @@ export const useApp = create<AppStore>((set, get) => ({
     if (!raw) return;
     const { protocol, target } = parseConnectTarget(raw);
     if (!target) return;
-    if (protocol === 'ssh' || protocol === 'sftp') {
+    if (protocol === 'ssh') {
       const sshCmd = buildSafeSshCommand(target);
+      try {
+        const opened = await api.openSshWindow(target, sshCmd ?? undefined);
+        if (opened) {
+          get().notify(`已弹出独立 SSH 终端窗口 (${target})`, 'success');
+          return;
+        }
+      } catch {
+        // Fallback to embedded terminal
+      }
       set({
         section: 'terminals',
         activeSession: null,
         pendingSshCommand: sshCmd,
       });
       get().notify(i18n.t('connect.toast.ssh', { target }), 'info');
+      return;
+    }
+    if (protocol === 'sftp') {
+      try {
+        const opened = await api.openTransferWindow(undefined, target);
+        if (opened) {
+          get().notify(`已弹出独立文件传输窗口 (${target})`, 'success');
+          return;
+        }
+      } catch {
+        // Fallback to embedded transfers
+      }
+      set({ section: 'transfers' });
       return;
     }
     if (protocol === 'rdp') {

@@ -5,6 +5,8 @@
   "windows": [
     "main",
     "session-*",
+    "transfer-*",
+    "ssh-*",
     "cm-*"
   ],
   "permissions": [

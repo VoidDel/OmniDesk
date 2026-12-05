@@ -496,6 +496,24 @@ export function SessionView({
           <button
             type="button"
             className="iconbtn"
+            onClick={() => void api.openTransferWindow(sessionId, targetId)}
+            title="打开独立文件传输窗口"
+            aria-label="打开独立文件传输窗口"
+          >
+            <Icon name="folderOpen" />
+          </button>
+          <button
+            type="button"
+            className="iconbtn"
+            onClick={() => void api.openSshWindow(targetId)}
+            title="打开独立 SSH 终端窗口"
+            aria-label="打开独立 SSH 终端窗口"
+          >
+            <Icon name="terminal" />
+          </button>
+          <button
+            type="button"
+            className="iconbtn"
             aria-pressed={chatOpen}
             onClick={() => setChatOpen((v) => !v)}
             title={t('session.chat')}

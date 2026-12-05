@@ -6,7 +6,11 @@ import 'omni-ui/styles.css';
 import './styles/app.css';
 
 import { App } from './App';
+import { Toasts } from './components/ui';
+import { ControlledMonitorView } from './features/monitor/ControlledMonitorView';
 import { SessionView } from './features/session/SessionView';
+import { TerminalView } from './features/terminals/TerminalView';
+import { FileTransferView } from './features/transfers/FileTransferView';
 import i18n, { systemLang } from './i18n';
 import { api } from './lib/api';
 import { applyTheme, setSystemLook } from './lib/theme';
@@ -82,8 +86,59 @@ async function init() {
   }
 
   const params = new URLSearchParams(window.location.search);
+  const windowMode = params.get('windowMode');
   const popupSessionId = params.get('sessionId');
   const popupTargetId = params.get('targetId');
+
+  function StandaloneToastHost() {
+    const toasts = useApp((s) => s.toasts);
+    const dismissToast = useApp((s) => s.dismissToast);
+    return <Toasts toasts={toasts} onDismiss={dismissToast} closeLabel={i18n.t('common.close')} />;
+  }
+
+  if (windowMode === 'transfer') {
+    createRoot(document.getElementById('root')!).render(
+      <StrictMode>
+        <div className="standalone-tool-root">
+          <FileTransferView
+            standalone
+            sessionId={popupSessionId ?? undefined}
+            targetId={popupTargetId ?? undefined}
+          />
+          <StandaloneToastHost />
+        </div>
+      </StrictMode>,
+    );
+    return;
+  }
+
+  if (windowMode === 'ssh') {
+    createRoot(document.getElementById('root')!).render(
+      <StrictMode>
+        <div className="standalone-tool-root">
+          <TerminalView
+            standalone
+            initialTarget={params.get('target') ?? undefined}
+            initialCommand={params.get('cmd') ?? undefined}
+          />
+          <StandaloneToastHost />
+        </div>
+      </StrictMode>,
+    );
+    return;
+  }
+
+  if (windowMode === 'cm') {
+    createRoot(document.getElementById('root')!).render(
+      <StrictMode>
+        <div className="standalone-tool-root">
+          <ControlledMonitorView standalone />
+          <StandaloneToastHost />
+        </div>
+      </StrictMode>,
+    );
+    return;
+  }
 
   if (popupSessionId && popupTargetId) {
     const closeStandalone = async () => {

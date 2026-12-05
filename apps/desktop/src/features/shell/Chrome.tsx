@@ -14,6 +14,7 @@ import { useApp, type NavSection, type SettingsTab } from '../../store/app';
 const NAV_ITEMS: readonly { id: Exclude<NavSection, 'settings'>; icon: IconName }[] = [
   { id: 'remote', icon: 'monitor' },
   { id: 'devices', icon: 'grid' },
+  { id: 'monitor', icon: 'shield' },
   { id: 'terminals', icon: 'terminal' },
   { id: 'transfers', icon: 'folderOpen' },
   { id: 'network', icon: 'globe' },
@@ -223,7 +224,11 @@ export function TitleBar({ platform }: { platform: Platform }) {
       <div className="tb-side" data-tauri-drag-region>
         <div className="ttl" data-tauri-drag-region>
           <b role="heading" aria-level={1}>
-            {activeSession && section === 'remote' ? t('session.title') : t(`shell.nav.${section}`)}
+            {activeSession && section === 'remote'
+              ? t('session.title')
+              : section === 'monitor'
+                ? t('shell.nav.monitor', { defaultValue: '被控监控' })
+                : t(`shell.nav.${section}`)}
           </b>
         </div>
       </div>
@@ -294,7 +299,11 @@ export function Sidebar({ platform }: { platform: Platform }) {
             onClick={() => setSection(it.id)}
           >
             <Icon name={it.icon} />
-            <span className="lbl grow">{t(`shell.nav.${it.id}`)}</span>
+            <span className="lbl grow">
+              {it.id === 'monitor'
+                ? t('shell.nav.monitor', { defaultValue: '被控监控' })
+                : t(`shell.nav.${it.id}`)}
+            </span>
           </button>
         ))}
       </nav>

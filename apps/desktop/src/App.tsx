@@ -8,6 +8,7 @@ import { Field } from './components/layout';
 import { Modal, PasswordInput, Toasts } from './components/ui';
 import { DevicesView } from './features/devices/DevicesView';
 import { HomeView } from './features/home/HomeView';
+import { ControlledMonitorView } from './features/monitor/ControlledMonitorView';
 import { NetworkView } from './features/network/NetworkView';
 import { SessionView } from './features/session/SessionView';
 import { SettingsView } from './features/settings/SettingsView';
@@ -112,6 +113,8 @@ export function App({ platform }: { platform: Platform }) {
             <SettingsView />
           ) : section === 'devices' ? (
             <DevicesView />
+          ) : section === 'monitor' ? (
+            <ControlledMonitorView />
           ) : section === 'network' ? (
             <NetworkView />
           ) : section === 'terminals' ? (

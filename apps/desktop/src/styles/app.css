@@ -301,3 +301,41 @@ button.card:focus-visible { outline-offset: 2px; }
   flex: none;
   margin: auto;
 }
+
+/* Standalone Transfer / SSH / Controlled-Side Monitor windows */
+.standalone-tool-root {
+  width: 100vw;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-canvas);
+  overflow: auto;
+}
+
+.standalone-pg {
+  flex: 1;
+  min-height: 0;
+  padding: 16px;
+}
+
+.monitor-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 14px;
+}
+
+.monitor-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.monitor-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
+  gap: 16px;
+}

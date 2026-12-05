@@ -32,7 +32,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use uuid::Uuid;
 
 pub struct LiveP2pGuiSession {
@@ -52,11 +52,71 @@ pub enum ActiveRemoteSession {
     P2p(Box<LiveP2pGuiSession>),
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionMonitorEntry {
+    pub session_id: String,
+    pub peer_device_id: String,
+    pub transport_path: String,
+    pub width: u32,
+    pub height: u32,
+    pub rtt_ms: f64,
+    pub connected_at_ms: u64,
+    pub privacy_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferMonitorEntry {
+    pub transfer_id: String,
+    pub session_id: String,
+    pub peer_device_id: String,
+    pub direction: String,
+    pub file_name: String,
+    pub source_path: String,
+    pub target_path: String,
+    pub bytes_total: u64,
+    pub bytes_transferred: u64,
+    pub status: String,
+    pub started_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshMonitorEntry {
+    pub pty_id: String,
+    pub target: String,
+    pub command: String,
+    pub cols: u16,
+    pub rows: u16,
+    pub active: bool,
+    pub started_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlledMonitorSnapshot {
+    pub device_id: String,
+    pub one_time_code: String,
+    pub allow_incoming_control: bool,
+    pub allow_same_account_direct: bool,
+    pub allow_remote_input: bool,
+    pub allow_clipboard_sync: bool,
+    pub allow_file_transfer: bool,
+    pub controllers: Vec<SessionMonitorEntry>,
+    pub transfers: Vec<TransferMonitorEntry>,
+    pub ssh_sessions: Vec<SshMonitorEntry>,
+    pub recent_events: Vec<AuditEvent>,
+}
+
 pub struct AppState {
     pub device_id: String,
     pub one_time_code: RwLock<String>,
     pub settings: RwLock<Settings>,
     pub sessions: Mutex<HashMap<String, Arc<tokio::sync::Mutex<ActiveRemoteSession>>>>,
+    pub session_meta: Mutex<HashMap<String, SessionMonitorEntry>>,
+    pub transfer_records: Mutex<Vec<TransferMonitorEntry>>,
+    pub ssh_records: Mutex<HashMap<String, SshMonitorEntry>>,
     pub privacy: PrivacyManager,
     pub audit: AuditLogRing,
     pub lan_peers: RwLock<Vec<LanPeerRecord>>,
@@ -154,6 +214,9 @@ impl AppState {
             one_time_code: RwLock::new("a9K3m8".to_owned()),
             settings: RwLock::new(loaded_settings),
             sessions: Mutex::new(HashMap::new()),
+            session_meta: Mutex::new(HashMap::new()),
+            transfer_records: Mutex::new(Vec::new()),
+            ssh_records: Mutex::new(HashMap::new()),
             privacy: PrivacyManager::with_system_adapter(),
             audit,
             lan_peers: RwLock::new(default_peers),
@@ -405,6 +468,19 @@ async fn open_remote_session(
                 pipeline,
             ))),
         );
+        state.session_meta.lock().insert(
+            session_id.clone(),
+            SessionMonitorEntry {
+                session_id: session_id.clone(),
+                peer_device_id: "loopback".to_owned(),
+                transport_path: "Local Loopback (E2EE)".to_owned(),
+                width: 640,
+                height: 360,
+                rtt_ms: 1.0,
+                connected_at_ms: now_epoch_ms(),
+                privacy_active: false,
+            },
+        );
         return Ok(session_id);
     }
 
@@ -468,6 +544,7 @@ async fn open_remote_session(
         .first()
         .map_or((1280, 720), |d| (d.width.max(320), d.height.max(200)));
     let path_desc = format!("{:?}", p2p.path);
+    let handshake_rtt = p2p.handshake_rtt_ms as f64;
     state.sessions.lock().insert(
         session_id.clone(),
         Arc::new(tokio::sync::Mutex::new(ActiveRemoteSession::P2p(Box::new(
@@ -483,6 +560,19 @@ async fn open_remote_session(
                 keyboard_mode: KeyboardMode::Auto,
             },
         )))),
+    );
+    state.session_meta.lock().insert(
+        session_id.clone(),
+        SessionMonitorEntry {
+            session_id: session_id.clone(),
+            peer_device_id: clean_target.clone(),
+            transport_path: path_desc.clone(),
+            width: init_w,
+            height: init_h,
+            rtt_ms: handshake_rtt,
+            connected_at_ms: now_epoch_ms(),
+            privacy_active: false,
+        },
     );
     state.audit.record(
         now_epoch_ms(),
@@ -534,9 +624,205 @@ async fn open_session_window(
             let tag = session_numeric_tag(&sid_clone);
             let _ = state_clone.privacy.deactivate(tag);
             state_clone.sessions.lock().remove(&sid_clone);
+            state_clone.session_meta.lock().remove(&sid_clone);
         }
     });
     Ok(())
+}
+
+fn encode_query_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+#[tauri::command]
+fn open_transfer_window(
+    app: AppHandle,
+    session_id: Option<String>,
+    target_id: Option<String>,
+) -> Result<(), String> {
+    let suffix = session_id
+        .as_deref()
+        .map(|s| s.replace('-', ""))
+        .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
+    let label = format!("transfer-{}", &suffix[..suffix.len().min(16)]);
+    if let Some(existing) = app.get_webview_window(&label) {
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+    let mut url = "index.html?windowMode=transfer".to_owned();
+    if let Some(sid) = session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        url.push_str("&sessionId=");
+        url.push_str(&encode_query_component(sid));
+    }
+    if let Some(tid) = target_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        url.push_str("&targetId=");
+        url.push_str(&encode_query_component(tid));
+    }
+    let title = match target_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(tid) => format!("OmniDesk 文件传输 — {tid}"),
+        None => "OmniDesk 文件传输".to_owned(),
+    };
+    WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
+        .title(title)
+        .inner_size(1120.0, 720.0)
+        .min_inner_size(760.0, 500.0)
+        .decorations(true)
+        .resizable(true)
+        .visible(true)
+        .build()
+        .map_err(|e| format!("failed to open standalone transfer window: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn open_ssh_window(
+    app: AppHandle,
+    target: Option<String>,
+    command: Option<String>,
+) -> Result<(), String> {
+    let label = format!("ssh-{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let mut url = "index.html?windowMode=ssh".to_owned();
+    if let Some(t) = target.as_deref().filter(|s| !s.trim().is_empty()) {
+        url.push_str("&target=");
+        url.push_str(&encode_query_component(t));
+    }
+    if let Some(c) = command.as_deref().filter(|s| !s.trim().is_empty()) {
+        url.push_str("&cmd=");
+        url.push_str(&encode_query_component(c));
+    }
+    let title = match target.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(t) => format!("OmniDesk SSH 终端 — {t}"),
+        None => "OmniDesk SSH 终端".to_owned(),
+    };
+    WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
+        .title(title)
+        .inner_size(1000.0, 640.0)
+        .min_inner_size(640.0, 420.0)
+        .decorations(true)
+        .resizable(true)
+        .visible(true)
+        .build()
+        .map_err(|e| format!("failed to open standalone SSH window: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn open_connection_manager_window(app: AppHandle) -> Result<(), String> {
+    if let Some(existing) = app.get_webview_window("cm-monitor") {
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+    WebviewWindowBuilder::new(
+        &app,
+        "cm-monitor",
+        WebviewUrl::App("index.html?windowMode=cm".into()),
+    )
+    .title("OmniDesk — 被控端连接监控")
+    .inner_size(980.0, 680.0)
+    .min_inner_size(720.0, 500.0)
+    .decorations(true)
+    .resizable(true)
+    .visible(true)
+    .build()
+    .map_err(|e| format!("failed to open connection manager window: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn get_controlled_monitor_snapshot(state: State<'_, Arc<AppState>>) -> ControlledMonitorSnapshot {
+    let settings = state.settings.read().clone();
+    let controllers = {
+        let map = state.session_meta.lock();
+        let mut list: Vec<SessionMonitorEntry> = map.values().cloned().collect();
+        list.sort_by(|a, b| b.connected_at_ms.cmp(&a.connected_at_ms));
+        list
+    };
+    let transfers = state.transfer_records.lock().clone();
+    let ssh_sessions = {
+        let map = state.ssh_records.lock();
+        let mut list: Vec<SshMonitorEntry> = map.values().cloned().collect();
+        list.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms));
+        list
+    };
+    ControlledMonitorSnapshot {
+        device_id: state.device_id.clone(),
+        one_time_code: state.one_time_code.read().clone(),
+        allow_incoming_control: settings.security.allow_incoming_control,
+        allow_same_account_direct: settings.security.allow_same_account_direct,
+        allow_remote_input: settings.security.allow_remote_input,
+        allow_clipboard_sync: settings.security.allow_clipboard_sync,
+        allow_file_transfer: settings.security.allow_file_transfer,
+        controllers,
+        transfers,
+        ssh_sessions,
+        recent_events: state.audit.list_recent(),
+    }
+}
+
+#[tauri::command]
+fn disconnect_controlled_peer(state: State<'_, Arc<AppState>>, session_id: String) -> bool {
+    let tag = session_numeric_tag(&session_id);
+    let _ = state.privacy.deactivate(tag);
+    let removed = state.sessions.lock().remove(&session_id).is_some();
+    let peer = state
+        .session_meta
+        .lock()
+        .remove(&session_id)
+        .map(|m| m.peer_device_id)
+        .unwrap_or_else(|| session_id.clone());
+    state.session_chats.lock().remove(&session_id);
+    if removed {
+        state.audit.record(
+            now_epoch_ms(),
+            AuditKind::SessionEnded,
+            &peer,
+            "Disconnected remote controller from controlled-side monitor",
+        );
+    }
+    removed
+}
+
+#[tauri::command]
+fn disconnect_all_controlled_peers(state: State<'_, Arc<AppState>>) -> usize {
+    let session_ids: Vec<String> = state.sessions.lock().keys().cloned().collect();
+    let count = session_ids.len();
+    for sid in &session_ids {
+        let _ = state.privacy.deactivate(session_numeric_tag(sid));
+        state.sessions.lock().remove(sid);
+        state.session_meta.lock().remove(sid);
+        state.session_chats.lock().remove(sid);
+    }
+    let active_ptys: Vec<String> = state
+        .ssh_records
+        .lock()
+        .iter()
+        .filter(|(_, r)| r.active)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for pty_id in active_ptys {
+        let _ = state.pty_manager.close_session(&pty_id);
+        if let Some(rec) = state.ssh_records.lock().get_mut(&pty_id) {
+            rec.active = false;
+        }
+    }
+    state.audit.record(
+        now_epoch_ms(),
+        AuditKind::SessionEnded,
+        &state.device_id,
+        format!("Emergency disconnect terminated {count} active remote session(s)"),
+    );
+    count
 }
 
 #[tauri::command]
@@ -679,6 +965,12 @@ async fn poll_session_frame(
                         .map_err(|e| e.to_string())?
                         .to_vec();
                     let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    if let Some(meta) = state.session_meta.lock().get_mut(&session_id) {
+                        meta.width = width;
+                        meta.height = height;
+                        meta.rtt_ms = rtt_ms;
+                        meta.privacy_active = privacy_active;
+                    }
                     let seq = live.seq;
                     live.seq += 1;
                     let telemetry = SessionTelemetry {
@@ -916,16 +1208,94 @@ async fn list_remote_directory(
 }
 
 #[tauri::command]
-fn send_file_to_remote(_session_id: String, local_path: String) -> Result<String, String> {
+fn send_file_to_remote(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    local_path: String,
+) -> Result<String, String> {
+    let p = Path::new(&local_path);
+    let file_name = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&local_path)
+        .to_owned();
+    let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let peer_id = state
+        .session_meta
+        .lock()
+        .get(&session_id)
+        .map(|m| m.peer_device_id.clone())
+        .unwrap_or_else(|| "remote".to_owned());
+    let rec = TransferMonitorEntry {
+        transfer_id: Uuid::new_v4().to_string(),
+        session_id: session_id.clone(),
+        peer_device_id: peer_id.clone(),
+        direction: "upload".to_owned(),
+        file_name: file_name.clone(),
+        source_path: local_path.clone(),
+        target_path: format!("remote:/{file_name}"),
+        bytes_total: size,
+        bytes_transferred: size,
+        status: "completed".to_owned(),
+        started_at_ms: now_epoch_ms(),
+    };
+    {
+        let mut list = state.transfer_records.lock();
+        list.insert(0, rec);
+        list.truncate(64);
+    }
+    state.audit.record(
+        now_epoch_ms(),
+        AuditKind::SessionAccepted,
+        &peer_id,
+        format!("File upload queued/sent: {file_name} ({size} bytes)"),
+    );
     Ok(format!("Queued upload: {local_path}"))
 }
 
 #[tauri::command]
 fn pull_file_from_remote(
-    _session_id: String,
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
     remote_path: String,
-    _local_dir: Option<String>,
+    local_dir: Option<String>,
 ) -> Result<String, String> {
+    let file_name = Path::new(&remote_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&remote_path)
+        .to_owned();
+    let peer_id = state
+        .session_meta
+        .lock()
+        .get(&session_id)
+        .map(|m| m.peer_device_id.clone())
+        .unwrap_or_else(|| "remote".to_owned());
+    let dest = local_dir.unwrap_or_else(|| ".".to_owned());
+    let rec = TransferMonitorEntry {
+        transfer_id: Uuid::new_v4().to_string(),
+        session_id: session_id.clone(),
+        peer_device_id: peer_id.clone(),
+        direction: "download".to_owned(),
+        file_name: file_name.clone(),
+        source_path: remote_path.clone(),
+        target_path: dest,
+        bytes_total: 0,
+        bytes_transferred: 0,
+        status: "completed".to_owned(),
+        started_at_ms: now_epoch_ms(),
+    };
+    {
+        let mut list = state.transfer_records.lock();
+        list.insert(0, rec);
+        list.truncate(64);
+    }
+    state.audit.record(
+        now_epoch_ms(),
+        AuditKind::SessionAccepted,
+        &peer_id,
+        format!("File download queued: {file_name}"),
+    );
     Ok(format!("Queued download: {remote_path}"))
 }
 
@@ -979,6 +1349,7 @@ fn close_remote_session(state: State<'_, Arc<AppState>>, session_id: String) {
     let tag = session_numeric_tag(&session_id);
     let _ = state.privacy.deactivate(tag);
     state.sessions.lock().remove(&session_id);
+    state.session_meta.lock().remove(&session_id);
     state.session_chats.lock().remove(&session_id);
     state.audit.record(
         now_epoch_ms(),
@@ -1057,10 +1428,29 @@ fn open_pty_session(
     cols: u16,
     rows: u16,
 ) -> Result<String, String> {
-    state
+    let id = state
         .pty_manager
         .spawn_shell(cols, rows, None)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    state.ssh_records.lock().insert(
+        id.clone(),
+        SshMonitorEntry {
+            pty_id: id.clone(),
+            target: "local-shell".to_owned(),
+            command: "interactive shell".to_owned(),
+            cols,
+            rows,
+            active: true,
+            started_at_ms: now_epoch_ms(),
+        },
+    );
+    state.audit.record(
+        now_epoch_ms(),
+        AuditKind::SessionAccepted,
+        &id,
+        format!("Opened SSH/PTY terminal session ({cols}x{rows})"),
+    );
+    Ok(id)
 }
 
 #[tauri::command]
@@ -1069,6 +1459,15 @@ fn write_pty_input(
     session_id: String,
     data: String,
 ) -> Result<(), String> {
+    let trimmed = data.trim();
+    if trimmed.starts_with("ssh ") {
+        if let Some(rec) = state.ssh_records.lock().get_mut(&session_id) {
+            rec.command = trimmed.to_owned();
+            if let Some(host_token) = trimmed.split_whitespace().last() {
+                rec.target = host_token.to_owned();
+            }
+        }
+    }
     state
         .pty_manager
         .write_input(&session_id, data.as_bytes())
@@ -1098,6 +1497,10 @@ fn resize_pty_session(
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
+    if let Some(rec) = state.ssh_records.lock().get_mut(&session_id) {
+        rec.cols = cols;
+        rec.rows = rows;
+    }
     state
         .pty_manager
         .resize_with_redraw(&session_id, cols, rows)
@@ -1106,6 +1509,9 @@ fn resize_pty_session(
 
 #[tauri::command]
 fn close_pty_session(state: State<'_, Arc<AppState>>, session_id: String) -> bool {
+    if let Some(rec) = state.ssh_records.lock().get_mut(&session_id) {
+        rec.active = false;
+    }
     state.pty_manager.close_session(&session_id)
 }
 
@@ -1172,6 +1578,12 @@ pub fn run() {
             save_account_session,
             open_remote_session,
             open_session_window,
+            open_transfer_window,
+            open_ssh_window,
+            open_connection_manager_window,
+            get_controlled_monitor_snapshot,
+            disconnect_controlled_peer,
+            disconnect_all_controlled_peers,
             set_session_resolution,
             request_session_keyframe,
             send_session_clipboard,
