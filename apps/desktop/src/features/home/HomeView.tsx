@@ -13,7 +13,7 @@ export function HomeView() {
   const { t } = useTranslation();
   const deviceId = useApp((s) => s.deviceId);
   const oneTimeCode = useApp((s) => s.oneTimeCode);
-  const unattended = useApp((s) => s.settings.security.unattendedEnabled);
+  const security = useApp((s) => s.settings.security);
   const mode = useApp((s) => s.settings.network.connectionMode);
   const saveSettings = useApp((s) => s.saveSettings);
   const rotateCode = useApp((s) => s.rotateCode);
@@ -50,10 +50,12 @@ export function HomeView() {
           title={t('home.local.title')}
           desc={t('home.local.desc')}
           actions={
-            unattended ? (
-              <Pill tone="ok">{t('home.local.ready')}</Pill>
+            !security.allowIncomingControl ? (
+              <Pill tone="danger">已禁止远程控制</Pill>
+            ) : security.allowSameAccountDirect ? (
+              <Pill tone="ok">允许被控 · 同账户免密</Pill>
             ) : (
-              <Pill tone="warn">{t('home.local.attendedOnly')}</Pill>
+              <Pill tone="warn">允许被控 · 需验证码</Pill>
             )
           }
           footer={

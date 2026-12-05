@@ -68,6 +68,8 @@ pub fn build_key_message(
 /// Trait implemented by platform event sinks.
 pub trait InputSink: Send + Sync {
     fn dispatch(&self, event: &SessionMessage) -> Result<(), String>;
+    /// Updates capture coordinate space when stream or display resolution changes.
+    fn set_capture_dimensions(&self, _capture_w: u32, _capture_h: u32) {}
 }
 
 /// In-memory event sink used for loopback sessions and automated tests.
@@ -94,15 +96,20 @@ impl InputSink for RecordedInputSink {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct X11Dims {
+    screen_w: u32,
+    screen_h: u32,
+    capture_w: u32,
+    capture_h: u32,
+}
+
 /// Real X11 pointer/keyboard injector for Linux (XFCE/Xorg) using `x11rb::protocol::xtest`.
 #[cfg(target_os = "linux")]
 pub struct X11InputSink {
     conn: Mutex<x11rb::rust_connection::RustConnection>,
     root: u32,
-    screen_w: u32,
-    screen_h: u32,
-    capture_w: u32,
-    capture_h: u32,
+    dims: Mutex<X11Dims>,
 }
 
 #[cfg(target_os = "linux")]
@@ -118,10 +125,12 @@ impl X11InputSink {
             .ok_or_else(|| "no X11 root screen".to_owned())?;
         Ok(Self {
             root: screen.root,
-            screen_w: u32::from(screen.width_in_pixels).max(1),
-            screen_h: u32::from(screen.height_in_pixels).max(1),
-            capture_w: capture_w.max(1),
-            capture_h: capture_h.max(1),
+            dims: Mutex::new(X11Dims {
+                screen_w: u32::from(screen.width_in_pixels).max(1),
+                screen_h: u32::from(screen.height_in_pixels).max(1),
+                capture_w: capture_w.max(1),
+                capture_h: capture_h.max(1),
+            }),
             conn: Mutex::new(conn),
         })
     }
@@ -140,6 +149,21 @@ impl X11InputSink {
 
 #[cfg(target_os = "linux")]
 impl InputSink for X11InputSink {
+    fn set_capture_dimensions(&self, capture_w: u32, capture_h: u32) {
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        let mut dims = self.dims.lock();
+        dims.capture_w = capture_w.max(1);
+        dims.capture_h = capture_h.max(1);
+        if let Ok(cookie) = self.conn.lock().get_geometry(self.root)
+            && let Ok(geom) = cookie.reply()
+            && geom.width > 0
+            && geom.height > 0
+        {
+            dims.screen_w = u32::from(geom.width);
+            dims.screen_h = u32::from(geom.height);
+        }
+    }
+
     fn dispatch(&self, event: &SessionMessage) -> Result<(), String> {
         use x11rb::connection::Connection as _;
         use x11rb::protocol::xproto::{
@@ -151,18 +175,20 @@ impl InputSink for X11InputSink {
         let conn = self.conn.lock();
         match event {
             SessionMessage::PointerMove { x, y, relative } => {
+                let dims = self.dims.lock();
                 let rx = if *relative {
                     *x as i16
                 } else {
-                    ((*x).max(0) as u64 * u64::from(self.screen_w) / u64::from(self.capture_w))
-                        .min(u64::from(self.screen_w - 1)) as i16
+                    ((*x).max(0) as u64 * u64::from(dims.screen_w) / u64::from(dims.capture_w))
+                        .min(u64::from(dims.screen_w - 1)) as i16
                 };
                 let ry = if *relative {
                     *y as i16
                 } else {
-                    ((*y).max(0) as u64 * u64::from(self.screen_h) / u64::from(self.capture_h))
-                        .min(u64::from(self.screen_h - 1)) as i16
+                    ((*y).max(0) as u64 * u64::from(dims.screen_h) / u64::from(dims.capture_h))
+                        .min(u64::from(dims.screen_h - 1)) as i16
                 };
+                drop(dims);
                 conn.xtest_fake_input(
                     MOTION_NOTIFY_EVENT,
                     u8::from(*relative),

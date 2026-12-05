@@ -15,6 +15,11 @@ pub use qos::{VideoQosController, VideoQosSnapshot};
 pub trait FrameSource: Send {
     fn displays(&self) -> Vec<DisplayInfoWire>;
     fn capture_rgba(&mut self, display_id: u32) -> Result<(u32, u32, Vec<u8>), String>;
+    /// Adjusts capture/stream resolution. Passing `(0, 0)` restores the host's native display resolution.
+    fn set_target_resolution(&mut self, _width: u32, _height: u32) -> Result<(u32, u32), String> {
+        let d = self.displays();
+        Ok(d.first().map_or((1280, 720), |x| (x.width, x.height)))
+    }
 }
 
 /// Deterministic animated frame generator used for headless environments and loopback diagnostics.
@@ -63,6 +68,17 @@ impl FrameSource for SyntheticFrameSource {
             }
         }
         Ok((self.width, self.height, buf))
+    }
+
+    fn set_target_resolution(&mut self, width: u32, height: u32) -> Result<(u32, u32), String> {
+        if width == 0 || height == 0 {
+            self.width = 1280;
+            self.height = 720;
+        } else {
+            self.width = width.clamp(320, 3840);
+            self.height = height.clamp(200, 2160);
+        }
+        Ok((self.width, self.height))
     }
 }
 
@@ -126,6 +142,7 @@ pub struct X11FrameSource {
 
 #[cfg(target_os = "linux")]
 impl X11FrameSource {
+    /// Opens X11 root capture. Pass `max_width == 0` to follow the host's full native resolution.
     pub fn open(max_width: u32) -> Result<Self, String> {
         use x11rb::connection::Connection as _;
         let (conn, screen_num) =
@@ -138,7 +155,7 @@ impl X11FrameSource {
         let root = screen.root;
         let native_w = screen.width_in_pixels;
         let native_h = screen.height_in_pixels;
-        let (out_w, out_h) = if u32::from(native_w) > max_width && max_width >= 320 {
+        let (out_w, out_h) = if max_width >= 320 && u32::from(native_w) > max_width {
             let scale = f64::from(max_width) / f64::from(native_w);
             let h = ((f64::from(native_h) * scale).round() as u32).max(180);
             (max_width, h)
@@ -153,6 +170,18 @@ impl X11FrameSource {
             out_w,
             out_h,
         })
+    }
+
+    fn refresh_native_geometry(&mut self) {
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        if let Ok(cookie) = self.conn.get_geometry(self.root)
+            && let Ok(geom) = cookie.reply()
+            && geom.width >= 320
+            && geom.height >= 200
+        {
+            self.native_w = geom.width;
+            self.native_h = geom.height;
+        }
     }
 
     pub fn native_dimensions(&self) -> (u32, u32) {
@@ -179,9 +208,31 @@ impl FrameSource for X11FrameSource {
         }]
     }
 
+    fn set_target_resolution(&mut self, width: u32, height: u32) -> Result<(u32, u32), String> {
+        if width == 0 || height == 0 {
+            self.refresh_native_geometry();
+            self.out_w = u32::from(self.native_w);
+            self.out_h = u32::from(self.native_h);
+            return Ok((self.out_w, self.out_h));
+        }
+
+        let target_w = width.clamp(320, 3840);
+        let target_h = height.clamp(200, 2160);
+
+        // Best-effort XRandR resize for virtual/XRDP desktops; falls back seamlessly to stream scaling.
+        let _ = std::process::Command::new("xrandr")
+            .args(["--fb", &format!("{target_w}x{target_h}")])
+            .status();
+        self.refresh_native_geometry();
+
+        self.out_w = target_w;
+        self.out_h = target_h;
+        Ok((self.out_w, self.out_h))
+    }
+
     fn capture_rgba(&mut self, _display_id: u32) -> Result<(u32, u32, Vec<u8>), String> {
         use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat};
-        let reply = self
+        let reply = match self
             .conn
             .get_image(
                 ImageFormat::Z_PIXMAP,
@@ -192,9 +243,33 @@ impl FrameSource for X11FrameSource {
                 self.native_h,
                 !0,
             )
-            .map_err(|e| format!("X11 get_image request failed: {e}"))?
-            .reply()
-            .map_err(|e| format!("X11 get_image reply failed: {e}"))?;
+            .and_then(|c| c.reply())
+        {
+            Ok(r) => r,
+            Err(_) => {
+                // Root window may have been resized via xrandr; refresh geometry and retry once.
+                let was_native =
+                    self.out_w == u32::from(self.native_w) && self.out_h == u32::from(self.native_h);
+                self.refresh_native_geometry();
+                if was_native {
+                    self.out_w = u32::from(self.native_w);
+                    self.out_h = u32::from(self.native_h);
+                }
+                self.conn
+                    .get_image(
+                        ImageFormat::Z_PIXMAP,
+                        self.root,
+                        0,
+                        0,
+                        self.native_w,
+                        self.native_h,
+                        !0,
+                    )
+                    .map_err(|e| format!("X11 get_image request failed: {e}"))?
+                    .reply()
+                    .map_err(|e| format!("X11 get_image reply failed: {e}"))?
+            }
+        };
 
         let src = &reply.data;
         let sw = usize::from(self.native_w);

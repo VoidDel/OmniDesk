@@ -92,7 +92,15 @@ function mapDomButton(button: number): MouseButtonWire | null {
   return null;
 }
 
-type ScaleMode = 'fit' | 'actual';
+type ScaleMode = 'hidpi' | 'fit' | '75' | '100' | '125' | '150' | '200';
+type ResolutionPreset =
+  | 'native'
+  | 'window'
+  | '1920x1080'
+  | '1600x900'
+  | '1440x900'
+  | '1280x720'
+  | '1024x768';
 
 export function SessionView({
   sessionId,
@@ -107,6 +115,7 @@ export function SessionView({
 }) {
   const { t } = useTranslation();
   const localDeviceId = useApp((s) => s.deviceId);
+  const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const chatLogRef = useRef<HTMLDivElement>(null);
   const lastMoveSentRef = useRef<number>(0);
@@ -117,13 +126,38 @@ export function SessionView({
   const [codec, setCodec] = useState<CodecFormat>('tilelz4');
   const [chroma, setChroma] = useState<ChromaSubsampling>('yuv420');
   const [kbMode, setKbMode] = useState<KeyboardMode>('auto');
-  const [scaleMode, setScaleMode] = useState<ScaleMode>('fit');
+  const [resPreset, setResPreset] = useState<ResolutionPreset>('native');
+  const [scaleMode, setScaleMode] = useState<ScaleMode>('hidpi');
+  const [dpr, setDpr] = useState<number>(() => window.devicePixelRatio || 1);
+  const [stageSize, setStageSize] = useState<{ w: number; h: number }>({ w: 1200, h: 700 });
   const [fullscreen, setFullscreen] = useState(false);
   const [privacyOn, setPrivacyOn] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
   const [chatInput, setChatInput] = useState('');
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [hudNotice, setHudNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    const syncDpr = () => setDpr(window.devicePixelRatio || 1);
+    window.addEventListener('resize', syncDpr);
+    const el = stageRef.current;
+    let ro: ResizeObserver | null = null;
+    if (el && typeof ResizeObserver !== 'undefined') {
+      const update = () => {
+        const r = el.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) {
+          setStageSize({ w: r.width, h: r.height });
+        }
+      };
+      update();
+      ro = new ResizeObserver(update);
+      ro.observe(el);
+    }
+    return () => {
+      window.removeEventListener('resize', syncDpr);
+      ro?.disconnect();
+    };
+  }, []);
 
   const flashNotice = (msg: string) => {
     setHudNotice(msg);
@@ -182,6 +216,35 @@ export function SessionView({
   useEffect(() => {
     chatLogRef.current?.scrollTo({ top: chatLogRef.current.scrollHeight });
   }, [messages]);
+
+  const applyResolution = async (next: ResolutionPreset) => {
+    setResPreset(next);
+    let targetW = 0;
+    let targetH = 0;
+    if (next === 'native') {
+      targetW = 0;
+      targetH = 0;
+    } else if (next === 'window') {
+      const rect = stageRef.current?.getBoundingClientRect();
+      const scale = window.devicePixelRatio || 1;
+      targetW = Math.max(640, Math.round((rect?.width ?? 1280) * scale));
+      targetH = Math.max(400, Math.round((rect?.height ?? 720) * scale));
+    } else {
+      const [ws, hs] = next.split('x');
+      targetW = Number(ws) || 0;
+      targetH = Number(hs) || 0;
+    }
+    try {
+      await api.setSessionResolution(sessionId, targetW, targetH, dpr);
+      flashNotice(
+        targetW === 0
+          ? '已恢复跟随被控端原生分辨率'
+          : `已请求调整分辨率至 ${targetW}×${targetH}`,
+      );
+    } catch {
+      flashNotice('分辨率调整请求失败');
+    }
+  };
 
   const applyMedia = (
     nextCodec: CodecFormat,
@@ -300,7 +363,9 @@ export function SessionView({
           {telemetry && (
             <Pill tone={quality} dot>
               <span className="num">
-                {telemetry.width}×{telemetry.height} · {telemetry.rttMs.toFixed(0)} ms
+                {telemetry.width}×{telemetry.height}
+                {dpr > 1 ? ` · ${dpr.toFixed(dpr % 1 === 0 ? 0 : 2)}x HiDPI` : ''} ·{' '}
+                {telemetry.rttMs.toFixed(0)} ms
               </span>
             </Pill>
           )}
@@ -323,13 +388,32 @@ export function SessionView({
               ])}
             />
           )}
+          <Select<ResolutionPreset>
+            label="分辨率"
+            value={resPreset}
+            onChange={(v) => void applyResolution(v)}
+            options={[
+              ['native', '跟随被控端 (原生)'],
+              ['window', '适配当前窗口 (HiDPI)'],
+              ['1920x1080', '1920 × 1080'],
+              ['1600x900', '1600 × 900'],
+              ['1440x900', '1440 × 900'],
+              ['1280x720', '1280 × 720'],
+              ['1024x768', '1024 × 768'],
+            ]}
+          />
           <Select<ScaleMode>
-            label="显示比例"
+            label="HiDPI 缩放"
             value={scaleMode}
             onChange={setScaleMode}
             options={[
+              ['hidpi', `HiDPI 适配 (${dpr.toFixed(dpr % 1 === 0 ? 0 : 2)}x)`],
               ['fit', '适应窗口'],
-              ['actual', '1:1 原始'],
+              ['75', '75% 缩放'],
+              ['100', '100% (物理 1:1)'],
+              ['125', '125% 缩放'],
+              ['150', '150% 缩放'],
+              ['200', '200% 缩放'],
             ]}
           />
           <Select<ChromaSubsampling>
@@ -427,12 +511,44 @@ export function SessionView({
       </div>
 
       <div className="stage">
-        <div className={`stage-canvas ${scaleMode}`}>
+        <div
+          ref={stageRef}
+          className={`stage-canvas ${scaleMode === 'fit' ? 'fit' : scaleMode === 'hidpi' ? 'hidpi' : 'zoom'}`}
+        >
           <canvas
             ref={canvasRef}
             tabIndex={0}
-            width={telemetry?.width ?? 800}
-            height={telemetry?.height ?? 450}
+            width={telemetry?.width ?? 1280}
+            height={telemetry?.height ?? 720}
+            style={(() => {
+              const fw = telemetry?.width ?? 1280;
+              const fh = telemetry?.height ?? 720;
+              const sw = Math.max(100, stageSize.w);
+              const sh = Math.max(100, stageSize.h);
+              if (scaleMode === 'fit') {
+                const factor = Math.min(sw / fw, sh / fh);
+                return {
+                  width: `${Math.max(1, Math.round(fw * factor))}px`,
+                  height: `${Math.max(1, Math.round(fh * factor))}px`,
+                };
+              }
+              if (scaleMode === 'hidpi') {
+                const lw = fw / dpr;
+                const lh = fh / dpr;
+                const factor = Math.min(1, sw / lw, sh / lh);
+                return {
+                  width: `${Math.max(1, Math.round(lw * factor))}px`,
+                  height: `${Math.max(1, Math.round(lh * factor))}px`,
+                };
+              }
+              const pct = Number(scaleMode) / 100;
+              return {
+                width: `${Math.max(1, Math.round((fw * pct) / dpr))}px`,
+                height: `${Math.max(1, Math.round((fh * pct) / dpr))}px`,
+                maxWidth: 'none',
+                maxHeight: 'none',
+              };
+            })()}
             aria-label={t('session.screen', { id: formatDeviceId(targetId) })}
             onContextMenu={(e) => e.preventDefault()}
             onPointerMove={(e) => {

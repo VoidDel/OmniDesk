@@ -502,6 +502,11 @@ pub enum SessionMessage {
     RequestFrame {
         keyframe: bool,
     },
+    SetDisplayResolution {
+        width: u32,
+        height: u32,
+        scale: f32,
+    },
     TunnelOpen {
         channel_id: u32,
         remote_port: u16,

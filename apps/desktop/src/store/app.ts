@@ -149,6 +149,8 @@ export const useApp = create<AppStore>((set, get) => ({
       maxPeerRelayMbps: 4,
     },
     security: {
+      allowIncomingControl: true,
+      allowSameAccountDirect: true,
       unattendedEnabled: true,
       autoLockOnDisconnect: false,
       privacyModePreferred: false,
@@ -307,7 +309,11 @@ export const useApp = create<AppStore>((set, get) => ({
 
     const isDemo = target.toLowerCase() === 'demo' || target.toLowerCase() === 'loopback';
     const trimmedCode = accessCode?.trim();
-    if (!isDemo && !trimmedCode) {
+    const hasAccount = Boolean(get().accountToken && get().accountUser?.groupHashHex);
+
+    // If not signed in and no access code was typed, prompt immediately;
+    // if signed in, attempt same-account passwordless direct connect first!
+    if (!isDemo && !trimmedCode && !hasAccount) {
       set({ pendingAuth: { targetId: target } });
       return;
     }
@@ -316,7 +322,10 @@ export const useApp = create<AppStore>((set, get) => ({
       await get().startRemoteSession(target, trimmedCode);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('AUTH_REQUIRED:') || msg.includes('AUTH_REJECTED:')) {
+      if (msg.includes('CONTROL_DISABLED:')) {
+        const clean = msg.replace(/^.*?CONTROL_DISABLED:/, '').trim();
+        get().notify(clean || '对方设备已禁止远程控制', 'error');
+      } else if (msg.includes('AUTH_REQUIRED:') || msg.includes('AUTH_REJECTED:')) {
         const clean = msg.replace(/^.*?(AUTH_REQUIRED:|AUTH_REJECTED:)/, '').trim();
         set({ pendingAuth: { targetId: target, error: clean || '验证码或访问密码错误' } });
       } else {
@@ -341,8 +350,14 @@ export const useApp = create<AppStore>((set, get) => ({
       set({ pendingAuth: null });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      const clean = msg.replace(/^.*?(AUTH_REQUIRED:|AUTH_REJECTED:)/, '').trim();
-      set({ pendingAuth: { targetId: cur.targetId, busy: false, error: clean || msg } });
+      if (msg.includes('CONTROL_DISABLED:')) {
+        const clean = msg.replace(/^.*?CONTROL_DISABLED:/, '').trim();
+        set({ pendingAuth: null });
+        get().notify(clean || '对方设备已禁止远程控制', 'error');
+      } else {
+        const clean = msg.replace(/^.*?(AUTH_REQUIRED:|AUTH_REJECTED:)/, '').trim();
+        set({ pendingAuth: { targetId: cur.targetId, busy: false, error: clean || msg } });
+      }
     }
   },
 

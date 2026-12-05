@@ -160,6 +160,8 @@ const FALLBACK_SETTINGS: Settings = {
     maxPeerRelayMbps: 4,
   },
   security: {
+    allowIncomingControl: true,
+    allowSameAccountDirect: true,
     unattendedEnabled: true,
     autoLockOnDisconnect: false,
     privacyModePreferred: false,
@@ -250,6 +252,16 @@ export const api = {
   async openSessionWindow(sessionId: string, targetId: string): Promise<void> {
     if (!isTauri()) return;
     return invoke<void>('open_session_window', { sessionId, targetId });
+  },
+
+  async setSessionResolution(
+    sessionId: string,
+    width: number,
+    height: number,
+    scale = 1.0,
+  ): Promise<void> {
+    if (!isTauri()) return;
+    return invoke<void>('set_session_resolution', { sessionId, width, height, scale });
   },
 
   async requestSessionKeyframe(sessionId: string): Promise<void> {

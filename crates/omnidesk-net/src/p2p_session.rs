@@ -849,12 +849,44 @@ pub async fn accept_incoming_p2p_session(
     Err("Host E2EE handshake timed out waiting for ClientKeyExchange".into())
 }
 
+/// Host-side access policy controlling incoming remote sessions.
+#[derive(Debug, Clone)]
+pub struct HostAuthPolicy<'a> {
+    /// Master switch: if `false`, ALL incoming remote control attempts (including same account) are rejected.
+    pub allow_incoming_control: bool,
+    /// When `true` and `host_group_hash` matches the controller's cryptographic proof, skip password prompt.
+    pub allow_same_account_direct: bool,
+    /// Account isolation hash from Console login (`None` if host is not signed into an account).
+    pub host_group_hash: Option<[u8; 32]>,
+    /// Allowed verification codes / unattended access passwords.
+    pub expected_codes: &'a [&'a str],
+}
+
 /// Host-side zero-cleartext Argon2id + BLAKE3 challenge-response verification over an active E2EE session.
+///
+/// Enforces:
+/// 1. `allow_incoming_control`: if `false`, rejects every peer (including same-account).
+/// 2. `allow_same_account_direct`: if `true`, accepts a peer proving ownership of the same `group_hash`
+///    bound to the session `transcript_hash` without requiring an access password.
+/// 3. Otherwise requires a valid Argon2id + BLAKE3 proof matching one of `expected_codes`.
 pub async fn authenticate_host_session(
     session: &mut EncryptedUdpPeerSession,
-    expected_codes: &[&str],
+    policy: &HostAuthPolicy<'_>,
     displays: Vec<DisplayInfoWire>,
 ) -> Result<(), String> {
+    if !policy.allow_incoming_control {
+        let _ = session
+            .send_message(&SessionMessage::AuthResult {
+                accepted: false,
+                reason: Some("CONTROL_DISABLED:对方设备已禁止远程控制".to_owned()),
+                displays: vec![],
+                negotiated_codec: CodecFormat::TileLz4,
+                new_trusted_device_token: None,
+            })
+            .await;
+        return Err("incoming remote control disabled by host policy".to_owned());
+    }
+
     let mut salt = [0u8; 16];
     let mut challenge = [0u8; 32];
     OsRng.fill_bytes(&mut salt);
@@ -873,13 +905,17 @@ pub async fn authenticate_host_session(
         .await
         .map_err(|e| format!("waiting for AuthResponse failed: {e}"))?;
 
-    let proof = match resp {
-        SessionMessage::AuthResponse { proof, .. } => proof,
+    let (proof, trusted_device_token) = match resp {
+        SessionMessage::AuthResponse {
+            proof,
+            trusted_device_token,
+            ..
+        } => (proof, trusted_device_token),
         other => {
             let _ = session
                 .send_message(&SessionMessage::AuthResult {
                     accepted: false,
-                    reason: Some("协议错误：未完成访问鉴权".to_owned()),
+                    reason: Some("AUTH_REJECTED:协议错误：未完成访问鉴权".to_owned()),
                     displays: vec![],
                     negotiated_codec: CodecFormat::TileLz4,
                     new_trusted_device_token: None,
@@ -889,8 +925,52 @@ pub async fn authenticate_host_session(
         }
     };
 
+    // 1. Verify cryptographic same-account proof bound to this E2EE session transcript
+    let same_account_verified = match (policy.host_group_hash, trusted_device_token.as_deref()) {
+        (Some(gh), Some(tok)) if tok.len() == 32 => {
+            let mut tok_arr = [0u8; 32];
+            tok_arr.copy_from_slice(tok);
+            let expected_acct = compute_auth_proof(&gh, &challenge, &session.transcript_hash);
+            constant_time_eq_32(&tok_arr, &expected_acct)
+        }
+        _ => false,
+    };
+
+    if same_account_verified && policy.allow_same_account_direct {
+        session
+            .send_message(&SessionMessage::AuthResult {
+                accepted: true,
+                reason: None,
+                displays,
+                negotiated_codec: CodecFormat::TileLz4,
+                new_trusted_device_token: None,
+            })
+            .await?;
+        return Ok(());
+    }
+
+    // 2. If client attempted passwordless connect (zero proof), prompt for access code clearly
+    if proof == [0u8; 32] {
+        let msg = if same_account_verified && !policy.allow_same_account_direct {
+            "AUTH_REQUIRED:对方设备已关闭同账户免密直连，请输入验证码或访问密码"
+        } else {
+            "AUTH_REQUIRED:请输入对方设备的验证码或访问密码"
+        };
+        let _ = session
+            .send_message(&SessionMessage::AuthResult {
+                accepted: false,
+                reason: Some(msg.to_owned()),
+                displays: vec![],
+                negotiated_codec: CodecFormat::TileLz4,
+                new_trusted_device_token: None,
+            })
+            .await;
+        return Err("authentication required: access code missing".to_owned());
+    }
+
+    // 3. Verify Argon2id + BLAKE3 password proof
     let mut matched = false;
-    for candidate in expected_codes {
+    for candidate in policy.expected_codes {
         let code = candidate.trim();
         if code.is_empty() {
             continue;
@@ -919,7 +999,7 @@ pub async fn authenticate_host_session(
         let _ = session
             .send_message(&SessionMessage::AuthResult {
                 accepted: false,
-                reason: Some("验证码或访问密码错误".to_owned()),
+                reason: Some("AUTH_REJECTED:验证码或访问密码错误".to_owned()),
                 displays: vec![],
                 negotiated_codec: CodecFormat::TileLz4,
                 new_trusted_device_token: None,
@@ -930,12 +1010,16 @@ pub async fn authenticate_host_session(
 }
 
 /// Controller-side zero-cleartext Argon2id + BLAKE3 challenge-response authentication over an active E2EE session.
+///
+/// If `client_group_hash` is provided, sends a transcript-bound same-account proof so hosts with
+/// `allow_same_account_direct = true` can authorize the session without prompting for a password.
 pub async fn authenticate_client_session(
     session: &mut EncryptedUdpPeerSession,
-    access_code: &str,
+    access_code: Option<&str>,
+    client_group_hash: Option<[u8; 32]>,
 ) -> Result<Vec<DisplayInfoWire>, String> {
-    let code = access_code.trim();
-    if code.is_empty() {
+    let trimmed_code = access_code.map(str::trim).filter(|s| !s.is_empty());
+    if trimmed_code.is_none() && client_group_hash.is_none() {
         return Err("AUTH_REQUIRED:请输入对方设备的验证码或访问密码".to_owned());
     }
 
@@ -953,26 +1037,34 @@ pub async fn authenticate_client_session(
             reason,
             ..
         } => {
-            return Err(format!(
-                "AUTH_REJECTED:{}",
-                reason.unwrap_or_else(|| "被控端暂时拒绝连接（可能触发失败次数限制）".to_owned())
-            ));
+            let r = reason
+                .unwrap_or_else(|| "AUTH_REJECTED:被控端拒绝连接（可能已禁止远程控制或触发限流）".to_owned());
+            return Err(r);
         }
         other => {
             return Err(format!("被控端安全验证协议异常: {other:?}"));
         }
     };
 
-    let verifier = derive_password_verifier(code, &salt)
-        .map_err(|e| format!("密码密钥派生失败: {e}"))?;
-    let proof = compute_auth_proof(&verifier, &challenge, &session.transcript_hash);
+    let proof = match trimmed_code {
+        Some(code) => {
+            let verifier = derive_password_verifier(code, &salt)
+                .map_err(|e| format!("密码密钥派生失败: {e}"))?;
+            compute_auth_proof(&verifier, &challenge, &session.transcript_hash)
+        }
+        None => [0u8; 32],
+    };
+
+    let trusted_device_token = client_group_hash.map(|gh| {
+        compute_auth_proof(&gh, &challenge, &session.transcript_hash).to_vec()
+    });
 
     session
         .send_message(&SessionMessage::AuthResponse {
             proof,
             use_permanent_password: false,
             totp_code: None,
-            trusted_device_token: None,
+            trusted_device_token,
         })
         .await?;
 
@@ -991,10 +1083,17 @@ pub async fn authenticate_client_session(
             accepted: false,
             reason,
             ..
-        } => Err(format!(
-            "AUTH_REJECTED:{}",
-            reason.unwrap_or_else(|| "验证码或访问密码错误".to_owned())
-        )),
+        } => {
+            let r = reason.unwrap_or_else(|| "验证码或访问密码错误".to_owned());
+            if r.starts_with("AUTH_REQUIRED:")
+                || r.starts_with("AUTH_REJECTED:")
+                || r.starts_with("CONTROL_DISABLED:")
+            {
+                Err(r)
+            } else {
+                Err(format!("AUTH_REJECTED:{r}"))
+            }
+        }
         other => Err(format!("被控端验证响应异常: {other:?}")),
     }
 }

@@ -144,10 +144,15 @@ impl AppState {
             },
         ]);
 
+        let loaded_settings = settings_file_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|raw| serde_json::from_str::<Settings>(&raw).ok())
+            .unwrap_or_default();
+
         Self {
             device_id,
             one_time_code: RwLock::new("a9K3m8".to_owned()),
-            settings: RwLock::new(Settings::default()),
+            settings: RwLock::new(loaded_settings),
             sessions: Mutex::new(HashMap::new()),
             privacy: PrivacyManager::with_system_adapter(),
             audit,
@@ -351,9 +356,22 @@ fn save_account_session(session: Option<serde_json::Value>) -> Result<(), String
     }
 }
 
+fn settings_file_path() -> Option<std::path::PathBuf> {
+    directories::ProjectDirs::from("com", "omnidesk", "OmniDesk")
+        .map(|d| d.data_local_dir().join("settings.json"))
+}
+
 #[tauri::command]
 fn save_settings(app: AppHandle, state: State<'_, Arc<AppState>>, settings: Settings) -> Settings {
     *state.settings.write() = settings.clone();
+    if let Some(path) = settings_file_path() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&settings) {
+            let _ = std::fs::write(path, json);
+        }
+    }
     material::apply(&app, &settings);
     settings
 }
@@ -395,10 +413,9 @@ async fn open_remote_session(
         return Err("请输入有效的 9 位设备识别码（例如 176878045）".to_owned());
     }
 
-    let code = access_code
+    let code_opt = access_code
         .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "AUTH_REQUIRED:请输入对方设备的验证码或访问密码".to_owned())?;
+        .filter(|s| !s.is_empty());
 
     let effective_console = console_url
         .filter(|u| !u.trim().is_empty())
@@ -439,9 +456,17 @@ async fn open_remote_session(
         (nm, None)
     };
 
+    // If neither access code nor account session is available, prompt immediately before punching.
+    if code_opt.is_none() && group_hash.is_none() {
+        return Err("AUTH_REQUIRED:请输入对方设备的验证码或访问密码".to_owned());
+    }
+
     let node = ConsoleNetClient::select_online_node(&netmap)?;
     let mut p2p = connect_to_remote_host(&node, &sk, &clean_target, group_hash).await?;
-    let _displays = authenticate_client_session(&mut p2p, &code).await?;
+    let displays = authenticate_client_session(&mut p2p, code_opt.as_deref(), group_hash).await?;
+    let (init_w, init_h) = displays
+        .first()
+        .map_or((1280, 720), |d| (d.width.max(320), d.height.max(200)));
     let path_desc = format!("{:?}", p2p.path);
     state.sessions.lock().insert(
         session_id.clone(),
@@ -449,8 +474,8 @@ async fn open_remote_session(
             LiveP2pGuiSession {
                 session: p2p,
                 decoder: None,
-                width: 800,
-                height: 450,
+                width: init_w,
+                height: init_h,
                 seq: 0,
                 force_keyframe: true,
                 negotiated_codec: CodecFormat::TileLz4,
@@ -469,18 +494,32 @@ async fn open_remote_session(
 }
 
 #[tauri::command]
-fn open_session_window(
+async fn open_session_window(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     session_id: String,
     target_id: String,
 ) -> Result<(), String> {
+    // Follow the remote host's native resolution by default (clamped to comfortable desktop bounds).
+    let handle = state.sessions.lock().get(&session_id).cloned();
+    let (remote_w, remote_h) = if let Some(handle) = handle {
+        let guard = handle.lock().await;
+        match &*guard {
+            ActiveRemoteSession::P2p(live) => (live.width, live.height),
+            ActiveRemoteSession::Loopback(_) => (1280, 720),
+        }
+    } else {
+        (1280, 720)
+    };
+    let win_w = f64::from(remote_w + 28).clamp(800.0, 1680.0);
+    let win_h = f64::from(remote_h + 84).clamp(520.0, 1000.0);
+
     let label = format!("session-{}", session_id.replace('-', ""));
     let url = format!("index.html?sessionId={session_id}&targetId={target_id}");
-    let title = format!("OmniDesk — {target_id}");
+    let title = format!("OmniDesk — {target_id} ({remote_w}×{remote_h})");
     let win = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
         .title(title)
-        .inner_size(1200.0, 760.0)
+        .inner_size(win_w, win_h)
         .min_inner_size(640.0, 420.0)
         .decorations(true)
         .resizable(true)
@@ -498,6 +537,36 @@ fn open_session_window(
         }
     });
     Ok(())
+}
+
+#[tauri::command]
+async fn set_session_resolution(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    width: u32,
+    height: u32,
+    scale: f32,
+) -> Result<(), String> {
+    let handle = state
+        .sessions
+        .lock()
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "session not found".to_owned())?;
+    let mut guard = handle.lock().await;
+    let msg = SessionMessage::SetDisplayResolution {
+        width,
+        height,
+        scale,
+    };
+    match &mut *guard {
+        ActiveRemoteSession::Loopback(pipe) => pipe.send_input(&msg).map(|_| ()),
+        ActiveRemoteSession::P2p(live) => {
+            live.session.send_message(&msg).await?;
+            live.force_keyframe = true;
+            Ok(())
+        }
+    }
 }
 
 #[tauri::command]
@@ -1103,6 +1172,7 @@ pub fn run() {
             save_account_session,
             open_remote_session,
             open_session_window,
+            set_session_resolution,
             request_session_keyframe,
             send_session_clipboard,
             poll_session_frame,

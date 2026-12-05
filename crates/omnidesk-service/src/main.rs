@@ -5,10 +5,10 @@ use omnidesk_fs::list_local_directory;
 use omnidesk_input::{InputSink, RecordedInputSink};
 use omnidesk_media::{FrameSource, SyntheticFrameSource, TileDeltaDecoder, TileDeltaEncoder};
 use omnidesk_net::{
-    ConsoleNetClient, DEFAULT_CONSOLE_URL, EncryptedUdpPeerSession, P2pTransportPath,
-    accept_incoming_p2p_session, authenticate_client_session, authenticate_host_session,
-    connect_to_remote_host, load_or_generate_access_code, load_or_generate_device_identity,
-    register_with_signal_server,
+    ConsoleNetClient, DEFAULT_CONSOLE_URL, EncryptedUdpPeerSession, HostAuthPolicy,
+    P2pTransportPath, accept_incoming_p2p_session, authenticate_client_session,
+    authenticate_host_session, connect_to_remote_host, load_or_generate_access_code,
+    load_or_generate_device_identity, register_with_signal_server,
 };
 use omnidesk_proto::{
     ChromaSubsampling, CodecFormat, DisplayInfoWire, RemoteDirEntryWire, SessionMessage,
@@ -78,6 +78,14 @@ struct Cli {
     #[arg(long, env = "OMNIDESK_ACCESS_PASSWORD")]
     access_password: Option<String>,
 
+    /// Whether this host allows incoming remote control (if false, even same-account peers are rejected).
+    #[arg(long, env = "OMNIDESK_ALLOW_CONTROL", default_value_t = true, action = clap::ArgAction::Set)]
+    allow_control: bool,
+
+    /// Whether controllers signed into the same Console account can connect directly without entering a password.
+    #[arg(long, env = "OMNIDESK_ALLOW_SAME_ACCOUNT_DIRECT", default_value_t = true, action = clap::ArgAction::Set)]
+    allow_same_account_direct: bool,
+
     /// Persistent data directory for storing the Ed25519 device identity keypair.
     #[arg(long, env = "OMNIDESK_DATA_DIR", default_value = "./omnidesk-data")]
     data_dir: PathBuf,
@@ -115,10 +123,11 @@ async fn resolve_console_node(
 fn open_host_capture_and_input() -> (Box<dyn FrameSource>, Box<dyn InputSink>, u32, u32, bool) {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(x11_src) = omnidesk_media::X11FrameSource::open(800) {
+        // Pass 0 to default to the host's native X11 resolution.
+        if let Ok(x11_src) = omnidesk_media::X11FrameSource::open(0) {
             let (w, h) = x11_src.output_dimensions();
             let (nw, nh) = x11_src.native_dimensions();
-            tracing::info!(native_w = nw, native_h = nh, stream_w = w, stream_h = h, "Opened live X11 desktop capture");
+            tracing::info!(native_w = nw, native_h = nh, stream_w = w, stream_h = h, "Opened live X11 desktop capture (native resolution)");
             let input: Box<dyn InputSink> = match omnidesk_input::X11InputSink::open(w, h) {
                 Ok(sink) => Box::new(sink),
                 Err(e) => {
@@ -129,8 +138,8 @@ fn open_host_capture_and_input() -> (Box<dyn FrameSource>, Box<dyn InputSink>, u
             return (Box::new(x11_src), input, w, h, true);
         }
     }
-    let src = SyntheticFrameSource::new(640, 360);
-    (Box::new(src), Box::new(RecordedInputSink::new()), 640, 360, false)
+    let src = SyntheticFrameSource::new(1280, 720);
+    (Box::new(src), Box::new(RecordedInputSink::new()), 1280, 720, false)
 }
 
 async fn bridge_tcp_over_session(
@@ -274,27 +283,38 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                     primary: true,
                 }];
 
+                let auth_policy = HostAuthPolicy {
+                    allow_incoming_control: cli.allow_control,
+                    allow_same_account_direct: cli.allow_same_account_direct,
+                    host_group_hash: group_hash,
+                    expected_codes: &[access_password.as_str()],
+                };
+
                 if let Err(err) =
-                    authenticate_host_session(&mut session, &[access_password.as_str()], displays)
-                        .await
+                    authenticate_host_session(&mut session, &auth_policy, displays).await
                 {
-                    let entry = failed_auth
-                        .entry(session.peer_device_id.clone())
-                        .or_insert((0, Instant::now()));
-                    entry.0 = entry.0.saturating_add(1);
-                    entry.1 = Instant::now();
+                    if cli.allow_control {
+                        let entry = failed_auth
+                            .entry(session.peer_device_id.clone())
+                            .or_insert((0, Instant::now()));
+                        entry.0 = entry.0.saturating_add(1);
+                        entry.1 = Instant::now();
+                    }
                     tracing::warn!(
                         session_id = %session.session_id,
                         peer = %session.peer_device_id,
-                        attempts = entry.0,
+                        allow_control = cli.allow_control,
+                        allow_same_account_direct = cli.allow_same_account_direct,
                         error = %err,
-                        "Rejected unauthenticated remote session"
+                        "Rejected remote session"
                     );
                     continue;
                 }
                 failed_auth.remove(&session.peer_device_id);
 
-                let mut encoder = TileDeltaEncoder::new(cap_w, cap_h);
+                let mut enc_w = cap_w;
+                let mut enc_h = cap_h;
+                let mut encoder = TileDeltaEncoder::new(enc_w, enc_h);
                 let mut frame_seq: u64 = 0;
 
                 tracing::info!(
@@ -302,15 +322,42 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                     peer = %session.peer_device_id,
                     path = ?session.path,
                     x11_live = is_real_x11,
-                    capture = format!("{cap_w}x{cap_h}"),
+                    capture = format!("{enc_w}x{enc_h}"),
                     "Authenticated and established E2EE P2P remote session"
                 );
 
                 loop {
                     match session.recv_message(Duration::from_secs(60)).await {
+                        Ok(SessionMessage::SetDisplayResolution { width, height, .. }) => {
+                            match source.set_target_resolution(width, height) {
+                                Ok((new_w, new_h)) => {
+                                    enc_w = new_w;
+                                    enc_h = new_h;
+                                    input_sink.set_capture_dimensions(new_w, new_h);
+                                    encoder = TileDeltaEncoder::new(new_w, new_h);
+                                    frame_seq = 0;
+                                    tracing::info!(
+                                        session_id = %session.session_id,
+                                        width = new_w,
+                                        height = new_h,
+                                        "Adjusted remote capture resolution"
+                                    );
+                                }
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "Failed to adjust remote resolution");
+                                }
+                            }
+                        }
                         Ok(SessionMessage::RequestFrame { keyframe }) => {
                             match source.capture_rgba(0) {
                                 Ok((w, h, rgba)) => {
+                                    if w != enc_w || h != enc_h {
+                                        enc_w = w;
+                                        enc_h = h;
+                                        input_sink.set_capture_dimensions(w, h);
+                                        encoder = TileDeltaEncoder::new(w, h);
+                                        frame_seq = 0;
+                                    }
                                     let is_kf = keyframe || frame_seq == 0;
                                     match encoder.encode_rgba(&rgba, is_kf, ChromaSubsampling::Yuv420)
                                     {
@@ -478,14 +525,10 @@ async fn run_connect(cli: &Cli, target_device_id: &str) -> Result<(), String> {
         cli.console_url, node.node_id, node.addr
     );
 
-    let access_code = cli
-        .access_password
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "missing --access-password (or OMNIDESK_ACCESS_PASSWORD)".to_owned())?;
     let mut session = connect_to_remote_host(&node, &sk, target_device_id, group_hash).await?;
-    let _displays = authenticate_client_session(&mut session, access_code).await?;
+    let _displays =
+        authenticate_client_session(&mut session, cli.access_password.as_deref(), group_hash)
+            .await?;
     let path_label = match &session.path {
         P2pTransportPath::DirectUdp(addr) => format!("DIRECT_P2P_UDP({addr})"),
         P2pTransportPath::BlindRelay { relay_addr, .. } => {
@@ -617,13 +660,6 @@ async fn run_rdp_tunnel(cli: &Cli, target_device_id: &str) -> Result<(), String>
         cli.local_port, target_device_id, cli.remote_port, cli.console_url
     );
 
-    let access_code = cli
-        .access_password
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "missing --access-password (or OMNIDESK_ACCESS_PASSWORD)".to_owned())?
-        .to_owned();
     loop {
         let (tcp, peer) = listener.accept().await.map_err(|e| e.to_string())?;
         let _ = tcp.set_nodelay(true);
@@ -631,7 +667,9 @@ async fn run_rdp_tunnel(cli: &Cli, target_device_id: &str) -> Result<(), String>
             "[RDP-TUNNEL] Accepted local RDP client {peer} -> punching E2EE P2P UDP to {target_device_id}..."
         );
         let mut session = connect_to_remote_host(&node, &sk, target_device_id, group_hash).await?;
-        let _displays = authenticate_client_session(&mut session, &access_code).await?;
+        let _displays =
+            authenticate_client_session(&mut session, cli.access_password.as_deref(), group_hash)
+                .await?;
         println!(
             "[RDP-TUNNEL] E2EE P2P Tunnel Active! path={:?} handshake_ms={}",
             session.path, session.handshake_rtt_ms

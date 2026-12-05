@@ -67,6 +67,12 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecuritySettings {
+    /// Master switch: whether this client allows incoming remote control at all (if false, even same account is rejected).
+    #[serde(default = "default_true")]
+    pub allow_incoming_control: bool,
+    /// Whether devices logged into the same Console account can connect directly without entering a verification code.
+    #[serde(default = "default_true")]
+    pub allow_same_account_direct: bool,
     pub unattended_enabled: bool,
     pub auto_lock_on_disconnect: bool,
     pub privacy_mode_preferred: bool,
@@ -82,6 +88,8 @@ pub struct SecuritySettings {
 impl Default for SecuritySettings {
     fn default() -> Self {
         Self {
+            allow_incoming_control: true,
+            allow_same_account_direct: true,
             unattended_enabled: true,
             auto_lock_on_disconnect: false,
             privacy_mode_preferred: false,
