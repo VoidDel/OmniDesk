@@ -256,7 +256,9 @@ fn account_session_path() -> std::path::PathBuf {
 }
 
 #[tauri::command]
-async fn get_network_status(state: State<'_, Arc<AppState>>) -> NetworkStatusPayload {
+async fn get_network_status(
+    state: State<'_, Arc<AppState>>,
+) -> Result<NetworkStatusPayload, String> {
     let console_url = state.settings.read().network.console_url.clone();
     let mut nodes = Vec::new();
     let mut observed_addr = None;
@@ -309,12 +311,12 @@ async fn get_network_status(state: State<'_, Arc<AppState>>) -> NetworkStatusPay
         }
     }
 
-    NetworkStatusPayload {
+    Ok(NetworkStatusPayload {
         nat_kind: "endpoint_independent".to_owned(),
         observed_addr,
         direct_port: 36588,
         nodes,
-    }
+    })
 }
 
 #[tauri::command]
