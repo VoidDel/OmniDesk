@@ -94,6 +94,130 @@ impl InputSink for RecordedInputSink {
     }
 }
 
+/// Real X11 pointer/keyboard injector for Linux (XFCE/Xorg) using `x11rb::protocol::xtest`.
+#[cfg(target_os = "linux")]
+pub struct X11InputSink {
+    conn: Mutex<x11rb::rust_connection::RustConnection>,
+    root: u32,
+    screen_w: u32,
+    screen_h: u32,
+    capture_w: u32,
+    capture_h: u32,
+}
+
+#[cfg(target_os = "linux")]
+impl X11InputSink {
+    pub fn open(capture_w: u32, capture_h: u32) -> Result<Self, String> {
+        use x11rb::connection::Connection as _;
+        let (conn, screen_num) =
+            x11rb::connect(None).map_err(|e| format!("X11 input connect failed: {e}"))?;
+        let screen = conn
+            .setup()
+            .roots
+            .get(screen_num)
+            .ok_or_else(|| "no X11 root screen".to_owned())?;
+        Ok(Self {
+            root: screen.root,
+            screen_w: u32::from(screen.width_in_pixels).max(1),
+            screen_h: u32::from(screen.height_in_pixels).max(1),
+            capture_w: capture_w.max(1),
+            capture_h: capture_h.max(1),
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn query_pointer(&self) -> Result<(i16, i16), String> {
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        let conn = self.conn.lock();
+        let reply = conn
+            .query_pointer(self.root)
+            .map_err(|e| e.to_string())?
+            .reply()
+            .map_err(|e| e.to_string())?;
+        Ok((reply.root_x, reply.root_y))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl InputSink for X11InputSink {
+    fn dispatch(&self, event: &SessionMessage) -> Result<(), String> {
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::{
+            BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
+            MOTION_NOTIFY_EVENT,
+        };
+        use x11rb::protocol::xtest::ConnectionExt as _;
+
+        let conn = self.conn.lock();
+        match event {
+            SessionMessage::PointerMove { x, y, relative } => {
+                let rx = if *relative {
+                    *x as i16
+                } else {
+                    ((*x).max(0) as u64 * u64::from(self.screen_w) / u64::from(self.capture_w))
+                        .min(u64::from(self.screen_w - 1)) as i16
+                };
+                let ry = if *relative {
+                    *y as i16
+                } else {
+                    ((*y).max(0) as u64 * u64::from(self.screen_h) / u64::from(self.capture_h))
+                        .min(u64::from(self.screen_h - 1)) as i16
+                };
+                conn.xtest_fake_input(
+                    MOTION_NOTIFY_EVENT,
+                    u8::from(*relative),
+                    0,
+                    self.root,
+                    rx,
+                    ry,
+                    0,
+                )
+                .map_err(|e| e.to_string())?;
+                conn.flush().map_err(|e| e.to_string())?;
+            }
+            SessionMessage::PointerButton { button, pressed } => {
+                let detail = match button {
+                    MouseButtonWire::Left => 1,
+                    MouseButtonWire::Middle => 2,
+                    MouseButtonWire::Right => 3,
+                    MouseButtonWire::Back => 8,
+                    MouseButtonWire::Forward => 9,
+                };
+                let ev_type = if *pressed {
+                    BUTTON_PRESS_EVENT
+                } else {
+                    BUTTON_RELEASE_EVENT
+                };
+                conn.xtest_fake_input(ev_type, detail, 0, self.root, 0, 0, 0)
+                    .map_err(|e| e.to_string())?;
+                conn.flush().map_err(|e| e.to_string())?;
+            }
+            SessionMessage::PointerWheel { delta_y, .. } => {
+                let detail = if *delta_y >= 0 { 4 } else { 5 };
+                conn.xtest_fake_input(BUTTON_PRESS_EVENT, detail, 0, self.root, 0, 0, 0)
+                    .map_err(|e| e.to_string())?;
+                conn.xtest_fake_input(BUTTON_RELEASE_EVENT, detail, 0, self.root, 0, 0, 0)
+                    .map_err(|e| e.to_string())?;
+                conn.flush().map_err(|e| e.to_string())?;
+            }
+            SessionMessage::KeyEvent {
+                scancode, pressed, ..
+            } if *scancode > 0 && *scancode <= 255 => {
+                let ev_type = if *pressed {
+                    KEY_PRESS_EVENT
+                } else {
+                    KEY_RELEASE_EVENT
+                };
+                conn.xtest_fake_input(ev_type, *scancode as u8, 0, self.root, 0, 0, 0)
+                    .map_err(|e| e.to_string())?;
+                conn.flush().map_err(|e| e.to_string())?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 /// Virtual trackpad accumulator reserved for touch surfaces (converts pan deltas to relative pointer motion).
 #[derive(Debug, Default)]
 pub struct VirtualTrackpadState {

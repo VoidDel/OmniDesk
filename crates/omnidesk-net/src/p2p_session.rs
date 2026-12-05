@@ -12,6 +12,7 @@ use omnidesk_proto::{
     decode_frame, encode_blind_relay_packet, encode_frame,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -29,6 +30,8 @@ pub const DEFAULT_CONSOLE_URL: &str = "https://omnidesk.omnikoi.com";
 pub const CLIENT_USER_AGENT: &str = "OmniDesk-Client/0.1.0";
 /// Magic byte (`'E'`) for direct P2P AEAD-encrypted session datagrams on the shared UDP socket.
 pub const DIRECT_E2EE_MAGIC: u8 = 0x45;
+/// Safe per-datagram chunk payload size to avoid IPv4/IPv6 UDP fragmentation across the internet.
+const MAX_UDP_CHUNK_PAYLOAD: usize = 1100;
 
 fn now_unix() -> i64 {
     SystemTime::now()
@@ -251,7 +254,8 @@ pub enum P2pTransportPath {
     },
 }
 
-/// Live end-to-end encrypted (`X25519 + ChaCha20-Poly1305`) UDP peer session.
+/// Live end-to-end encrypted (`X25519 + ChaCha20-Poly1305`) UDP peer session
+/// with transparent MTU-safe chunking and reassembly for large video frames and RDP tunnels.
 pub struct EncryptedUdpPeerSession {
     pub session_id: Uuid,
     pub local_device_id: String,
@@ -260,35 +264,61 @@ pub struct EncryptedUdpPeerSession {
     pub handshake_rtt_ms: u64,
     socket: Arc<UdpSocket>,
     cipher: AeadSessionCipher,
+    next_msg_id: u32,
+    reassembly: HashMap<u32, (u16, Vec<Option<Vec<u8>>>)>,
 }
 
 impl EncryptedUdpPeerSession {
     pub async fn send_message(&mut self, msg: &SessionMessage) -> Result<usize, String> {
         let framed = encode_frame(msg).map_err(|e| e.to_string())?;
-        let sealed = self.cipher.seal_packet(&framed).map_err(|e| e.to_string())?;
-        match self.path {
-            P2pTransportPath::DirectUdp(peer_addr) => {
-                let mut pkt = Vec::with_capacity(1 + sealed.len());
-                pkt.push(DIRECT_E2EE_MAGIC);
-                pkt.extend_from_slice(&sealed);
-                self.socket
-                    .send_to(&pkt, peer_addr)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok(pkt.len())
+        let msg_id = self.next_msg_id;
+        self.next_msg_id = self.next_msg_id.wrapping_add(1);
+
+        let chunks: Vec<&[u8]> = if framed.is_empty() {
+            vec![&[][..]]
+        } else {
+            framed.chunks(MAX_UDP_CHUNK_PAYLOAD).collect()
+        };
+        let total_chunks = u16::try_from(chunks.len())
+            .map_err(|_| "message too large for UDP chunking".to_owned())?;
+
+        let mut total_wire_bytes = 0usize;
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            let mut plain = Vec::with_capacity(8 + chunk.len());
+            plain.extend_from_slice(&msg_id.to_be_bytes());
+            plain.extend_from_slice(&(idx as u16).to_be_bytes());
+            plain.extend_from_slice(&total_chunks.to_be_bytes());
+            plain.extend_from_slice(chunk);
+
+            let sealed = self.cipher.seal_packet(&plain).map_err(|e| e.to_string())?;
+            match self.path {
+                P2pTransportPath::DirectUdp(peer_addr) => {
+                    let mut pkt = Vec::with_capacity(1 + sealed.len());
+                    pkt.push(DIRECT_E2EE_MAGIC);
+                    pkt.extend_from_slice(&sealed);
+                    self.socket
+                        .send_to(&pkt, peer_addr)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    total_wire_bytes += pkt.len();
+                }
+                P2pTransportPath::BlindRelay {
+                    relay_addr,
+                    session_tag,
+                } => {
+                    let wire = encode_blind_relay_packet(&session_tag, &sealed);
+                    self.socket
+                        .send_to(&wire, relay_addr)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    total_wire_bytes += wire.len();
+                }
             }
-            P2pTransportPath::BlindRelay {
-                relay_addr,
-                session_tag,
-            } => {
-                let wire = encode_blind_relay_packet(&session_tag, &sealed);
-                self.socket
-                    .send_to(&wire, relay_addr)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok(wire.len())
+            if total_chunks > 8 && (idx + 1) % 8 == 0 {
+                tokio::time::sleep(Duration::from_micros(400)).await;
             }
         }
+        Ok(total_wire_bytes)
     }
 
     pub async fn recv_message(&mut self, timeout: Duration) -> Result<SessionMessage, String> {
@@ -323,9 +353,48 @@ impl EncryptedUdpPeerSession {
                     }
                 }
             };
-            let plain = self.cipher.open_packet(ciphertext).map_err(|e| e.to_string())?;
-            let (msg, _) = decode_frame::<SessionMessage>(&plain).map_err(|e| e.to_string())?;
-            return Ok(msg);
+            let plain = self
+                .cipher
+                .open_packet(ciphertext)
+                .map_err(|e| e.to_string())?;
+            if plain.len() < 8 {
+                continue;
+            }
+            let msg_id = u32::from_be_bytes([plain[0], plain[1], plain[2], plain[3]]);
+            let chunk_idx = u16::from_be_bytes([plain[4], plain[5]]) as usize;
+            let total_chunks = u16::from_be_bytes([plain[6], plain[7]]);
+            let chunk_data = &plain[8..];
+
+            if total_chunks <= 1 {
+                let (msg, _) =
+                    decode_frame::<SessionMessage>(chunk_data).map_err(|e| e.to_string())?;
+                return Ok(msg);
+            }
+            if chunk_idx >= usize::from(total_chunks) {
+                continue;
+            }
+            if self.reassembly.len() > 16 {
+                self.reassembly.clear();
+            }
+            let entry = self
+                .reassembly
+                .entry(msg_id)
+                .or_insert_with(|| (0, vec![None; usize::from(total_chunks)]));
+            if entry.1.len() == usize::from(total_chunks) && entry.1[chunk_idx].is_none() {
+                entry.1[chunk_idx] = Some(chunk_data.to_vec());
+                entry.0 += 1;
+            }
+            if entry.0 == total_chunks
+                && let Some((_, slots)) = self.reassembly.remove(&msg_id)
+            {
+                let mut assembled = Vec::new();
+                for part in slots.into_iter().flatten() {
+                    assembled.extend_from_slice(&part);
+                }
+                let (msg, _) =
+                    decode_frame::<SessionMessage>(&assembled).map_err(|e| e.to_string())?;
+                return Ok(msg);
+            }
         }
     }
 }
@@ -632,6 +701,8 @@ pub async fn connect_to_remote_host(
         handshake_rtt_ms,
         socket,
         cipher: AeadSessionCipher::new(&client_keys.tx_rt_key, &client_keys.rx_rt_key),
+        next_msg_id: 1,
+        reassembly: HashMap::new(),
     })
 }
 
@@ -735,6 +806,8 @@ pub async fn accept_incoming_p2p_session(
                 handshake_rtt_ms: punch_start.elapsed().as_millis() as u64,
                 socket,
                 cipher: AeadSessionCipher::new(&host_keys.tx_rt_key, &host_keys.rx_rt_key),
+                next_msg_id: 1,
+                reassembly: HashMap::new(),
             });
         }
     }
