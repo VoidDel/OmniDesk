@@ -148,6 +148,7 @@ export function HomeView() {
             <div className="inline-field grow-input">
               <span className="lbl-sm">{t('home.remote.accessCode')}</span>
               <input
+                type="password"
                 className="inp mono"
                 value={accessCode}
                 onChange={(e) => setAccessCode(e.target.value)}

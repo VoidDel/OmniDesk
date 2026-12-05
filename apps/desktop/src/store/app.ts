@@ -60,6 +60,12 @@ export interface ActiveSession {
   targetId: string;
 }
 
+export interface PendingAuthPrompt {
+  targetId: string;
+  error?: string;
+  busy?: boolean;
+}
+
 export interface AppStore {
   version: string;
   platform: Platform;
@@ -73,6 +79,7 @@ export interface AppStore {
   quickTarget: string;
   pendingSshCommand: string | null;
   activeSession: ActiveSession | null;
+  pendingAuth: PendingAuthPrompt | null;
   settings: Settings;
   peers: PeerBookEntry[];
   nodes: SignalNodeMetrics[];
@@ -97,6 +104,8 @@ export interface AppStore {
   startRemoteSession: (targetId: string, accessCode?: string) => Promise<void>;
   /** Smart address bar: an ID / host, `ssh://`, `sftp://` or `rdp://` target. */
   connectTo: (input: string, accessCode?: string) => Promise<void>;
+  cancelAuthPrompt: () => void;
+  submitAuthCode: (code: string) => Promise<void>;
   endRemoteSession: () => Promise<void>;
   saveSettings: (mutator: (draft: Settings) => void) => Promise<void>;
   rotateCode: () => Promise<void>;
@@ -117,6 +126,7 @@ export const useApp = create<AppStore>((set, get) => ({
   quickTarget: '',
   pendingSshCommand: null,
   activeSession: null,
+  pendingAuth: null,
   settings: {
     schemaVersion: 1,
     language: 'auto',
@@ -294,10 +304,45 @@ export const useApp = create<AppStore>((set, get) => ({
       }
       return;
     }
+
+    const isDemo = target.toLowerCase() === 'demo' || target.toLowerCase() === 'loopback';
+    const trimmedCode = accessCode?.trim();
+    if (!isDemo && !trimmedCode) {
+      set({ pendingAuth: { targetId: target } });
+      return;
+    }
+
     try {
-      await get().startRemoteSession(target, accessCode);
+      await get().startRemoteSession(target, trimmedCode);
     } catch (err) {
-      get().notify(i18n.t('connect.toast.failed', { reason: String(err) }), 'error');
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('AUTH_REQUIRED:') || msg.includes('AUTH_REJECTED:')) {
+        const clean = msg.replace(/^.*?(AUTH_REQUIRED:|AUTH_REJECTED:)/, '').trim();
+        set({ pendingAuth: { targetId: target, error: clean || '验证码或访问密码错误' } });
+      } else {
+        get().notify(i18n.t('connect.toast.failed', { reason: msg }), 'error');
+      }
+    }
+  },
+
+  cancelAuthPrompt: () => set({ pendingAuth: null }),
+
+  submitAuthCode: async (code) => {
+    const cur = get().pendingAuth;
+    if (!cur) return;
+    const trimmed = code.trim();
+    if (!trimmed) {
+      set({ pendingAuth: { ...cur, error: '请输入对方设备的验证码或访问密码' } });
+      return;
+    }
+    set({ pendingAuth: { ...cur, busy: true, error: undefined } });
+    try {
+      await get().startRemoteSession(cur.targetId, trimmed);
+      set({ pendingAuth: null });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const clean = msg.replace(/^.*?(AUTH_REQUIRED:|AUTH_REJECTED:)/, '').trim();
+      set({ pendingAuth: { targetId: cur.targetId, busy: false, error: clean || msg } });
     }
   },
 

@@ -3,14 +3,17 @@
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use omnidesk_crypto::{
-    AeadSessionCipher, HostHandshake, client_complete_handshake_with_identity, derive_device_id,
-    generate_identity_keypair, sign_connect_intent, sign_register_pop,
+    AeadSessionCipher, HostHandshake, client_complete_handshake_with_identity, compute_auth_proof,
+    derive_device_id, derive_password_verifier, generate_identity_keypair, generate_one_time_code,
+    sign_connect_intent, sign_register_pop,
 };
 use omnidesk_proto::{
-    ConnectionMode, DiscoPacket, HostCertificateWire, NatMappingKind, NatProfile, NodeLifecycle,
-    PEER_RELAY_MAGIC, SessionMessage, SignalEnvelope, SignedNetMap, decode_blind_relay_packet,
-    decode_frame, encode_blind_relay_packet, encode_frame,
+    CodecFormat, ConnectionMode, DiscoPacket, DisplayInfoWire, HostCertificateWire,
+    NatMappingKind, NatProfile, NodeLifecycle, PEER_RELAY_MAGIC, SessionMessage, SignalEnvelope,
+    SignedNetMap, decode_blind_relay_packet, decode_frame, encode_blind_relay_packet, encode_frame,
 };
+use rand::RngCore;
+use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -83,6 +86,35 @@ pub fn load_or_generate_device_identity(
         .map_err(|e| e.to_string())?;
     let id = derive_device_id(vk.as_bytes());
     Ok((sk, vk, id))
+}
+
+/// Loads or generates a persistent unattended access password in `data_dir/access_code`.
+pub fn load_or_generate_access_code(data_dir: &Path) -> Result<String, String> {
+    fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+    let code_path = data_dir.join("access_code");
+    if code_path.exists() {
+        let raw = fs::read_to_string(&code_path).map_err(|e| e.to_string())?;
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    let code = generate_one_time_code();
+    fs::write(&code_path, format!("{code}\n")).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&code_path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(code)
+}
+
+fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -262,6 +294,7 @@ pub struct EncryptedUdpPeerSession {
     pub peer_device_id: String,
     pub path: P2pTransportPath,
     pub handshake_rtt_ms: u64,
+    pub transcript_hash: [u8; 32],
     socket: Arc<UdpSocket>,
     cipher: AeadSessionCipher,
     next_msg_id: u32,
@@ -699,6 +732,7 @@ pub async fn connect_to_remote_host(
         peer_device_id: target_device_id.to_owned(),
         path,
         handshake_rtt_ms,
+        transcript_hash: client_keys.transcript_hash,
         socket,
         cipher: AeadSessionCipher::new(&client_keys.tx_rt_key, &client_keys.rx_rt_key),
         next_msg_id: 1,
@@ -804,6 +838,7 @@ pub async fn accept_incoming_p2p_session(
                 },
                 path,
                 handshake_rtt_ms: punch_start.elapsed().as_millis() as u64,
+                transcript_hash: host_keys.transcript_hash,
                 socket,
                 cipher: AeadSessionCipher::new(&host_keys.tx_rt_key, &host_keys.rx_rt_key),
                 next_msg_id: 1,
@@ -812,4 +847,178 @@ pub async fn accept_incoming_p2p_session(
         }
     }
     Err("Host E2EE handshake timed out waiting for ClientKeyExchange".into())
+}
+
+/// Host-side zero-cleartext Argon2id + BLAKE3 challenge-response verification over an active E2EE session.
+pub async fn authenticate_host_session(
+    session: &mut EncryptedUdpPeerSession,
+    expected_codes: &[&str],
+    displays: Vec<DisplayInfoWire>,
+) -> Result<(), String> {
+    let mut salt = [0u8; 16];
+    let mut challenge = [0u8; 32];
+    OsRng.fill_bytes(&mut salt);
+    OsRng.fill_bytes(&mut challenge);
+
+    session
+        .send_message(&SessionMessage::AuthChallenge {
+            salt,
+            challenge,
+            require_2fa: false,
+        })
+        .await?;
+
+    let resp = session
+        .recv_message(Duration::from_secs(12))
+        .await
+        .map_err(|e| format!("waiting for AuthResponse failed: {e}"))?;
+
+    let proof = match resp {
+        SessionMessage::AuthResponse { proof, .. } => proof,
+        other => {
+            let _ = session
+                .send_message(&SessionMessage::AuthResult {
+                    accepted: false,
+                    reason: Some("协议错误：未完成访问鉴权".to_owned()),
+                    displays: vec![],
+                    negotiated_codec: CodecFormat::TileLz4,
+                    new_trusted_device_token: None,
+                })
+                .await;
+            return Err(format!("expected AuthResponse, got {other:?}"));
+        }
+    };
+
+    let mut matched = false;
+    for candidate in expected_codes {
+        let code = candidate.trim();
+        if code.is_empty() {
+            continue;
+        }
+        if let Ok(verifier) = derive_password_verifier(code, &salt) {
+            let expected_proof = compute_auth_proof(&verifier, &challenge, &session.transcript_hash);
+            if constant_time_eq_32(&proof, &expected_proof) {
+                matched = true;
+                break;
+            }
+        }
+    }
+
+    if matched {
+        session
+            .send_message(&SessionMessage::AuthResult {
+                accepted: true,
+                reason: None,
+                displays,
+                negotiated_codec: CodecFormat::TileLz4,
+                new_trusted_device_token: None,
+            })
+            .await?;
+        Ok(())
+    } else {
+        let _ = session
+            .send_message(&SessionMessage::AuthResult {
+                accepted: false,
+                reason: Some("验证码或访问密码错误".to_owned()),
+                displays: vec![],
+                negotiated_codec: CodecFormat::TileLz4,
+                new_trusted_device_token: None,
+            })
+            .await;
+        Err("authentication rejected: invalid access code".to_owned())
+    }
+}
+
+/// Controller-side zero-cleartext Argon2id + BLAKE3 challenge-response authentication over an active E2EE session.
+pub async fn authenticate_client_session(
+    session: &mut EncryptedUdpPeerSession,
+    access_code: &str,
+) -> Result<Vec<DisplayInfoWire>, String> {
+    let code = access_code.trim();
+    if code.is_empty() {
+        return Err("AUTH_REQUIRED:请输入对方设备的验证码或访问密码".to_owned());
+    }
+
+    let challenge_msg = session
+        .recv_message(Duration::from_secs(8))
+        .await
+        .map_err(|e| format!("等待被控端安全验证挑战超时: {e}"))?;
+
+    let (salt, challenge) = match challenge_msg {
+        SessionMessage::AuthChallenge {
+            salt, challenge, ..
+        } => (salt, challenge),
+        SessionMessage::AuthResult {
+            accepted: false,
+            reason,
+            ..
+        } => {
+            return Err(format!(
+                "AUTH_REJECTED:{}",
+                reason.unwrap_or_else(|| "被控端暂时拒绝连接（可能触发失败次数限制）".to_owned())
+            ));
+        }
+        other => {
+            return Err(format!("被控端安全验证协议异常: {other:?}"));
+        }
+    };
+
+    let verifier = derive_password_verifier(code, &salt)
+        .map_err(|e| format!("密码密钥派生失败: {e}"))?;
+    let proof = compute_auth_proof(&verifier, &challenge, &session.transcript_hash);
+
+    session
+        .send_message(&SessionMessage::AuthResponse {
+            proof,
+            use_permanent_password: false,
+            totp_code: None,
+            trusted_device_token: None,
+        })
+        .await?;
+
+    let result_msg = session
+        .recv_message(Duration::from_secs(12))
+        .await
+        .map_err(|e| format!("等待被控端验证结果超时: {e}"))?;
+
+    match result_msg {
+        SessionMessage::AuthResult {
+            accepted: true,
+            displays,
+            ..
+        } => Ok(displays),
+        SessionMessage::AuthResult {
+            accepted: false,
+            reason,
+            ..
+        } => Err(format!(
+            "AUTH_REJECTED:{}",
+            reason.unwrap_or_else(|| "验证码或访问密码错误".to_owned())
+        )),
+        other => Err(format!("被控端验证响应异常: {other:?}")),
+    }
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+
+    #[test]
+    fn access_code_persists_and_proof_verifies() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let c1 = load_or_generate_access_code(dir.path()).expect("gen");
+        assert_eq!(c1.len(), 6);
+        let c2 = load_or_generate_access_code(dir.path()).expect("reload");
+        assert_eq!(c1, c2);
+
+        let salt = [0x11u8; 16];
+        let challenge = [0x22u8; 32];
+        let transcript = [0x33u8; 32];
+        let v_ok = derive_password_verifier(&c1, &salt).expect("argon2");
+        let v_bad = derive_password_verifier("wrong-code", &salt).expect("argon2");
+        let p_ok = compute_auth_proof(&v_ok, &challenge, &transcript);
+        let p_bad = compute_auth_proof(&v_bad, &challenge, &transcript);
+        assert!(constant_time_eq_32(&p_ok, &p_ok));
+        assert!(!constant_time_eq_32(&p_ok, &p_bad));
+    }
 }

@@ -1,8 +1,11 @@
+import { formatDeviceId } from '@omnidesk/ui-shared';
 import { onSystemThemeChange, type Platform } from 'omni-ui';
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { Toasts } from './components/ui';
+import { Icon } from './components/Icon';
+import { Field } from './components/layout';
+import { Modal, PasswordInput, Toasts } from './components/ui';
 import { DevicesView } from './features/devices/DevicesView';
 import { HomeView } from './features/home/HomeView';
 import { NetworkView } from './features/network/NetworkView';
@@ -29,6 +32,14 @@ export function App({ platform }: { platform: Platform }) {
   const setAccountWsConnected = useApp((s) => s.setAccountWsConnected);
   const toasts = useApp((s) => s.toasts);
   const dismissToast = useApp((s) => s.dismissToast);
+  const pendingAuth = useApp((s) => s.pendingAuth);
+  const cancelAuthPrompt = useApp((s) => s.cancelAuthPrompt);
+  const submitAuthCode = useApp((s) => s.submitAuthCode);
+  const [authCodeInput, setAuthCodeInput] = useState('');
+
+  useEffect(() => {
+    if (pendingAuth) setAuthCodeInput('');
+  }, [pendingAuth?.targetId]);
 
   useEffect(() => {
     void refreshNetworkStatus();
@@ -113,6 +124,56 @@ export function App({ platform }: { platform: Platform }) {
         </main>
         <StatusBar />
       </div>
+      {pendingAuth && (
+        <Modal
+          title="远程访问安全验证"
+          onClose={cancelAuthPrompt}
+          closeLabel={t('common.close')}
+          width={420}
+          footer={
+            <>
+              <button
+                type="button"
+                className="btn"
+                disabled={pendingAuth.busy}
+                onClick={cancelAuthPrompt}
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={pendingAuth.busy || !authCodeInput.trim()}
+                onClick={() => void submitAuthCode(authCodeInput)}
+              >
+                <Icon name="shield" />
+                <span>{pendingAuth.busy ? '验证并连接中...' : '验证并连接'}</span>
+              </button>
+            </>
+          }
+        >
+          <div className="form-stack">
+            <p className="hint" style={{ margin: 0 }}>
+              正在连接设备 <b className="mono">{formatDeviceId(pendingAuth.targetId)}</b>，请输入该设备的一次性验证码或无人值守访问密码：
+            </p>
+            <Field label="验证码 / 访问密码">
+              <PasswordInput
+                value={authCodeInput}
+                onChange={setAuthCodeInput}
+                label="验证码 / 访问密码"
+                toggleLabel={t('common.show')}
+                autoFocus
+                onEnter={() => void submitAuthCode(authCodeInput)}
+              />
+            </Field>
+            {pendingAuth.error && (
+              <p style={{ margin: 0, color: 'var(--danger, #e5484d)', fontSize: '0.86rem' }}>
+                {pendingAuth.error}
+              </p>
+            )}
+          </div>
+        </Modal>
+      )}
       <Toasts toasts={toasts} onDismiss={dismissToast} closeLabel={t('common.close')} />
       <ResizeEdges platform={platform} />
     </div>

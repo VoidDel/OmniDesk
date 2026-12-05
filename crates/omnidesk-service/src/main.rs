@@ -6,14 +6,18 @@ use omnidesk_input::{InputSink, RecordedInputSink};
 use omnidesk_media::{FrameSource, SyntheticFrameSource, TileDeltaDecoder, TileDeltaEncoder};
 use omnidesk_net::{
     ConsoleNetClient, DEFAULT_CONSOLE_URL, EncryptedUdpPeerSession, P2pTransportPath,
-    accept_incoming_p2p_session, connect_to_remote_host, load_or_generate_device_identity,
+    accept_incoming_p2p_session, authenticate_client_session, authenticate_host_session,
+    connect_to_remote_host, load_or_generate_access_code, load_or_generate_device_identity,
     register_with_signal_server,
 };
-use omnidesk_proto::{ChromaSubsampling, CodecFormat, RemoteDirEntryWire, SessionMessage};
+use omnidesk_proto::{
+    ChromaSubsampling, CodecFormat, DisplayInfoWire, RemoteDirEntryWire, SessionMessage,
+};
 use omnidesk_service::{
     ServiceSupervisor, generate_macos_launch_agent, generate_macos_launch_daemon,
     generate_systemd_unit,
 };
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -69,6 +73,10 @@ struct Cli {
     /// Console account password.
     #[arg(long, env = "OMNIDESK_PASSWORD")]
     password: Option<String>,
+
+    /// Unattended access password / verification code required for incoming sessions (or supplied when connecting).
+    #[arg(long, env = "OMNIDESK_ACCESS_PASSWORD")]
+    access_password: Option<String>,
 
     /// Persistent data directory for storing the Ed25519 device identity keypair.
     #[arg(long, env = "OMNIDESK_DATA_DIR", default_value = "./omnidesk-data")]
@@ -173,14 +181,30 @@ async fn bridge_tcp_over_session(
 
 async fn run_host(cli: &Cli) -> Result<(), String> {
     let (sk, _vk, device_id) = load_or_generate_device_identity(&cli.data_dir)?;
+    let (access_password, password_source) = match cli
+        .access_password
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(explicit) => (explicit.to_owned(), "configured".to_owned()),
+        None => {
+            let generated = load_or_generate_access_code(&cli.data_dir)?;
+            let code_file = cli.data_dir.join("access_code").display().to_string();
+            (generated, format!("file:{code_file}"))
+        }
+    };
     let (node, group_hash) = resolve_console_node(cli, &format!("omnidesk-host-{device_id}")).await?;
     tracing::info!(
         device_id = %device_id,
         console = %cli.console_url,
         signal_node = %node.node_id,
         signal_addr = %node.addr,
-        "Resolved signal node from Console SignedNetMap"
+        auth_mode = %password_source,
+        "Resolved signal node from Console SignedNetMap (access password authentication enforced)"
     );
+
+    let mut failed_auth: HashMap<String, (u32, Instant)> = HashMap::new();
 
     loop {
         let socket = Arc::new(
@@ -194,10 +218,10 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
             device_id = %device_id,
             observed_public_addr = %obs_addr,
             signal_addr = %node.addr,
-            "Host registered and ready for incoming P2P sessions"
+            "Host registered and ready for incoming authenticated P2P sessions"
         );
         println!(
-            "OMNIDESK_HOST_READY device_id={device_id} public_addr={obs_addr} server={}",
+            "OMNIDESK_HOST_READY device_id={device_id} public_addr={obs_addr} server={} auth=required",
             node.addr
         );
 
@@ -211,8 +235,65 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
         .await
         {
             Ok(mut session) => {
+                // Enforce per-peer failed authentication cooldown (5 failures -> 60s block)
+                if let Some((fails, last_at)) = failed_auth.get(&session.peer_device_id) {
+                    if *fails >= 5 && last_at.elapsed() < Duration::from_secs(60) {
+                        tracing::warn!(
+                            peer = %session.peer_device_id,
+                            "Rejecting peer due to repeated failed auth attempts"
+                        );
+                        let _ = session
+                            .send_message(&SessionMessage::AuthResult {
+                                accepted: false,
+                                reason: Some("密码错误次数过多，请 60 秒后再试".to_owned()),
+                                displays: vec![],
+                                negotiated_codec: CodecFormat::TileLz4,
+                                new_trusted_device_token: None,
+                            })
+                            .await;
+                        continue;
+                    } else if last_at.elapsed() >= Duration::from_secs(300) {
+                        failed_auth.remove(&session.peer_device_id);
+                    }
+                }
+
                 let (mut source, input_sink, cap_w, cap_h, is_real_x11) =
                     open_host_capture_and_input();
+                let displays = vec![DisplayInfoWire {
+                    id: 0,
+                    name: if is_real_x11 {
+                        "X11 Desktop".to_owned()
+                    } else {
+                        "Virtual Display".to_owned()
+                    },
+                    x: 0,
+                    y: 0,
+                    width: cap_w,
+                    height: cap_h,
+                    scale: 1.0,
+                    primary: true,
+                }];
+
+                if let Err(err) =
+                    authenticate_host_session(&mut session, &[access_password.as_str()], displays)
+                        .await
+                {
+                    let entry = failed_auth
+                        .entry(session.peer_device_id.clone())
+                        .or_insert((0, Instant::now()));
+                    entry.0 = entry.0.saturating_add(1);
+                    entry.1 = Instant::now();
+                    tracing::warn!(
+                        session_id = %session.session_id,
+                        peer = %session.peer_device_id,
+                        attempts = entry.0,
+                        error = %err,
+                        "Rejected unauthenticated remote session"
+                    );
+                    continue;
+                }
+                failed_auth.remove(&session.peer_device_id);
+
                 let mut encoder = TileDeltaEncoder::new(cap_w, cap_h);
                 let mut frame_seq: u64 = 0;
 
@@ -222,7 +303,7 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                     path = ?session.path,
                     x11_live = is_real_x11,
                     capture = format!("{cap_w}x{cap_h}"),
-                    "Established E2EE P2P remote session"
+                    "Authenticated and established E2EE P2P remote session"
                 );
 
                 loop {
@@ -352,6 +433,24 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                             };
                             let _ = session.send_message(&ack).await;
                         }
+                        Ok(SessionMessage::ClipboardText { text }) => {
+                            #[cfg(target_os = "linux")]
+                            {
+                                use std::io::Write;
+                                use std::process::{Command, Stdio};
+                                if let Ok(mut child) = Command::new("xclip")
+                                    .args(["-selection", "clipboard"])
+                                    .stdin(Stdio::piped())
+                                    .spawn()
+                                {
+                                    if let Some(mut stdin) = child.stdin.take() {
+                                        let _ = stdin.write_all(text.as_bytes());
+                                    }
+                                    let _ = child.wait();
+                                }
+                            }
+                            tracing::debug!(bytes = text.len(), "Received remote clipboard sync");
+                        }
                         Ok(SessionMessage::SessionClose) => {
                             tracing::info!(session_id = %session.session_id, "Peer closed E2EE session cleanly");
                             break;
@@ -379,7 +478,14 @@ async fn run_connect(cli: &Cli, target_device_id: &str) -> Result<(), String> {
         cli.console_url, node.node_id, node.addr
     );
 
+    let access_code = cli
+        .access_password
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing --access-password (or OMNIDESK_ACCESS_PASSWORD)".to_owned())?;
     let mut session = connect_to_remote_host(&node, &sk, target_device_id, group_hash).await?;
+    let _displays = authenticate_client_session(&mut session, access_code).await?;
     let path_label = match &session.path {
         P2pTransportPath::DirectUdp(addr) => format!("DIRECT_P2P_UDP({addr})"),
         P2pTransportPath::BlindRelay { relay_addr, .. } => {
@@ -511,6 +617,13 @@ async fn run_rdp_tunnel(cli: &Cli, target_device_id: &str) -> Result<(), String>
         cli.local_port, target_device_id, cli.remote_port, cli.console_url
     );
 
+    let access_code = cli
+        .access_password
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing --access-password (or OMNIDESK_ACCESS_PASSWORD)".to_owned())?
+        .to_owned();
     loop {
         let (tcp, peer) = listener.accept().await.map_err(|e| e.to_string())?;
         let _ = tcp.set_nodelay(true);
@@ -518,6 +631,7 @@ async fn run_rdp_tunnel(cli: &Cli, target_device_id: &str) -> Result<(), String>
             "[RDP-TUNNEL] Accepted local RDP client {peer} -> punching E2EE P2P UDP to {target_device_id}..."
         );
         let mut session = connect_to_remote_host(&node, &sk, target_device_id, group_hash).await?;
+        let _displays = authenticate_client_session(&mut session, &access_code).await?;
         println!(
             "[RDP-TUNNEL] E2EE P2P Tunnel Active! path={:?} handshake_ms={}",
             session.path, session.handshake_rtt_ms

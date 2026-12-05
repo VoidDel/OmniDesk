@@ -16,7 +16,7 @@ use omnidesk_fs::{
 use omnidesk_input::KeyboardMode;
 use omnidesk_media::TileDeltaDecoder;
 use omnidesk_net::{
-    ConsoleNetClient, EncryptedUdpPeerSession, connect_to_remote_host,
+    ConsoleNetClient, EncryptedUdpPeerSession, authenticate_client_session, connect_to_remote_host,
     load_or_generate_device_identity,
 };
 use omnidesk_privacy::{PrivacyManager, PrivacyState};
@@ -371,7 +371,7 @@ fn rotate_one_time_code(state: State<'_, Arc<AppState>>) -> String {
 async fn open_remote_session(
     state: State<'_, Arc<AppState>>,
     target_id: String,
-    _access_code: Option<String>,
+    access_code: Option<String>,
     console_url: Option<String>,
     access_token: Option<String>,
     group_hash_hex: Option<String>,
@@ -394,6 +394,11 @@ async fn open_remote_session(
     if clean_target.len() != 9 {
         return Err("请输入有效的 9 位设备识别码（例如 176878045）".to_owned());
     }
+
+    let code = access_code
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "AUTH_REQUIRED:请输入对方设备的验证码或访问密码".to_owned())?;
 
     let effective_console = console_url
         .filter(|u| !u.trim().is_empty())
@@ -435,7 +440,8 @@ async fn open_remote_session(
     };
 
     let node = ConsoleNetClient::select_online_node(&netmap)?;
-    let p2p = connect_to_remote_host(&node, &sk, &clean_target, group_hash).await?;
+    let mut p2p = connect_to_remote_host(&node, &sk, &clean_target, group_hash).await?;
+    let _displays = authenticate_client_session(&mut p2p, &code).await?;
     let path_desc = format!("{:?}", p2p.path);
     state.sessions.lock().insert(
         session_id.clone(),
