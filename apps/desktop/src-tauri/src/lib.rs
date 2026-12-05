@@ -942,7 +942,12 @@ async fn poll_session_frame(
             live.session
                 .send_message(&SessionMessage::RequestFrame { keyframe: is_kf })
                 .await?;
-            match live.session.recv_message(Duration::from_secs(5)).await? {
+            let frame_timeout = if is_kf {
+                Duration::from_secs(20)
+            } else {
+                Duration::from_secs(8)
+            };
+            match live.session.recv_message(frame_timeout).await? {
                 SessionMessage::VideoFrame {
                     width,
                     height,
@@ -951,19 +956,27 @@ async fn poll_session_frame(
                     chroma,
                     ..
                 } => {
-                    if live.decoder.is_none() || live.width != width || live.height != height {
+                    let dim_changed =
+                        live.decoder.is_none() || live.width != width || live.height != height;
+                    if dim_changed {
                         live.width = width;
                         live.height = height;
                         live.decoder = Some(TileDeltaDecoder::new(width, height));
                     }
                     let dirty_tiles = tiles.len();
-                    let rgba = live
-                        .decoder
-                        .as_mut()
-                        .unwrap()
-                        .apply_tiles(&tiles)
-                        .map_err(|e| e.to_string())?
-                        .to_vec();
+                    let seq = live.seq;
+                    live.seq += 1;
+                    let rgba_base64 = if dirty_tiles == 0 && seq > 0 && !is_kf && !dim_changed {
+                        String::new()
+                    } else {
+                        let rgba = live
+                            .decoder
+                            .as_mut()
+                            .unwrap()
+                            .apply_tiles(&tiles)
+                            .map_err(|e| e.to_string())?;
+                        BASE64.encode(rgba)
+                    };
                     let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     if let Some(meta) = state.session_meta.lock().get_mut(&session_id) {
                         meta.width = width;
@@ -971,8 +984,6 @@ async fn poll_session_frame(
                         meta.rtt_ms = rtt_ms;
                         meta.privacy_active = privacy_active;
                     }
-                    let seq = live.seq;
-                    live.seq += 1;
                     let telemetry = SessionTelemetry {
                         seq,
                         width,
@@ -984,7 +995,7 @@ async fn poll_session_frame(
                         rtt_ms,
                         queuing_delay_ms: rtt_ms * 0.1,
                         dirty_tiles,
-                        encrypted_bytes: rgba.len() / 8,
+                        encrypted_bytes: rgba_base64.len() / 8,
                     };
                     let messages = state
                         .session_chats
@@ -993,7 +1004,7 @@ async fn poll_session_frame(
                         .cloned()
                         .unwrap_or_default();
                     Ok(SessionFramePayload {
-                        rgba_base64: BASE64.encode(&rgba),
+                        rgba_base64,
                         telemetry,
                         privacy_active,
                         displays: vec![DisplayInfoWire {
