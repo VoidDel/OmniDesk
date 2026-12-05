@@ -163,6 +163,7 @@ export interface SshMonitorEntry {
 }
 
 export interface ControlledMonitorSnapshot {
+  daemonConnected: boolean;
   deviceId: string;
   oneTimeCode: string;
   allowIncomingControl: boolean;
@@ -329,6 +330,7 @@ export const api = {
   async getControlledMonitorSnapshot(): Promise<ControlledMonitorSnapshot> {
     if (!isTauri()) {
       return {
+        daemonConnected: false,
         deviceId: '829401552',
         oneTimeCode: 'k7m4p9',
         allowIncomingControl: true,

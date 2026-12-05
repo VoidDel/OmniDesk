@@ -8,7 +8,7 @@ use omnidesk_core::{
     LanPeerRecord, SessionTelemetry, VaultEntry, VaultProtocol, derive_device_id,
     parse_mac_address, send_wol_magic_packet,
 };
-use omnidesk_crypto::generate_identity_keypair;
+use omnidesk_crypto::{generate_identity_keypair, generate_one_time_code};
 use omnidesk_fs::{
     DirectoryEntryInfo, PacerMode, PacerSnapshot, PacerTelemetryInput, ScavengerPacer,
     list_local_directory,
@@ -16,8 +16,9 @@ use omnidesk_fs::{
 use omnidesk_input::KeyboardMode;
 use omnidesk_media::TileDeltaDecoder;
 use omnidesk_net::{
-    ConsoleNetClient, EncryptedUdpPeerSession, authenticate_client_session, connect_to_remote_host,
-    load_or_generate_device_identity,
+    ConsoleNetClient, DaemonIpcRequest, DaemonIpcResponse, EncryptedUdpPeerSession,
+    authenticate_client_session, connect_to_remote_host, load_or_generate_access_code,
+    load_or_generate_device_identity, send_daemon_ipc_request,
 };
 use omnidesk_privacy::{PrivacyManager, PrivacyState};
 use omnidesk_proto::{
@@ -96,6 +97,7 @@ pub struct SshMonitorEntry {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ControlledMonitorSnapshot {
+    pub daemon_connected: bool,
     pub device_id: String,
     pub one_time_code: String,
     pub allow_incoming_control: bool,
@@ -139,10 +141,29 @@ fn session_numeric_tag(session_id: &str) -> u64 {
     h.max(1)
 }
 
+fn desktop_data_dir() -> std::path::PathBuf {
+    if let Ok(env_dir) = std::env::var("OMNIDESK_DATA_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return std::path::PathBuf::from(trimmed);
+        }
+    }
+    directories::ProjectDirs::from("com", "omnidesk", "OmniDesk")
+        .map(|d| d.data_local_dir().to_path_buf())
+        .unwrap_or_else(|| std::env::temp_dir().join("omnidesk-desktop"))
+}
+
 impl AppState {
     pub fn new() -> Self {
-        let (_, vk) = generate_identity_keypair();
-        let device_id = derive_device_id(vk.as_bytes());
+        let data_dir = desktop_data_dir();
+        let device_id = load_or_generate_device_identity(&data_dir)
+            .map(|(_, _, id)| id)
+            .unwrap_or_else(|_| {
+                let (_, vk) = generate_identity_keypair();
+                derive_device_id(vk.as_bytes())
+            });
+        let initial_code = load_or_generate_access_code(&data_dir)
+            .unwrap_or_else(|_| generate_one_time_code());
         let now_ms = now_epoch_ms();
         let audit = AuditLogRing::new(256);
         audit.record(
@@ -211,7 +232,7 @@ impl AppState {
 
         Self {
             device_id,
-            one_time_code: RwLock::new("a9K3m8".to_owned()),
+            one_time_code: RwLock::new(initial_code),
             settings: RwLock::new(loaded_settings),
             sessions: Mutex::new(HashMap::new()),
             session_meta: Mutex::new(HashMap::new()),
@@ -304,17 +325,35 @@ fn current_platform_tag() -> &'static str {
 }
 
 #[tauri::command]
-fn bootstrap(state: State<'_, Arc<AppState>>) -> BootstrapPayload {
-    BootstrapPayload {
+async fn bootstrap(state: State<'_, Arc<AppState>>) -> Result<BootstrapPayload, String> {
+    let mut device_id = state.device_id.clone();
+    let mut one_time_code = state.one_time_code.read().clone();
+    let mut settings = state.settings.read().clone();
+
+    if let Ok(DaemonIpcResponse::Status { snapshot }) =
+        send_daemon_ipc_request(&DaemonIpcRequest::GetStatus).await
+    {
+        device_id = snapshot.device_id;
+        one_time_code = snapshot.access_code.clone();
+        *state.one_time_code.write() = snapshot.access_code;
+        settings.security.allow_incoming_control = snapshot.allow_incoming_control;
+        settings.security.allow_same_account_direct = snapshot.allow_same_account_direct;
+        settings.security.allow_remote_input = snapshot.allow_remote_input;
+        settings.security.allow_clipboard_sync = snapshot.allow_clipboard_sync;
+        settings.security.allow_file_transfer = snapshot.allow_file_transfer;
+        *state.settings.write() = settings.clone();
+    }
+
+    Ok(BootstrapPayload {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         platform: current_platform_tag().to_owned(),
-        device_id: state.device_id.clone(),
-        one_time_code: state.one_time_code.read().clone(),
+        device_id,
+        one_time_code,
         direct_port: 36588,
         material_supported: material::supported(),
         system_accent: None,
-        settings: state.settings.read().clone(),
-    }
+        settings,
+    })
 }
 
 fn account_session_path() -> std::path::PathBuf {
@@ -425,7 +464,11 @@ fn settings_file_path() -> Option<std::path::PathBuf> {
 }
 
 #[tauri::command]
-fn save_settings(app: AppHandle, state: State<'_, Arc<AppState>>, settings: Settings) -> Settings {
+async fn save_settings(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    settings: Settings,
+) -> Result<Settings, String> {
     *state.settings.write() = settings.clone();
     if let Some(path) = settings_file_path() {
         if let Some(parent) = path.parent() {
@@ -435,17 +478,31 @@ fn save_settings(app: AppHandle, state: State<'_, Arc<AppState>>, settings: Sett
             let _ = std::fs::write(path, json);
         }
     }
+    let _ = send_daemon_ipc_request(&DaemonIpcRequest::UpdatePolicy {
+        allow_incoming_control: Some(settings.security.allow_incoming_control),
+        allow_same_account_direct: Some(settings.security.allow_same_account_direct),
+        allow_remote_input: Some(settings.security.allow_remote_input),
+        allow_clipboard_sync: Some(settings.security.allow_clipboard_sync),
+        allow_file_transfer: Some(settings.security.allow_file_transfer),
+    })
+    .await;
     material::apply(&app, &settings);
-    settings
+    Ok(settings)
 }
 
 #[tauri::command]
-fn rotate_one_time_code(state: State<'_, Arc<AppState>>) -> String {
-    let (_, vk) = generate_identity_keypair();
-    let hex_part = &omnidesk_core::derive_device_id(vk.as_bytes())[0..6];
-    let next = format!("k{}", &hex_part[0..5]);
+async fn rotate_one_time_code(state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    if let Ok(DaemonIpcResponse::AccessCode { code }) =
+        send_daemon_ipc_request(&DaemonIpcRequest::RotateAccessCode).await
+    {
+        *state.one_time_code.write() = code.clone();
+        return Ok(code);
+    }
+    let next = generate_one_time_code();
     *state.one_time_code.write() = next.clone();
-    next
+    let code_path = desktop_data_dir().join("access_code");
+    let _ = std::fs::write(&code_path, format!("{next}\n"));
+    Ok(next)
 }
 
 #[tauri::command]
@@ -740,24 +797,89 @@ fn open_connection_manager_window(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn get_controlled_monitor_snapshot(state: State<'_, Arc<AppState>>) -> ControlledMonitorSnapshot {
-    let settings = state.settings.read().clone();
-    let controllers = {
+async fn get_controlled_monitor_snapshot(
+    state: State<'_, Arc<AppState>>,
+) -> Result<ControlledMonitorSnapshot, String> {
+    let mut settings = state.settings.read().clone();
+    let mut device_id = state.device_id.clone();
+    let mut one_time_code = state.one_time_code.read().clone();
+    let mut daemon_connected = false;
+
+    let mut controllers: Vec<SessionMonitorEntry> = Vec::new();
+    let mut transfers: Vec<TransferMonitorEntry> = Vec::new();
+
+    if let Ok(DaemonIpcResponse::Status { snapshot }) =
+        send_daemon_ipc_request(&DaemonIpcRequest::GetStatus).await
+    {
+        daemon_connected = true;
+        device_id = snapshot.device_id;
+        one_time_code = snapshot.access_code.clone();
+        *state.one_time_code.write() = snapshot.access_code;
+        settings.security.allow_incoming_control = snapshot.allow_incoming_control;
+        settings.security.allow_same_account_direct = snapshot.allow_same_account_direct;
+        settings.security.allow_remote_input = snapshot.allow_remote_input;
+        settings.security.allow_clipboard_sync = snapshot.allow_clipboard_sync;
+        settings.security.allow_file_transfer = snapshot.allow_file_transfer;
+
+        for c in snapshot.controllers {
+            controllers.push(SessionMonitorEntry {
+                session_id: c.session_id,
+                peer_device_id: c.peer_device_id,
+                transport_path: format!("{} ({})", c.transport_path, c.auth_method),
+                width: c.width,
+                height: c.height,
+                rtt_ms: c.rtt_ms,
+                connected_at_ms: c.connected_at_ms,
+                privacy_active: c.privacy_active,
+            });
+        }
+        for tr in snapshot.transfers {
+            transfers.push(TransferMonitorEntry {
+                transfer_id: tr.transfer_id,
+                session_id: tr.session_id,
+                peer_device_id: tr.peer_device_id,
+                direction: tr.direction,
+                file_name: tr.file_name,
+                source_path: tr.source_path,
+                target_path: tr.target_path,
+                bytes_total: tr.bytes_total,
+                bytes_transferred: tr.bytes_transferred,
+                status: tr.status,
+                started_at_ms: tr.started_at_ms,
+            });
+        }
+    }
+
+    {
         let map = state.session_meta.lock();
-        let mut list: Vec<SessionMonitorEntry> = map.values().cloned().collect();
-        list.sort_by(|a, b| b.connected_at_ms.cmp(&a.connected_at_ms));
-        list
-    };
-    let transfers = state.transfer_records.lock().clone();
+        for entry in map.values() {
+            if !controllers.iter().any(|c| c.session_id == entry.session_id) {
+                controllers.push(entry.clone());
+            }
+        }
+        controllers.sort_by(|a, b| b.connected_at_ms.cmp(&a.connected_at_ms));
+    }
+    {
+        let local_xfers = state.transfer_records.lock();
+        for tr in local_xfers.iter() {
+            if !transfers.iter().any(|t| t.transfer_id == tr.transfer_id) {
+                transfers.push(tr.clone());
+            }
+        }
+        transfers.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms));
+    }
+
     let ssh_sessions = {
         let map = state.ssh_records.lock();
         let mut list: Vec<SshMonitorEntry> = map.values().cloned().collect();
         list.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms));
         list
     };
-    ControlledMonitorSnapshot {
-        device_id: state.device_id.clone(),
-        one_time_code: state.one_time_code.read().clone(),
+
+    Ok(ControlledMonitorSnapshot {
+        daemon_connected,
+        device_id,
+        one_time_code,
         allow_incoming_control: settings.security.allow_incoming_control,
         allow_same_account_direct: settings.security.allow_same_account_direct,
         allow_remote_input: settings.security.allow_remote_input,
@@ -767,11 +889,21 @@ fn get_controlled_monitor_snapshot(state: State<'_, Arc<AppState>>) -> Controlle
         transfers,
         ssh_sessions,
         recent_events: state.audit.list_recent(),
-    }
+    })
 }
 
 #[tauri::command]
-fn disconnect_controlled_peer(state: State<'_, Arc<AppState>>, session_id: String) -> bool {
+async fn disconnect_controlled_peer(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+) -> Result<bool, String> {
+    let daemon_kicked = matches!(
+        send_daemon_ipc_request(&DaemonIpcRequest::DisconnectSession {
+            session_id: session_id.clone(),
+        })
+        .await,
+        Ok(DaemonIpcResponse::Disconnected { count }) if count > 0
+    );
     let tag = session_numeric_tag(&session_id);
     let _ = state.privacy.deactivate(tag);
     let removed = state.sessions.lock().remove(&session_id).is_some();
@@ -782,7 +914,7 @@ fn disconnect_controlled_peer(state: State<'_, Arc<AppState>>, session_id: Strin
         .map(|m| m.peer_device_id)
         .unwrap_or_else(|| session_id.clone());
     state.session_chats.lock().remove(&session_id);
-    if removed {
+    if removed || daemon_kicked {
         state.audit.record(
             now_epoch_ms(),
             AuditKind::SessionEnded,
@@ -790,13 +922,19 @@ fn disconnect_controlled_peer(state: State<'_, Arc<AppState>>, session_id: Strin
             "Disconnected remote controller from controlled-side monitor",
         );
     }
-    removed
+    Ok(removed || daemon_kicked)
 }
 
 #[tauri::command]
-fn disconnect_all_controlled_peers(state: State<'_, Arc<AppState>>) -> usize {
+async fn disconnect_all_controlled_peers(
+    state: State<'_, Arc<AppState>>,
+) -> Result<usize, String> {
+    let daemon_count = match send_daemon_ipc_request(&DaemonIpcRequest::DisconnectAll).await {
+        Ok(DaemonIpcResponse::Disconnected { count }) => count,
+        _ => 0,
+    };
     let session_ids: Vec<String> = state.sessions.lock().keys().cloned().collect();
-    let count = session_ids.len();
+    let local_count = session_ids.len();
     for sid in &session_ids {
         let _ = state.privacy.deactivate(session_numeric_tag(sid));
         state.sessions.lock().remove(sid);
@@ -816,13 +954,14 @@ fn disconnect_all_controlled_peers(state: State<'_, Arc<AppState>>) -> usize {
             rec.active = false;
         }
     }
+    let total = local_count + daemon_count;
     state.audit.record(
         now_epoch_ms(),
         AuditKind::SessionEnded,
         &state.device_id,
-        format!("Emergency disconnect terminated {count} active remote session(s)"),
+        format!("Emergency disconnect terminated {total} active remote session(s)"),
     );
-    count
+    Ok(total)
 }
 
 #[tauri::command]

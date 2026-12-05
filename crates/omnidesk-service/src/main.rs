@@ -1,11 +1,14 @@
 //! Privileged OS service daemon & unattended P2P host/controller/RDP-tunnel binary for OmniDesk.
 
 use clap::Parser;
+use omnidesk_crypto::generate_one_time_code;
 use omnidesk_fs::list_local_directory;
 use omnidesk_input::{InputSink, RecordedInputSink};
 use omnidesk_media::{FrameSource, SyntheticFrameSource, TileDeltaDecoder, TileDeltaEncoder};
 use omnidesk_net::{
-    ConsoleNetClient, DEFAULT_CONSOLE_URL, EncryptedUdpPeerSession, HostAuthPolicy,
+    ConsoleNetClient, DEFAULT_CONSOLE_URL, DEFAULT_UNIX_IPC_SOCKET, DEFAULT_WINDOWS_IPC_ADDR,
+    DaemonControllerInfo, DaemonIpcRequest, DaemonIpcResponse, DaemonStatusSnapshot,
+    DaemonTransferInfo, EncryptedUdpPeerSession, FALLBACK_UNIX_IPC_SOCKET, HostAuthPolicy,
     P2pTransportPath, accept_incoming_p2p_session, authenticate_client_session,
     authenticate_host_session, connect_to_remote_host, load_or_generate_access_code,
     load_or_generate_device_identity, register_with_signal_server,
@@ -17,12 +20,15 @@ use omnidesk_service::{
     ServiceSupervisor, generate_macos_launch_agent, generate_macos_launch_daemon,
     generate_systemd_unit,
 };
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::watch;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -188,6 +194,254 @@ async fn bridge_tcp_over_session(
     Ok(())
 }
 
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostRuntimePolicy {
+    allow_incoming_control: bool,
+    allow_same_account_direct: bool,
+    allow_remote_input: bool,
+    allow_clipboard_sync: bool,
+    allow_file_transfer: bool,
+}
+
+impl HostRuntimePolicy {
+    fn load_or_default(data_dir: &std::path::Path, cli: &Cli) -> Self {
+        let path = data_dir.join("host_policy.json");
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(parsed) = serde_json::from_str::<Self>(&raw)
+        {
+            return parsed;
+        }
+        Self {
+            allow_incoming_control: cli.allow_control,
+            allow_same_account_direct: cli.allow_same_account_direct,
+            allow_remote_input: true,
+            allow_clipboard_sync: true,
+            allow_file_transfer: true,
+        }
+    }
+
+    fn save(&self, data_dir: &std::path::Path) {
+        let _ = std::fs::create_dir_all(data_dir);
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(data_dir.join("host_policy.json"), json);
+        }
+    }
+}
+
+struct HostRuntimeState {
+    device_id: String,
+    data_dir: PathBuf,
+    started_at: Instant,
+    signal_server: String,
+    observed_public_addr: RwLock<Option<String>>,
+    access_code: RwLock<String>,
+    policy: RwLock<HostRuntimePolicy>,
+    controllers: RwLock<Vec<DaemonControllerInfo>>,
+    transfers: RwLock<Vec<DaemonTransferInfo>>,
+    disconnect_tx: watch::Sender<u64>,
+}
+
+impl HostRuntimeState {
+    fn snapshot(&self) -> DaemonStatusSnapshot {
+        let policy = self.policy.read().clone();
+        DaemonStatusSnapshot {
+            device_id: self.device_id.clone(),
+            access_code: self.access_code.read().clone(),
+            allow_incoming_control: policy.allow_incoming_control,
+            allow_same_account_direct: policy.allow_same_account_direct,
+            allow_remote_input: policy.allow_remote_input,
+            allow_clipboard_sync: policy.allow_clipboard_sync,
+            allow_file_transfer: policy.allow_file_transfer,
+            signal_server: self.signal_server.clone(),
+            observed_public_addr: self.observed_public_addr.read().clone(),
+            controllers: self.controllers.read().clone(),
+            transfers: self.transfers.read().clone(),
+            uptime_secs: self.started_at.elapsed().as_secs(),
+        }
+    }
+
+    fn handle_ipc(&self, req: DaemonIpcRequest) -> DaemonIpcResponse {
+        match req {
+            DaemonIpcRequest::GetStatus => DaemonIpcResponse::Status {
+                snapshot: self.snapshot(),
+            },
+            DaemonIpcRequest::RotateAccessCode => {
+                let next = generate_one_time_code();
+                *self.access_code.write() = next.clone();
+                let code_path = self.data_dir.join("access_code");
+                let _ = std::fs::create_dir_all(&self.data_dir);
+                let _ = std::fs::write(&code_path, format!("{next}\n"));
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&code_path, std::fs::Permissions::from_mode(0o600));
+                }
+                tracing::info!(device_id = %self.device_id, "Rotated host access code via local IPC");
+                DaemonIpcResponse::AccessCode { code: next }
+            }
+            DaemonIpcRequest::UpdatePolicy {
+                allow_incoming_control,
+                allow_same_account_direct,
+                allow_remote_input,
+                allow_clipboard_sync,
+                allow_file_transfer,
+            } => {
+                let mut kick_all = false;
+                {
+                    let mut p = self.policy.write();
+                    if let Some(v) = allow_incoming_control {
+                        p.allow_incoming_control = v;
+                        if !v {
+                            kick_all = true;
+                        }
+                    }
+                    if let Some(v) = allow_same_account_direct {
+                        p.allow_same_account_direct = v;
+                    }
+                    if let Some(v) = allow_remote_input {
+                        p.allow_remote_input = v;
+                    }
+                    if let Some(v) = allow_clipboard_sync {
+                        p.allow_clipboard_sync = v;
+                    }
+                    if let Some(v) = allow_file_transfer {
+                        p.allow_file_transfer = v;
+                    }
+                    p.save(&self.data_dir);
+                }
+                if kick_all {
+                    let next_gen = self.disconnect_tx.borrow().wrapping_add(1);
+                    let _ = self.disconnect_tx.send(next_gen);
+                }
+                tracing::info!(device_id = %self.device_id, "Updated host security policy via local IPC");
+                DaemonIpcResponse::PolicyUpdated {
+                    snapshot: self.snapshot(),
+                }
+            }
+            DaemonIpcRequest::DisconnectSession { session_id } => {
+                let matched = self
+                    .controllers
+                    .read()
+                    .iter()
+                    .any(|c| c.session_id == session_id);
+                if matched {
+                    let next_gen = self.disconnect_tx.borrow().wrapping_add(1);
+                    let _ = self.disconnect_tx.send(next_gen);
+                    DaemonIpcResponse::Disconnected { count: 1 }
+                } else {
+                    DaemonIpcResponse::Disconnected { count: 0 }
+                }
+            }
+            DaemonIpcRequest::DisconnectAll => {
+                let count = self.controllers.read().len();
+                let next_gen = self.disconnect_tx.borrow().wrapping_add(1);
+                let _ = self.disconnect_tx.send(next_gen);
+                DaemonIpcResponse::Disconnected { count }
+            }
+        }
+    }
+}
+
+async fn handle_ipc_stream<S>(stream: S, runtime: Arc<HostRuntimeState>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    if let Ok(n) = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line)).await
+        && n.unwrap_or(0) > 0
+    {
+        let resp = match serde_json::from_str::<DaemonIpcRequest>(line.trim()) {
+            Ok(req) => runtime.handle_ipc(req),
+            Err(e) => DaemonIpcResponse::Error {
+                message: format!("invalid IPC request: {e}"),
+            },
+        };
+        if let Ok(out) = serde_json::to_string(&resp) {
+            let mut stream = reader.into_inner();
+            let _ = stream.write_all(format!("{out}\n").as_bytes()).await;
+        }
+    }
+}
+
+fn spawn_daemon_ipc_server(runtime: Arc<HostRuntimeState>) {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            use tokio::net::UnixListener;
+
+            let preferred = std::env::var("OMNIDESK_IPC_SOCKET")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_UNIX_IPC_SOCKET.to_owned());
+
+            let bind_socket = |path_str: &str| -> std::io::Result<(UnixListener, PathBuf)> {
+                let path = PathBuf::from(path_str);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                    let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755));
+                }
+                let _ = std::fs::remove_file(&path);
+                let listener = UnixListener::bind(&path)?;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666));
+                Ok((listener, path))
+            };
+
+            let (listener, sock_path) = match bind_socket(&preferred) {
+                Ok(v) => v,
+                Err(_) => match bind_socket(FALLBACK_UNIX_IPC_SOCKET) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Failed to bind local daemon Unix IPC socket");
+                        return;
+                    }
+                },
+            };
+            tracing::info!(socket = %sock_path.display(), "Shared daemon local IPC listening");
+            loop {
+                if let Ok((stream, _)) = listener.accept().await {
+                    let rt = Arc::clone(&runtime);
+                    tokio::spawn(async move {
+                        handle_ipc_stream(stream, rt).await;
+                    });
+                }
+            }
+        }
+
+        #[cfg(not(unix))]
+        {
+            let addr = std::env::var("OMNIDESK_IPC_ADDR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_WINDOWS_IPC_ADDR.to_owned());
+            match TcpListener::bind(&addr).await {
+                Ok(listener) => {
+                    tracing::info!(addr = %addr, "Shared daemon local IPC listening");
+                    loop {
+                        if let Ok((stream, _)) = listener.accept().await {
+                            let rt = Arc::clone(&runtime);
+                            tokio::spawn(async move {
+                                handle_ipc_stream(stream, rt).await;
+                            });
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(addr = %addr, error = %e, "Failed to bind local daemon TCP IPC");
+                }
+            }
+        }
+    });
+}
+
 async fn run_host(cli: &Cli) -> Result<(), String> {
     let (sk, _vk, device_id) = load_or_generate_device_identity(&cli.data_dir)?;
     let (access_password, password_source) = match cli
@@ -204,13 +458,29 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
         }
     };
     let (node, group_hash) = resolve_console_node(cli, &format!("omnidesk-host-{device_id}")).await?;
+    let initial_policy = HostRuntimePolicy::load_or_default(&cli.data_dir, cli);
+    let (disconnect_tx, mut disconnect_rx) = watch::channel(0u64);
+    let runtime = Arc::new(HostRuntimeState {
+        device_id: device_id.clone(),
+        data_dir: cli.data_dir.clone(),
+        started_at: Instant::now(),
+        signal_server: node.addr.to_string(),
+        observed_public_addr: RwLock::new(None),
+        access_code: RwLock::new(access_password),
+        policy: RwLock::new(initial_policy),
+        controllers: RwLock::new(Vec::new()),
+        transfers: RwLock::new(Vec::new()),
+        disconnect_tx,
+    });
+    spawn_daemon_ipc_server(Arc::clone(&runtime));
+
     tracing::info!(
         device_id = %device_id,
         console = %cli.console_url,
         signal_node = %node.node_id,
         signal_addr = %node.addr,
         auth_mode = %password_source,
-        "Resolved signal node from Console SignedNetMap (access password authentication enforced)"
+        "Resolved signal node from Console SignedNetMap (access password authentication enforced, local IPC active)"
     );
 
     let mut failed_auth: HashMap<String, (u32, Instant)> = HashMap::new();
@@ -223,6 +493,7 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
         );
         let (obs_addr, host_cert) =
             register_with_signal_server(&socket, node.addr, &sk, &device_id, group_hash).await?;
+        *runtime.observed_public_addr.write() = Some(obs_addr.to_string());
         tracing::info!(
             device_id = %device_id,
             observed_public_addr = %obs_addr,
@@ -283,33 +554,38 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                     primary: true,
                 }];
 
+                let live_policy = runtime.policy.read().clone();
+                let live_code = runtime.access_code.read().clone();
                 let auth_policy = HostAuthPolicy {
-                    allow_incoming_control: cli.allow_control,
-                    allow_same_account_direct: cli.allow_same_account_direct,
+                    allow_incoming_control: live_policy.allow_incoming_control,
+                    allow_same_account_direct: live_policy.allow_same_account_direct,
                     host_group_hash: group_hash,
-                    expected_codes: &[access_password.as_str()],
+                    expected_codes: &[live_code.as_str()],
                 };
 
-                if let Err(err) =
-                    authenticate_host_session(&mut session, &auth_policy, displays).await
+                let auth_method = match authenticate_host_session(&mut session, &auth_policy, displays)
+                    .await
                 {
-                    if cli.allow_control {
-                        let entry = failed_auth
-                            .entry(session.peer_device_id.clone())
-                            .or_insert((0, Instant::now()));
-                        entry.0 = entry.0.saturating_add(1);
-                        entry.1 = Instant::now();
+                    Ok(method) => method,
+                    Err(err) => {
+                        if live_policy.allow_incoming_control {
+                            let entry = failed_auth
+                                .entry(session.peer_device_id.clone())
+                                .or_insert((0, Instant::now()));
+                            entry.0 = entry.0.saturating_add(1);
+                            entry.1 = Instant::now();
+                        }
+                        tracing::warn!(
+                            session_id = %session.session_id,
+                            peer = %session.peer_device_id,
+                            allow_control = live_policy.allow_incoming_control,
+                            allow_same_account_direct = live_policy.allow_same_account_direct,
+                            error = %err,
+                            "Rejected remote session"
+                        );
+                        continue;
                     }
-                    tracing::warn!(
-                        session_id = %session.session_id,
-                        peer = %session.peer_device_id,
-                        allow_control = cli.allow_control,
-                        allow_same_account_direct = cli.allow_same_account_direct,
-                        error = %err,
-                        "Rejected remote session"
-                    );
-                    continue;
-                }
+                };
                 failed_auth.remove(&session.peer_device_id);
 
                 let mut enc_w = cap_w;
@@ -317,9 +593,26 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                 let mut encoder = TileDeltaEncoder::new(enc_w, enc_h);
                 let mut frame_seq: u64 = 0;
 
+                let session_id_str = session.session_id.to_string();
+                let path_desc = format!("{:?}", session.path);
+                runtime.controllers.write().push(DaemonControllerInfo {
+                    session_id: session_id_str.clone(),
+                    peer_device_id: session.peer_device_id.clone(),
+                    transport_path: path_desc,
+                    auth_method: auth_method.to_owned(),
+                    width: enc_w,
+                    height: enc_h,
+                    rtt_ms: session.handshake_rtt_ms as f64,
+                    connected_at_ms: now_epoch_ms(),
+                    privacy_active: false,
+                });
+                // Clear any pending disconnect trigger before entering active session loop.
+                let _ = disconnect_rx.borrow_and_update();
+
                 tracing::info!(
                     session_id = %session.session_id,
                     peer = %session.peer_device_id,
+                    auth_method = %auth_method,
                     path = ?session.path,
                     x11_live = is_real_x11,
                     capture = format!("{enc_w}x{enc_h}"),
@@ -327,7 +620,15 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                 );
 
                 loop {
-                    match session.recv_message(Duration::from_secs(60)).await {
+                    let msg_res = tokio::select! {
+                        _ = disconnect_rx.changed() => {
+                            tracing::info!(session_id = %session.session_id, "Session terminated via local GUI/IPC");
+                            let _ = session.send_message(&SessionMessage::SessionClose).await;
+                            break;
+                        }
+                        res = session.recv_message(Duration::from_secs(60)) => res,
+                    };
+                    match msg_res {
                         Ok(SessionMessage::SetDisplayResolution { width, height, .. }) => {
                             match source.set_target_resolution(width, height) {
                                 Ok((new_w, new_h)) => {
@@ -336,6 +637,15 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                                     input_sink.set_capture_dimensions(new_w, new_h);
                                     encoder = TileDeltaEncoder::new(new_w, new_h);
                                     frame_seq = 0;
+                                    if let Some(c) = runtime
+                                        .controllers
+                                        .write()
+                                        .iter_mut()
+                                        .find(|c| c.session_id == session_id_str)
+                                    {
+                                        c.width = new_w;
+                                        c.height = new_h;
+                                    }
                                     tracing::info!(
                                         session_id = %session.session_id,
                                         width = new_w,
@@ -392,8 +702,10 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                             | SessionMessage::PointerWheel { .. }
                             | SessionMessage::KeyEvent { .. }),
                         ) => {
-                            if let Err(e) = input_sink.dispatch(&ev) {
-                                tracing::warn!(error = %e, "Input dispatch failed");
+                            if runtime.policy.read().allow_remote_input {
+                                if let Err(e) = input_sink.dispatch(&ev) {
+                                    tracing::warn!(error = %e, "Input dispatch failed");
+                                }
                             }
                         }
                         Ok(SessionMessage::TunnelOpen {
@@ -481,22 +793,24 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                             let _ = session.send_message(&ack).await;
                         }
                         Ok(SessionMessage::ClipboardText { text }) => {
-                            #[cfg(target_os = "linux")]
-                            {
-                                use std::io::Write;
-                                use std::process::{Command, Stdio};
-                                if let Ok(mut child) = Command::new("xclip")
-                                    .args(["-selection", "clipboard"])
-                                    .stdin(Stdio::piped())
-                                    .spawn()
+                            if runtime.policy.read().allow_clipboard_sync {
+                                #[cfg(target_os = "linux")]
                                 {
-                                    if let Some(mut stdin) = child.stdin.take() {
-                                        let _ = stdin.write_all(text.as_bytes());
+                                    use std::io::Write;
+                                    use std::process::{Command, Stdio};
+                                    if let Ok(mut child) = Command::new("xclip")
+                                        .args(["-selection", "clipboard"])
+                                        .stdin(Stdio::piped())
+                                        .spawn()
+                                    {
+                                        if let Some(mut stdin) = child.stdin.take() {
+                                            let _ = stdin.write_all(text.as_bytes());
+                                        }
+                                        let _ = child.wait();
                                     }
-                                    let _ = child.wait();
                                 }
+                                tracing::debug!(bytes = text.len(), "Received remote clipboard sync");
                             }
-                            tracing::debug!(bytes = text.len(), "Received remote clipboard sync");
                         }
                         Ok(SessionMessage::SessionClose) => {
                             tracing::info!(session_id = %session.session_id, "Peer closed E2EE session cleanly");
@@ -509,6 +823,10 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                         }
                     }
                 }
+                runtime
+                    .controllers
+                    .write()
+                    .retain(|c| c.session_id != session_id_str);
             }
             Err(e) => {
                 tracing::warn!(error = %e, "Incoming session attempt failed; re-registering");

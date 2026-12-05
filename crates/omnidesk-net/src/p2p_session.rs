@@ -873,7 +873,7 @@ pub async fn authenticate_host_session(
     session: &mut EncryptedUdpPeerSession,
     policy: &HostAuthPolicy<'_>,
     displays: Vec<DisplayInfoWire>,
-) -> Result<(), String> {
+) -> Result<&'static str, String> {
     if !policy.allow_incoming_control {
         let _ = session
             .send_message(&SessionMessage::AuthResult {
@@ -946,7 +946,7 @@ pub async fn authenticate_host_session(
                 new_trusted_device_token: None,
             })
             .await?;
-        return Ok(());
+        return Ok("same_account");
     }
 
     // 2. If client attempted passwordless connect (zero proof), prompt for access code clearly
@@ -994,7 +994,7 @@ pub async fn authenticate_host_session(
                 new_trusted_device_token: None,
             })
             .await?;
-        Ok(())
+        Ok("access_code")
     } else {
         let _ = session
             .send_message(&SessionMessage::AuthResult {

@@ -70,6 +70,11 @@ export function ControlledMonitorView({ standalone = false }: { standalone?: boo
         desc="实时展示接入本机的控制端信息、文件传输活动与 SSH / 终端连接状态，可随时干预或断开。"
         actions={
           <>
+            {snap?.daemonConnected ? (
+              <Pill tone="ok">已共享后台服务</Pill>
+            ) : (
+              <Pill tone="muted">本地模式</Pill>
+            )}
             {!security.allowIncomingControl ? (
               <Pill tone="danger">已禁止远程控制</Pill>
             ) : activeControllers.length > 0 ? (

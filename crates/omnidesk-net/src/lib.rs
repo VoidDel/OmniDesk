@@ -1,6 +1,7 @@
 //! Multi-server NetMap sync, 4D node scheduler, 5-stage UDP hole punching,
 //! Syncthing-style blind PeerRelay mesh, and DualPlane transport.
 
+pub mod daemon_ipc;
 pub mod dual_plane;
 pub mod netmap;
 pub mod p2p_session;
@@ -10,6 +11,11 @@ pub mod scheduler;
 
 use omnidesk_proto::ConnectionMode;
 
+pub use daemon_ipc::{
+    DEFAULT_UNIX_IPC_SOCKET, DEFAULT_WINDOWS_IPC_ADDR, DaemonControllerInfo, DaemonIpcRequest,
+    DaemonIpcResponse, DaemonStatusSnapshot, DaemonTransferInfo, FALLBACK_UNIX_IPC_SOCKET,
+    candidate_unix_socket_paths, send_daemon_ipc_request,
+};
 pub use dual_plane::{BulkUdpRouteKind, DualPlaneRoutes, RtRouteKind, plan_dual_plane_routes};
 pub use netmap::{DnsBootstrapHint, NetMapError, NetMapStore, parse_dns_bootstrap_txt};
 pub use p2p_session::{
