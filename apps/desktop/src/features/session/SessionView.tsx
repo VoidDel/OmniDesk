@@ -96,11 +96,20 @@ type ScaleMode = 'hidpi' | 'fit' | '75' | '100' | '125' | '150' | '200';
 type ResolutionPreset =
   | 'native'
   | 'window'
+  | '3840x2160'
+  | '2560x1440'
   | '1920x1080'
   | '1600x900'
   | '1440x900'
   | '1280x720'
   | '1024x768';
+
+function decodeBase64ToClamped(b64: string) {
+  const raw = atob(b64);
+  const bytes = new Uint8ClampedArray(raw.length);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  return bytes;
+}
 
 export function SessionView({
   sessionId,
@@ -121,6 +130,8 @@ export function SessionView({
   const lastMoveSentRef = useRef<number>(0);
 
   const [telemetry, setTelemetry] = useState<SessionTelemetry | null>(null);
+  const [netRttMs, setNetRttMs] = useState<number | null>(null);
+  const [frameMs, setFrameMs] = useState<number | null>(null);
   const [displays, setDisplays] = useState<DisplayInfoWire[]>([]);
   const [selectedDisplay, setSelectedDisplay] = useState('0');
   const [codec, setCodec] = useState<CodecFormat>('tilelz4');
@@ -174,6 +185,8 @@ export function SessionView({
           const frame = await api.pollSessionFrame(sessionId);
           if (!active) return;
           setTelemetry(frame.telemetry);
+          if (typeof frame.netRttMs === 'number') setNetRttMs(frame.netRttMs);
+          if (typeof frame.frameMs === 'number') setFrameMs(frame.frameMs);
           setPrivacyOn(frame.privacyActive);
           if (frame.displays.length > 0) {
             setDisplays(frame.displays);
@@ -182,29 +195,45 @@ export function SessionView({
             frame.messages.length !== prev.length ? frame.messages : prev,
           );
           const canvas = canvasRef.current;
-          if (canvas && frame.rgbaBase64) {
+          let drewSomething = false;
+          if (canvas) {
             if (canvas.width !== frame.telemetry.width) canvas.width = frame.telemetry.width;
             if (canvas.height !== frame.telemetry.height) canvas.height = frame.telemetry.height;
-            const ctx = canvas.getContext('2d');
+            const ctx = canvas.getContext('2d', { alpha: false });
             if (ctx) {
-              const raw = atob(frame.rgbaBase64);
-              if (raw.length === frame.telemetry.width * frame.telemetry.height * 4) {
-                const bytes = new Uint8ClampedArray(raw.length);
-                for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-                ctx.putImageData(
-                  new ImageData(bytes, frame.telemetry.width, frame.telemetry.height),
-                  0,
-                  0,
-                );
+              // Fast incremental dirty-tile path (avoids 47MB full-frame IPC on 4K/5K displays!)
+              if (frame.tiles && frame.tiles.length > 0) {
+                drewSomething = true;
+                for (const tile of frame.tiles) {
+                  const bytes = decodeBase64ToClamped(tile.rgbaBase64);
+                  if (bytes.length === tile.width * tile.height * 4) {
+                    ctx.putImageData(
+                      new ImageData(bytes, tile.width, tile.height),
+                      tile.x,
+                      tile.y,
+                    );
+                  }
+                }
+              } else if (frame.rgbaBase64) {
+                drewSomething = true;
+                const bytes = decodeBase64ToClamped(frame.rgbaBase64);
+                if (bytes.length === frame.telemetry.width * frame.telemetry.height * 4) {
+                  ctx.putImageData(
+                    new ImageData(bytes, frame.telemetry.width, frame.telemetry.height),
+                    0,
+                    0,
+                  );
+                }
               }
             }
           }
+          await new Promise((r) => window.setTimeout(r, drewSomething ? 8 : 35));
+          continue;
         } catch {
           // Transient poll error; brief backoff before retry
           await new Promise((r) => window.setTimeout(r, 150));
           continue;
         }
-        await new Promise((r) => window.setTimeout(r, 30));
       }
     };
     void pump();
@@ -364,8 +393,9 @@ export function SessionView({
             <Pill tone={quality} dot>
               <span className="num">
                 {telemetry.width}×{telemetry.height}
-                {dpr > 1 ? ` · ${dpr.toFixed(dpr % 1 === 0 ? 0 : 2)}x HiDPI` : ''} ·{' '}
-                {telemetry.rttMs.toFixed(0)} ms
+                {dpr > 1 ? ` · ${dpr.toFixed(dpr % 1 === 0 ? 0 : 2)}x HiDPI` : ''} · Ping{' '}
+                {(netRttMs ?? telemetry.rttMs).toFixed(0)} ms
+                {frameMs !== null ? ` · 帧 ${frameMs.toFixed(0)} ms` : ''}
               </span>
             </Pill>
           )}
@@ -395,10 +425,12 @@ export function SessionView({
             options={[
               ['native', '跟随被控端 (原生)'],
               ['window', '适配当前窗口 (HiDPI)'],
-              ['1920x1080', '1920 × 1080'],
+              ['3840x2160', '3840 × 2160 (4K)'],
+              ['2560x1440', '2560 × 1440 (2K)'],
+              ['1920x1080', '1920 × 1080 (1080P)'],
               ['1600x900', '1600 × 900'],
               ['1440x900', '1440 × 900'],
-              ['1280x720', '1280 × 720'],
+              ['1280x720', '1280 × 720 (720P)'],
               ['1024x768', '1024 × 768'],
             ]}
           />

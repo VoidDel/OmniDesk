@@ -659,41 +659,44 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                             }
                         }
                         Ok(SessionMessage::RequestFrame { keyframe }) => {
-                            match source.capture_rgba(0) {
-                                Ok((w, h, rgba)) => {
-                                    if w != enc_w || h != enc_h {
-                                        enc_w = w;
-                                        enc_h = h;
-                                        input_sink.set_capture_dimensions(w, h);
-                                        encoder = TileDeltaEncoder::new(w, h);
-                                        frame_seq = 0;
-                                    }
-                                    let is_kf = keyframe || frame_seq == 0;
-                                    match encoder.encode_rgba(&rgba, is_kf, ChromaSubsampling::Yuv420)
-                                    {
-                                        Ok(tiles) => {
-                                            let msg = SessionMessage::VideoFrame {
-                                                seq: frame_seq,
-                                                pts_us: frame_seq * 33_333,
-                                                display_id: 0,
-                                                width: w,
-                                                height: h,
-                                                codec: CodecFormat::TileLz4,
-                                                chroma: ChromaSubsampling::Yuv420,
-                                                keyframe: is_kf,
-                                                tiles,
-                                                bitstream: Vec::new(),
-                                            };
-                                            frame_seq += 1;
-                                            if let Err(e) = session.send_message(&msg).await {
-                                                tracing::warn!(error = %e, "Failed to send VideoFrame");
-                                                break;
-                                            }
-                                        }
-                                        Err(e) => tracing::warn!(error = %e, "Tile encode failed"),
+                            let (cur_w, cur_h) = source
+                                .displays()
+                                .first()
+                                .map_or((enc_w, enc_h), |d| (d.width, d.height));
+                            if cur_w != enc_w || cur_h != enc_h {
+                                enc_w = cur_w;
+                                enc_h = cur_h;
+                                input_sink.set_capture_dimensions(cur_w, cur_h);
+                                encoder = TileDeltaEncoder::new(cur_w, cur_h);
+                                frame_seq = 0;
+                            }
+                            let is_kf = keyframe || frame_seq == 0;
+                            match source.capture_dirty_tiles(
+                                0,
+                                &mut encoder,
+                                is_kf,
+                                ChromaSubsampling::Yuv420,
+                            ) {
+                                Ok((w, h, tiles)) => {
+                                    let msg = SessionMessage::VideoFrame {
+                                        seq: frame_seq,
+                                        pts_us: frame_seq * 33_333,
+                                        display_id: 0,
+                                        width: w,
+                                        height: h,
+                                        codec: CodecFormat::TileLz4,
+                                        chroma: ChromaSubsampling::Yuv420,
+                                        keyframe: is_kf,
+                                        tiles,
+                                        bitstream: Vec::new(),
+                                    };
+                                    frame_seq += 1;
+                                    if let Err(e) = session.send_message(&msg).await {
+                                        tracing::warn!(error = %e, "Failed to send VideoFrame");
+                                        break;
                                     }
                                 }
-                                Err(e) => tracing::warn!(error = %e, "Frame capture failed"),
+                                Err(e) => tracing::warn!(error = %e, "Frame capture/encode failed"),
                             }
                         }
                         Ok(

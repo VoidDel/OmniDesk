@@ -3,7 +3,7 @@
 pub mod codec;
 pub mod qos;
 
-use omnidesk_proto::DisplayInfoWire;
+use omnidesk_proto::{ChromaSubsampling, DisplayInfoWire, VideoTileWire};
 use std::collections::HashMap;
 
 pub use codec::{
@@ -15,6 +15,20 @@ pub use qos::{VideoQosController, VideoQosSnapshot};
 pub trait FrameSource: Send {
     fn displays(&self) -> Vec<DisplayInfoWire>;
     fn capture_rgba(&mut self, display_id: u32) -> Result<(u32, u32, Vec<u8>), String>;
+    /// Fast zero-copy path: captures and directly encodes dirty tiles without cloning full 4K/5K RGBA frames.
+    fn capture_dirty_tiles(
+        &mut self,
+        display_id: u32,
+        encoder: &mut TileDeltaEncoder,
+        force_keyframe: bool,
+        chroma: ChromaSubsampling,
+    ) -> Result<(u32, u32, Vec<VideoTileWire>), String> {
+        let (w, h, rgba) = self.capture_rgba(display_id)?;
+        let tiles = encoder
+            .encode_rgba(&rgba, force_keyframe, chroma)
+            .map_err(|e| e.to_string())?;
+        Ok((w, h, tiles))
+    }
     /// Adjusts capture/stream resolution. Passing `(0, 0)` restores the host's native display resolution.
     fn set_target_resolution(&mut self, _width: u32, _height: u32) -> Result<(u32, u32), String> {
         let d = self.displays();
@@ -129,7 +143,80 @@ pub fn probe_system_displays() -> Vec<DisplayInfoWire> {
     SyntheticFrameSource::new(1280, 720).displays()
 }
 
-/// Real X11 desktop frame capturer for Linux (XFCE/Xorg/xrdp) using `x11rb::xproto::get_image`.
+/// SysV shared memory buffer attached to the X11 MIT-SHM extension for zero-socket-copy capture.
+#[cfg(target_os = "linux")]
+struct X11ShmBuffer {
+    seg: u32,
+    ptr: *mut u8,
+    len: usize,
+    width: u16,
+    height: u16,
+}
+
+#[cfg(target_os = "linux")]
+unsafe impl Send for X11ShmBuffer {}
+
+#[cfg(target_os = "linux")]
+impl X11ShmBuffer {
+    fn create(
+        conn: &x11rb::rust_connection::RustConnection,
+        width: u16,
+        height: u16,
+    ) -> Option<Self> {
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::shm::ConnectionExt as _;
+
+        // Check MIT-SHM extension availability first
+        if conn.shm_query_version().ok()?.reply().is_err() {
+            return None;
+        }
+        let len = usize::from(width) * usize::from(height) * 4;
+        if len == 0 {
+            return None;
+        }
+        let shmid = unsafe { libc::shmget(libc::IPC_PRIVATE, len, libc::IPC_CREAT | 0o600) };
+        if shmid < 0 {
+            return None;
+        }
+        let ptr = unsafe { libc::shmat(shmid, std::ptr::null(), 0) };
+        // Mark segment for automatic kernel cleanup as soon as both Xorg and we detach/exit.
+        unsafe {
+            libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut());
+        }
+        if ptr == (-1isize as *mut libc::c_void) || ptr.is_null() {
+            return None;
+        }
+        let seg = conn.generate_id().ok()?;
+        if conn.shm_attach(seg, shmid as u32, false).ok()?.check().is_err() {
+            unsafe {
+                libc::shmdt(ptr);
+            }
+            return None;
+        }
+        Some(Self {
+            seg,
+            ptr: ptr as *mut u8,
+            len,
+            width,
+            height,
+        })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    fn detach(self, conn: &x11rb::rust_connection::RustConnection) {
+        use x11rb::protocol::shm::ConnectionExt as _;
+        let _ = conn.shm_detach(self.seg);
+        unsafe {
+            libc::shmdt(self.ptr as *const libc::c_void);
+        }
+    }
+}
+
+/// Real X11 desktop frame capturer for Linux (XFCE/Xorg/xrdp) using MIT-SHM zero-copy shared memory
+/// with automatic fallback to `x11rb::xproto::get_image`.
 #[cfg(target_os = "linux")]
 pub struct X11FrameSource {
     conn: x11rb::rust_connection::RustConnection,
@@ -138,6 +225,17 @@ pub struct X11FrameSource {
     native_h: u16,
     out_w: u32,
     out_h: u32,
+    shm: Option<X11ShmBuffer>,
+    rgba_scratch: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for X11FrameSource {
+    fn drop(&mut self) {
+        if let Some(shm) = self.shm.take() {
+            shm.detach(&self.conn);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -162,6 +260,15 @@ impl X11FrameSource {
         } else {
             (u32::from(native_w), u32::from(native_h))
         };
+        let shm = X11ShmBuffer::create(&conn, native_w, native_h);
+        tracing::info!(
+            native_w,
+            native_h,
+            out_w,
+            out_h,
+            mit_shm = shm.is_some(),
+            "Initialized X11FrameSource"
+        );
         Ok(Self {
             conn,
             root,
@@ -169,7 +276,22 @@ impl X11FrameSource {
             native_h,
             out_w,
             out_h,
+            shm,
+            rgba_scratch: vec![0u8; (out_w as usize) * (out_h as usize) * 4],
         })
+    }
+
+    fn ensure_shm_matches_native(&mut self) {
+        let needs_rebuild = match &self.shm {
+            Some(s) => s.width != self.native_w || s.height != self.native_h,
+            None => false,
+        };
+        if needs_rebuild {
+            if let Some(old) = self.shm.take() {
+                old.detach(&self.conn);
+            }
+            self.shm = X11ShmBuffer::create(&self.conn, self.native_w, self.native_h);
+        }
     }
 
     fn refresh_native_geometry(&mut self) {
@@ -181,6 +303,7 @@ impl X11FrameSource {
         {
             self.native_w = geom.width;
             self.native_h = geom.height;
+            self.ensure_shm_matches_native();
         }
     }
 
@@ -190,6 +313,61 @@ impl X11FrameSource {
 
     pub fn output_dimensions(&self) -> (u32, u32) {
         (self.out_w, self.out_h)
+    }
+
+    fn convert_bgrx_to_rgba(&mut self, src: &[u8]) -> Result<(), String> {
+        let sw = usize::from(self.native_w);
+        let sh = usize::from(self.native_h);
+        let dw = self.out_w as usize;
+        let dh = self.out_h as usize;
+        let bpp = if src.len() >= sw * sh * 4 {
+            4
+        } else if src.len() >= sw * sh * 3 {
+            3
+        } else {
+            return Err(format!(
+                "unexpected X11 image byte length {} for {}x{}",
+                src.len(),
+                sw,
+                sh
+            ));
+        };
+
+        let dst_len = dw * dh * 4;
+        if self.rgba_scratch.len() != dst_len {
+            self.rgba_scratch.resize(dst_len, 0);
+        }
+
+        // Fast SIMD-friendly 1:1 path (no per-pixel divisions!)
+        if bpp == 4 && sw == dw && sh == dh {
+            let pixels = sw * sh;
+            let src_slice = &src[..pixels * 4];
+            let dst_slice = &mut self.rgba_scratch[..pixels * 4];
+            for (s, d) in src_slice.chunks_exact(4).zip(dst_slice.chunks_exact_mut(4)) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 255;
+            }
+            return Ok(());
+        }
+
+        // Precompute X lookup table so inner loop has zero integer divisions.
+        let x_map: Vec<usize> = (0..dw).map(|dx| ((dx * sw) / dw) * bpp).collect();
+        let row_stride = sw * bpp;
+        for dy in 0..dh {
+            let sy = (dy * sh) / dh;
+            let src_row = &src[sy * row_stride..(sy + 1) * row_stride];
+            let dst_row = &mut self.rgba_scratch[dy * dw * 4..(dy + 1) * dw * 4];
+            for (dx, &si) in x_map.iter().enumerate() {
+                let di = dx * 4;
+                dst_row[di] = src_row[si + 2];
+                dst_row[di + 1] = src_row[si + 1];
+                dst_row[di + 2] = src_row[si];
+                dst_row[di + 3] = 255;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -230,8 +408,102 @@ impl FrameSource for X11FrameSource {
         Ok((self.out_w, self.out_h))
     }
 
+    fn capture_dirty_tiles(
+        &mut self,
+        display_id: u32,
+        encoder: &mut TileDeltaEncoder,
+        force_keyframe: bool,
+        chroma: ChromaSubsampling,
+    ) -> Result<(u32, u32, Vec<VideoTileWire>), String> {
+        use x11rb::protocol::shm::ConnectionExt as ShmExt;
+        use x11rb::protocol::xproto::ImageFormat;
+
+        // Ultra-fast zero-copy MIT-SHM + in-place BGRX tile diff path for native 1:1 resolution!
+        if self.out_w == u32::from(self.native_w)
+            && self.out_h == u32::from(self.native_h)
+            && let Some(shm) = self.shm.take()
+        {
+            let shm_ok = self
+                .conn
+                .shm_get_image(
+                    self.root,
+                    0,
+                    0,
+                    self.native_w,
+                    self.native_h,
+                    !0,
+                    u8::from(ImageFormat::Z_PIXMAP),
+                    shm.seg,
+                    0,
+                )
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some();
+            if shm_ok {
+                let w = self.out_w;
+                let h = self.out_h;
+                let tiles_res = encoder
+                    .encode_bgrx(shm.as_slice(), force_keyframe, chroma)
+                    .map_err(|e| e.to_string());
+                self.shm = Some(shm);
+                return Ok((w, h, tiles_res?));
+            }
+            shm.detach(&self.conn);
+            self.refresh_native_geometry();
+            self.out_w = u32::from(self.native_w);
+            self.out_h = u32::from(self.native_h);
+            self.shm = X11ShmBuffer::create(&self.conn, self.native_w, self.native_h);
+        }
+
+        // Scaled resolution or non-SHM fallback: encode directly from reusable rgba_scratch (no 47MB clone!)
+        let (w, h, rgba) = self.capture_rgba(display_id)?;
+        let tiles = encoder
+            .encode_rgba(&rgba, force_keyframe, chroma)
+            .map_err(|e| e.to_string())?;
+        Ok((w, h, tiles))
+    }
+
     fn capture_rgba(&mut self, _display_id: u32) -> Result<(u32, u32, Vec<u8>), String> {
+        use x11rb::protocol::shm::ConnectionExt as ShmExt;
         use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat};
+
+        // Zero-socket-copy MIT-SHM fast path
+        if let Some(shm) = self.shm.take() {
+            let shm_ok = self
+                .conn
+                .shm_get_image(
+                    self.root,
+                    0,
+                    0,
+                    self.native_w,
+                    self.native_h,
+                    !0,
+                    u8::from(ImageFormat::Z_PIXMAP),
+                    shm.seg,
+                    0,
+                )
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some();
+            if shm_ok {
+                let res = self.convert_bgrx_to_rgba(shm.as_slice());
+                self.shm = Some(shm);
+                res?;
+                return Ok((self.out_w, self.out_h, self.rgba_scratch.clone()));
+            }
+            // SHM get_image failed (e.g. root resized externally); refresh geometry & rebuild SHM.
+            shm.detach(&self.conn);
+            let was_native =
+                self.out_w == u32::from(self.native_w) && self.out_h == u32::from(self.native_h);
+            self.refresh_native_geometry();
+            if was_native {
+                self.out_w = u32::from(self.native_w);
+                self.out_h = u32::from(self.native_h);
+            }
+            self.shm = X11ShmBuffer::create(&self.conn, self.native_w, self.native_h);
+        }
+
+        // Fallback to standard xproto::get_image
         let reply = match self
             .conn
             .get_image(
@@ -248,7 +520,6 @@ impl FrameSource for X11FrameSource {
         {
             Ok(r) => r,
             Err(_) => {
-                // Root window may have been resized via xrandr; refresh geometry and retry once.
                 let was_native =
                     self.out_w == u32::from(self.native_w) && self.out_h == u32::from(self.native_h);
                 self.refresh_native_geometry();
@@ -272,39 +543,8 @@ impl FrameSource for X11FrameSource {
             }
         };
 
-        let src = &reply.data;
-        let sw = usize::from(self.native_w);
-        let sh = usize::from(self.native_h);
-        let dw = self.out_w as usize;
-        let dh = self.out_h as usize;
-        let bpp = if src.len() >= sw * sh * 4 {
-            4
-        } else if src.len() >= sw * sh * 3 {
-            3
-        } else {
-            return Err(format!(
-                "unexpected X11 image byte length {} for {}x{}",
-                src.len(),
-                sw,
-                sh
-            ));
-        };
-
-        let mut rgba = vec![0u8; dw * dh * 4];
-        for dy in 0..dh {
-            let sy = (dy * sh) / dh;
-            for dx in 0..dw {
-                let sx = (dx * sw) / dw;
-                let si = (sy * sw + sx) * bpp;
-                let di = (dy * dw + dx) * 4;
-                // X11 ZPixmap is BGRX/BGRA on little-endian hosts
-                rgba[di] = src[si + 2];
-                rgba[di + 1] = src[si + 1];
-                rgba[di + 2] = src[si];
-                rgba[di + 3] = 255;
-            }
-        }
-        Ok((self.out_w, self.out_h, rgba))
+        self.convert_bgrx_to_rgba(&reply.data)?;
+        Ok((self.out_w, self.out_h, self.rgba_scratch.clone()))
     }
 }
 

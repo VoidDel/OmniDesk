@@ -39,8 +39,19 @@ export interface ChatMessage {
   timestampMs: number;
 }
 
+export interface DecodedTilePayload {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  rgbaBase64: string;
+}
+
 export interface SessionFramePayload {
   rgbaBase64: string;
+  tiles?: DecodedTilePayload[];
+  netRttMs?: number;
+  frameMs?: number;
   telemetry: SessionTelemetry;
   privacyActive: boolean;
   displays: DisplayInfoWire[];

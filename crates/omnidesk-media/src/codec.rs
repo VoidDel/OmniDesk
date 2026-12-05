@@ -50,11 +50,18 @@ pub fn negotiate_codec(host: PeerCodecSupport, viewers: &[PeerCodecSupport]) -> 
     }
 }
 
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100000001b3);
+#[inline]
+fn fxhash_slice(mut hash: u64, bytes: &[u8]) -> u64 {
+    const K: u64 = 0x517cc1b727220a95;
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_ne_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        hash = (hash.rotate_left(5) ^ word).wrapping_mul(K);
+    }
+    for &b in chunks.remainder() {
+        hash = (hash.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
     }
     hash
 }
@@ -75,6 +82,74 @@ impl TileDeltaEncoder {
             height,
             tile_hashes: vec![0; cols * rows],
         }
+    }
+
+    /// Ultra-fast zero-copy BGRX/BGRA dirty-tile encoder (ideal for Linux X11 MIT-SHM shared memory).
+    /// Hashes BGRX rows directly in-place and converts BGRX->RGBA ONLY for tiles that actually changed!
+    pub fn encode_bgrx(
+        &mut self,
+        bgrx: &[u8],
+        force_keyframe: bool,
+        _chroma: ChromaSubsampling,
+    ) -> Result<Vec<VideoTileWire>, MediaCodecError> {
+        let expected = (self.width as usize) * (self.height as usize) * 4;
+        if bgrx.len() < expected {
+            return Err(MediaCodecError::BadDimensions);
+        }
+
+        let cols = self.width.div_ceil(TILE_SIZE);
+        let rows = self.height.div_ceil(TILE_SIZE);
+        let mut tiles = Vec::new();
+        let mut raw_tile = Vec::with_capacity((TILE_SIZE * TILE_SIZE * 4) as usize);
+        let stride = (self.width * 4) as usize;
+
+        for ty in 0..rows {
+            for tx in 0..cols {
+                let x0 = tx * TILE_SIZE;
+                let y0 = ty * TILE_SIZE;
+                let tw = (self.width - x0).min(TILE_SIZE);
+                let th = (self.height - y0).min(TILE_SIZE);
+                let row_bytes = (tw * 4) as usize;
+
+                // Hash BGRX directly in-place — zero allocation & zero swizzle for unchanged tiles!
+                let mut digest: u64 = 0xcbf29ce484222325;
+                let mut offset = (y0 as usize) * stride + (x0 as usize) * 4;
+                for _ in 0..th {
+                    digest = fxhash_slice(digest, &bgrx[offset..offset + row_bytes]);
+                    offset += stride;
+                }
+
+                let idx = (ty * cols + tx) as usize;
+                if !force_keyframe && self.tile_hashes[idx] == digest {
+                    continue;
+                }
+                self.tile_hashes[idx] = digest;
+
+                // Convert BGRX -> RGBA ONLY for this dirty 64x64 tile (16 KB!)
+                raw_tile.clear();
+                let mut copy_off = (y0 as usize) * stride + (x0 as usize) * 4;
+                for _ in 0..th {
+                    let row_src = &bgrx[copy_off..copy_off + row_bytes];
+                    for px in row_src.chunks_exact(4) {
+                        raw_tile.push(px[2]);
+                        raw_tile.push(px[1]);
+                        raw_tile.push(px[0]);
+                        raw_tile.push(255);
+                    }
+                    copy_off += stride;
+                }
+
+                let compressed = lz4_flex::compress_prepend_size(&raw_tile);
+                tiles.push(VideoTileWire {
+                    x: x0 as u16,
+                    y: y0 as u16,
+                    width: tw as u16,
+                    height: th as u16,
+                    lz4_rgba: compressed,
+                });
+            }
+        }
+        Ok(tiles)
     }
 
     pub fn encode_rgba(
@@ -99,20 +174,30 @@ impl TileDeltaEncoder {
                 let y0 = ty * TILE_SIZE;
                 let tw = (self.width - x0).min(TILE_SIZE);
                 let th = (self.height - y0).min(TILE_SIZE);
+                let row_bytes = (tw * 4) as usize;
+                let stride = (self.width * 4) as usize;
 
-                raw_tile.clear();
-                for row in 0..th {
-                    let start = (((y0 + row) * self.width + x0) * 4) as usize;
-                    let end = start + (tw * 4) as usize;
-                    raw_tile.extend_from_slice(&rgba[start..end]);
+                // Fast in-place 64-bit word hash BEFORE copying any bytes!
+                let mut digest: u64 = 0xcbf29ce484222325;
+                let mut offset = (y0 as usize) * stride + (x0 as usize) * 4;
+                for _ in 0..th {
+                    digest = fxhash_slice(digest, &rgba[offset..offset + row_bytes]);
+                    offset += stride;
                 }
 
                 let idx = (ty * cols + tx) as usize;
-                let digest = fnv1a64(&raw_tile);
                 if !force_keyframe && self.tile_hashes[idx] == digest {
                     continue;
                 }
                 self.tile_hashes[idx] = digest;
+
+                // Only copy & LZ4-compress tiles that actually changed!
+                raw_tile.clear();
+                let mut copy_off = (y0 as usize) * stride + (x0 as usize) * 4;
+                for _ in 0..th {
+                    raw_tile.extend_from_slice(&rgba[copy_off..copy_off + row_bytes]);
+                    copy_off += stride;
+                }
 
                 let compressed = lz4_flex::compress_prepend_size(&raw_tile);
                 tiles.push(VideoTileWire {
@@ -142,6 +227,24 @@ impl TileDeltaDecoder {
             height,
             canvas_rgba: vec![0u8; (width as usize) * (height as usize) * 4],
         }
+    }
+
+    /// Decompresses incoming dirty tiles directly for incremental Canvas `putImageData` rendering
+    /// without allocating or re-encoding a full 4K/5K framebuffer.
+    pub fn decode_dirty_tiles(
+        tiles: &[VideoTileWire],
+    ) -> Result<Vec<(u16, u16, u16, u16, Vec<u8>)>, MediaCodecError> {
+        let mut out = Vec::with_capacity(tiles.len());
+        for tile in tiles {
+            let raw = lz4_flex::decompress_size_prepended(&tile.lz4_rgba)
+                .map_err(|e| MediaCodecError::Decompress(e.to_string()))?;
+            let expected = usize::from(tile.width) * usize::from(tile.height) * 4;
+            if raw.len() != expected {
+                return Err(MediaCodecError::BadDimensions);
+            }
+            out.push((tile.x, tile.y, tile.width, tile.height, raw));
+        }
+        Ok(out)
     }
 
     pub fn apply_tiles(&mut self, tiles: &[VideoTileWire]) -> Result<&[u8], MediaCodecError> {
