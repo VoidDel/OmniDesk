@@ -33,6 +33,7 @@ export type SettingsTab =
   | 'about';
 
 let nextToastId = 1;
+export const DEFAULT_CONSOLE_URL = 'https://omnidesk.omnikoi.com';
 const ACCOUNT_STORAGE_KEY = 'omnidesk.desktop.account.v1';
 
 interface PersistedAccountSession {
@@ -153,7 +154,10 @@ export const useApp = create<AppStore>((set, get) => ({
       selected: true,
     },
   ],
-  consoleUrl: storedAccount?.consoleUrl ?? 'http://127.0.0.1:36590',
+  consoleUrl:
+    storedAccount?.consoleUrl && storedAccount.consoleUrl !== 'http://127.0.0.1:36590'
+      ? storedAccount.consoleUrl
+      : DEFAULT_CONSOLE_URL,
   accountToken: storedAccount?.accountToken ?? null,
   accountUser: storedAccount?.accountUser ?? null,
   privateServers: [],
@@ -246,8 +250,17 @@ export const useApp = create<AppStore>((set, get) => ({
   },
 
   startRemoteSession: async (targetId) => {
-    const sessionId = await api.openRemoteSession(targetId);
-    set({ activeSession: { sessionId, targetId } });
+    const { consoleUrl, accountToken, accountUser, notify } = get();
+    try {
+      const sessionId = await api.openRemoteSession(targetId, {
+        consoleUrl,
+        accessToken: accountToken ?? undefined,
+        groupHashHex: accountUser?.groupHashHex ?? undefined,
+      });
+      set({ activeSession: { sessionId, targetId } });
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error');
+    }
   },
 
   endRemoteSession: async () => {

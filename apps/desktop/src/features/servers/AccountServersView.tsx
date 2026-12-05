@@ -15,7 +15,6 @@ interface ServerConfigDraft {
 
 export function AccountServersView() {
   const consoleUrl = useApp((s) => s.consoleUrl);
-  const setConsoleUrl = useApp((s) => s.setConsoleUrl);
   const accountToken = useApp((s) => s.accountToken);
   const accountUser = useApp((s) => s.accountUser);
   const privateServers = useApp((s) => s.privateServers);
@@ -96,13 +95,6 @@ export function AccountServersView() {
                   void handleLogin();
                 }}
               >
-                <input
-                  className="inp"
-                  value={consoleUrl}
-                  onChange={(e) => setConsoleUrl(e.target.value)}
-                  placeholder="Management Server URL (e.g. https://console.example.com)"
-                  spellCheck={false}
-                />
                 <input
                   className="inp"
                   value={identifier}

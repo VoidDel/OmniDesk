@@ -194,9 +194,17 @@ export const api = {
     return invoke<string>('rotate_one_time_code');
   },
 
-  async openRemoteSession(targetId: string): Promise<string> {
+  async openRemoteSession(
+    targetId: string,
+    opts?: { consoleUrl?: string; accessToken?: string; groupHashHex?: string },
+  ): Promise<string> {
     if (!isTauri()) return `mock-${targetId}`;
-    return invoke<string>('open_remote_session', { targetId });
+    return invoke<string>('open_remote_session', {
+      targetId,
+      consoleUrl: opts?.consoleUrl ?? null,
+      accessToken: opts?.accessToken ?? null,
+      groupHashHex: opts?.groupHashHex ?? null,
+    });
   },
 
   async pollSessionFrame(sessionId: string): Promise<SessionFramePayload> {
@@ -216,6 +224,16 @@ export const api = {
   async sendSessionPointer(sessionId: string, x: number, y: number): Promise<void> {
     if (!isTauri()) return;
     return invoke<void>('send_session_pointer', { sessionId, x, y });
+  },
+
+  async sendSessionButton(sessionId: string, button: number, pressed: boolean): Promise<void> {
+    if (!isTauri()) return;
+    return invoke<void>('send_session_button', { sessionId, button, pressed });
+  },
+
+  async sendSessionWheel(sessionId: string, deltaY: number): Promise<void> {
+    if (!isTauri()) return;
+    return invoke<void>('send_session_wheel', { sessionId, deltaY });
   },
 
   async setSessionPrivacy(sessionId: string, enabled: boolean): Promise<boolean> {

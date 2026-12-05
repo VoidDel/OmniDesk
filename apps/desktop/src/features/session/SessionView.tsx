@@ -32,30 +32,37 @@ export function SessionView({
 
   useEffect(() => {
     let active = true;
-    const timer = window.setInterval(async () => {
-      try {
-        const frame = await api.pollSessionFrame(sessionId);
-        if (!active) return;
-        setTelemetry(frame.telemetry);
-        setPrivacyOn(frame.privacyActive);
-        const canvas = canvasRef.current;
-        if (!canvas) return;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return;
-        const raw = atob(frame.rgbaBase64);
-        const bytes = new Uint8ClampedArray(raw.length);
-        for (let i = 0; i < raw.length; i++) {
-          bytes[i] = raw.charCodeAt(i);
+    const pump = async () => {
+      while (active) {
+        try {
+          const frame = await api.pollSessionFrame(sessionId);
+          if (!active) return;
+          setTelemetry(frame.telemetry);
+          setPrivacyOn(frame.privacyActive);
+          const canvas = canvasRef.current;
+          if (canvas) {
+            if (canvas.width !== frame.telemetry.width) canvas.width = frame.telemetry.width;
+            if (canvas.height !== frame.telemetry.height) canvas.height = frame.telemetry.height;
+            const ctx = canvas.getContext('2d');
+            if (ctx) {
+              const raw = atob(frame.rgbaBase64);
+              const bytes = new Uint8ClampedArray(raw.length);
+              for (let i = 0; i < raw.length; i++) {
+                bytes[i] = raw.charCodeAt(i);
+              }
+              const img = new ImageData(bytes, frame.telemetry.width, frame.telemetry.height);
+              ctx.putImageData(img, 0, 0);
+            }
+          }
+        } catch {
+          // Ignore transient poll errors while closing
         }
-        const img = new ImageData(bytes, frame.telemetry.width, frame.telemetry.height);
-        ctx.putImageData(img, 0, 0);
-      } catch {
-        // Ignore transient poll errors while closing
+        await new Promise((r) => window.setTimeout(r, 35));
       }
-    }, 50);
+    };
+    void pump();
     return () => {
       active = false;
-      window.clearInterval(timer);
     };
   }, [sessionId]);
 
@@ -158,6 +165,16 @@ export function SessionView({
             const x = Math.round(((e.clientX - rect.left) / Math.max(1, rect.width)) * w);
             const y = Math.round(((e.clientY - rect.top) / Math.max(1, rect.height)) * h);
             void api.sendSessionPointer(sessionId, x, y);
+          }}
+          onPointerDown={(e) => {
+            void api.sendSessionButton(sessionId, e.button, true);
+          }}
+          onPointerUp={(e) => {
+            void api.sendSessionButton(sessionId, e.button, false);
+          }}
+          onContextMenu={(e) => e.preventDefault()}
+          onWheel={(e) => {
+            void api.sendSessionWheel(sessionId, e.deltaY < 0 ? 1 : -1);
           }}
         />
         {chatOpen && (

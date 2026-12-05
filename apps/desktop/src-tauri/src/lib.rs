@@ -20,7 +20,7 @@ use omnidesk_net::{
     load_or_generate_device_identity,
 };
 use omnidesk_privacy::{PrivacyManager, PrivacyState};
-use omnidesk_proto::{ChromaSubsampling, CodecFormat, SessionMessage};
+use omnidesk_proto::{ChromaSubsampling, CodecFormat, MouseButtonWire, SessionMessage};
 use omnidesk_ssh::PersistentPtyManager;
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
@@ -237,75 +237,87 @@ fn rotate_one_time_code(state: State<'_, Arc<AppState>>) -> String {
 async fn open_remote_session(
     state: State<'_, Arc<AppState>>,
     target_id: String,
+    console_url: Option<String>,
+    access_token: Option<String>,
+    group_hash_hex: Option<String>,
 ) -> Result<String, String> {
-    let clean_target: String = target_id.chars().filter(|c| c.is_ascii_digit()).collect();
-    let console_url = state.settings.read().network.console_url.clone();
+    let trimmed = target_id.trim();
     let session_id = Uuid::new_v4().to_string();
 
-    // Attempt real Console SignedNetMap -> Server -> E2EE P2P UDP connection first!
-    if clean_target.len() == 9 && !console_url.trim().is_empty() {
-        let data_dir = directories::ProjectDirs::from("com", "omnidesk", "OmniDesk")
-            .map(|d| d.data_local_dir().to_path_buf())
-            .unwrap_or_else(|| std::env::temp_dir().join("omnidesk-desktop"));
-        if let Ok((sk, _, _)) = load_or_generate_device_identity(&data_dir)
-            && let Ok(client) = ConsoleNetClient::new(&console_url)
-        {
-            let netmap_and_group = if let (Ok(u), Ok(p)) = (
-                std::env::var("OMNIDESK_USERNAME"),
-                std::env::var("OMNIDESK_PASSWORD"),
-            ) {
-                match client.login(&u, &p, "OmniDesk-Desktop").await {
-                    Ok(auth) => client
-                        .fetch_account_netmap(&auth.access_token)
-                        .await
-                        .ok()
-                        .map(|nm| (nm, auth.group_hash)),
-                    Err(_) => None,
-                }
-            } else {
-                client.fetch_public_netmap().await.ok().map(|nm| (nm, None))
-            };
-
-            if let Some((netmap, group_hash)) = netmap_and_group
-                && let Ok(node) = ConsoleNetClient::select_online_node(&netmap)
-                && let Ok(p2p) = connect_to_remote_host(&node, &sk, &clean_target, group_hash).await
-            {
-                let path_desc = format!("{:?}", p2p.path);
-                state.sessions.lock().insert(
-                    session_id.clone(),
-                    ActiveRemoteSession::P2p(Box::new(LiveP2pGuiSession {
-                        session: p2p,
-                        decoder: None,
-                        width: 800,
-                        height: 600,
-                        seq: 0,
-                        negotiated_codec: CodecFormat::TileLz4,
-                        chroma: ChromaSubsampling::Yuv420,
-                        keyboard_mode: KeyboardMode::Auto,
-                    })),
-                );
-                state.audit.record(
-                    now_epoch_ms(),
-                    AuditKind::SessionAccepted,
-                    &clean_target,
-                    format!("Established real E2EE P2P session ({session_id}) via {path_desc}"),
-                );
-                return Ok(session_id);
-            }
-        }
+    if trimmed.eq_ignore_ascii_case("demo") || trimmed.eq_ignore_ascii_case("loopback") {
+        let pipeline = EncryptedSessionPipeline::establish_loopback(640, 360)?;
+        state
+            .sessions
+            .lock()
+            .insert(session_id.clone(), ActiveRemoteSession::Loopback(pipeline));
+        return Ok(session_id);
     }
 
-    // Fallback to local E2EE loopback preview when target is offline or Console credentials are not set
-    let pipeline = EncryptedSessionPipeline::establish_loopback(640, 360)?;
-    state
-        .sessions
-        .lock()
-        .insert(session_id.clone(), ActiveRemoteSession::Loopback(pipeline));
+    let clean_target: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+    if clean_target.len() != 9 {
+        return Err("请输入有效的 9 位设备识别码（例如 176878045）".to_owned());
+    }
+
+    let effective_console = console_url
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| state.settings.read().network.console_url.clone());
+
+    let data_dir = directories::ProjectDirs::from("com", "omnidesk", "OmniDesk")
+        .map(|d| d.data_local_dir().to_path_buf())
+        .unwrap_or_else(|| std::env::temp_dir().join("omnidesk-desktop"));
+    let (sk, _, _) = load_or_generate_device_identity(&data_dir)?;
+    let client = ConsoleNetClient::new(&effective_console)?;
+
+    let (netmap, group_hash) = if let Some(tok) = access_token.filter(|t| !t.trim().is_empty()) {
+        let nm = match client.fetch_account_netmap(&tok).await {
+            Ok(nm) => nm,
+            Err(_) => client.fetch_public_netmap().await?,
+        };
+        let gh = group_hash_hex.as_deref().and_then(|h| {
+            let h = h.trim();
+            if h.len() != 64 {
+                return None;
+            }
+            let mut out = [0u8; 32];
+            for i in 0..32 {
+                out[i] = u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).ok()?;
+            }
+            Some(out)
+        });
+        (nm, gh)
+    } else if let (Ok(u), Ok(p)) = (
+        std::env::var("OMNIDESK_USERNAME"),
+        std::env::var("OMNIDESK_PASSWORD"),
+    ) {
+        let auth = client.login(&u, &p, "OmniDesk-Desktop").await?;
+        let nm = client.fetch_account_netmap(&auth.access_token).await?;
+        (nm, auth.group_hash)
+    } else {
+        let nm = client.fetch_public_netmap().await?;
+        (nm, None)
+    };
+
+    let node = ConsoleNetClient::select_online_node(&netmap)?;
+    let p2p = connect_to_remote_host(&node, &sk, &clean_target, group_hash).await?;
+    let path_desc = format!("{:?}", p2p.path);
+    state.sessions.lock().insert(
+        session_id.clone(),
+        ActiveRemoteSession::P2p(Box::new(LiveP2pGuiSession {
+            session: p2p,
+            decoder: None,
+            width: 800,
+            height: 450,
+            seq: 0,
+            negotiated_codec: CodecFormat::TileLz4,
+            chroma: ChromaSubsampling::Yuv420,
+            keyboard_mode: KeyboardMode::Auto,
+        })),
+    );
     state.audit.record(
         now_epoch_ms(),
         AuditKind::SessionAccepted,
-        &target_id,
-        format!("Established E2EE loopback session ({session_id})"),
+        &clean_target,
+        format!("Established real E2EE P2P session ({session_id}) via {path_desc}"),
     );
     Ok(session_id)
 }
@@ -455,6 +467,84 @@ async fn send_session_pointer(
         x,
         y,
         relative: false,
+    };
+    match active {
+        ActiveRemoteSession::Loopback(mut pipe) => {
+            let res = pipe.send_input(&msg).map(|_| ());
+            state
+                .sessions
+                .lock()
+                .insert(session_id, ActiveRemoteSession::Loopback(pipe));
+            res
+        }
+        ActiveRemoteSession::P2p(mut live) => {
+            let res = live.session.send_message(&msg).await.map(|_| ());
+            state
+                .sessions
+                .lock()
+                .insert(session_id, ActiveRemoteSession::P2p(live));
+            res
+        }
+    }
+}
+
+#[tauri::command]
+async fn send_session_button(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    button: u8,
+    pressed: bool,
+) -> Result<(), String> {
+    let active = {
+        let mut map = state.sessions.lock();
+        map.remove(&session_id)
+            .ok_or_else(|| "session not found".to_owned())?
+    };
+    let btn = match button {
+        1 => MouseButtonWire::Middle,
+        2 => MouseButtonWire::Right,
+        3 => MouseButtonWire::Back,
+        4 => MouseButtonWire::Forward,
+        _ => MouseButtonWire::Left,
+    };
+    let msg = SessionMessage::PointerButton {
+        button: btn,
+        pressed,
+    };
+    match active {
+        ActiveRemoteSession::Loopback(mut pipe) => {
+            let res = pipe.send_input(&msg).map(|_| ());
+            state
+                .sessions
+                .lock()
+                .insert(session_id, ActiveRemoteSession::Loopback(pipe));
+            res
+        }
+        ActiveRemoteSession::P2p(mut live) => {
+            let res = live.session.send_message(&msg).await.map(|_| ());
+            state
+                .sessions
+                .lock()
+                .insert(session_id, ActiveRemoteSession::P2p(live));
+            res
+        }
+    }
+}
+
+#[tauri::command]
+async fn send_session_wheel(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    delta_y: i32,
+) -> Result<(), String> {
+    let active = {
+        let mut map = state.sessions.lock();
+        map.remove(&session_id)
+            .ok_or_else(|| "session not found".to_owned())?
+    };
+    let msg = SessionMessage::PointerWheel {
+        delta_x: 0,
+        delta_y,
     };
     match active {
         ActiveRemoteSession::Loopback(mut pipe) => {
@@ -702,6 +792,8 @@ pub fn run() {
             poll_session_frame,
             configure_session_media,
             send_session_pointer,
+            send_session_button,
+            send_session_wheel,
             set_session_privacy,
             close_remote_session,
             list_lan_peers,
