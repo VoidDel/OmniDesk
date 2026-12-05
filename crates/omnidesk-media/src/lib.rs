@@ -243,7 +243,8 @@ impl FrameSource for X11FrameSource {
                 self.native_h,
                 !0,
             )
-            .and_then(|c| c.reply())
+            .map_err(|e| e.to_string())
+            .and_then(|c| c.reply().map_err(|e| e.to_string()))
         {
             Ok(r) => r,
             Err(_) => {
