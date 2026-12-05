@@ -1,4 +1,4 @@
-import type { ThemeMode } from '@omnidesk/ui-shared';
+import { formatDeviceId, type ThemeMode } from '@omnidesk/ui-shared';
 import { isTauri } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { builtinThemes, summarize, type Platform, type ThemeSummary } from 'omni-ui';
@@ -14,20 +14,16 @@ import { useApp, type NavSection, type SettingsTab } from '../../store/app';
 const NAV_ITEMS: readonly { id: Exclude<NavSection, 'settings'>; icon: IconName }[] = [
   { id: 'remote', icon: 'monitor' },
   { id: 'devices', icon: 'grid' },
-  { id: 'servers', icon: 'globe' },
-  { id: 'recent', icon: 'history' },
-  { id: 'lan', icon: 'radar' },
   { id: 'terminals', icon: 'terminal' },
   { id: 'transfers', icon: 'folderOpen' },
-  { id: 'diagnostics', icon: 'shareNodes' },
+  { id: 'network', icon: 'globe' },
 ];
 
 const SETTINGS_TABS: readonly { id: SettingsTab; icon: IconName }[] = [
   { id: 'general', icon: 'layout' },
   { id: 'appearance', icon: 'palette' },
-  { id: 'network', icon: 'globe' },
+  { id: 'network', icon: 'shareNodes' },
   { id: 'security', icon: 'shield' },
-  { id: 'display', icon: 'sliders' },
   { id: 'about', icon: 'info' },
 ];
 
@@ -161,12 +157,13 @@ export function TitleBar({ platform }: { platform: Platform }) {
     i18n: { language },
   } = useTranslation();
   const section = useApp((s) => s.section);
+  const activeSession = useApp((s) => s.activeSession);
   const quickTarget = useApp((s) => s.quickTarget);
   const setQuickTarget = useApp((s) => s.setQuickTarget);
+  const connectTo = useApp((s) => s.connectTo);
   const appearance = useApp((s) => s.settings.appearance);
   const lang = useApp((s) => s.settings.language || 'auto');
   const save = useApp((s) => s.saveSettings);
-  const notify = useApp((s) => s.notify);
   const dark = isDark(appearance.mode);
 
   const themeItems = (): MenuItem[] => {
@@ -206,7 +203,7 @@ export function TitleBar({ platform }: { platform: Platform }) {
     const pick = (l: string) => () => void save((s) => (s.language = l));
     return [
       {
-        label: `Auto (${LANGUAGE_NAMES[systemLang()]})`,
+        label: t('shell.languageAuto', { name: LANGUAGE_NAMES[systemLang()] }),
         checked: lang === 'auto',
         run: pick('auto'),
       },
@@ -226,7 +223,7 @@ export function TitleBar({ platform }: { platform: Platform }) {
       <div className="tb-side" data-tauri-drag-region>
         <div className="ttl" data-tauri-drag-region>
           <b role="heading" aria-level={1}>
-            {t(`shell.nav.${section}`)}
+            {activeSession && section === 'remote' ? t('session.title') : t(`shell.nav.${section}`)}
           </b>
         </div>
       </div>
@@ -237,11 +234,13 @@ export function TitleBar({ platform }: { platform: Platform }) {
           type="search"
           value={quickTarget}
           placeholder={t('shell.search.placeholder')}
+          aria-label={t('shell.search.label')}
           spellCheck={false}
           onChange={(e) => setQuickTarget(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && quickTarget.trim()) {
-              notify(`Connecting to ${quickTarget.trim()}…`);
+              void connectTo(quickTarget);
+              setQuickTarget('');
             }
           }}
         />
@@ -285,7 +284,7 @@ export function Sidebar({ platform }: { platform: Platform }) {
           {brand}
         </div>
       )}
-      <nav className="sb-nav" aria-label="Main navigation">
+      <nav className="sb-nav" aria-label={t('shell.mainNav')}>
         {NAV_ITEMS.map((it) => (
           <button
             key={it.id}
@@ -342,20 +341,35 @@ export function Sidebar({ platform }: { platform: Platform }) {
 export function StatusBar() {
   const { t } = useTranslation();
   const nodes = useApp((s) => s.nodes);
-  const active = nodes.find((n) => n.selected) ?? nodes[0];
+  const onlineNodes = nodes.filter((n) => n.online !== false);
+  const active = onlineNodes.find((n) => n.selected) ?? onlineNodes[0];
   const version = useApp((s) => s.version);
+  const activeSession = useApp((s) => s.activeSession);
 
   return (
     <footer className="statusbar">
       <div className="lft">
         <span className="desk-dot ok" />
-        <span>{t('app.ready')}</span>
+        <span>
+          {activeSession
+            ? t('status.inSession', { id: formatDeviceId(activeSession.targetId) })
+            : t('app.ready')}
+        </span>
       </div>
       <div className="mid">
-        {active ? `${active.region} · ${active.rttMs} ms · ${(active.lossRatio * 100).toFixed(0)}% loss` : ''}
+        {active
+          ? t('status.node', {
+              region: active.region,
+              rtt: active.rttMs,
+              loss: (active.lossRatio * 100).toFixed(0),
+            })
+          : ''}
       </div>
       <div className="rgt">
-        <span>UDP P2P + PeerRelay</span>
+        <span>
+          <Icon name="lock" />
+          {t('status.e2ee')}
+        </span>
         <span>v{version}</span>
       </div>
     </footer>

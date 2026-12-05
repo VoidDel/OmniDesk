@@ -1,171 +1,414 @@
-import { formatBytes } from '@omnidesk/ui-shared';
+import { formatBytes, formatDeviceId } from '@omnidesk/ui-shared';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 
 import { FileIcon, Icon } from '../../components/Icon';
-import { Segmented, Switch } from '../../components/ui';
-import { api, type DirectoryEntryInfo, type PacerModeWire, type PacerSnapshot } from '../../lib/api';
+import { EmptyState, Panel, Pill } from '../../components/layout';
+import { Segmented } from '../../components/ui';
+import {
+  api,
+  type DirectoryEntryInfo,
+  type PacerModeWire,
+  type PacerSnapshot,
+} from '../../lib/api';
 import { useApp } from '../../store/app';
 
 type UiPacerChoice = 'auto' | 'cap20' | 'unlimited';
 
+const PACER_MODE: Record<UiPacerChoice, PacerModeWire> = {
+  auto: { mode: 'auto_scavenger' },
+  cap20: { mode: 'fixed_cap_kbps', kbps: 20_000 },
+  unlimited: { mode: 'unlimited' },
+};
+
+function parentDirOf(currentPath: string): string | null {
+  const normalized = currentPath.replace(/[/\\]+$/, '');
+  if (!normalized) return null;
+  const slashIdx = Math.max(normalized.lastIndexOf('/'), normalized.lastIndexOf('\\'));
+  if (slashIdx <= 0) return null;
+  const parent = normalized.slice(0, slashIdx);
+  if (/^[A-Za-z]:$/.test(parent)) return `${parent}\\`;
+  return parent;
+}
+
 export function FileTransferView() {
+  const { t } = useTranslation();
   const notify = useApp((s) => s.notify);
+  const activeSession = useApp((s) => s.activeSession);
+  const setSection = useApp((s) => s.setSection);
   const localScrollRef = useRef<HTMLDivElement>(null);
+  const remoteScrollRef = useRef<HTMLDivElement>(null);
+
+  const [localPath, setLocalPath] = useState('');
   const [entries, setEntries] = useState<DirectoryEntryInfo[]>([]);
+  const [remotePath, setRemotePath] = useState('');
+  const [remoteEntries, setRemoteEntries] = useState<DirectoryEntryInfo[]>([]);
+  const [busyFile, setBusyFile] = useState<string | null>(null);
   const [choice, setChoice] = useState<UiPacerChoice>('auto');
-  const [screenMotion, setScreenMotion] = useState(false);
   const [snapshot, setSnapshot] = useState<PacerSnapshot | null>(null);
 
-  useEffect(() => {
-    void api.listDirectoryEntries().then(setEntries);
+  const loadLocal = useCallback(async (targetPath?: string) => {
+    const res = await api.browseLocalDirectory(targetPath);
+    setLocalPath(res.currentPath);
+    setEntries(
+      [...res.entries].sort(
+        (a, b) => Number(b.isDir) - Number(a.isDir) || a.name.localeCompare(b.name),
+      ),
+    );
   }, []);
 
+  const loadRemote = useCallback(
+    async (targetPath?: string) => {
+      if (!activeSession) {
+        setRemotePath('');
+        setRemoteEntries([]);
+        return;
+      }
+      try {
+        const res = await api.listRemoteDirectory(activeSession.sessionId, targetPath);
+        setRemotePath(res.currentPath);
+        setRemoteEntries(
+          [...res.entries].sort(
+            (a, b) => Number(b.isDir) - Number(a.isDir) || a.name.localeCompare(b.name),
+          ),
+        );
+      } catch (err) {
+        notify(t('transfers.toast.failed', { reason: String(err) }), 'error');
+      }
+    },
+    [activeSession, notify, t],
+  );
+
   useEffect(() => {
-    const mode: PacerModeWire =
-      choice === 'auto'
-        ? { mode: 'auto_scavenger' }
-        : choice === 'cap20'
-          ? { mode: 'fixed_cap_kbps', kbps: 20_000 }
-          : { mode: 'unlimited' };
+    void loadLocal();
+  }, [loadLocal]);
 
-    void api
-      .evaluateScavengerPacer(mode, {
+  useEffect(() => {
+    void loadRemote();
+  }, [loadRemote]);
+
+  useEffect(() => {
+    let alive = true;
+    const refreshPacer = async () => {
+      let videoTargetKbps = 1_200;
+      let rtQueueMs = 2.0;
+      let inMotion = false;
+      if (activeSession) {
+        try {
+          const frame = await api.pollSessionFrame(activeSession.sessionId);
+          videoTargetKbps = frame.telemetry.targetBitrateKbps;
+          rtQueueMs = frame.telemetry.queuingDelayMs;
+          inMotion = frame.telemetry.dirtyTiles > 2;
+        } catch {
+          // Session idle
+        }
+      }
+      const snap = await api.evaluateScavengerPacer(PACER_MODE[choice], {
         estimatedLinkKbps: 60_000,
-        videoTargetKbps: screenMotion ? 26_000 : 1_200,
-        rtQueuingDelayMs: screenMotion ? 11.5 : 2.4,
-        bulkQueuingDelayMs: screenMotion ? 12.0 : 3.0,
-        screenInMotion: screenMotion,
-      })
-      .then(setSnapshot);
-  }, [choice, screenMotion]);
+        videoTargetKbps,
+        rtQueuingDelayMs: rtQueueMs,
+        bulkQueuingDelayMs: busyFile ? Math.max(4.5, rtQueueMs) : 1.5,
+        screenInMotion: inMotion,
+      });
+      if (alive) setSnapshot(snap);
+    };
+    void refreshPacer();
+    const timer = window.setInterval(() => void refreshPacer(), 2500);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [choice, activeSession, busyFile]);
 
-  const rowVirtualizer = useVirtualizer({
+  const localVirtualizer = useVirtualizer({
     count: entries.length,
     getScrollElement: () => localScrollRef.current,
-    estimateSize: () => 40,
+    estimateSize: () => 36,
     overscan: 8,
   });
 
+  const remoteVirtualizer = useVirtualizer({
+    count: remoteEntries.length,
+    getScrollElement: () => remoteScrollRef.current,
+    estimateSize: () => 36,
+    overscan: 8,
+  });
+
+  const sendFile = async (item: DirectoryEntryInfo) => {
+    if (!activeSession) return;
+    setBusyFile(item.path);
+    notify(t('transfers.toast.queued', { name: item.name }), 'info');
+    try {
+      await api.sendFileToRemote(activeSession.sessionId, item.path);
+      notify(t('transfers.toast.sent', { name: item.name }), 'success');
+      await loadRemote(remotePath || undefined);
+    } catch (err) {
+      notify(t('transfers.toast.failed', { reason: String(err) }), 'error');
+    } finally {
+      setBusyFile(null);
+    }
+  };
+
+  const pullFile = async (item: DirectoryEntryInfo) => {
+    if (!activeSession) return;
+    setBusyFile(item.path);
+    notify(t('transfers.toast.pulling', { name: item.name }), 'info');
+    try {
+      await api.pullFileFromRemote(
+        activeSession.sessionId,
+        item.path,
+        localPath || undefined,
+      );
+      notify(t('transfers.toast.pulled', { name: item.name }), 'success');
+      await loadLocal(localPath || undefined);
+    } catch (err) {
+      notify(t('transfers.toast.failed', { reason: String(err) }), 'error');
+    } finally {
+      setBusyFile(null);
+    }
+  };
+
+  const localParent = parentDirOf(localPath);
+  const remoteParent = parentDirOf(remotePath);
+
   return (
-    <div className="desk-home">
-      <article className="desk-card">
-        <div className="desk-card-head" style={{ justifyContent: 'space-between' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <Icon name="sliders" />
-            <h2>Dual-Plane UDP & ScavengerPacer QoS</h2>
-          </div>
-          {snapshot && (
-            <span className="desk-muted">
-              Bulk Rate: <strong>{(snapshot.allowedBulkKbps / 1000).toFixed(1)} Mbps</strong> · Queue:{' '}
-              {snapshot.observedQueueMs.toFixed(1)} ms ·{' '}
-              {snapshot.yieldingToScreen ? 'Yielding to 60 FPS Screen' : 'Scavenging Spare Bandwidth'}
-            </span>
-          )}
-        </div>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '16px', alignItems: 'center' }}>
+    <div className="pg fill">
+      <Panel
+        icon="gauge"
+        title={t('transfers.speed.title')}
+        desc={t(`transfers.speed.desc.${choice}`)}
+        actions={
+          snapshot && (
+            <div className="pacer-stats">
+              <Pill tone="accent" dot={false}>
+                <span className="num">
+                  {t('transfers.speed.rate', {
+                    mbps: (snapshot.allowedBulkKbps / 1000).toFixed(1),
+                  })}
+                </span>
+              </Pill>
+              {snapshot.yieldingToScreen ? (
+                <Pill tone="warn">{t('transfers.speed.yielding')}</Pill>
+              ) : (
+                <Pill tone="ok">{t('transfers.speed.full')}</Pill>
+              )}
+            </div>
+          )
+        }
+        footer={
           <Segmented<UiPacerChoice>
-            label="Bulk Transfer Rate Limiter"
+            label={t('transfers.speed.title')}
             value={choice}
             onChange={setChoice}
             options={[
-              ['auto', 'Auto Scavenger (8 ms Queue Budget)'],
-              ['cap20', 'Fixed 20 Mbps Cap'],
-              ['unlimited', 'Unlimited'],
+              ['auto', t('transfers.speed.auto')],
+              ['cap20', t('transfers.speed.cap20')],
+              ['unlimited', t('transfers.speed.unlimited')],
             ]}
           />
-          <Switch
-            checked={screenMotion}
-            onChange={setScreenMotion}
-            label="Simulate High-Motion Screen Stream Spike"
-          />
-        </div>
-      </article>
+        }
+      />
 
-      <section className="desk-hero-grid" style={{ marginTop: '14px' }}>
-        <article className="desk-card">
-          <div className="desk-card-head">
-            <Icon name="folderOpen" />
-            <h2>Local Workspace ({entries.length} items)</h2>
+      <div className="xfer">
+        <Panel
+          className="grow"
+          icon="drive"
+          title={t('transfers.local.title')}
+          desc={
+            localPath
+              ? `${localPath} · ${t('transfers.local.count', { count: entries.length })}`
+              : t('transfers.local.count', { count: entries.length })
+          }
+          actions={
+            <>
+              <button
+                type="button"
+                className="iconbtn sm"
+                disabled={!localParent}
+                title={t('transfers.up')}
+                aria-label={t('transfers.up')}
+                onClick={() => localParent && void loadLocal(localParent)}
+              >
+                <Icon name="chevronUp" />
+              </button>
+              <button
+                type="button"
+                className="iconbtn sm"
+                title={t('transfers.refresh')}
+                aria-label={t('transfers.refresh')}
+                onClick={() => void loadLocal(localPath || undefined)}
+              >
+                <Icon name="refresh" />
+              </button>
+            </>
+          }
+          list
+        >
+          <div className="thead" role="row">
+            <span>{t('transfers.col.name')}</span>
+            <span className="num">{t('transfers.col.size')}</span>
+            <span />
           </div>
-          <div
-            ref={localScrollRef}
-            style={{ height: '300px', overflow: 'auto', position: 'relative' }}
-          >
-            <div style={{ height: `${rowVirtualizer.getTotalSize()}px`, position: 'relative' }}>
-              {rowVirtualizer.getVirtualItems().map((vRow) => {
+          <div ref={localScrollRef} className="xfer-scroll">
+            <div className="rows" style={{ height: localVirtualizer.getTotalSize() }}>
+              {localVirtualizer.getVirtualItems().map((vRow) => {
                 const item = entries[vRow.index];
                 return (
                   <div
                     key={item.path}
-                    className="desk-node-row"
-                    style={{
-                      position: 'absolute',
-                      top: 0,
-                      left: 0,
-                      width: '100%',
-                      height: `${vRow.size}px`,
-                      transform: `translateY(${vRow.start}px)`,
-                    }}
+                    className="trow"
+                    style={{ transform: `translateY(${vRow.start}px)`, height: vRow.size }}
                   >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <span className="nm">
                       <FileIcon name={item.name} isDir={item.isDir} />
-                      <span>{item.name}</span>
-                    </div>
-                    <div className="desk-inline-actions">
-                      {!item.isDir && <span className="desk-muted">{formatBytes(item.sizeBytes)}</span>}
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={() =>
-                          notify(
-                            `Queued ${item.name} on Bulk-UDP-Plane (.omnipart + blake3 resumable)`,
-                            'success',
-                          )
-                        }
-                      >
-                        <Icon name="upload" />
-                        <span>Send</span>
-                      </button>
-                    </div>
+                      <span className="ellipsis">{item.name}</span>
+                    </span>
+                    <span className="num dim">
+                      {item.isDir ? '—' : formatBytes(item.sizeBytes)}
+                    </span>
+                    <span className="act">
+                      {item.isDir ? (
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => void loadLocal(item.path)}
+                        >
+                          <span>{t('transfers.openDir')}</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn outline"
+                          disabled={!activeSession || busyFile === item.path}
+                          title={activeSession ? undefined : t('transfers.needSession')}
+                          onClick={() => void sendFile(item)}
+                        >
+                          <Icon name="upload" />
+                          <span>{t('transfers.send')}</span>
+                        </button>
+                      )}
+                    </span>
                   </div>
                 );
               })}
             </div>
           </div>
-        </article>
+        </Panel>
 
-        <article className="desk-card">
-          <div className="desk-card-head">
-            <Icon name="globe" />
-            <h2>Remote Peer Filesystem (Bulk-UDP-Plane)</h2>
-          </div>
-          <p className="desk-muted">
-            Transfers run over an independent UDP path separated from real-time screen & input packets,
-            resuming interrupted chunks via <code>.omnipart.digest</code> BLAKE3 manifests.
-          </p>
-          <div className="desk-node-list">
-            {entries.slice(0, 6).map((item) => (
-              <div key={`remote-${item.path}`} className="desk-node-row">
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <FileIcon name={item.name} isDir={item.isDir} />
-                  <span>{item.name}</span>
-                </div>
+        <Panel
+          className="grow"
+          icon="monitor"
+          title={t('transfers.remote.title')}
+          desc={
+            activeSession
+              ? remotePath
+                ? `${formatDeviceId(activeSession.targetId)} · ${remotePath}`
+                : t('transfers.remote.connected', {
+                    id: formatDeviceId(activeSession.targetId),
+                  })
+              : t('transfers.remote.idle')
+          }
+          actions={
+            activeSession ? (
+              <>
                 <button
                   type="button"
-                  className="btn"
-                  onClick={() =>
-                    notify(`Pulling ${item.name} via ScavengerPacer Bulk-UDP-Plane`, 'info')
-                  }
+                  className="iconbtn sm"
+                  disabled={!remoteParent}
+                  title={t('transfers.up')}
+                  aria-label={t('transfers.up')}
+                  onClick={() => remoteParent && void loadRemote(remoteParent)}
                 >
-                  <Icon name="download" />
-                  <span>Pull</span>
+                  <Icon name="chevronUp" />
                 </button>
+                <button
+                  type="button"
+                  className="iconbtn sm"
+                  title={t('transfers.refresh')}
+                  aria-label={t('transfers.refresh')}
+                  onClick={() => void loadRemote(remotePath || undefined)}
+                >
+                  <Icon name="refresh" />
+                </button>
+              </>
+            ) : undefined
+          }
+          list
+        >
+          {!activeSession ? (
+            <EmptyState
+              icon="monitor"
+              title={t('transfers.remote.emptyTitle')}
+              desc={t('transfers.remote.emptyDesc')}
+              action={
+                <button
+                  type="button"
+                  className="btn primary"
+                  onClick={() => setSection('remote')}
+                >
+                  <Icon name="play" />
+                  <span>{t('transfers.remote.connect')}</span>
+                </button>
+              }
+            />
+          ) : (
+            <>
+              <div className="thead" role="row">
+                <span>{t('transfers.col.name')}</span>
+                <span className="num">{t('transfers.col.size')}</span>
+                <span />
               </div>
-            ))}
-          </div>
-        </article>
-      </section>
+              <div ref={remoteScrollRef} className="xfer-scroll">
+                <div className="rows" style={{ height: remoteVirtualizer.getTotalSize() }}>
+                  {remoteVirtualizer.getVirtualItems().map((vRow) => {
+                    const item = remoteEntries[vRow.index];
+                    return (
+                      <div
+                        key={`remote-${item.path}`}
+                        className="trow"
+                        style={{
+                          transform: `translateY(${vRow.start}px)`,
+                          height: vRow.size,
+                        }}
+                      >
+                        <span className="nm">
+                          <FileIcon name={item.name} isDir={item.isDir} />
+                          <span className="ellipsis">{item.name}</span>
+                        </span>
+                        <span className="num dim">
+                          {item.isDir ? '—' : formatBytes(item.sizeBytes)}
+                        </span>
+                        <span className="act">
+                          {item.isDir ? (
+                            <button
+                              type="button"
+                              className="btn"
+                              onClick={() => void loadRemote(item.path)}
+                            >
+                              <span>{t('transfers.openDir')}</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn outline"
+                              disabled={busyFile === item.path}
+                              onClick={() => void pullFile(item)}
+                            >
+                              <Icon name="download" />
+                              <span>{t('transfers.pull')}</span>
+                            </button>
+                          )}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </>
+          )}
+        </Panel>
+      </div>
     </div>
   );
 }

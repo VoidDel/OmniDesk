@@ -8,10 +8,39 @@ import { App } from './App';
 import i18n, { systemLang } from './i18n';
 import { api } from './lib/api';
 import { applyTheme, setSystemLook } from './lib/theme';
-import { useApp } from './store/app';
+import {
+  LEGACY_ACCOUNT_STORAGE_KEY,
+  useApp,
+  type PersistedAccountSession,
+} from './store/app';
+
+async function loadOrMigrateAccount(): Promise<PersistedAccountSession | null> {
+  const encrypted = await api.loadAccountSession<PersistedAccountSession>().catch(() => null);
+  if (encrypted?.accountToken) return encrypted;
+
+  try {
+    const legacyRaw = globalThis.localStorage?.getItem(LEGACY_ACCOUNT_STORAGE_KEY);
+    if (legacyRaw) {
+      const parsed = JSON.parse(legacyRaw) as PersistedAccountSession;
+      globalThis.localStorage?.removeItem(LEGACY_ACCOUNT_STORAGE_KEY);
+      if (parsed?.accountToken) {
+        await api.saveAccountSession(parsed);
+        return parsed;
+      }
+    }
+  } catch {
+    // Ignore malformed legacy localStorage state
+  }
+  return null;
+}
 
 async function init() {
-  const boot = await api.bootstrap();
+  const [boot, net, acct] = await Promise.all([
+    api.bootstrap(),
+    api.getNetworkStatus().catch(() => null),
+    loadOrMigrateAccount(),
+  ]);
+
   setSystemLook({
     materialSupported: boot.materialSupported,
     systemAccent: boot.systemAccent,
@@ -25,7 +54,22 @@ async function init() {
     platform: boot.platform,
     deviceId: boot.deviceId,
     oneTimeCode: boot.oneTimeCode,
+    directPort: boot.directPort,
     settings: boot.settings,
+    ...(net
+      ? {
+          natKind: net.natKind,
+          observedAddr: net.observedAddr,
+          nodes: net.nodes,
+        }
+      : {}),
+    ...(acct
+      ? {
+          consoleUrl: acct.consoleUrl,
+          accountToken: acct.accountToken,
+          accountUser: acct.accountUser,
+        }
+      : {}),
   });
 
   createRoot(document.getElementById('root')!).render(

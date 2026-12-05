@@ -1,4 +1,4 @@
-import type { Settings } from '@omnidesk/ui-shared';
+import type { Settings, SignalNodeMetrics } from '@omnidesk/ui-shared';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import type { Platform } from 'omni-ui';
 
@@ -6,6 +6,18 @@ export type CodecFormat = 'h265' | 'av1' | 'h264' | 'vp9' | 'tilelz4';
 export type ChromaSubsampling = 'yuv420' | 'yuv444';
 export type KeyboardMode = 'auto' | 'map' | 'translate' | 'legacy';
 export type VaultProtocol = 'desk' | 'rdp' | 'ssh';
+export type MouseButtonWire = 'left' | 'right' | 'middle' | 'back' | 'forward';
+
+export interface DisplayInfoWire {
+  id: number;
+  name: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scale: number;
+  primary: boolean;
+}
 
 export interface SessionTelemetry {
   seq: number;
@@ -21,10 +33,25 @@ export interface SessionTelemetry {
   encryptedBytes: number;
 }
 
+export interface ChatMessage {
+  senderId: string;
+  body: string;
+  timestampMs: number;
+}
+
 export interface SessionFramePayload {
   rgbaBase64: string;
   telemetry: SessionTelemetry;
   privacyActive: boolean;
+  displays: DisplayInfoWire[];
+  messages: ChatMessage[];
+}
+
+export interface KeyInputPayload {
+  scancode: number;
+  keysym?: number | null;
+  text?: string | null;
+  pressed: boolean;
 }
 
 export interface LanPeerRecord {
@@ -42,12 +69,6 @@ export interface AuditEvent {
   kind: string;
   peerId: string;
   summary: string;
-}
-
-export interface ChatMessage {
-  senderId: string;
-  body: string;
-  timestampMs: number;
 }
 
 export interface VaultEntry {
@@ -72,6 +93,18 @@ export interface DirectoryEntryInfo {
   isDir: boolean;
   sizeBytes: number;
   modifiedMs: number;
+}
+
+export interface RemoteDirListingPayload {
+  currentPath: string;
+  entries: DirectoryEntryInfo[];
+}
+
+export interface NetworkStatusPayload {
+  natKind: string;
+  observedAddr: string | null;
+  directPort: number;
+  nodes: SignalNodeMetrics[];
 }
 
 export type PacerModeWire =
@@ -99,6 +132,7 @@ export interface BootstrapPayload {
   platform: Platform;
   deviceId: string;
   oneTimeCode: string;
+  directPort: number;
   materialSupported: boolean;
   systemAccent: string | null;
   settings: Settings;
@@ -130,41 +164,14 @@ const FALLBACK_SETTINGS: Settings = {
     autoLockOnDisconnect: false,
     privacyModePreferred: false,
     require2fa: false,
+    allowRemoteInput: true,
+    allowClipboardSync: true,
+    allowFileTransfer: true,
   },
 };
 
-let mockVault: VaultEntry[] = [
-  {
-    id: 'desk-01',
-    alias: 'Design Workstation',
-    protocol: 'desk',
-    target: '310482915',
-    port: 36588,
-    username: 'designer',
-    tags: ['lan', 'gpu'],
-    favorite: true,
-  },
-  {
-    id: 'rdp-01',
-    alias: 'Windows Build Host (P2P Mux)',
-    protocol: 'rdp',
-    target: '10.20.4.18',
-    port: 3389,
-    username: 'Administrator',
-    tags: ['rdp', 'ci'],
-    favorite: true,
-  },
-  {
-    id: 'ssh-01',
-    alias: 'Core Signaling Node',
-    protocol: 'ssh',
-    target: '192.168.1.10',
-    port: 22,
-    username: 'devops',
-    tags: ['ssh', 'infra'],
-    favorite: false,
-  },
-];
+let browserVault: VaultEntry[] = [];
+let browserAccount: unknown = null;
 
 export const api = {
   async bootstrap(): Promise<BootstrapPayload> {
@@ -173,7 +180,8 @@ export const api = {
         version: __APP_VERSION__,
         platform: 'linux',
         deviceId: '829401552',
-        oneTimeCode: 'a9K3m8',
+        oneTimeCode: 'k7m4p9',
+        directPort: 36588,
         materialSupported: false,
         systemAccent: null,
         settings: structuredClone(FALLBACK_SETTINGS),
@@ -189,18 +197,50 @@ export const api = {
 
   async rotateOneTimeCode(): Promise<string> {
     if (!isTauri()) {
-      return Math.random().toString(36).slice(2, 8);
+      const bytes = new Uint8Array(6);
+      crypto.getRandomValues(bytes);
+      const alphabet = 'abcdefghjkmnpqrstuvwxyz23456789';
+      return Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
     }
     return invoke<string>('rotate_one_time_code');
   },
 
+  async getNetworkStatus(): Promise<NetworkStatusPayload> {
+    if (!isTauri()) {
+      return {
+        natKind: 'lan_ready',
+        observedAddr: null,
+        directPort: 36588,
+        nodes: [],
+      };
+    }
+    return invoke<NetworkStatusPayload>('get_network_status');
+  },
+
+  async loadAccountSession<T>(): Promise<T | null> {
+    if (!isTauri()) return (browserAccount as T | null) ?? null;
+    return invoke<T | null>('load_account_session');
+  },
+
+  async saveAccountSession<T>(session: T | null): Promise<void> {
+    if (!isTauri()) {
+      browserAccount = session;
+      return;
+    }
+    return invoke<void>('save_account_session', { session });
+  },
+
   async openRemoteSession(
     targetId: string,
+    accessCode?: string,
     opts?: { consoleUrl?: string; accessToken?: string; groupHashHex?: string },
   ): Promise<string> {
-    if (!isTauri()) return `mock-${targetId}`;
+    if (!isTauri()) {
+      throw new Error('Native TCP/UDP remote sessions require the desktop client');
+    }
     return invoke<string>('open_remote_session', {
       targetId,
+      accessCode: accessCode ?? null,
       consoleUrl: opts?.consoleUrl ?? null,
       accessToken: opts?.accessToken ?? null,
       groupHashHex: opts?.groupHashHex ?? null,
@@ -221,19 +261,33 @@ export const api = {
     return invoke<void>('configure_session_media', { sessionId, codec, chroma, keyboardMode });
   },
 
+  async selectSessionDisplay(sessionId: string, displayId: number): Promise<void> {
+    if (!isTauri()) return;
+    return invoke<void>('select_session_display', { sessionId, displayId });
+  },
+
   async sendSessionPointer(sessionId: string, x: number, y: number): Promise<void> {
     if (!isTauri()) return;
     return invoke<void>('send_session_pointer', { sessionId, x, y });
   },
 
-  async sendSessionButton(sessionId: string, button: number, pressed: boolean): Promise<void> {
+  async sendSessionButton(
+    sessionId: string,
+    button: MouseButtonWire,
+    pressed: boolean,
+  ): Promise<void> {
     if (!isTauri()) return;
     return invoke<void>('send_session_button', { sessionId, button, pressed });
   },
 
-  async sendSessionWheel(sessionId: string, deltaY: number): Promise<void> {
+  async sendSessionWheel(sessionId: string, deltaX: number, deltaY: number): Promise<void> {
     if (!isTauri()) return;
-    return invoke<void>('send_session_wheel', { sessionId, deltaY });
+    return invoke<void>('send_session_wheel', { sessionId, deltaX, deltaY });
+  },
+
+  async sendSessionKey(sessionId: string, key: KeyInputPayload): Promise<void> {
+    if (!isTauri()) return;
+    return invoke<void>('send_session_key', { sessionId, key });
   },
 
   async setSessionPrivacy(sessionId: string, enabled: boolean): Promise<boolean> {
@@ -247,26 +301,7 @@ export const api = {
   },
 
   async listLanPeers(): Promise<LanPeerRecord[]> {
-    if (!isTauri()) {
-      return [
-        {
-          deviceId: '310482915',
-          hostname: 'workstation-render-01',
-          platform: 'linux',
-          addr: '192.168.1.42:36588',
-          macAddress: '00:1A:2B:3C:4D:5E',
-          lastSeenMs: Date.now(),
-        },
-        {
-          deviceId: '749201638',
-          hostname: 'mac-studio-edit',
-          platform: 'mac',
-          addr: '192.168.1.68:36588',
-          macAddress: 'AC:DE:48:00:11:22',
-          lastSeenMs: Date.now(),
-        },
-      ];
-    }
+    if (!isTauri()) return [];
     return invoke<LanPeerRecord[]>('list_lan_peers');
   },
 
@@ -276,17 +311,7 @@ export const api = {
   },
 
   async listAuditEvents(): Promise<AuditEvent[]> {
-    if (!isTauri()) {
-      return [
-        {
-          seq: 1,
-          timestampMs: Date.now() - 12_000,
-          kind: 'session_accepted',
-          peerId: '829401552',
-          summary: 'Unattended runtime initialized and ready for P2P discovery',
-        },
-      ];
-    }
+    if (!isTauri()) return [];
     return invoke<AuditEvent[]>('list_audit_events');
   },
 
@@ -298,24 +323,24 @@ export const api = {
   },
 
   async listVaultEntries(): Promise<VaultEntry[]> {
-    if (!isTauri()) return [...mockVault];
+    if (!isTauri()) return [...browserVault];
     return invoke<VaultEntry[]>('list_vault_entries');
   },
 
   async upsertVaultEntry(entry: VaultEntry): Promise<VaultEntry[]> {
     if (!isTauri()) {
-      const idx = mockVault.findIndex((e) => e.id === entry.id);
-      if (idx >= 0) mockVault[idx] = entry;
-      else mockVault.push(entry);
-      return [...mockVault];
+      const idx = browserVault.findIndex((e) => e.id === entry.id);
+      if (idx >= 0) browserVault[idx] = entry;
+      else browserVault.push(entry);
+      return [...browserVault];
     }
     return invoke<VaultEntry[]>('upsert_vault_entry', { entry });
   },
 
   async deleteVaultEntry(id: string): Promise<VaultEntry[]> {
     if (!isTauri()) {
-      mockVault = mockVault.filter((e) => e.id !== id);
-      return [...mockVault];
+      browserVault = browserVault.filter((e) => e.id !== id);
+      return [...browserVault];
     }
     return invoke<VaultEntry[]>('delete_vault_entry', { id });
   },
@@ -354,15 +379,48 @@ export const api = {
   },
 
   async listDirectoryEntries(path?: string): Promise<DirectoryEntryInfo[]> {
-    if (!isTauri()) {
-      return [
-        { name: 'Documents', path: '/home/user/Documents', isDir: true, sizeBytes: 0, modifiedMs: Date.now() },
-        { name: 'Downloads', path: '/home/user/Downloads', isDir: true, sizeBytes: 0, modifiedMs: Date.now() },
-        { name: 'deploy-bundle.tar.zst', path: '/home/user/deploy-bundle.tar.zst', isDir: false, sizeBytes: 84_219_904, modifiedMs: Date.now() },
-        { name: 'cluster-netmap.json', path: '/home/user/cluster-netmap.json', isDir: false, sizeBytes: 4_812, modifiedMs: Date.now() },
-      ];
-    }
+    if (!isTauri()) return [];
     return invoke<DirectoryEntryInfo[]>('list_directory_entries', { path: path ?? null });
+  },
+
+  async browseLocalDirectory(path?: string): Promise<RemoteDirListingPayload> {
+    if (!isTauri()) {
+      return { currentPath: '~', entries: [] };
+    }
+    return invoke<RemoteDirListingPayload>('browse_local_directory', { path: path ?? null });
+  },
+
+  async listRemoteDirectory(sessionId: string, path?: string): Promise<RemoteDirListingPayload> {
+    return invoke<RemoteDirListingPayload>('list_remote_directory', {
+      sessionId,
+      path: path ?? null,
+    });
+  },
+
+  async sendFileToRemote(sessionId: string, localPath: string): Promise<string> {
+    return invoke<string>('send_file_to_remote', { sessionId, localPath });
+  },
+
+  async pullFileFromRemote(
+    sessionId: string,
+    remotePath: string,
+    localDestDir?: string,
+  ): Promise<string> {
+    return invoke<string>('pull_file_from_remote', {
+      sessionId,
+      remotePath,
+      localDestDir: localDestDir ?? null,
+    });
+  },
+
+  async launchRdpSession(target: string, username?: string): Promise<string> {
+    if (!isTauri()) {
+      throw new Error('RDP launch requires the desktop client');
+    }
+    return invoke<string>('launch_rdp_session', {
+      target,
+      username: username ?? null,
+    });
   },
 
   async evaluateScavengerPacer(
@@ -370,7 +428,8 @@ export const api = {
     input: PacerTelemetryInput,
   ): Promise<PacerSnapshot> {
     if (!isTauri()) {
-      const yielding = mode.mode === 'auto_scavenger' && (input.screenInMotion || input.rtQueuingDelayMs > 8);
+      const yielding =
+        mode.mode === 'auto_scavenger' && (input.screenInMotion || input.rtQueuingDelayMs > 8);
       return {
         mode,
         allowedBulkKbps: yielding ? 8_200 : 42_000,

@@ -60,6 +60,10 @@ impl Default for NetworkSettings {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecuritySettings {
@@ -67,6 +71,12 @@ pub struct SecuritySettings {
     pub auto_lock_on_disconnect: bool,
     pub privacy_mode_preferred: bool,
     pub require_2fa: bool,
+    #[serde(default = "default_true")]
+    pub allow_remote_input: bool,
+    #[serde(default = "default_true")]
+    pub allow_clipboard_sync: bool,
+    #[serde(default = "default_true")]
+    pub allow_file_transfer: bool,
 }
 
 impl Default for SecuritySettings {
@@ -76,6 +86,9 @@ impl Default for SecuritySettings {
             auto_lock_on_disconnect: false,
             privacy_mode_preferred: false,
             require_2fa: false,
+            allow_remote_input: true,
+            allow_clipboard_sync: true,
+            allow_file_transfer: true,
         }
     }
 }

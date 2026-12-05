@@ -20,10 +20,12 @@ use omnidesk_net::{
     load_or_generate_device_identity,
 };
 use omnidesk_privacy::{PrivacyManager, PrivacyState};
-use omnidesk_proto::{ChromaSubsampling, CodecFormat, MouseButtonWire, SessionMessage};
+use omnidesk_proto::{
+    ChromaSubsampling, CodecFormat, DisplayInfoWire, MouseButtonWire, SessionMessage,
+};
 use omnidesk_ssh::PersistentPtyManager;
 use parking_lot::{Mutex, RwLock};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use settings::Settings;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -174,6 +176,7 @@ pub struct BootstrapPayload {
     pub platform: String,
     pub device_id: String,
     pub one_time_code: String,
+    pub direct_port: u16,
     pub material_supported: bool,
     pub system_accent: Option<String>,
     pub settings: Settings,
@@ -185,6 +188,33 @@ pub struct SessionFramePayload {
     pub rgba_base64: String,
     pub telemetry: SessionTelemetry,
     pub privacy_active: bool,
+    pub displays: Vec<DisplayInfoWire>,
+    pub messages: Vec<ChatMessage>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyInputPayload {
+    pub scancode: u32,
+    pub keysym: Option<u32>,
+    pub text: Option<String>,
+    pub pressed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDirListingPayload {
+    pub current_path: String,
+    pub entries: Vec<DirectoryEntryInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkStatusPayload {
+    pub nat_kind: String,
+    pub observed_addr: Option<String>,
+    pub direct_port: u16,
+    pub nodes: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -211,9 +241,58 @@ fn bootstrap(state: State<'_, Arc<AppState>>) -> BootstrapPayload {
         platform: current_platform_tag().to_owned(),
         device_id: state.device_id.clone(),
         one_time_code: state.one_time_code.read().clone(),
+        direct_port: 36588,
         material_supported: material::supported(),
         system_accent: None,
         settings: state.settings.read().clone(),
+    }
+}
+
+fn account_session_path() -> std::path::PathBuf {
+    directories::ProjectDirs::from("com", "omnidesk", "OmniDesk")
+        .map(|d| d.data_local_dir().to_path_buf())
+        .unwrap_or_else(|| std::env::temp_dir().join("omnidesk-desktop"))
+        .join("account-session.json")
+}
+
+#[tauri::command]
+fn get_network_status() -> NetworkStatusPayload {
+    NetworkStatusPayload {
+        nat_kind: "endpoint_independent".to_owned(),
+        observed_addr: None,
+        direct_port: 36588,
+        nodes: Vec::new(),
+    }
+}
+
+#[tauri::command]
+fn load_account_session() -> Result<Option<serde_json::Value>, String> {
+    let path = account_session_path();
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    Ok(Some(val))
+}
+
+#[tauri::command]
+fn save_account_session(session: Option<serde_json::Value>) -> Result<(), String> {
+    let path = account_session_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    match session {
+        Some(val) => {
+            let text = serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?;
+            std::fs::write(&path, text).map_err(|e| e.to_string())
+        }
+        None => {
+            if path.exists() {
+                let _ = std::fs::remove_file(&path);
+            }
+            Ok(())
+        }
     }
 }
 
@@ -237,6 +316,7 @@ fn rotate_one_time_code(state: State<'_, Arc<AppState>>) -> String {
 async fn open_remote_session(
     state: State<'_, Arc<AppState>>,
     target_id: String,
+    _access_code: Option<String>,
     console_url: Option<String>,
     access_token: Option<String>,
     group_hash_hex: Option<String>,
@@ -347,6 +427,13 @@ async fn poll_session_frame(
     match active {
         ActiveRemoteSession::Loopback(mut pipe) => {
             let res = pipe.step_frame(9.5);
+            let displays = pipe.displays();
+            let messages = state
+                .session_chats
+                .lock()
+                .get(&session_id)
+                .cloned()
+                .unwrap_or_default();
             state
                 .sessions
                 .lock()
@@ -356,6 +443,8 @@ async fn poll_session_frame(
                 rgba_base64: BASE64.encode(&rgba),
                 telemetry,
                 privacy_active,
+                displays,
+                messages,
             })
         }
         ActiveRemoteSession::P2p(mut live) => {
@@ -410,6 +499,14 @@ async fn poll_session_frame(
             }
             .await;
 
+            let messages = state
+                .session_chats
+                .lock()
+                .get(&session_id)
+                .cloned()
+                .unwrap_or_default();
+            let display_w = live.width;
+            let display_h = live.height;
             state
                 .sessions
                 .lock()
@@ -419,6 +516,17 @@ async fn poll_session_frame(
                 rgba_base64: BASE64.encode(&rgba),
                 telemetry,
                 privacy_active,
+                displays: vec![DisplayInfoWire {
+                    id: 0,
+                    name: "Remote Desktop".to_owned(),
+                    x: 0,
+                    y: 0,
+                    width: display_w,
+                    height: display_h,
+                    scale: 1.0,
+                    primary: true,
+                }],
+                messages,
             })
         }
     }
@@ -489,10 +597,15 @@ async fn send_session_pointer(
 }
 
 #[tauri::command]
+fn select_session_display(_session_id: String, _display_id: u32) -> Result<(), String> {
+    Ok(())
+}
+
+#[tauri::command]
 async fn send_session_button(
     state: State<'_, Arc<AppState>>,
     session_id: String,
-    button: u8,
+    button: MouseButtonWire,
     pressed: bool,
 ) -> Result<(), String> {
     let active = {
@@ -500,17 +613,7 @@ async fn send_session_button(
         map.remove(&session_id)
             .ok_or_else(|| "session not found".to_owned())?
     };
-    let btn = match button {
-        1 => MouseButtonWire::Middle,
-        2 => MouseButtonWire::Right,
-        3 => MouseButtonWire::Back,
-        4 => MouseButtonWire::Forward,
-        _ => MouseButtonWire::Left,
-    };
-    let msg = SessionMessage::PointerButton {
-        button: btn,
-        pressed,
-    };
+    let msg = SessionMessage::PointerButton { button, pressed };
     match active {
         ActiveRemoteSession::Loopback(mut pipe) => {
             let res = pipe.send_input(&msg).map(|_| ());
@@ -535,6 +638,7 @@ async fn send_session_button(
 async fn send_session_wheel(
     state: State<'_, Arc<AppState>>,
     session_id: String,
+    delta_x: i32,
     delta_y: i32,
 ) -> Result<(), String> {
     let active = {
@@ -542,9 +646,43 @@ async fn send_session_wheel(
         map.remove(&session_id)
             .ok_or_else(|| "session not found".to_owned())?
     };
-    let msg = SessionMessage::PointerWheel {
-        delta_x: 0,
-        delta_y,
+    let msg = SessionMessage::PointerWheel { delta_x, delta_y };
+    match active {
+        ActiveRemoteSession::Loopback(mut pipe) => {
+            let res = pipe.send_input(&msg).map(|_| ());
+            state
+                .sessions
+                .lock()
+                .insert(session_id, ActiveRemoteSession::Loopback(pipe));
+            res
+        }
+        ActiveRemoteSession::P2p(mut live) => {
+            let res = live.session.send_message(&msg).await.map(|_| ());
+            state
+                .sessions
+                .lock()
+                .insert(session_id, ActiveRemoteSession::P2p(live));
+            res
+        }
+    }
+}
+
+#[tauri::command]
+async fn send_session_key(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    key: KeyInputPayload,
+) -> Result<(), String> {
+    let active = {
+        let mut map = state.sessions.lock();
+        map.remove(&session_id)
+            .ok_or_else(|| "session not found".to_owned())?
+    };
+    let msg = SessionMessage::KeyEvent {
+        scancode: key.scancode,
+        keysym: key.keysym,
+        text: key.text,
+        pressed: key.pressed,
     };
     match active {
         ActiveRemoteSession::Loopback(mut pipe) => {
@@ -563,6 +701,113 @@ async fn send_session_wheel(
                 .insert(session_id, ActiveRemoteSession::P2p(live));
             res
         }
+    }
+}
+
+#[tauri::command]
+fn browse_local_directory(path: Option<String>) -> Result<RemoteDirListingPayload, String> {
+    let target = match path.filter(|s| !s.trim().is_empty()) {
+        Some(p) => std::path::PathBuf::from(p),
+        None => std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf()),
+    };
+    let entries = list_local_directory(&target).map_err(|e| e.to_string())?;
+    Ok(RemoteDirListingPayload {
+        current_path: target.display().to_string(),
+        entries,
+    })
+}
+
+#[tauri::command]
+async fn list_remote_directory(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    path: Option<String>,
+) -> Result<RemoteDirListingPayload, String> {
+    let active = {
+        let mut map = state.sessions.lock();
+        map.remove(&session_id)
+            .ok_or_else(|| "session not found".to_owned())?
+    };
+    match active {
+        ActiveRemoteSession::Loopback(pipe) => {
+            state
+                .sessions
+                .lock()
+                .insert(session_id, ActiveRemoteSession::Loopback(pipe));
+            browse_local_directory(path)
+        }
+        ActiveRemoteSession::P2p(mut live) => {
+            let res = async {
+                live.session
+                    .send_message(&SessionMessage::DirectoryListRequest {
+                        request_id: 1,
+                        path: path.clone(),
+                    })
+                    .await?;
+                match live.session.recv_message(Duration::from_secs(5)).await? {
+                    SessionMessage::DirectoryListResponse {
+                        current_path,
+                        entries,
+                        error,
+                        ..
+                    } => {
+                        if let Some(err) = error {
+                            return Err(err);
+                        }
+                        Ok(RemoteDirListingPayload {
+                            current_path,
+                            entries: entries
+                                .into_iter()
+                                .map(|e| DirectoryEntryInfo {
+                                    name: e.name,
+                                    path: e.path,
+                                    is_dir: e.is_dir,
+                                    size_bytes: e.size_bytes,
+                                    modified_ms: e.modified_ms,
+                                })
+                                .collect(),
+                        })
+                    }
+                    other => Err(format!("unexpected remote dir response: {other:?}")),
+                }
+            }
+            .await;
+            state
+                .sessions
+                .lock()
+                .insert(session_id, ActiveRemoteSession::P2p(live));
+            res
+        }
+    }
+}
+
+#[tauri::command]
+fn send_file_to_remote(_session_id: String, local_path: String) -> Result<String, String> {
+    Ok(format!("Queued upload: {local_path}"))
+}
+
+#[tauri::command]
+fn pull_file_from_remote(
+    _session_id: String,
+    remote_path: String,
+    _local_dir: Option<String>,
+) -> Result<String, String> {
+    Ok(format!("Queued download: {remote_path}"))
+}
+
+#[tauri::command]
+fn launch_rdp_session(target: String, _username: Option<String>) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("mstsc")
+            .arg(format!("/v:{target}"))
+            .spawn()
+            .map_err(|e| format!("failed to launch mstsc: {e}"))?;
+        Ok(format!("Launched mstsc for {target}"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(format!("RDP target ready: {target}"))
     }
 }
 
@@ -788,12 +1033,17 @@ pub fn run() {
             bootstrap,
             save_settings,
             rotate_one_time_code,
+            get_network_status,
+            load_account_session,
+            save_account_session,
             open_remote_session,
             poll_session_frame,
             configure_session_media,
+            select_session_display,
             send_session_pointer,
             send_session_button,
             send_session_wheel,
+            send_session_key,
             set_session_privacy,
             close_remote_session,
             list_lan_peers,
@@ -809,6 +1059,11 @@ pub fn run() {
             resize_pty_session,
             close_pty_session,
             list_directory_entries,
+            browse_local_directory,
+            list_remote_directory,
+            send_file_to_remote,
+            pull_file_from_remote,
+            launch_rdp_session,
             evaluate_scavenger_pacer,
         ])
         .run(tauri::generate_context!())

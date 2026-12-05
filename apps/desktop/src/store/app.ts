@@ -1,4 +1,9 @@
-import type { PeerBookEntry, Settings, SignalNodeMetrics } from '@omnidesk/ui-shared';
+import {
+  parseConnectTarget,
+  type PeerBookEntry,
+  type Settings,
+  type SignalNodeMetrics,
+} from '@omnidesk/ui-shared';
 import type { Platform, ToastItem, ToastTone } from 'omni-ui';
 import { create } from 'zustand';
 
@@ -13,51 +18,41 @@ import {
 } from '../lib/consoleClient';
 import { applyTheme } from '../lib/theme';
 
-export type NavSection =
-  | 'remote'
-  | 'devices'
-  | 'servers'
-  | 'recent'
-  | 'lan'
-  | 'terminals'
-  | 'transfers'
-  | 'diagnostics'
-  | 'settings';
+export type NavSection = 'remote' | 'devices' | 'terminals' | 'transfers' | 'network' | 'settings';
 
-export type SettingsTab =
-  | 'general'
-  | 'appearance'
-  | 'network'
-  | 'security'
-  | 'display'
-  | 'about';
+export type SettingsTab = 'general' | 'appearance' | 'network' | 'security' | 'about';
 
 let nextToastId = 1;
-export const DEFAULT_CONSOLE_URL = 'https://omnidesk.omnikoi.com';
-const ACCOUNT_STORAGE_KEY = 'omnidesk.desktop.account.v1';
+export const LEGACY_ACCOUNT_STORAGE_KEY = 'omnidesk.desktop.account.v1';
 
-interface PersistedAccountSession {
+export interface PersistedAccountSession {
   consoleUrl: string;
   accountToken: string;
   accountUser: AccountUserProfile;
 }
 
-function readStoredAccount(): PersistedAccountSession | null {
-  try {
-    const raw = globalThis.localStorage?.getItem(ACCOUNT_STORAGE_KEY);
-    return raw ? (JSON.parse(raw) as PersistedAccountSession) : null;
-  } catch {
-    return null;
-  }
-}
+function buildSafeSshCommand(rawTarget: string): string | null {
+  const trimmed = rawTarget.trim();
+  if (!trimmed) return null;
+  const atIdx = trimmed.lastIndexOf('@');
+  const user = atIdx > 0 ? trimmed.slice(0, atIdx) : '';
+  const hostPort = atIdx > 0 ? trimmed.slice(atIdx + 1) : trimmed;
 
-function writeStoredAccount(data: PersistedAccountSession | null) {
-  try {
-    if (!data) globalThis.localStorage?.removeItem(ACCOUNT_STORAGE_KEY);
-    else globalThis.localStorage?.setItem(ACCOUNT_STORAGE_KEY, JSON.stringify(data));
-  } catch {
-    // Ignore storage quota errors
+  let host = hostPort;
+  let port = '';
+  const colonIdx = hostPort.lastIndexOf(':');
+  if (colonIdx > 0 && !hostPort.endsWith(']')) {
+    const maybePort = hostPort.slice(colonIdx + 1);
+    if (/^\d{1,5}$/.test(maybePort)) {
+      host = hostPort.slice(0, colonIdx);
+      port = maybePort;
+    }
   }
+
+  if (user && !/^[a-zA-Z0-9._-]+$/.test(user)) return null;
+  if (!host || !/^[a-zA-Z0-9._:\-[\]]+$/.test(host)) return null;
+  const dest = user ? `${user}@${host}` : host;
+  return port ? `ssh -p ${port} ${dest}\r` : `ssh ${dest}\r`;
 }
 
 export interface ActiveSession {
@@ -70,9 +65,13 @@ export interface AppStore {
   platform: Platform;
   deviceId: string;
   oneTimeCode: string;
+  directPort: number;
+  natKind: string;
+  observedAddr: string | null;
   section: NavSection;
   settingsTab: SettingsTab;
   quickTarget: string;
+  pendingSshCommand: string | null;
   activeSession: ActiveSession | null;
   settings: Settings;
   peers: PeerBookEntry[];
@@ -86,14 +85,18 @@ export interface AppStore {
   setSection: (section: NavSection) => void;
   setSettingsTab: (tab: SettingsTab) => void;
   setQuickTarget: (text: string) => void;
+  consumePendingSshCommand: () => string | null;
   setConsoleUrl: (url: string) => void;
   applyAccountSession: (consoleUrl: string, token: string, user: AccountUserProfile) => Promise<void>;
   setAccountUser: (user: AccountUserProfile) => void;
   syncAccountNodes: () => Promise<void>;
+  refreshNetworkStatus: () => Promise<void>;
   handleAccountWsEvent: (evt: AccountWsEvent) => void;
   setAccountWsConnected: (connected: boolean) => void;
   signOutAccount: () => void;
-  startRemoteSession: (targetId: string) => Promise<void>;
+  startRemoteSession: (targetId: string, accessCode?: string) => Promise<void>;
+  /** Smart address bar: an ID / host, `ssh://`, `sftp://` or `rdp://` target. */
+  connectTo: (input: string, accessCode?: string) => Promise<void>;
   endRemoteSession: () => Promise<void>;
   saveSettings: (mutator: (draft: Settings) => void) => Promise<void>;
   rotateCode: () => Promise<void>;
@@ -101,16 +104,18 @@ export interface AppStore {
   dismissToast: (id: number) => void;
 }
 
-const storedAccount = readStoredAccount();
-
 export const useApp = create<AppStore>((set, get) => ({
   version: __APP_VERSION__,
   platform: 'linux',
   deviceId: '000000000',
   oneTimeCode: '------',
+  directPort: 36588,
+  natKind: 'lan_ready',
+  observedAddr: null,
   section: 'remote',
   settingsTab: 'general',
   quickTarget: '',
+  pendingSshCommand: null,
   activeSession: null,
   settings: {
     schemaVersion: 1,
@@ -138,28 +143,16 @@ export const useApp = create<AppStore>((set, get) => ({
       autoLockOnDisconnect: false,
       privacyModePreferred: false,
       require2fa: false,
+      allowRemoteInput: true,
+      allowClipboardSync: true,
+      allowFileTransfer: true,
     },
   },
   peers: [],
-  nodes: [
-    {
-      nodeId: 'sig-local-01',
-      region: 'Local / Primary',
-      rttMs: 12,
-      jitterMs: 1.4,
-      lossRatio: 0,
-      availableMbps: 940,
-      activeUsers: 18,
-      maxUsers: 5000,
-      selected: true,
-    },
-  ],
-  consoleUrl:
-    storedAccount?.consoleUrl && storedAccount.consoleUrl !== 'http://127.0.0.1:36590'
-      ? storedAccount.consoleUrl
-      : DEFAULT_CONSOLE_URL,
-  accountToken: storedAccount?.accountToken ?? null,
-  accountUser: storedAccount?.accountUser ?? null,
+  nodes: [],
+  consoleUrl: 'https://omnidesk.omnikoi.com',
+  accountToken: null,
+  accountUser: null,
   privateServers: [],
   accountWsConnected: false,
   toasts: [],
@@ -167,10 +160,19 @@ export const useApp = create<AppStore>((set, get) => ({
   setSection: (section) => set({ section }),
   setSettingsTab: (settingsTab) => set({ section: 'settings', settingsTab }),
   setQuickTarget: (quickTarget) => set({ quickTarget }),
+  consumePendingSshCommand: () => {
+    const cmd = get().pendingSshCommand;
+    if (cmd) set({ pendingSshCommand: null });
+    return cmd;
+  },
   setConsoleUrl: (consoleUrl) => set({ consoleUrl }),
 
   applyAccountSession: async (consoleUrl, accountToken, accountUser) => {
-    writeStoredAccount({ consoleUrl, accountToken, accountUser });
+    await api.saveAccountSession<PersistedAccountSession>({
+      consoleUrl,
+      accountToken,
+      accountUser,
+    });
     set({ consoleUrl, accountToken, accountUser });
     await get().syncAccountNodes();
   },
@@ -178,7 +180,11 @@ export const useApp = create<AppStore>((set, get) => ({
   setAccountUser: (accountUser) => {
     const { consoleUrl, accountToken } = get();
     if (accountToken) {
-      writeStoredAccount({ consoleUrl, accountToken, accountUser });
+      void api.saveAccountSession<PersistedAccountSession>({
+        consoleUrl,
+        accountToken,
+        accountUser,
+      });
     }
     set({ accountUser });
   },
@@ -197,7 +203,6 @@ export const useApp = create<AppStore>((set, get) => ({
         nodes: mapped.length > 0 ? mapped : s.nodes,
       }));
 
-      // Automatically push active private server endpoints into local bootstrapServers!
       const activeAddrs = privateServers
         .filter((srv) => srv.status !== 'offline')
         .map((srv) => srv.publicAddr);
@@ -209,6 +214,20 @@ export const useApp = create<AppStore>((set, get) => ({
       }
     } catch {
       // Ignore transient network errors when offline
+    }
+  },
+
+  refreshNetworkStatus: async () => {
+    try {
+      const snap = await api.getNetworkStatus();
+      set((s) => ({
+        natKind: snap.natKind,
+        observedAddr: snap.observedAddr,
+        directPort: snap.directPort,
+        nodes: s.privateServers.length > 0 && s.nodes.length > 0 ? s.nodes : snap.nodes,
+      }));
+    } catch {
+      // Ignore transient IPC errors
     }
   },
 
@@ -231,7 +250,10 @@ export const useApp = create<AppStore>((set, get) => ({
         return mapped.length > 0 ? { nodes: mapped } : {};
       });
       get().notify(
-        `Synced AccountNetMap rev #${evt.netmap.payload.revision} (${evt.netmap.payload.signal_nodes.length} nodes)`,
+        i18n.t('network.toast.netmapSynced', {
+          rev: evt.netmap.payload.revision,
+          count: evt.netmap.payload.signal_nodes.length,
+        }),
         'info',
       );
     }
@@ -240,7 +262,7 @@ export const useApp = create<AppStore>((set, get) => ({
   setAccountWsConnected: (accountWsConnected) => set({ accountWsConnected }),
 
   signOutAccount: () => {
-    writeStoredAccount(null);
+    void api.saveAccountSession(null);
     set({
       accountToken: null,
       accountUser: null,
@@ -249,17 +271,44 @@ export const useApp = create<AppStore>((set, get) => ({
     });
   },
 
-  startRemoteSession: async (targetId) => {
-    const { consoleUrl, accountToken, accountUser, notify } = get();
-    try {
-      const sessionId = await api.openRemoteSession(targetId, {
-        consoleUrl,
-        accessToken: accountToken ?? undefined,
-        groupHashHex: accountUser?.groupHashHex ?? undefined,
+  startRemoteSession: async (targetId, accessCode) => {
+    const { consoleUrl, accountToken, accountUser } = get();
+    const sessionId = await api.openRemoteSession(targetId, accessCode, {
+      consoleUrl,
+      accessToken: accountToken ?? undefined,
+      groupHashHex: accountUser?.groupHashHex ?? undefined,
+    });
+    set({ activeSession: { sessionId, targetId }, section: 'remote' });
+  },
+
+  connectTo: async (input, accessCode) => {
+    const raw = input.trim();
+    if (!raw) return;
+    const { protocol, target } = parseConnectTarget(raw);
+    if (!target) return;
+    if (protocol === 'ssh' || protocol === 'sftp') {
+      const sshCmd = buildSafeSshCommand(target);
+      set({
+        section: 'terminals',
+        activeSession: null,
+        pendingSshCommand: sshCmd,
       });
-      set({ activeSession: { sessionId, targetId } });
+      get().notify(i18n.t('connect.toast.ssh', { target }), 'info');
+      return;
+    }
+    if (protocol === 'rdp') {
+      try {
+        await api.launchRdpSession(target);
+        get().notify(i18n.t('connect.toast.rdp', { target }), 'info');
+      } catch (err) {
+        get().notify(i18n.t('connect.toast.failed', { reason: String(err) }), 'error');
+      }
+      return;
+    }
+    try {
+      await get().startRemoteSession(target, accessCode);
     } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), 'error');
+      get().notify(i18n.t('connect.toast.failed', { reason: String(err) }), 'error');
     }
   },
 
