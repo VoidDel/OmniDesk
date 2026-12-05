@@ -39,7 +39,7 @@ impl Default for NetConfig {
         Self {
             preferred_mode: ConnectionMode::Auto,
             enable_ipv6: true,
-            enable_peer_relay_assist: false,
+            enable_peer_relay_assist: true,
         }
     }
 }
