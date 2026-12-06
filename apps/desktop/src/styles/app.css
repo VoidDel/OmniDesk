@@ -161,7 +161,7 @@
 }
 .code-block { align-items: flex-start; }
 .code-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.code-controls .select { height: 28px; font-size: .78rem; padding: 0 24px 0 8px; }
+.code-controls .sel { height: 28px; font-size: .78rem; padding: 0 26px 0 9px; }
 .code-value { font-family: var(--font-mono); font-size: 1.3rem; font-weight: 600; letter-spacing: .14em; user-select: text; margin-right: 6px; min-width: 7ch; }
 .code-value.fixed-mask { color: var(--fg-secondary); }
 .id-pair { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1.15fr); gap: 16px; align-items: end; }
