@@ -15,9 +15,6 @@ const NAV_ITEMS: readonly { id: Exclude<NavSection, 'settings'>; icon: IconName 
   { id: 'remote', icon: 'monitor' },
   { id: 'devices', icon: 'grid' },
   { id: 'monitor', icon: 'shield' },
-  { id: 'terminals', icon: 'terminal' },
-  { id: 'transfers', icon: 'folderOpen' },
-  { id: 'network', icon: 'globe' },
 ];
 
 const SETTINGS_TABS: readonly { id: SettingsTab; icon: IconName }[] = [

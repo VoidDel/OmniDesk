@@ -18,14 +18,7 @@ import {
 } from '../lib/consoleClient';
 import { applyTheme } from '../lib/theme';
 
-export type NavSection =
-  | 'remote'
-  | 'devices'
-  | 'terminals'
-  | 'transfers'
-  | 'monitor'
-  | 'network'
-  | 'settings';
+export type NavSection = 'remote' | 'devices' | 'monitor' | 'settings';
 
 export type SettingsTab = 'general' | 'appearance' | 'network' | 'security' | 'about';
 
@@ -291,7 +284,7 @@ export const useApp = create<AppStore>((set, get) => ({
         return await fn(renewed);
       }
       get().signOutAccount();
-      get().notify('账号登录已过期，请在「网络」页重新登录', 'warn');
+      get().notify('账号登录已过期，请在「设置 → 网络」重新登录', 'warn');
       throw err;
     }
   },
@@ -430,35 +423,35 @@ export const useApp = create<AppStore>((set, get) => ({
     if (!target) return;
     if (protocol === 'ssh') {
       const sshCmd = buildSafeSshCommand(target);
+      set({
+        pendingSshTarget: target,
+        pendingSshCommand: sshCmd,
+      });
+      if (!sshCmd) {
+        get().notify('SSH 目标地址包含非法字符，已拦截', 'error');
+        return;
+      }
       try {
-        const opened = await api.openSshWindow(target);
+        const opened = await api.openSshWindow(target, sshCmd);
         if (opened) {
           get().notify(`已弹出独立 SSH 终端窗口 (${target})`, 'success');
           return;
         }
-      } catch {
-        // Fallback to embedded terminal
+      } catch (err) {
+        get().notify(err instanceof Error ? err.message : String(err), 'error');
       }
-      set({
-        section: 'terminals',
-        activeSession: null,
-        pendingSshTarget: target,
-        pendingSshCommand: sshCmd,
-      });
-      get().notify(i18n.t('connect.toast.ssh', { target }), 'info');
       return;
     }
     if (protocol === 'sftp') {
       try {
         const opened = await api.openTransferWindow(undefined, `sftp://${target}`);
         if (opened) {
-          get().notify(`已弹出独立 SFTP 文件传输窗口 (${target})`, 'success');
+          get().notify(`已弹出独立文件传输窗口 (${target})`, 'success');
           return;
         }
-      } catch {
-        // Fallback to embedded transfers
+      } catch (err) {
+        get().notify(err instanceof Error ? err.message : String(err), 'error');
       }
-      set({ section: 'transfers' });
       return;
     }
     if (protocol === 'rdp') {

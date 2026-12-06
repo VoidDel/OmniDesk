@@ -4,6 +4,8 @@ import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { Logo } from '../../components/Icon';
+import { AccountRelayPanel } from '../network/AccountRelayPanel';
+import { NetworkStatus } from '../network/NetworkView';
 import { EmptyState, ListRow, Pill, SettingGroup, SettingRow } from '../../components/layout';
 import { Segmented, Select, Switch } from '../../components/ui';
 import { LANGUAGE_NAMES, SUPPORTED, systemLang } from '../../i18n';
@@ -182,7 +184,6 @@ function NetworkSettings() {
   const { t } = useTranslation();
   const network = useApp((s) => s.settings.network);
   const save = useApp((s) => s.saveSettings);
-  const setSection = useApp((s) => s.setSection);
   const notify = useApp((s) => s.notify);
   const [servers, setServers] = useState(network.bootstrapServers.join(', '));
 
@@ -191,13 +192,14 @@ function NetworkSettings() {
       .split(/[,\s]+/)
       .map((s) => s.trim())
       .filter(Boolean);
-    if (parsed.length === 0) return;
     void save((s) => (s.network.bootstrapServers = parsed));
     notify(t('settings.network.serversSaved'), 'success');
   };
 
   return (
     <>
+      <AccountRelayPanel />
+      <NetworkStatus />
       <SettingGroup title={t('settings.network.servers')}>
         <SettingRow title={t('settings.network.bootstrap')} desc={t('settings.network.bootstrapDesc')} col>
           <div className="inline-field grow-input">
@@ -213,11 +215,6 @@ function NetworkSettings() {
               {t('common.save')}
             </button>
           </div>
-        </SettingRow>
-        <SettingRow title={t('settings.network.private')} desc={t('settings.network.privateDesc')}>
-          <button type="button" className="btn outline" onClick={() => setSection('network')}>
-            {t('settings.network.manage')}
-          </button>
         </SettingRow>
       </SettingGroup>
       <SettingGroup title={t('settings.network.traversal')}>

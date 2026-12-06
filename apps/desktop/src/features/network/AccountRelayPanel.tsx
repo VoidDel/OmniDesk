@@ -63,12 +63,11 @@ function SignIn() {
     });
 
   return (
-    <div className="auth">
-      <Panel
-        icon={mfaTicket ? 'key' : 'globe'}
-        title={mfaTicket ? t('network.account.mfaTitle') : t('network.account.signInTitle')}
-        desc={mfaTicket ? t('network.account.mfaDesc') : t('network.account.signInDesc')}
-      >
+    <Panel
+      icon={mfaTicket ? 'key' : 'globe'}
+      title={mfaTicket ? t('network.account.mfaTitle') : t('network.account.signInTitle')}
+      desc={mfaTicket ? t('network.account.mfaDesc') : t('network.account.signInDesc')}
+    >
         <form
           className="form-stack"
           onSubmit={(e) => {
@@ -126,7 +125,6 @@ function SignIn() {
           </div>
         </form>
       </Panel>
-    </div>
   );
 }
 

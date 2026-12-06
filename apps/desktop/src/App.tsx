@@ -9,12 +9,9 @@ import { Modal, PasswordInput, Segmented, Toasts } from './components/ui';
 import { DevicesView } from './features/devices/DevicesView';
 import { HomeView } from './features/home/HomeView';
 import { ControlledMonitorView } from './features/monitor/ControlledMonitorView';
-import { NetworkView } from './features/network/NetworkView';
 import { SessionView } from './features/session/SessionView';
 import { SettingsView } from './features/settings/SettingsView';
 import { ResizeEdges, Sidebar, StatusBar, TitleBar } from './features/shell/Chrome';
-import { TerminalView } from './features/terminals/TerminalView';
-import { FileTransferView } from './features/transfers/FileTransferView';
 import { buildAccountWsUrl, type AccountWsEvent } from './lib/consoleClient';
 import { applyTheme } from './lib/theme';
 import { useApp } from './store/app';
@@ -156,12 +153,6 @@ export function App({ platform }: { platform: Platform }) {
             <DevicesView />
           ) : section === 'monitor' ? (
             <ControlledMonitorView />
-          ) : section === 'network' ? (
-            <NetworkView />
-          ) : section === 'terminals' ? (
-            <TerminalView />
-          ) : section === 'transfers' ? (
-            <FileTransferView />
           ) : (
             <HomeView />
           )}
