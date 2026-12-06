@@ -4,12 +4,12 @@ import {
   type ConnectionMode,
   type TempCodeRotation,
 } from '@omnidesk/ui-shared';
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { Icon } from '../../components/Icon';
 import { EmptyState, Field, Panel, Pill } from '../../components/layout';
-import { Modal, PasswordInput, Select } from '../../components/ui';
+import { ContextMenu, Modal, PasswordInput, Select, type MenuItem } from '../../components/ui';
 import { api, type VaultEntry, type VaultProtocol } from '../../lib/api';
 import { useApp, type RecentConnectionRecord } from '../../store/app';
 import { DEFAULT_PORT, PROTOCOL_ICON } from '../devices/protocol';
@@ -67,6 +67,11 @@ export function HomeView() {
   const [fixedInput, setFixedInput] = useState('');
   const [fixedConfirm, setFixedConfirm] = useState('');
   const [fixedSaving, setFixedSaving] = useState(false);
+  const [routeMenu, setRouteMenu] = useState<{
+    x: number;
+    y: number;
+    items: MenuItem[];
+  } | null>(null);
 
   const codeMode: AccessCodeMode = security.accessCodeMode ?? 'temp_only';
   const tempRotation: TempCodeRotation = security.tempCodeRotation ?? 'after_session';
@@ -147,11 +152,11 @@ export function HomeView() {
     }
   };
 
-  const connectByProtocol = (proto: VaultProtocol) => {
+  const connectByProtocol = (proto: VaultProtocol, overrideMode?: ConnectionMode) => {
     const clean = stripProtoPrefix(target);
     if (!clean) return;
     const dest = proto === 'ssh' ? `ssh://${clean}` : proto === 'rdp' ? `rdp://${clean}` : clean;
-    void connectTo(dest, accessCode.trim() || undefined);
+    void connectTo(dest, accessCode.trim() || undefined, overrideMode);
   };
 
   const connectSubmit = () => {
@@ -160,9 +165,58 @@ export function HomeView() {
     void connectTo(raw, accessCode.trim() || undefined);
   };
 
-  const connectRecord = (rec: RecentConnectionRecord, proto: VaultProtocol = rec.protocol) => {
+  const connectRecord = (
+    rec: RecentConnectionRecord,
+    proto: VaultProtocol = rec.protocol,
+    overrideMode?: ConnectionMode,
+  ) => {
     const saved = matchVaultEntry(vaultEntries, rec);
-    void connectTo(buildRecordTarget(rec, proto), saved?.password?.trim() || undefined);
+    void connectTo(
+      buildRecordTarget(rec, proto),
+      saved?.password?.trim() || undefined,
+      overrideMode,
+    );
+  };
+
+  const currentModeLabel =
+    mode === 'force_direct'
+      ? t('connect.mode.forceDirect')
+      : mode === 'peer_relay'
+        ? t('connect.mode.peerRelay')
+        : t('connect.mode.auto');
+
+  const openRouteContextMenu = (
+    ev: ReactMouseEvent<HTMLElement>,
+    enabled: boolean,
+    onPick: (overrideMode?: ConnectionMode) => void,
+  ) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    setRouteMenu({
+      x: ev.clientX,
+      y: ev.clientY,
+      items: [
+        {
+          label: '直连',
+          icon: 'link',
+          disabled: !enabled,
+          run: () => onPick('force_direct'),
+        },
+        {
+          label: '中转',
+          icon: 'globe',
+          disabled: !enabled,
+          run: () => onPick('peer_relay'),
+        },
+        { separator: true },
+        {
+          label: `跟随设置（${currentModeLabel}）`,
+          icon: 'gear',
+          disabled: !enabled,
+          run: () => onPick(undefined),
+        },
+      ],
+    });
   };
 
   const toggleFavoriteRecord = async (rec: RecentConnectionRecord) => {
@@ -375,47 +429,64 @@ export function HomeView() {
                 autoComplete="off"
               />
               <div className="proto-actions" role="group" aria-label={t('home.remote.connect')}>
-                <button
-                  type="submit"
-                  className="btn outline proto-btn"
-                  disabled={!target.trim()}
-                  title="OmniDesk 远程控制"
-                  aria-label="OmniDesk 远程控制"
+                <span
+                  className="proto-btn-wrap"
+                  onContextMenu={(ev) =>
+                    openRouteContextMenu(ev, Boolean(target.trim()), (m) =>
+                      connectByProtocol('desk', m),
+                    )
+                  }
                 >
-                  <Icon name={PROTOCOL_ICON.desk} />
-                </button>
-                <button
-                  type="button"
-                  className="btn outline proto-btn"
-                  disabled={!target.trim()}
-                  title="RDP 远程桌面"
-                  aria-label="RDP 远程桌面"
-                  onClick={() => connectByProtocol('rdp')}
+                  <button
+                    type="submit"
+                    className="btn outline proto-btn"
+                    disabled={!target.trim()}
+                    title="OmniDesk 远程控制（右键选择直连/中转）"
+                    aria-label="OmniDesk 远程控制"
+                  >
+                    <Icon name={PROTOCOL_ICON.desk} />
+                  </button>
+                </span>
+                <span
+                  className="proto-btn-wrap"
+                  onContextMenu={(ev) =>
+                    openRouteContextMenu(ev, Boolean(target.trim()), (m) =>
+                      connectByProtocol('rdp', m),
+                    )
+                  }
                 >
-                  <Icon name={PROTOCOL_ICON.rdp} />
-                </button>
-                <button
-                  type="button"
-                  className="btn outline proto-btn"
-                  disabled={!target.trim()}
-                  title="SSH 终端"
-                  aria-label="SSH 终端"
-                  onClick={() => connectByProtocol('ssh')}
+                  <button
+                    type="button"
+                    className="btn outline proto-btn"
+                    disabled={!target.trim()}
+                    title="RDP 远程桌面（右键选择直连/中转）"
+                    aria-label="RDP 远程桌面"
+                    onClick={() => connectByProtocol('rdp')}
+                  >
+                    <Icon name={PROTOCOL_ICON.rdp} />
+                  </button>
+                </span>
+                <span
+                  className="proto-btn-wrap"
+                  onContextMenu={(ev) =>
+                    openRouteContextMenu(ev, Boolean(target.trim()), (m) =>
+                      connectByProtocol('ssh', m),
+                    )
+                  }
                 >
-                  <Icon name={PROTOCOL_ICON.ssh} />
-                </button>
+                  <button
+                    type="button"
+                    className="btn outline proto-btn"
+                    disabled={!target.trim()}
+                    title="SSH 终端（右键选择直连/中转）"
+                    aria-label="SSH 终端"
+                    onClick={() => connectByProtocol('ssh')}
+                  >
+                    <Icon name={PROTOCOL_ICON.ssh} />
+                  </button>
+                </span>
               </div>
             </div>
-            <Select<ConnectionMode>
-              label={t('home.remote.mode')}
-              value={mode}
-              onChange={(next) => void saveSettings((s) => (s.network.connectionMode = next))}
-              options={[
-                ['auto', t('connect.mode.auto')],
-                ['force_direct', t('connect.mode.forceDirect')],
-                ['peer_relay', t('connect.mode.peerRelay')],
-              ]}
-            />
           </form>
         </Panel>
       </div>
@@ -518,36 +589,45 @@ export function HomeView() {
                       <button
                         type="button"
                         className="iconbtn sm fav-proto-primary"
-                        title="OmniDesk 远程控制"
+                        title="OmniDesk 远程控制（右键选择直连/中转）"
                         aria-label={`OmniDesk 连接 ${displayAlias}`}
                         onClick={(ev) => {
                           ev.stopPropagation();
                           connectRecord(rec, 'desk');
                         }}
+                        onContextMenu={(ev) =>
+                          openRouteContextMenu(ev, true, (m) => connectRecord(rec, 'desk', m))
+                        }
                       >
                         <Icon name={PROTOCOL_ICON.desk} />
                       </button>
                       <button
                         type="button"
                         className="iconbtn sm"
-                        title="RDP 远程桌面"
+                        title="RDP 远程桌面（右键选择直连/中转）"
                         aria-label={`RDP 连接 ${displayAlias}`}
                         onClick={(ev) => {
                           ev.stopPropagation();
                           connectRecord(rec, 'rdp');
                         }}
+                        onContextMenu={(ev) =>
+                          openRouteContextMenu(ev, true, (m) => connectRecord(rec, 'rdp', m))
+                        }
                       >
                         <Icon name={PROTOCOL_ICON.rdp} />
                       </button>
                       <button
                         type="button"
                         className="iconbtn sm"
-                        title="SSH 终端"
+                        title="SSH 终端（右键选择直连/中转）"
                         aria-label={`SSH 连接 ${displayAlias}`}
                         onClick={(ev) => {
                           ev.stopPropagation();
                           connectRecord(rec, 'ssh');
                         }}
+                        onContextMenu={(ev) =>
+                          openRouteContextMenu(ev, true, (m) => connectRecord(rec, 'ssh', m))
+                        }
                       >
                         <Icon name={PROTOCOL_ICON.ssh} />
                       </button>
@@ -559,6 +639,15 @@ export function HomeView() {
           </div>
         )}
       </Panel>
+
+      {routeMenu && (
+        <ContextMenu
+          x={routeMenu.x}
+          y={routeMenu.y}
+          items={routeMenu.items}
+          onClose={() => setRouteMenu(null)}
+        />
+      )}
 
       {fixedModalMode && (
         <Modal

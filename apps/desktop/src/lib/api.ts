@@ -1,4 +1,4 @@
-import type { Settings, SignalNodeMetrics } from '@omnidesk/ui-shared';
+import type { ConnectionMode, Settings, SignalNodeMetrics } from '@omnidesk/ui-shared';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import type { Platform } from 'omni-ui';
 
@@ -375,7 +375,12 @@ export const api = {
   async openRemoteSession(
     targetId: string,
     accessCode?: string,
-    opts?: { consoleUrl?: string; accessToken?: string; groupHashHex?: string },
+    opts?: {
+      consoleUrl?: string;
+      accessToken?: string;
+      groupHashHex?: string;
+      connectionMode?: ConnectionMode;
+    },
   ): Promise<string> {
     if (!isTauri()) {
       throw new Error('Native TCP/UDP remote sessions require the desktop client');
@@ -386,6 +391,7 @@ export const api = {
       consoleUrl: opts?.consoleUrl ?? null,
       accessToken: opts?.accessToken ?? null,
       groupHashHex: opts?.groupHashHex ?? null,
+      connectionMode: opts?.connectionMode ?? null,
     });
   },
 

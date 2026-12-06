@@ -1,10 +1,10 @@
-import { formatDeviceId } from '@omnidesk/ui-shared';
-import { useEffect, useMemo, useState } from 'react';
+import { formatDeviceId, type ConnectionMode } from '@omnidesk/ui-shared';
+import { useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { Icon } from '../../components/Icon';
 import { EmptyState, Field, ListRow, Panel, Pill } from '../../components/layout';
-import { Modal, Segmented } from '../../components/ui';
+import { ContextMenu, Modal, Segmented, type MenuItem } from '../../components/ui';
 import { api, type VaultEntry, type VaultProtocol } from '../../lib/api';
 import { useApp } from '../../store/app';
 import { DEFAULT_PORT, PROTOCOL_ICON } from './protocol';
@@ -39,12 +39,18 @@ export function DevicesView() {
   const startBrowserLogin = useApp((s) => s.startBrowserLogin);
   const signOutAccount = useApp((s) => s.signOutAccount);
   const syncCloudVault = useApp((s) => s.syncCloudVault);
+  const mode = useApp((s) => s.settings.network.connectionMode);
   const [entries, setEntries] = useState<VaultEntry[]>([]);
   const [query, setQuery] = useState('');
   const [draft, setDraft] = useState<Draft | null>(null);
   const [renaming, setRenaming] = useState<VaultEntry | null>(null);
   const [renameAlias, setRenameAlias] = useState('');
   const [syncBusy, setSyncBusy] = useState(false);
+  const [routeMenu, setRouteMenu] = useState<{
+    x: number;
+    y: number;
+    items: MenuItem[];
+  } | null>(null);
 
   useEffect(() => {
     void api.listVaultEntries().then(setEntries);
@@ -67,7 +73,11 @@ export function DevicesView() {
 
   const favoriteEntries = useMemo(() => visible.filter((e) => e.favorite), [visible]);
 
-  const connectEntry = (e: VaultEntry, proto: VaultProtocol = e.protocol) => {
+  const connectEntry = (
+    e: VaultEntry,
+    proto: VaultProtocol = e.protocol,
+    overrideMode?: ConnectionMode,
+  ) => {
     const host = e.target.trim().replace(/^(omnidesk|rdp|ssh|sftp):\/\//i, '');
     const userPrefix = e.username ? `${e.username}@` : '';
     const addr =
@@ -76,7 +86,37 @@ export function DevicesView() {
         : proto === 'rdp'
           ? `rdp://${userPrefix}${host}${e.protocol === 'rdp' && e.port ? `:${e.port}` : ''}`
           : host;
-    void connectTo(addr, e.password?.trim() || undefined);
+    void connectTo(addr, e.password?.trim() || undefined, overrideMode);
+  };
+
+  const currentModeLabel =
+    mode === 'force_direct'
+      ? t('connect.mode.forceDirect')
+      : mode === 'peer_relay'
+        ? t('connect.mode.peerRelay')
+        : t('connect.mode.auto');
+
+  const openRouteContextMenu = (
+    ev: ReactMouseEvent<HTMLElement>,
+    e: VaultEntry,
+    proto: VaultProtocol,
+  ) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    setRouteMenu({
+      x: ev.clientX,
+      y: ev.clientY,
+      items: [
+        { label: '直连', icon: 'link', run: () => connectEntry(e, proto, 'force_direct') },
+        { label: '中转', icon: 'globe', run: () => connectEntry(e, proto, 'peer_relay') },
+        { separator: true },
+        {
+          label: `跟随设置（${currentModeLabel}）`,
+          icon: 'gear',
+          run: () => connectEntry(e, proto, undefined),
+        },
+      ],
+    });
   };
 
   const toggleFavorite = async (e: VaultEntry) => {
@@ -177,27 +217,30 @@ export function DevicesView() {
           <button
             type="button"
             className="iconbtn fav-proto-primary"
-            title="OmniDesk 远程控制"
+            title="OmniDesk 远程控制（右键选择直连/中转）"
             aria-label={`OmniDesk 连接 ${e.alias}`}
             onClick={() => connectEntry(e, 'desk')}
+            onContextMenu={(ev) => openRouteContextMenu(ev, e, 'desk')}
           >
             <Icon name={PROTOCOL_ICON.desk} />
           </button>
           <button
             type="button"
             className="iconbtn"
-            title="RDP 远程桌面"
+            title="RDP 远程桌面（右键选择直连/中转）"
             aria-label={`RDP 连接 ${e.alias}`}
             onClick={() => connectEntry(e, 'rdp')}
+            onContextMenu={(ev) => openRouteContextMenu(ev, e, 'rdp')}
           >
             <Icon name={PROTOCOL_ICON.rdp} />
           </button>
           <button
             type="button"
             className="iconbtn"
-            title="SSH 终端"
+            title="SSH 终端（右键选择直连/中转）"
             aria-label={`SSH 连接 ${e.alias}`}
             onClick={() => connectEntry(e, 'ssh')}
+            onContextMenu={(ev) => openRouteContextMenu(ev, e, 'ssh')}
           >
             <Icon name={PROTOCOL_ICON.ssh} />
           </button>
@@ -338,6 +381,15 @@ export function DevicesView() {
           <div className="list">{favoriteEntries.map(renderDeviceRow)}</div>
         )}
       </Panel>
+
+      {routeMenu && (
+        <ContextMenu
+          x={routeMenu.x}
+          y={routeMenu.y}
+          items={routeMenu.items}
+          onClose={() => setRouteMenu(null)}
+        />
+      )}
 
       {draft && (
         <Modal

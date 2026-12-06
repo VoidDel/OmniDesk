@@ -173,9 +173,7 @@
 .connect-unified {
   display: flex; align-items: center; gap: 10px;
 }
-.connect-unified > .sel {
-  height: 46px; flex: none;
-}
+.proto-btn-wrap { display: inline-flex; }
 .connect-box {
   flex: 1; min-width: 0;
   display: flex; align-items: center; gap: 10px; height: 46px; padding: 0 6px 0 14px;

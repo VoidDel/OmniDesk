@@ -1,5 +1,6 @@
 import {
   parseConnectTarget,
+  type ConnectionMode,
   type PeerBookEntry,
   type Settings,
   type SignalNodeMetrics,
@@ -153,6 +154,7 @@ export interface ActiveSession {
 
 export interface PendingAuthPrompt {
   targetId: string;
+  connectionMode?: ConnectionMode;
   error?: string;
   busy?: boolean;
 }
@@ -221,9 +223,17 @@ export interface AppStore {
   handleAccountWsEvent: (evt: AccountWsEvent) => void;
   setAccountWsConnected: (connected: boolean) => void;
   signOutAccount: () => void;
-  startRemoteSession: (targetId: string, accessCode?: string) => Promise<void>;
+  startRemoteSession: (
+    targetId: string,
+    accessCode?: string,
+    connectionMode?: ConnectionMode,
+  ) => Promise<void>;
   /** Smart address bar: an ID / host, `ssh://`, `sftp://` or `rdp://` target. */
-  connectTo: (input: string, accessCode?: string) => Promise<void>;
+  connectTo: (
+    input: string,
+    accessCode?: string,
+    connectionMode?: ConnectionMode,
+  ) => Promise<void>;
   cancelAuthPrompt: () => void;
   submitAuthCode: (code: string) => Promise<void>;
   cancelRdpPrompt: () => void;
@@ -687,13 +697,14 @@ export const useApp = create<AppStore>((set, get) => ({
     void get().refreshNetworkStatus();
   },
 
-  startRemoteSession: async (targetId, accessCode) => {
+  startRemoteSession: async (targetId, accessCode, connectionMode) => {
     get().markUserActivity();
     const { consoleUrl, accountToken, accountUser, notify } = get();
     const sessionId = await api.openRemoteSession(targetId, accessCode, {
       consoleUrl,
       accessToken: accountToken ?? undefined,
       groupHashHex: accountUser?.groupHashHex ?? undefined,
+      connectionMode,
     });
     const cleanId = targetId.replace(/\s+/g, '');
     get().recordRecentConnection({
@@ -704,10 +715,16 @@ export const useApp = create<AppStore>((set, get) => ({
       username: '',
     });
     await api.openSessionWindow(sessionId, targetId);
-    notify(`已弹出独立远程控制窗口 (${targetId})`, 'success');
+    const modeTag =
+      connectionMode === 'force_direct'
+        ? ' · 仅直连'
+        : connectionMode === 'peer_relay'
+          ? ' · 仅中转'
+          : '';
+    notify(`已弹出独立远程控制窗口 (${targetId}${modeTag})`, 'success');
   },
 
-  connectTo: async (input, accessCode) => {
+  connectTo: async (input, accessCode, connectionMode) => {
     const raw = input.trim();
     if (!raw) return;
     const { protocol, target } = parseConnectTarget(raw);
@@ -765,12 +782,12 @@ export const useApp = create<AppStore>((set, get) => ({
     // If not signed in and no access code was typed, prompt immediately;
     // if signed in, attempt same-account passwordless direct connect first!
     if (!isDemo && !trimmedCode && !hasAccount) {
-      set({ pendingAuth: { targetId: target } });
+      set({ pendingAuth: { targetId: target, connectionMode } });
       return;
     }
 
     try {
-      await get().startRemoteSession(target, trimmedCode);
+      await get().startRemoteSession(target, trimmedCode, connectionMode);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('CONTROL_DISABLED:')) {
@@ -778,7 +795,13 @@ export const useApp = create<AppStore>((set, get) => ({
         get().notify(clean || '对方设备已禁止远程控制', 'error');
       } else if (msg.includes('AUTH_REQUIRED:') || msg.includes('AUTH_REJECTED:')) {
         const clean = msg.replace(/^.*?(AUTH_REQUIRED:|AUTH_REJECTED:)/, '').trim();
-        set({ pendingAuth: { targetId: target, error: clean || '验证码或访问密码错误' } });
+        set({
+          pendingAuth: {
+            targetId: target,
+            connectionMode,
+            error: clean || '验证码或访问密码错误',
+          },
+        });
       } else {
         get().notify(i18n.t('connect.toast.failed', { reason: msg }), 'error');
       }
@@ -797,7 +820,7 @@ export const useApp = create<AppStore>((set, get) => ({
     }
     set({ pendingAuth: { ...cur, busy: true, error: undefined } });
     try {
-      await get().startRemoteSession(cur.targetId, trimmed);
+      await get().startRemoteSession(cur.targetId, trimmed, cur.connectionMode);
       set({ pendingAuth: null });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -807,7 +830,14 @@ export const useApp = create<AppStore>((set, get) => ({
         get().notify(clean || '对方设备已禁止远程控制', 'error');
       } else {
         const clean = msg.replace(/^.*?(AUTH_REQUIRED:|AUTH_REJECTED:)/, '').trim();
-        set({ pendingAuth: { targetId: cur.targetId, busy: false, error: clean || msg } });
+        set({
+          pendingAuth: {
+            targetId: cur.targetId,
+            connectionMode: cur.connectionMode,
+            busy: false,
+            error: clean || msg,
+          },
+        });
       }
     }
   },

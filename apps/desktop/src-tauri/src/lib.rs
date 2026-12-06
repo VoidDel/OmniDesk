@@ -1015,6 +1015,7 @@ async fn open_remote_session(
     console_url: Option<String>,
     access_token: Option<String>,
     group_hash_hex: Option<String>,
+    connection_mode: Option<omnidesk_proto::ConnectionMode>,
 ) -> Result<String, String> {
     let trimmed = target_id.trim();
     let session_id = Uuid::new_v4().to_string();
@@ -1117,7 +1118,8 @@ async fn open_remote_session(
     )
     .await?;
     *state.scheduler.lock() = sched;
-    let preferred_mode = state.settings.read().network.connection_mode;
+    let preferred_mode =
+        connection_mode.unwrap_or_else(|| state.settings.read().network.connection_mode);
     let mut p2p =
         connect_to_remote_host_with_mode(&node, &sk, &clean_target, group_hash, preferred_mode)
             .await?;
