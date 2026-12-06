@@ -345,7 +345,7 @@ export function HomeView() {
 
         <Panel icon="monitor" title={t('home.remote.title')} desc={t('home.remote.desc')}>
           <form
-            className="form-stack"
+            className="connect-unified"
             onSubmit={(e) => {
               e.preventDefault();
               connectSubmit();
@@ -354,6 +354,7 @@ export function HomeView() {
             <div className="connect-box">
               <Icon name="link" />
               <input
+                className="connect-target-inp"
                 value={target}
                 onChange={(e) => setTarget(e.target.value)}
                 placeholder={t('home.remote.placeholder')}
@@ -361,14 +362,25 @@ export function HomeView() {
                 spellCheck={false}
                 autoComplete="off"
               />
+              <span className="connect-sep" aria-hidden="true" />
+              <Icon name="key" />
+              <input
+                type="password"
+                className="connect-code-inp"
+                value={accessCode}
+                onChange={(e) => setAccessCode(e.target.value)}
+                placeholder="验证码（可留空）"
+                aria-label={t('home.remote.accessCode')}
+                spellCheck={false}
+                autoComplete="off"
+              />
               <div className="proto-actions" role="group" aria-label={t('home.remote.connect')}>
                 <button
-                  type="button"
+                  type="submit"
                   className="btn primary proto-btn"
                   disabled={!target.trim()}
                   title="OmniDesk 远程控制"
                   aria-label="OmniDesk 远程控制"
-                  onClick={() => connectByProtocol('desk')}
                 >
                   <Icon name={PROTOCOL_ICON.desk} />
                 </button>
@@ -394,29 +406,16 @@ export function HomeView() {
                 </button>
               </div>
             </div>
-            <div className="inline-field grow-input">
-              <span className="lbl-sm">{t('home.remote.accessCode')}</span>
-              <input
-                type="password"
-                className="inp mono"
-                value={accessCode}
-                onChange={(e) => setAccessCode(e.target.value)}
-                placeholder={t('home.remote.accessCodePlaceholder')}
-                aria-label={t('home.remote.accessCode')}
-                spellCheck={false}
-                autoComplete="off"
-              />
-              <Select<ConnectionMode>
-                label={t('home.remote.mode')}
-                value={mode}
-                onChange={(next) => void saveSettings((s) => (s.network.connectionMode = next))}
-                options={[
-                  ['auto', t('connect.mode.auto')],
-                  ['force_direct', t('connect.mode.forceDirect')],
-                  ['peer_relay', t('connect.mode.peerRelay')],
-                ]}
-              />
-            </div>
+            <Select<ConnectionMode>
+              label={t('home.remote.mode')}
+              value={mode}
+              onChange={(next) => void saveSettings((s) => (s.network.connectionMode = next))}
+              options={[
+                ['auto', t('connect.mode.auto')],
+                ['force_direct', t('connect.mode.forceDirect')],
+                ['peer_relay', t('connect.mode.peerRelay')],
+              ]}
+            />
           </form>
         </Panel>
       </div>
@@ -425,7 +424,7 @@ export function HomeView() {
         className="grow home-favorites"
         icon="clock"
         title="连接记录"
-        desc="最近连接过的设备，点击星标可加入「设备」收藏栏。"
+        desc="最近连接过的设备，点击星标可加入「我的设备 → 我的收藏」。"
         actions={
           <button type="button" className="btn" onClick={() => setSection('devices')}>
             <span>{t('home.favorites.manage')}</span>
