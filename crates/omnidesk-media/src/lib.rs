@@ -1,20 +1,35 @@
 //! Cross-platform display enumeration, frame capture abstraction, codecs, and VideoQoS.
 
+pub mod audio;
 pub mod codec;
 pub mod qos;
+pub mod video_codec;
 #[cfg(target_os = "windows")]
 pub mod win_capture;
+#[cfg(target_os = "windows")]
+pub mod win_mft;
+pub mod yuv;
 
 use omnidesk_proto::{ChromaSubsampling, DisplayInfoWire, VideoTileWire};
 use std::collections::HashMap;
 
+pub use audio::{
+    CapturedAudioPacket, OPUS_CHANNELS, OPUS_FRAME_PCM_LEN, OPUS_FRAME_SAMPLES_PER_CH,
+    OPUS_SAMPLE_RATE, OpusAudioDecoder, OpusAudioEncoder, SystemAudioCapture, SystemAudioPlayer,
+};
 pub use codec::{
     MediaCodecError, PeerCodecSupport, TILE_SIZE, TileDeltaDecoder, TileDeltaEncoder,
     negotiate_codec,
 };
 pub use qos::{VideoQosController, VideoQosSnapshot};
+pub use video_codec::{
+    DecodedRgbaFrame, EncodedVideoPacket, UnifiedVideoDecoder, UnifiedVideoEncoder,
+    probe_local_codec_support,
+};
 #[cfg(target_os = "windows")]
 pub use win_capture::{WindowsFrameSource, enumerate_windows_displays};
+#[cfg(target_os = "windows")]
+pub use win_mft::{WindowsMftCapabilities, probe_windows_mft_codecs};
 
 pub trait FrameSource: Send {
     fn displays(&self) -> Vec<DisplayInfoWire>;

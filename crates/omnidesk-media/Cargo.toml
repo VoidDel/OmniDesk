@@ -11,12 +11,19 @@ publish.workspace = true
 [dependencies]
 omnidesk-proto.workspace = true
 bytes.workspace = true
+cpal.workspace = true
 lz4_flex.workspace = true
-parking_lot.workspace = true
+mousiki.workspace = true
+openh264.workspace = true
+rav1e.workspace = true
+rusty_vp9.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
 tracing.workspace = true
+zvidlib-av1-decoder.workspace = true
+zvidlib-core.workspace = true
+zvidlib-hevc-decoder.workspace = true
+zvidlib-hevc-encoder.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
@@ -30,5 +37,7 @@ windows = { version = "0.61", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
     "Win32_UI_WindowsAndMessaging",
 ] }

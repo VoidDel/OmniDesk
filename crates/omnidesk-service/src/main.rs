@@ -7,7 +7,10 @@ use omnidesk_fs::{
     list_local_directory, set_system_clipboard_text,
 };
 use omnidesk_input::{InputSink, RecordedInputSink};
-use omnidesk_media::{FrameSource, SyntheticFrameSource, TileDeltaDecoder, TileDeltaEncoder};
+use omnidesk_media::{
+    FrameSource, SyntheticFrameSource, SystemAudioCapture, TileDeltaDecoder, TileDeltaEncoder,
+    UnifiedVideoEncoder,
+};
 #[cfg(not(unix))]
 use omnidesk_net::DEFAULT_WINDOWS_IPC_ADDR;
 use omnidesk_net::{
@@ -681,7 +684,20 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                 let mut active_display_id: u32 = 0;
                 let mut enc_w = cap_w;
                 let mut enc_h = cap_h;
+                let mut active_codec = CodecFormat::H264;
+                let mut active_chroma = ChromaSubsampling::Yuv420;
                 let mut encoder = TileDeltaEncoder::new(enc_w, enc_h);
+                let mut video_encoder = UnifiedVideoEncoder::new(active_codec, 4_000);
+                let audio_capture = match SystemAudioCapture::start(96) {
+                    Ok(cap) => {
+                        tracing::info!(session_id = %session.session_id, "Opus 48kHz stereo system audio capture started");
+                        Some(cap)
+                    }
+                    Err(e) => {
+                        tracing::debug!(session_id = %session.session_id, error = %e, "System audio capture unavailable (headless or no audio device)");
+                        None
+                    }
+                };
                 let mut frame_seq: u64 = 0;
 
                 let session_id_str = session.session_id.to_string();
@@ -769,7 +785,46 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                                 );
                             }
                         }
+                        Ok(SessionMessage::SetVideoCodec {
+                            codec,
+                            chroma,
+                            target_bitrate_kbps,
+                        }) => {
+                            active_codec = codec;
+                            active_chroma = chroma;
+                            if codec != CodecFormat::TileLz4 {
+                                video_encoder.reconfigure(codec, target_bitrate_kbps);
+                            }
+                            frame_seq = 0;
+                            tracing::info!(
+                                session_id = %session.session_id,
+                                ?codec,
+                                ?chroma,
+                                target_bitrate_kbps,
+                                "Switched active remote video codec"
+                            );
+                        }
+                        Ok(SessionMessage::AudioControl { enabled, .. }) => {
+                            if let Some(cap) = &audio_capture {
+                                cap.set_enabled(enabled);
+                            }
+                        }
                         Ok(SessionMessage::RequestFrame { keyframe }) => {
+                            if let Some(cap) = &audio_capture {
+                                for pkt in cap.drain_packets(8) {
+                                    let audio_msg = SessionMessage::AudioFrame {
+                                        seq: pkt.seq,
+                                        pts_us: pkt.pts_us,
+                                        sample_rate: pkt.sample_rate,
+                                        channels: pkt.channels,
+                                        opus_packet: pkt.opus_packet,
+                                    };
+                                    if let Err(e) = session.send_message(&audio_msg).await {
+                                        tracing::debug!(error = %e, "Failed to send AudioFrame");
+                                        break;
+                                    }
+                                }
+                            }
                             let all_displays = source.displays();
                             let (cur_w, cur_h) = all_displays
                                 .iter()
@@ -784,32 +839,86 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                                 frame_seq = 0;
                             }
                             let is_kf = keyframe || frame_seq == 0;
-                            match source.capture_dirty_tiles(
-                                active_display_id,
-                                &mut encoder,
-                                is_kf,
-                                ChromaSubsampling::Yuv420,
-                            ) {
-                                Ok((w, h, tiles)) => {
-                                    let msg = SessionMessage::VideoFrame {
-                                        seq: frame_seq,
-                                        pts_us: frame_seq * 33_333,
-                                        display_id: active_display_id,
-                                        width: w,
-                                        height: h,
-                                        codec: CodecFormat::TileLz4,
-                                        chroma: ChromaSubsampling::Yuv420,
-                                        keyframe: is_kf,
-                                        tiles,
-                                        bitstream: Vec::new(),
-                                    };
-                                    frame_seq += 1;
-                                    if let Err(e) = session.send_message(&msg).await {
-                                        tracing::warn!(error = %e, "Failed to send VideoFrame");
-                                        break;
+                            if active_codec == CodecFormat::TileLz4 {
+                                match source.capture_dirty_tiles(
+                                    active_display_id,
+                                    &mut encoder,
+                                    is_kf,
+                                    active_chroma,
+                                ) {
+                                    Ok((w, h, tiles)) => {
+                                        let msg = SessionMessage::VideoFrame {
+                                            seq: frame_seq,
+                                            pts_us: frame_seq * 33_333,
+                                            display_id: active_display_id,
+                                            width: w,
+                                            height: h,
+                                            codec: CodecFormat::TileLz4,
+                                            chroma: active_chroma,
+                                            keyframe: is_kf,
+                                            tiles,
+                                            bitstream: Vec::new(),
+                                        };
+                                        frame_seq += 1;
+                                        if let Err(e) = session.send_message(&msg).await {
+                                            tracing::warn!(error = %e, "Failed to send VideoFrame");
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, "Frame capture/encode failed")
                                     }
                                 }
-                                Err(e) => tracing::warn!(error = %e, "Frame capture/encode failed"),
+                            } else {
+                                match source.capture_rgba(active_display_id) {
+                                    Ok((w, h, rgba)) => {
+                                        match video_encoder.encode_rgba(&rgba, w, h, is_kf) {
+                                            Ok(pkt) => {
+                                                let msg = SessionMessage::VideoFrame {
+                                                    seq: frame_seq,
+                                                    pts_us: frame_seq * 33_333,
+                                                    display_id: active_display_id,
+                                                    width: pkt.width,
+                                                    height: pkt.height,
+                                                    codec: pkt.codec,
+                                                    chroma: active_chroma,
+                                                    keyframe: pkt.keyframe,
+                                                    tiles: Vec::new(),
+                                                    bitstream: pkt.bitstream,
+                                                };
+                                                frame_seq += 1;
+                                                if let Err(e) = session.send_message(&msg).await {
+                                                    tracing::warn!(error = %e, "Failed to send encoded VideoFrame");
+                                                    break;
+                                                }
+                                            }
+                                            Err(e) => {
+                                                tracing::warn!(codec = ?active_codec, error = %e, "Video bitstream encode failed, falling back to TileLz4 for this frame");
+                                                if let Ok(tiles) =
+                                                    encoder.encode_rgba(&rgba, true, active_chroma)
+                                                {
+                                                    let msg = SessionMessage::VideoFrame {
+                                                        seq: frame_seq,
+                                                        pts_us: frame_seq * 33_333,
+                                                        display_id: active_display_id,
+                                                        width: w,
+                                                        height: h,
+                                                        codec: CodecFormat::TileLz4,
+                                                        chroma: active_chroma,
+                                                        keyframe: true,
+                                                        tiles,
+                                                        bitstream: Vec::new(),
+                                                    };
+                                                    frame_seq += 1;
+                                                    let _ = session.send_message(&msg).await;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, "RGBA frame capture failed")
+                                    }
+                                }
                             }
                         }
                         Ok(
@@ -899,8 +1008,11 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                         Ok(SessionMessage::FrameTimingProbe {
                             probe_id,
                             sent_at_us,
-                            ..
+                            target_bitrate_kbps,
                         }) => {
+                            if active_codec != CodecFormat::TileLz4 && target_bitrate_kbps > 0 {
+                                video_encoder.reconfigure(active_codec, target_bitrate_kbps);
+                            }
                             let ack = SessionMessage::FrameTimingAck {
                                 probe_id,
                                 sent_at_us,

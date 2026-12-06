@@ -1,0 +1,1098 @@
+//! Real multi-codec video encoding & decoding pipeline supporting:
+//! - **H.265 / HEVC** (`zvidlib-hevc-encoder` + `zvidlib-hevc-decoder`, pure Rust MIT)
+//! - **H.264 / AVC** (`openh264`, Cisco BSD-2-Clause)
+//! - **AV1** (`rav1e` low-latency encoder + `zvidlib-av1-decoder`, pure Rust BSD-2-Clause/MIT)
+//! - **VP9** (`rusty_vp9`, pure Rust Apache-2.0, bit-exact libvpx conformance)
+//!
+//! All codecs accept arbitrary RGBA8 desktop resolutions (automatically edge-padding to
+//! macroblock/CTU boundaries on encode and cropping back on decode), enforce rate control,
+//! and support on-demand IDR/keyframe generation and dynamic runtime codec switching.
+
+use crate::codec::PeerCodecSupport;
+use crate::yuv::{crop_rgba, i420_to_rgba, pad_rgba_to_multiple, rgba_to_i420};
+use omnidesk_proto::CodecFormat;
+use openh264::OpenH264API;
+use openh264::decoder::Decoder as OpenH264Decoder;
+use openh264::encoder::{
+    BitRate, Complexity, Encoder as OpenH264Encoder, EncoderConfig as OpenH264EncoderConfig,
+    FrameRate as OpenH264FrameRate, FrameType as OpenH264FrameType, IntraFramePeriod,
+    RateControlMode, UsageType,
+};
+use openh264::formats::{YUVSlices, YUVSource};
+use rav1e::color::ChromaSampling;
+use rav1e::config::SpeedSettings;
+use rav1e::prelude::{
+    Config as Rav1eConfig, Context as Rav1eContext, EncoderConfig as Rav1eEncoderConfig,
+    EncoderStatus as Rav1eStatus, FrameParameters as Rav1eFrameParameters,
+    FrameTypeOverride as Rav1eFrameTypeOverride,
+};
+use rusty_vp9::{Vp9Decoder, Vp9Encoder, Vp9EncoderConfig};
+use std::future::Future;
+use std::sync::mpsc;
+use std::task::{Context as TaskContext, Poll, RawWaker, RawWakerVTable, Waker};
+use zvidlib_av1_decoder::native_av1_video_decoder_factory;
+use zvidlib_core::{
+    CancellationToken, Codec as ZCodec, CodecProfile as ZProfile, ColorRange as ZColorRange,
+    CpuFrameSource, EncodedVideoSample, FrameIndex, FrameSource as ZFrameSource,
+    HardwarePreference, Limits as ZLimits, Orientation, PixelFormat as ZPixelFormat,
+    Plane as ZPlane, VideoDecoder as ZVideoDecoder, VideoDecoderConfig, VideoDecoderFactory,
+    VideoDimensions, VideoEncoderConfig, VideoEncoderFactory, VideoFrame as ZVideoFrame,
+};
+use zvidlib_hevc_decoder::native_hevc_video_decoder_factory;
+use zvidlib_hevc_encoder::native_hevc_video_encoder_factory;
+
+/// Magic header prepended to HEVC frames carrying an inline `hvcC` decoder configuration box:
+/// `[b"ODHV" | hvcc_len_u32_be | hvcc_bytes | hevc_sample_bytes]`
+const ODHV_MAGIC: &[u8; 4] = b"ODHV";
+
+/// Encoded bitstream packet emitted by [`UnifiedVideoEncoder`].
+#[derive(Debug, Clone)]
+pub struct EncodedVideoPacket {
+    pub codec: CodecFormat,
+    pub width: u32,
+    pub height: u32,
+    pub keyframe: bool,
+    pub bitstream: Vec<u8>,
+}
+
+/// Decoded full-frame RGBA8 picture emitted by [`UnifiedVideoDecoder`].
+#[derive(Debug, Clone)]
+pub struct DecodedRgbaFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Reports real local codec support (all 4 bitstream codecs + TileLz4 are compiled in).
+pub fn probe_local_codec_support() -> PeerCodecSupport {
+    #[cfg(target_os = "windows")]
+    {
+        let _hw = crate::win_mft::probe_windows_mft_codecs();
+    }
+    PeerCodecSupport {
+        h265: true,
+        av1: true,
+        h264: true,
+        vp9: true,
+        tile_lz4: true,
+    }
+}
+
+/// Polls a synchronous `zvidlib` `EncoderFuture` to completion without needing an async runtime.
+fn block_on_immediate<F: Future>(fut: F) -> F::Output {
+    fn noop_clone(_: *const ()) -> RawWaker {
+        RawWaker::new(std::ptr::null(), &VTABLE)
+    }
+    fn noop(_: *const ()) {}
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(noop_clone, noop, noop, noop);
+    let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+    let mut cx = TaskContext::from_waker(&waker);
+    let mut pinned = std::pin::pin!(fut);
+    loop {
+        if let Poll::Ready(out) = pinned.as_mut().poll(&mut cx) {
+            return out;
+        }
+        std::thread::yield_now();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HEVC (H.265) thread-isolated encoder wrapper (zvidlib VideoEncoder is !Send)
+// ---------------------------------------------------------------------------
+
+enum HevcEncCmd {
+    Encode {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        reply: mpsc::SyncSender<Result<(Vec<u8>, bool), String>>,
+    },
+    Shutdown,
+}
+
+struct HevcWorkerEncoder {
+    coded_w: u32,
+    coded_h: u32,
+    bitrate_kbps: u32,
+    tx: mpsc::SyncSender<HevcEncCmd>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HevcWorkerEncoder {
+    fn new(coded_w: u32, coded_h: u32, bitrate_kbps: u32) -> Result<Self, String> {
+        let (tx, rx) = mpsc::sync_channel::<HevcEncCmd>(2);
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+
+        let join = std::thread::Builder::new()
+            .name("omnidesk-hevc-enc".to_owned())
+            .spawn(move || {
+                let limits = ZLimits::default();
+                let dims = match VideoDimensions::new(coded_w, coded_h, &limits) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(format!("hevc dims: {e}")));
+                        return;
+                    }
+                };
+                // 8-byte rate-controlled operating point: [bitrate_bps_be_u32, keyframe_interval=1]
+                // keyframe_interval=1 guarantees zero B-frame buffering (immediate 1-in-1-out low latency).
+                let bps = (bitrate_kbps.max(200)).saturating_mul(1000);
+                let mut cfg_bytes = Vec::with_capacity(8);
+                cfg_bytes.extend_from_slice(&bps.to_be_bytes());
+                cfg_bytes.extend_from_slice(&1u32.to_be_bytes());
+
+                let enc_cfg = VideoEncoderConfig {
+                    codec: ZCodec::Hevc,
+                    profile: ZProfile::HevcMain,
+                    coded_dimensions: dims,
+                    input_format: ZPixelFormat::Rgba8,
+                    color_range: ZColorRange::Limited,
+                    hardware: HardwarePreference::Avoid,
+                    timescale: 30,
+                    frame_duration: 1,
+                    configuration: cfg_bytes,
+                };
+                let factory = native_hevc_video_encoder_factory();
+                let mut encoder = match factory.create(&enc_cfg, &limits) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(format!("hevc encoder init: {e}")));
+                        return;
+                    }
+                };
+                let hvcc = encoder.config().decoder_config.clone();
+                let _ = init_tx.send(Ok(()));
+
+                let mut frame_idx = 0u64;
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        HevcEncCmd::Shutdown => break,
+                        HevcEncCmd::Encode {
+                            width,
+                            height,
+                            rgba,
+                            reply,
+                        } => {
+                            let res = (|| -> Result<(Vec<u8>, bool), String> {
+                                let vf = ZVideoFrame::new(
+                                    dims,
+                                    ZPixelFormat::Rgba8,
+                                    ZColorRange::Limited,
+                                    vec![ZPlane {
+                                        data: rgba,
+                                        stride: (width as usize) * 4,
+                                    }],
+                                    &limits,
+                                )
+                                .map_err(|e| format!("hevc video frame: {e}"))?;
+                                let src = ZFrameSource::Cpu(CpuFrameSource {
+                                    frame: &vf,
+                                    orientation: Orientation::TopLeft,
+                                });
+                                let samples =
+                                    block_on_immediate(encoder.encode(FrameIndex(frame_idx), src))
+                                        .map_err(|e| format!("hevc encode: {e}"))?;
+                                frame_idx = frame_idx.wrapping_add(1);
+                                let sample = samples
+                                    .into_iter()
+                                    .next()
+                                    .ok_or_else(|| "hevc encoder emitted no sample".to_owned())?;
+
+                                // Wrap with ODHV header carrying hvcC so any decoder (even mid-stream)
+                                // can initialize immediately with exact parameter sets.
+                                let _ = height;
+                                let mut framed =
+                                    Vec::with_capacity(4 + 4 + hvcc.len() + sample.data.len());
+                                framed.extend_from_slice(ODHV_MAGIC);
+                                framed.extend_from_slice(&(hvcc.len() as u32).to_be_bytes());
+                                framed.extend_from_slice(&hvcc);
+                                framed.extend_from_slice(&sample.data);
+                                Ok((framed, sample.is_sync))
+                            })();
+                            let _ = reply.send(res);
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("spawn hevc thread: {e}"))?;
+
+        init_rx
+            .recv()
+            .map_err(|_| "hevc worker exited during init".to_owned())??;
+
+        Ok(Self {
+            coded_w,
+            coded_h,
+            bitrate_kbps,
+            tx,
+            join: Some(join),
+        })
+    }
+
+    fn encode(&self, padded_rgba: Vec<u8>) -> Result<(Vec<u8>, bool), String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(HevcEncCmd::Encode {
+                width: self.coded_w,
+                height: self.coded_h,
+                rgba: padded_rgba,
+                reply: reply_tx,
+            })
+            .map_err(|_| "hevc worker channel closed".to_owned())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "hevc worker dropped reply".to_owned())?
+    }
+}
+
+impl Drop for HevcWorkerEncoder {
+    fn drop(&mut self) {
+        let _ = self.tx.send(HevcEncCmd::Shutdown);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AV1 low-latency rav1e encoder wrapper
+// ---------------------------------------------------------------------------
+
+struct Av1EncoderState {
+    coded_w: u32,
+    coded_h: u32,
+    bitrate_kbps: u32,
+    ctx: Rav1eContext<u8>,
+}
+
+impl Av1EncoderState {
+    fn new(coded_w: u32, coded_h: u32, bitrate_kbps: u32) -> Result<Self, String> {
+        let mut enc_cfg = Rav1eEncoderConfig {
+            width: coded_w as usize,
+            height: coded_h as usize,
+            bit_depth: 8,
+            chroma_sampling: ChromaSampling::Cs420,
+            speed_settings: SpeedSettings::from_preset(10),
+            low_latency: true,
+            min_key_frame_interval: 1,
+            max_key_frame_interval: 60,
+            bitrate: (bitrate_kbps.max(200) as i32).saturating_mul(1000),
+            quantizer: 100,
+            ..Default::default()
+        };
+        enc_cfg.time_base = rav1e::prelude::Rational::new(1, 30);
+
+        let cfg = Rav1eConfig::new()
+            .with_encoder_config(enc_cfg)
+            .with_threads(2);
+        let ctx = cfg
+            .new_context::<u8>()
+            .map_err(|e| format!("rav1e context init: {e}"))?;
+        Ok(Self {
+            coded_w,
+            coded_h,
+            bitrate_kbps,
+            ctx,
+        })
+    }
+
+    fn encode_i420(
+        &mut self,
+        y: &[u8],
+        y_stride: usize,
+        u: &[u8],
+        u_stride: usize,
+        v: &[u8],
+        v_stride: usize,
+        force_keyframe: bool,
+    ) -> Result<(Vec<u8>, bool), String> {
+        let mut frame = self.ctx.new_frame();
+        frame.planes[0].copy_from_raw_u8(y, y_stride, 1);
+        frame.planes[1].copy_from_raw_u8(u, u_stride, 1);
+        frame.planes[2].copy_from_raw_u8(v, v_stride, 1);
+
+        let params = Rav1eFrameParameters {
+            frame_type_override: if force_keyframe {
+                Rav1eFrameTypeOverride::Key
+            } else {
+                Rav1eFrameTypeOverride::No
+            },
+            opaque: None,
+            t35_metadata: Box::new([]),
+        };
+
+        self.ctx
+            .send_frame((frame, params))
+            .map_err(|e| format!("rav1e send_frame: {e}"))?;
+
+        loop {
+            match self.ctx.receive_packet() {
+                Ok(pkt) => {
+                    let is_key = pkt.frame_type == rav1e::data::FrameType::KEY;
+                    return Ok((pkt.data, is_key));
+                }
+                Err(Rav1eStatus::Encoded) => continue,
+                Err(Rav1eStatus::NeedMoreData) => {
+                    // Low-latency single-frame prime: duplicate frame once if rav1e's 1-frame
+                    // lookahead hasn't emitted yet so P2P RequestFrame always gets an immediate packet.
+                    let mut dup = self.ctx.new_frame();
+                    dup.planes[0].copy_from_raw_u8(y, y_stride, 1);
+                    dup.planes[1].copy_from_raw_u8(u, u_stride, 1);
+                    dup.planes[2].copy_from_raw_u8(v, v_stride, 1);
+                    self.ctx
+                        .send_frame(dup)
+                        .map_err(|e| format!("rav1e prime send_frame: {e}"))?;
+                }
+                Err(e) => return Err(format!("rav1e receive_packet: {e:?}")),
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified Multi-Codec Video Encoder (H.265 / H.264 / AV1 / VP9)
+// ---------------------------------------------------------------------------
+
+enum ActiveEncoder {
+    H265(HevcWorkerEncoder),
+    H264 {
+        encoder: OpenH264Encoder,
+        coded_w: u32,
+        coded_h: u32,
+        bitrate_kbps: u32,
+    },
+    Av1(Av1EncoderState),
+    Vp9 {
+        encoder: Vp9Encoder,
+        coded_w: u32,
+        coded_h: u32,
+        bitrate_kbps: u32,
+        has_emitted: bool,
+    },
+}
+
+/// Real multi-codec video encoder supporting H.265, H.264, AV1, and VP9.
+pub struct UnifiedVideoEncoder {
+    codec: CodecFormat,
+    target_bitrate_kbps: u32,
+    inner: Option<ActiveEncoder>,
+}
+
+impl UnifiedVideoEncoder {
+    pub fn new(codec: CodecFormat, target_bitrate_kbps: u32) -> Self {
+        Self {
+            codec,
+            target_bitrate_kbps: target_bitrate_kbps.clamp(250, 60_000),
+            inner: None,
+        }
+    }
+
+    pub fn codec(&self) -> CodecFormat {
+        self.codec
+    }
+
+    pub fn target_bitrate_kbps(&self) -> u32 {
+        self.target_bitrate_kbps
+    }
+
+    /// Reconfigures target codec and/or bitrate dynamically; resets internal encoder state if changed.
+    pub fn reconfigure(&mut self, codec: CodecFormat, target_bitrate_kbps: u32) {
+        let clamped = target_bitrate_kbps.clamp(250, 60_000);
+        if self.codec != codec || self.target_bitrate_kbps.abs_diff(clamped) >= 250 {
+            self.codec = codec;
+            self.target_bitrate_kbps = clamped;
+            self.inner = None;
+        }
+    }
+
+    /// Encodes a full RGBA8 desktop frame into a real compressed bitstream.
+    pub fn encode_rgba(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        force_keyframe: bool,
+    ) -> Result<EncodedVideoPacket, String> {
+        if width == 0 || height == 0 {
+            return Err("video frame dimensions must be nonzero".to_owned());
+        }
+        match self.codec {
+            CodecFormat::H265 => self.encode_h265(rgba, width, height),
+            CodecFormat::H264 => self.encode_h264(rgba, width, height, force_keyframe),
+            CodecFormat::Av1 => self.encode_av1(rgba, width, height, force_keyframe),
+            CodecFormat::Vp9 => self.encode_vp9(rgba, width, height, force_keyframe),
+            CodecFormat::TileLz4 => Err(
+                "TileLz4 uses TileDeltaEncoder instead of bitstream UnifiedVideoEncoder".to_owned(),
+            ),
+        }
+    }
+
+    fn encode_h265(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<EncodedVideoPacket, String> {
+        let (pw, ph, padded) = pad_rgba_to_multiple(rgba, width, height, 16);
+        let need_init = !matches!(
+            &self.inner,
+            Some(ActiveEncoder::H265(w))
+                if w.coded_w == pw && w.coded_h == ph && w.bitrate_kbps == self.target_bitrate_kbps
+        );
+        if need_init {
+            let worker = HevcWorkerEncoder::new(pw, ph, self.target_bitrate_kbps)?;
+            self.inner = Some(ActiveEncoder::H265(worker));
+        }
+        let Some(ActiveEncoder::H265(worker)) = &self.inner else {
+            unreachable!();
+        };
+        let (bitstream, keyframe) = worker.encode(padded)?;
+        Ok(EncodedVideoPacket {
+            codec: CodecFormat::H265,
+            width,
+            height,
+            keyframe,
+            bitstream,
+        })
+    }
+
+    fn encode_h264(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        force_keyframe: bool,
+    ) -> Result<EncodedVideoPacket, String> {
+        let i420 = rgba_to_i420(rgba, width, height)?;
+        let need_init = !matches!(
+            &self.inner,
+            Some(ActiveEncoder::H264 {
+                coded_w,
+                coded_h,
+                bitrate_kbps,
+                ..
+            }) if *coded_w == i420.width
+                && *coded_h == i420.height
+                && *bitrate_kbps == self.target_bitrate_kbps
+        );
+        if need_init {
+            let bps = self.target_bitrate_kbps.saturating_mul(1000);
+            let cfg = OpenH264EncoderConfig::new()
+                .usage_type(UsageType::ScreenContentRealTime)
+                .rate_control_mode(RateControlMode::Bitrate)
+                .bitrate(BitRate::from_bps(bps))
+                .max_frame_rate(OpenH264FrameRate::from_hz(30.0))
+                .complexity(Complexity::Low)
+                .adaptive_quantization(false)
+                .background_detection(false)
+                .debug(false)
+                .skip_frames(false)
+                .intra_frame_period(IntraFramePeriod::from_num_frames(60));
+            let encoder = OpenH264Encoder::with_api_config(OpenH264API::from_source(), cfg)
+                .map_err(|e| format!("openh264 encoder init: {e}"))?;
+            self.inner = Some(ActiveEncoder::H264 {
+                encoder,
+                coded_w: i420.width,
+                coded_h: i420.height,
+                bitrate_kbps: self.target_bitrate_kbps,
+            });
+        }
+        let Some(ActiveEncoder::H264 { encoder, .. }) = &mut self.inner else {
+            unreachable!();
+        };
+        if force_keyframe {
+            encoder.force_intra_frame();
+        }
+        let yuv = YUVSlices::new(
+            (&i420.y, &i420.u, &i420.v),
+            (i420.width as usize, i420.height as usize),
+            (i420.y_stride, i420.u_stride, i420.v_stride),
+        );
+        let bs = encoder
+            .encode(&yuv)
+            .map_err(|e| format!("openh264 encode: {e}"))?;
+        let keyframe = matches!(
+            bs.frame_type(),
+            OpenH264FrameType::IDR | OpenH264FrameType::I
+        );
+        let bitstream = bs.to_vec();
+        if bitstream.is_empty() {
+            return Err("openh264 emitted empty bitstream".to_owned());
+        }
+        Ok(EncodedVideoPacket {
+            codec: CodecFormat::H264,
+            width,
+            height,
+            keyframe,
+            bitstream,
+        })
+    }
+
+    fn encode_av1(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        force_keyframe: bool,
+    ) -> Result<EncodedVideoPacket, String> {
+        let i420 = rgba_to_i420(rgba, width, height)?;
+        let need_init = !matches!(
+            &self.inner,
+            Some(ActiveEncoder::Av1(st))
+                if st.coded_w == i420.width
+                    && st.coded_h == i420.height
+                    && st.bitrate_kbps == self.target_bitrate_kbps
+        );
+        if need_init {
+            let st = Av1EncoderState::new(i420.width, i420.height, self.target_bitrate_kbps)?;
+            self.inner = Some(ActiveEncoder::Av1(st));
+        }
+        let Some(ActiveEncoder::Av1(st)) = &mut self.inner else {
+            unreachable!();
+        };
+        let (bitstream, keyframe) = st.encode_i420(
+            &i420.y,
+            i420.y_stride,
+            &i420.u,
+            i420.u_stride,
+            &i420.v,
+            i420.v_stride,
+            force_keyframe,
+        )?;
+        Ok(EncodedVideoPacket {
+            codec: CodecFormat::Av1,
+            width,
+            height,
+            keyframe,
+            bitstream,
+        })
+    }
+
+    fn encode_vp9(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        force_keyframe: bool,
+    ) -> Result<EncodedVideoPacket, String> {
+        let i420 = rgba_to_i420(rgba, width, height)?;
+        let need_reinit = match &self.inner {
+            Some(ActiveEncoder::Vp9 {
+                coded_w,
+                coded_h,
+                bitrate_kbps,
+                has_emitted,
+                ..
+            }) => {
+                *coded_w != i420.width
+                    || *coded_h != i420.height
+                    || *bitrate_kbps != self.target_bitrate_kbps
+                    || (force_keyframe && *has_emitted)
+            }
+            _ => true,
+        };
+        if need_reinit {
+            let mut enc = Vp9Encoder::default();
+            let cfg = Vp9EncoderConfig {
+                qindex: Some(88),
+                crf: None,
+                q: None,
+                bitrate_bps: Some(f64::from(self.target_bitrate_kbps) * 1000.0),
+                fps: Some(30.0),
+                lag: Some(0),
+                arnr_strength: Some(0.0),
+                dispatch_budget_ms: None,
+                two_pass: false,
+                speed: Some(6),
+                keyframe_interval: Some(60),
+                chain: Some(true),
+                lag_motion_thresh: None,
+                arf_qscale: None,
+            };
+            enc.configure(&cfg)
+                .map_err(|e| format!("vp9 configure: {e:?}"))?;
+            self.inner = Some(ActiveEncoder::Vp9 {
+                encoder: enc,
+                coded_w: i420.width,
+                coded_h: i420.height,
+                bitrate_kbps: self.target_bitrate_kbps,
+                has_emitted: false,
+            });
+        }
+        let Some(ActiveEncoder::Vp9 {
+            encoder,
+            has_emitted,
+            ..
+        }) = &mut self.inner
+        else {
+            unreachable!();
+        };
+
+        encoder
+            .push_frame(
+                [&i420.y, &i420.u, &i420.v],
+                [i420.y_stride, i420.u_stride, i420.v_stride],
+                i420.width,
+                i420.height,
+            )
+            .map_err(|e| format!("vp9 push_frame: {e:?}"))?;
+
+        let pkt = encoder
+            .next_packet()
+            .map_err(|e| format!("vp9 next_packet: {e:?}"))?;
+        *has_emitted = true;
+
+        Ok(EncodedVideoPacket {
+            codec: CodecFormat::Vp9,
+            width,
+            height,
+            keyframe: pkt.keyframe,
+            bitstream: pkt.data,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified Multi-Codec Video Decoder (H.265 / H.264 / AV1 / VP9)
+// ---------------------------------------------------------------------------
+
+enum ActiveDecoder {
+    H265 {
+        decoder: Box<dyn ZVideoDecoder>,
+        coded_w: u32,
+        coded_h: u32,
+        hvcc: Vec<u8>,
+        frame_idx: u64,
+    },
+    H264(OpenH264Decoder),
+    Av1 {
+        decoder: Box<dyn ZVideoDecoder>,
+        coded_w: u32,
+        coded_h: u32,
+        frame_idx: u64,
+    },
+    Vp9 {
+        decoder: Vp9Decoder,
+        pts: i64,
+    },
+}
+
+/// Real multi-codec video decoder supporting H.265, H.264, AV1, and VP9.
+pub struct UnifiedVideoDecoder {
+    inner: Option<ActiveDecoder>,
+}
+
+impl Default for UnifiedVideoDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UnifiedVideoDecoder {
+    pub fn new() -> Self {
+        Self { inner: None }
+    }
+
+    /// Resets active decoder state (e.g., on codec switch or session reconnect).
+    pub fn reset(&mut self) {
+        self.inner = None;
+    }
+
+    /// Decodes a compressed video bitstream into tightly packed RGBA8 cropped to `(width, height)`.
+    pub fn decode_to_rgba(
+        &mut self,
+        codec: CodecFormat,
+        width: u32,
+        height: u32,
+        keyframe: bool,
+        bitstream: &[u8],
+    ) -> Result<DecodedRgbaFrame, String> {
+        if bitstream.is_empty() {
+            return Err("empty video bitstream".to_owned());
+        }
+        match codec {
+            CodecFormat::H265 => self.decode_h265(width, height, keyframe, bitstream),
+            CodecFormat::H264 => self.decode_h264(width, height, bitstream),
+            CodecFormat::Av1 => self.decode_av1(width, height, keyframe, bitstream),
+            CodecFormat::Vp9 => self.decode_vp9(width, height, bitstream),
+            CodecFormat::TileLz4 => Err(
+                "TileLz4 uses TileDeltaDecoder instead of bitstream UnifiedVideoDecoder".to_owned(),
+            ),
+        }
+    }
+
+    fn decode_h265(
+        &mut self,
+        width: u32,
+        height: u32,
+        keyframe: bool,
+        bitstream: &[u8],
+    ) -> Result<DecodedRgbaFrame, String> {
+        let coded_w = width.div_ceil(16) * 16;
+        let coded_h = height.div_ceil(16) * 16;
+
+        let (inline_hvcc, sample_bytes): (Option<&[u8]>, &[u8]) =
+            if bitstream.len() >= 8 && &bitstream[0..4] == ODHV_MAGIC {
+                let hvcc_len =
+                    u32::from_be_bytes([bitstream[4], bitstream[5], bitstream[6], bitstream[7]])
+                        as usize;
+                if bitstream.len() < 8 + hvcc_len {
+                    return Err("truncated ODHV hvcC header".to_owned());
+                }
+                (
+                    Some(&bitstream[8..8 + hvcc_len]),
+                    &bitstream[8 + hvcc_len..],
+                )
+            } else {
+                (None, bitstream)
+            };
+
+        let need_init = match &self.inner {
+            Some(ActiveDecoder::H265 {
+                coded_w: cw,
+                coded_h: ch,
+                hvcc,
+                ..
+            }) => {
+                *cw != coded_w
+                    || *ch != coded_h
+                    || inline_hvcc.is_some_and(|new_hvcc| new_hvcc != hvcc.as_slice())
+            }
+            _ => true,
+        };
+
+        if need_init {
+            let hvcc = inline_hvcc
+                .ok_or_else(|| "HEVC decoder requires initial hvcC configuration".to_owned())?
+                .to_vec();
+            let limits = ZLimits::default();
+            let dims = VideoDimensions::new(coded_w, coded_h, &limits)
+                .map_err(|e| format!("hevc dec dims: {e}"))?;
+            let dec_cfg = VideoDecoderConfig {
+                codec: ZCodec::Hevc,
+                profile: ZProfile::HevcMain,
+                coded_dimensions: dims,
+                output_format: ZPixelFormat::Rgba8,
+                color_range: ZColorRange::Limited,
+                hardware: HardwarePreference::Avoid,
+                configuration: hvcc.clone(),
+            };
+            let factory = native_hevc_video_decoder_factory();
+            let decoder = factory
+                .create(&dec_cfg, &limits)
+                .map_err(|e| format!("hevc decoder create: {e}"))?;
+            self.inner = Some(ActiveDecoder::H265 {
+                decoder,
+                coded_w,
+                coded_h,
+                hvcc,
+                frame_idx: 0,
+            });
+        }
+
+        let Some(ActiveDecoder::H265 {
+            decoder, frame_idx, ..
+        }) = &mut self.inner
+        else {
+            unreachable!();
+        };
+
+        let cancel = CancellationToken::new();
+        let sample = EncodedVideoSample {
+            presentation_index: FrameIndex(*frame_idx),
+            random_access: keyframe,
+            data: sample_bytes.to_vec(),
+        };
+        *frame_idx = frame_idx.wrapping_add(1);
+
+        let mut frames = decoder
+            .submit(&sample, &cancel)
+            .map_err(|e| format!("hevc decode submit: {e}"))?;
+        if frames.is_empty() {
+            frames = decoder
+                .drain(&cancel)
+                .map_err(|e| format!("hevc decode drain: {e}"))?;
+        }
+        let decoded = frames
+            .into_iter()
+            .next_back()
+            .ok_or_else(|| "hevc decoder produced no frame".to_owned())?;
+
+        let plane = decoded
+            .frame
+            .planes
+            .first()
+            .ok_or_else(|| "hevc decoded frame missing RGBA plane".to_owned())?;
+        let dec_w = decoded.frame.dimensions.width;
+        let dec_h = decoded.frame.dimensions.height;
+        let rgba = unpack_and_crop_rgba(&plane.data, plane.stride, dec_w, dec_h, width, height);
+        Ok(DecodedRgbaFrame {
+            width,
+            height,
+            rgba,
+        })
+    }
+
+    fn decode_h264(
+        &mut self,
+        width: u32,
+        height: u32,
+        bitstream: &[u8],
+    ) -> Result<DecodedRgbaFrame, String> {
+        if !matches!(self.inner, Some(ActiveDecoder::H264(_))) {
+            let dec = OpenH264Decoder::new().map_err(|e| format!("openh264 decoder init: {e}"))?;
+            self.inner = Some(ActiveDecoder::H264(dec));
+        }
+        let Some(ActiveDecoder::H264(decoder)) = &mut self.inner else {
+            unreachable!();
+        };
+        let maybe_yuv = decoder
+            .decode(bitstream)
+            .map_err(|e| format!("openh264 decode: {e}"))?;
+        let yuv = maybe_yuv.ok_or_else(|| "openh264 decoded no picture yet".to_owned())?;
+        let (dw, dh) = yuv.dimensions();
+        let mut raw_rgba = vec![0u8; dw * dh * 4];
+        yuv.write_rgba8(&mut raw_rgba);
+        let rgba = crop_rgba(&raw_rgba, dw as u32, dh as u32, width, height);
+        Ok(DecodedRgbaFrame {
+            width,
+            height,
+            rgba,
+        })
+    }
+
+    fn decode_av1(
+        &mut self,
+        width: u32,
+        height: u32,
+        keyframe: bool,
+        bitstream: &[u8],
+    ) -> Result<DecodedRgbaFrame, String> {
+        let coded_w = width.div_ceil(2) * 2;
+        let coded_h = height.div_ceil(2) * 2;
+        let need_init = !matches!(
+            &self.inner,
+            Some(ActiveDecoder::Av1 {
+                coded_w: cw,
+                coded_h: ch,
+                ..
+            }) if *cw == coded_w && *ch == coded_h
+        );
+        if need_init {
+            let limits = ZLimits::default();
+            let dims = VideoDimensions::new(coded_w, coded_h, &limits)
+                .map_err(|e| format!("av1 dec dims: {e}"))?;
+            // Standard 12-byte MP4 av1C box for 8-bit 4:2:0 Main Profile:
+            // size=12, fourcc="av1C", marker|version=0x81, seq_profile=0|level=0,
+            // tier=0|high_bitdepth=0|twelve_bit=0|mono=0|chroma_sub_x=1|chroma_sub_y=1 => 0x0C, 0x00.
+            let mut av1c = Vec::with_capacity(12);
+            av1c.extend_from_slice(&12u32.to_be_bytes());
+            av1c.extend_from_slice(b"av1C");
+            av1c.extend_from_slice(&[0x81, 0x00, 0x0C, 0x00]);
+
+            let dec_cfg = VideoDecoderConfig {
+                codec: ZCodec::Av1,
+                profile: ZProfile::Av1Main,
+                coded_dimensions: dims,
+                output_format: ZPixelFormat::Rgba8,
+                color_range: ZColorRange::Limited,
+                hardware: HardwarePreference::Avoid,
+                configuration: av1c,
+            };
+            let factory = native_av1_video_decoder_factory();
+            let decoder = factory
+                .create(&dec_cfg, &limits)
+                .map_err(|e| format!("av1 decoder create: {e}"))?;
+            self.inner = Some(ActiveDecoder::Av1 {
+                decoder,
+                coded_w,
+                coded_h,
+                frame_idx: 0,
+            });
+        }
+        let Some(ActiveDecoder::Av1 {
+            decoder, frame_idx, ..
+        }) = &mut self.inner
+        else {
+            unreachable!();
+        };
+
+        let cancel = CancellationToken::new();
+        let sample = EncodedVideoSample {
+            presentation_index: FrameIndex(*frame_idx),
+            random_access: keyframe,
+            data: bitstream.to_vec(),
+        };
+        *frame_idx = frame_idx.wrapping_add(1);
+
+        let frames = decoder
+            .submit(&sample, &cancel)
+            .map_err(|e| format!("av1 decode submit: {e}"))?;
+        let decoded = frames
+            .into_iter()
+            .next_back()
+            .ok_or_else(|| "av1 decoder produced no frame".to_owned())?;
+        let plane = decoded
+            .frame
+            .planes
+            .first()
+            .ok_or_else(|| "av1 decoded frame missing RGBA plane".to_owned())?;
+        let dec_w = decoded.frame.dimensions.width;
+        let dec_h = decoded.frame.dimensions.height;
+        let rgba = unpack_and_crop_rgba(&plane.data, plane.stride, dec_w, dec_h, width, height);
+        Ok(DecodedRgbaFrame {
+            width,
+            height,
+            rgba,
+        })
+    }
+
+    fn decode_vp9(
+        &mut self,
+        width: u32,
+        height: u32,
+        bitstream: &[u8],
+    ) -> Result<DecodedRgbaFrame, String> {
+        if !matches!(self.inner, Some(ActiveDecoder::Vp9 { .. })) {
+            self.inner = Some(ActiveDecoder::Vp9 {
+                decoder: Vp9Decoder::new(),
+                pts: 0,
+            });
+        }
+        let Some(ActiveDecoder::Vp9 { decoder, pts }) = &mut self.inner else {
+            unreachable!();
+        };
+
+        decoder
+            .push(bitstream, Some(*pts))
+            .map_err(|e| format!("vp9 decode push: {e:?}"))?;
+        *pts = pts.wrapping_add(1);
+
+        let frame = decoder
+            .next_frame()
+            .map_err(|e| format!("vp9 next_frame: {e:?}"))?;
+        if frame.planes.len() < 3 || frame.strides.len() < 3 {
+            return Err("vp9 decoded frame missing YUV planes".to_owned());
+        }
+        let decoded_rgba = i420_to_rgba(
+            &frame.planes[0],
+            frame.strides[0],
+            &frame.planes[1],
+            frame.strides[1],
+            &frame.planes[2],
+            frame.strides[2],
+            frame.width,
+            frame.height,
+        );
+        let rgba = crop_rgba(&decoded_rgba, frame.width, frame.height, width, height);
+        Ok(DecodedRgbaFrame {
+            width,
+            height,
+            rgba,
+        })
+    }
+}
+
+fn unpack_and_crop_rgba(
+    plane: &[u8],
+    stride: usize,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    let copy_w = src_w.min(dst_w) as usize;
+    let copy_h = src_h.min(dst_h) as usize;
+    let dst_stride = (dst_w as usize) * 4;
+    let mut out = vec![255u8; dst_stride * (dst_h as usize)];
+    for y in 0..copy_h {
+        let s = y * stride;
+        let d = y * dst_stride;
+        if s + copy_w * 4 <= plane.len() && d + copy_w * 4 <= out.len() {
+            out[d..d + copy_w * 4].copy_from_slice(&plane[s..s + copy_w * 4]);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_test_rgba(width: u32, height: u32, shift: u32) -> Vec<u8> {
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let idx = ((y * width + x) * 4) as usize;
+                let band = (x + shift) % width;
+                rgba[idx] = if band < width / 2 { 210 } else { 40 };
+                rgba[idx + 1] = if y < height / 2 { 170 } else { 55 };
+                rgba[idx + 2] = 95;
+                rgba[idx + 3] = 255;
+            }
+        }
+        rgba
+    }
+
+    fn mean_abs_diff(a: &[u8], b: &[u8]) -> f64 {
+        assert_eq!(a.len(), b.len());
+        let mut sum = 0u64;
+        for (pa, pb) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+            sum += u64::from(pa[0].abs_diff(pb[0]));
+            sum += u64::from(pa[1].abs_diff(pb[1]));
+            sum += u64::from(pa[2].abs_diff(pb[2]));
+        }
+        sum as f64 / ((a.len() / 4) * 3) as f64
+    }
+
+    fn verify_codec_roundtrip(codec: CodecFormat, width: u32, height: u32) {
+        let mut encoder = UnifiedVideoEncoder::new(codec, 2500);
+        let mut decoder = UnifiedVideoDecoder::new();
+
+        for i in 0..3u32 {
+            let src = synthetic_test_rgba(width, height, i * 16);
+            let pkt = encoder
+                .encode_rgba(&src, width, height, i == 0)
+                .unwrap_or_else(|e| panic!("{codec:?} encode frame {i} failed: {e}"));
+            assert!(
+                !pkt.bitstream.is_empty(),
+                "{codec:?} frame {i} produced empty bitstream"
+            );
+            assert_eq!(pkt.codec, codec);
+            assert_eq!((pkt.width, pkt.height), (width, height));
+
+            let dec = decoder
+                .decode_to_rgba(codec, pkt.width, pkt.height, pkt.keyframe, &pkt.bitstream)
+                .unwrap_or_else(|e| panic!("{codec:?} decode frame {i} failed: {e}"));
+            assert_eq!((dec.width, dec.height), (width, height));
+            assert_eq!(dec.rgba.len(), src.len());
+
+            let mad = mean_abs_diff(&src, &dec.rgba);
+            assert!(
+                mad < 35.0,
+                "{codec:?} frame {i} reconstruction error too high: MAD={mad:.2}"
+            );
+        }
+    }
+
+    #[test]
+    fn h264_real_encode_decode_roundtrip() {
+        verify_codec_roundtrip(CodecFormat::H264, 160, 120);
+    }
+
+    #[test]
+    fn h265_real_encode_decode_roundtrip() {
+        // Also tests non-multiple-of-16 height (120 % 16 == 8, just like 1080p!).
+        verify_codec_roundtrip(CodecFormat::H265, 160, 120);
+    }
+
+    #[test]
+    fn av1_real_encode_decode_roundtrip() {
+        verify_codec_roundtrip(CodecFormat::Av1, 160, 120);
+    }
+
+    #[test]
+    fn vp9_real_encode_decode_roundtrip() {
+        verify_codec_roundtrip(CodecFormat::Vp9, 160, 120);
+    }
+}

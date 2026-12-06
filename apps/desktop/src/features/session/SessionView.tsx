@@ -128,8 +128,9 @@ export function SessionView({
   const [frameMs, setFrameMs] = useState<number | null>(null);
   const [displays, setDisplays] = useState<DisplayInfoWire[]>([]);
   const [selectedDisplay, setSelectedDisplay] = useState('0');
-  const [codec, setCodec] = useState<CodecFormat>('tilelz4');
+  const [codec, setCodec] = useState<CodecFormat>('h264');
   const [chroma, setChroma] = useState<ChromaSubsampling>('yuv420');
+  const [audioMuted, setAudioMuted] = useState(false);
   const [kbMode, setKbMode] = useState<KeyboardMode>('auto');
   const [resPreset, setResPreset] = useState<ResolutionPreset>('native');
   const [scaleMode, setScaleMode] = useState<ScaleMode>('hidpi');
@@ -279,6 +280,12 @@ export function SessionView({
 
   const togglePrivacy = async () => {
     setPrivacyOn(await api.setSessionPrivacy(sessionId, !privacyOn));
+  };
+
+  const toggleAudioMute = async () => {
+    const next = await api.setSessionAudioMuted(sessionId, !audioMuted);
+    setAudioMuted(next);
+    flashNotice(next ? '远端音频已静音 (Opus)' : '远端音频已开启 (Opus 48kHz)');
   };
 
   const showFloatingHud = () => {
@@ -444,7 +451,7 @@ export function SessionView({
           {telemetry && (
             <Pill tone={quality} dot>
               <span className="num">
-                {telemetry.width}×{telemetry.height}
+                {telemetry.codec.toUpperCase()} · {telemetry.width}×{telemetry.height}
                 {dpr > 1 ? ` · ${dpr.toFixed(dpr % 1 === 0 ? 0 : 2)}x HiDPI` : ''} · Ping{' '}
                 {(netRttMs ?? telemetry.rttMs).toFixed(0)} ms
                 {frameMs !== null ? ` · 帧 ${frameMs.toFixed(0)} ms` : ''}
@@ -498,6 +505,21 @@ export function SessionView({
               ['125', '125% 缩放'],
               ['150', '150% 缩放'],
               ['200', '200% 缩放'],
+            ]}
+          />
+          <Select<CodecFormat>
+            label="视频编码"
+            value={codec}
+            onChange={(v) => {
+              applyMedia(v, chroma, kbMode);
+              flashNotice(`已切换编码器至 ${v.toUpperCase()}`);
+            }}
+            options={[
+              ['h265', 'H.265 / HEVC'],
+              ['av1', 'AV1'],
+              ['h264', 'H.264 / AVC'],
+              ['vp9', 'VP9'],
+              ['tilelz4', 'TileLZ4'],
             ]}
           />
           <Select<ChromaSubsampling>
@@ -578,6 +600,15 @@ export function SessionView({
           >
             <Icon name={fullscreen ? 'restore' : 'square'} />
             <span>{fullscreen ? '退出全屏' : '全屏'}</span>
+          </button>
+          <button
+            type="button"
+            className="btn sm"
+            aria-pressed={!audioMuted}
+            onClick={() => void toggleAudioMute()}
+            title={audioMuted ? '取消静音 (Opus 48kHz 音频流)' : '静音远端音频'}
+          >
+            <span>{audioMuted ? '音频: 关' : 'Opus 音频'}</span>
           </button>
           <button
             type="button"

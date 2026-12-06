@@ -17,7 +17,9 @@ use omnidesk_fs::{
     list_local_directory,
 };
 use omnidesk_input::{KeyboardMode, build_key_message};
-use omnidesk_media::{TileDeltaDecoder, VideoQosController};
+use omnidesk_media::{
+    OpusAudioDecoder, SystemAudioPlayer, TileDeltaDecoder, UnifiedVideoDecoder, VideoQosController,
+};
 use omnidesk_net::{
     ConsoleNetClient, DaemonIpcRequest, DaemonIpcResponse, EncryptedUdpPeerSession, NodeScheduler,
     authenticate_client_session, connect_to_remote_host_with_mode, load_or_generate_access_code,
@@ -46,6 +48,10 @@ use uuid::Uuid;
 pub struct LiveP2pGuiSession {
     pub session: EncryptedUdpPeerSession,
     pub decoder: Option<TileDeltaDecoder>,
+    pub video_decoder: UnifiedVideoDecoder,
+    pub audio_decoder: Option<OpusAudioDecoder>,
+    pub audio_player: Option<SystemAudioPlayer>,
+    pub audio_muted: bool,
     pub qos: VideoQosController,
     pub displays: Vec<DisplayInfoWire>,
     pub active_display_id: u32,
@@ -731,6 +737,10 @@ async fn open_remote_session(
             LiveP2pGuiSession {
                 session: p2p,
                 decoder: None,
+                video_decoder: UnifiedVideoDecoder::new(),
+                audio_decoder: OpusAudioDecoder::new().ok(),
+                audio_player: SystemAudioPlayer::start().ok(),
+                audio_muted: false,
                 qos: VideoQosController::new(init_w, init_h, 60),
                 displays,
                 active_display_id: 0,
@@ -741,7 +751,7 @@ async fn open_remote_session(
                 net_rtt_ms: handshake_rtt,
                 last_probe_at: None,
                 last_frame_at: Instant::now(),
-                negotiated_codec: CodecFormat::TileLz4,
+                negotiated_codec: CodecFormat::H264,
                 chroma: ChromaSubsampling::Yuv420,
                 keyboard_mode: KeyboardMode::Auto,
             },
@@ -1291,25 +1301,61 @@ async fn poll_session_frame_raw(
             } else {
                 Duration::from_secs(8)
             };
-            match live.session.recv_message(frame_timeout).await? {
-                SessionMessage::VideoFrame {
+            // Drain any interleaved Opus AudioFrames while waiting for the next VideoFrame.
+            let mut next_video = None;
+            for _ in 0..32 {
+                match live.session.recv_message(frame_timeout).await? {
+                    SessionMessage::AudioFrame { opus_packet, .. } => {
+                        if !live.audio_muted
+                            && let (Some(dec), Some(player)) =
+                                (live.audio_decoder.as_mut(), live.audio_player.as_ref())
+                            && let Ok(pcm) = dec.decode_f32(&opus_packet)
+                        {
+                            player.push_pcm_f32(&pcm);
+                        }
+                    }
+                    SessionMessage::FrameTimingAck { .. } => {}
+                    msg @ SessionMessage::VideoFrame { .. } => {
+                        next_video = Some(msg);
+                        break;
+                    }
+                    other => {
+                        return Err(format!("unexpected remote frame response: {other:?}"));
+                    }
+                }
+            }
+            match next_video {
+                Some(SessionMessage::VideoFrame {
                     width,
                     height,
                     tiles,
+                    bitstream,
                     codec,
                     chroma,
+                    keyframe,
                     ..
-                } => {
+                }) => {
                     live.force_keyframe = false;
+                    live.negotiated_codec = codec;
                     if live.width != width || live.height != height {
                         live.width = width;
                         live.height = height;
                         live.qos.set_dimensions(width, height);
                     }
-                    let dirty_tiles = tiles.len();
-                    let wire_bytes: usize = tiles.iter().map(|t| t.lz4_rgba.len()).sum();
-                    let decoded_tiles =
-                        TileDeltaDecoder::decode_dirty_tiles(&tiles).map_err(|e| e.to_string())?;
+
+                    let (full_rgba, decoded_tiles, dirty_tiles, wire_bytes) =
+                        if !bitstream.is_empty() && codec != CodecFormat::TileLz4 {
+                            let decoded = live
+                                .video_decoder
+                                .decode_to_rgba(codec, width, height, keyframe, &bitstream)?;
+                            (Some(decoded.rgba), Vec::new(), 1usize, bitstream.len())
+                        } else {
+                            let dt = tiles.len();
+                            let wb: usize = tiles.iter().map(|t| t.lz4_rgba.len()).sum();
+                            let dec_tiles = TileDeltaDecoder::decode_dirty_tiles(&tiles)
+                                .map_err(|e| e.to_string())?;
+                            (None, dec_tiles, dt, wb)
+                        };
 
                     let frame_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     let elapsed_ms = live.last_frame_at.elapsed().as_millis() as u64;
@@ -1366,7 +1412,7 @@ async fn poll_session_frame_raw(
                         live.displays.clone()
                     };
                     Ok(RawFrameResult {
-                        full_rgba: None,
+                        full_rgba,
                         tiles: decoded_tiles,
                         net_rtt_ms,
                         frame_ms,
@@ -1376,7 +1422,7 @@ async fn poll_session_frame_raw(
                         messages,
                     })
                 }
-                other => Err(format!("unexpected remote frame response: {other:?}")),
+                _ => Err("timed out waiting for VideoFrame after audio frames".to_owned()),
             }
         }
     }
@@ -1485,9 +1531,46 @@ async fn configure_session_media(
             live.negotiated_codec = codec;
             live.chroma = chroma;
             live.keyboard_mode = keyboard_mode;
+            live.video_decoder.reset();
+            live.force_keyframe = true;
+            let msg = SessionMessage::SetVideoCodec {
+                codec,
+                chroma,
+                target_bitrate_kbps: live.qos.base_bitrate_kbps(),
+            };
+            live.session.send_message(&msg).await?;
         }
     }
     Ok(())
+}
+
+#[tauri::command]
+async fn set_session_audio_muted(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    muted: bool,
+) -> Result<bool, String> {
+    let handle = state
+        .sessions
+        .lock()
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "session not found".to_owned())?;
+    let mut guard = handle.lock().await;
+    if let ActiveRemoteSession::P2p(live) = &mut *guard {
+        live.audio_muted = muted;
+        if let Some(player) = &live.audio_player {
+            player.set_muted(muted);
+        }
+        let _ = live
+            .session
+            .send_message(&SessionMessage::AudioControl {
+                enabled: !muted,
+                bitrate_kbps: 96,
+            })
+            .await;
+    }
+    Ok(muted)
 }
 
 #[tauri::command]
@@ -2442,6 +2525,7 @@ pub fn run() {
             poll_session_frame,
             poll_session_frame_binary,
             configure_session_media,
+            set_session_audio_muted,
             select_session_display,
             send_session_pointer,
             send_session_button,

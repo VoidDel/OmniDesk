@@ -102,6 +102,17 @@ portable-pty = "0.8"
 arboard = { version = "3.4", default-features = false }
 x11rb = { version = "0.13", features = ["shm", "randr", "xtest", "xfixes", "composite", "shape"] }
 
+# Real cross-platform video & audio codecs (100% permissive licenses: MIT / Apache-2.0 / BSD-2-Clause)
+openh264 = "0.9"
+rav1e = { version = "0.8", default-features = false, features = ["threading"] }
+rusty_vp9 = "0.3"
+zvidlib-av1-decoder = { version = "0.5", default-features = false }
+zvidlib-hevc-decoder = { version = "0.5", default-features = false }
+zvidlib-hevc-encoder = { version = "0.5", default-features = false }
+zvidlib-core = { version = "0.5", default-features = false }
+mousiki = "0.2"
+cpal = "0.18"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

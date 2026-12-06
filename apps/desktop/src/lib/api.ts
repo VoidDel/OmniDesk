@@ -456,6 +456,11 @@ export const api = {
     return invoke<void>('configure_session_media', { sessionId, codec, chroma, keyboardMode });
   },
 
+  async setSessionAudioMuted(sessionId: string, muted: boolean): Promise<boolean> {
+    if (!isTauri()) return muted;
+    return invoke<boolean>('set_session_audio_muted', { sessionId, muted });
+  },
+
   async selectSessionDisplay(sessionId: string, displayId: number): Promise<void> {
     if (!isTauri()) return;
     return invoke<void>('select_session_display', { sessionId, displayId });
