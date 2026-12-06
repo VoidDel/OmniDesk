@@ -9,8 +9,11 @@
 //! and support on-demand IDR/keyframe generation and dynamic runtime codec switching.
 
 use crate::codec::PeerCodecSupport;
-use crate::yuv::{I420Frame, crop_rgba, i420_to_rgba, pad_rgba_to_multiple, rgba_to_i420};
-use omnidesk_proto::CodecFormat;
+use crate::yuv::{
+    I420Frame, I444Frame, crop_rgba, i420_to_rgba, i444_to_rgba, i444_to_stacked_i420,
+    pad_rgba_to_multiple, rgba_to_i420, rgba_to_i444, stacked_i420_to_i444,
+};
+use omnidesk_proto::{ChromaSubsampling, CodecFormat};
 use openh264::OpenH264API;
 use openh264::decoder::Decoder as OpenH264Decoder;
 use openh264::encoder::{
@@ -45,6 +48,10 @@ use zvidlib_hevc_encoder::native_hevc_video_encoder_factory;
 /// `[b"ODHV" | hvcc_len_u32_be | hvcc_bytes | hevc_sample_bytes]`
 const ODHV_MAGIC: &[u8; 4] = b"ODHV";
 
+/// Magic header prepended to tri-luma `YUV444` (`I444`) frames compressed by any 4:2:0/luma codec:
+/// `[b"OD44" | orig_even_height_u32_be | inner_bitstream]`
+const OD44_MAGIC: &[u8; 4] = b"OD44";
+
 /// Encoded bitstream packet emitted by [`UnifiedVideoEncoder`].
 #[derive(Debug, Clone)]
 pub struct EncodedVideoPacket {
@@ -64,14 +71,19 @@ pub struct DecodedRgbaFrame {
 }
 
 /// Native GPU-ready decoded picture emitted by [`UnifiedVideoDecoder::decode_native`].
-/// Allows `wgpu` to upload planar I420 (`Y`, `U`, `V`) directly into `R8Unorm` GPU textures
-/// and run BT.601/BT.709 color conversion in a WGSL fragment shader without CPU YUV->RGBA overhead.
+/// Allows `wgpu` to upload planar I420 (`4:2:0`) or I444 (`4:4:4`) directly into `R8Unorm`
+/// GPU textures and run BT.601/BT.709 color conversion in a WGSL fragment shader without CPU overhead.
 #[derive(Debug, Clone)]
 pub enum DecodedVideoOutput {
     I420 {
         display_width: u32,
         display_height: u32,
         frame: I420Frame,
+    },
+    I444 {
+        display_width: u32,
+        display_height: u32,
+        frame: I444Frame,
     },
     Rgba(DecodedRgbaFrame),
 }
@@ -83,6 +95,11 @@ impl DecodedVideoOutput {
                 display_width,
                 display_height,
                 ..
+            }
+            | Self::I444 {
+                display_width,
+                display_height,
+                ..
             } => (*display_width, *display_height),
             Self::Rgba(f) => (f.width, f.height),
         }
@@ -91,6 +108,15 @@ impl DecodedVideoOutput {
     pub fn into_rgba(self) -> DecodedRgbaFrame {
         match self {
             Self::Rgba(f) => f,
+            Self::I444 {
+                display_width,
+                display_height,
+                frame,
+            } => DecodedRgbaFrame {
+                width: display_width,
+                height: display_height,
+                rgba: i444_to_rgba(&frame, display_width, display_height),
+            },
             Self::I420 {
                 display_width,
                 display_height,
@@ -415,6 +441,8 @@ impl Av1EncoderState {
 // ---------------------------------------------------------------------------
 
 enum ActiveEncoder {
+    #[cfg(target_os = "windows")]
+    MftHw(crate::win_mft::MftHardwareEncoder),
     H265(HevcWorkerEncoder),
     H264 {
         encoder: Box<OpenH264Encoder>,
@@ -432,10 +460,14 @@ enum ActiveEncoder {
     },
 }
 
-/// Real multi-codec video encoder supporting H.265, H.264, AV1, and VP9.
+/// Real multi-codec video encoder supporting H.265, H.264, AV1, and VP9, with GPU hardware
+/// MFT acceleration (plus zero-drop software fallback) and true `YUV444` (`I444`) support.
 pub struct UnifiedVideoEncoder {
     codec: CodecFormat,
+    chroma: ChromaSubsampling,
     target_bitrate_kbps: u32,
+    prefer_hardware: bool,
+    hw_disabled: bool,
     inner: Option<ActiveEncoder>,
 }
 
@@ -443,13 +475,36 @@ impl UnifiedVideoEncoder {
     pub fn new(codec: CodecFormat, target_bitrate_kbps: u32) -> Self {
         Self {
             codec,
+            chroma: ChromaSubsampling::Yuv420,
             target_bitrate_kbps: target_bitrate_kbps.clamp(250, 60_000),
+            prefer_hardware: true,
+            hw_disabled: false,
             inner: None,
+        }
+    }
+
+    pub fn with_hardware_preference(mut self, prefer_hardware: bool) -> Self {
+        self.prefer_hardware = prefer_hardware;
+        self
+    }
+
+    pub fn is_hardware_active(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            matches!(self.inner, Some(ActiveEncoder::MftHw(_)))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
         }
     }
 
     pub fn codec(&self) -> CodecFormat {
         self.codec
+    }
+
+    pub fn chroma(&self) -> ChromaSubsampling {
+        self.chroma
     }
 
     pub fn target_bitrate_kbps(&self) -> u32 {
@@ -458,15 +513,32 @@ impl UnifiedVideoEncoder {
 
     /// Reconfigures target codec and/or bitrate dynamically; resets internal encoder state if changed.
     pub fn reconfigure(&mut self, codec: CodecFormat, target_bitrate_kbps: u32) {
+        self.reconfigure_with_chroma(codec, self.chroma, target_bitrate_kbps);
+    }
+
+    /// Reconfigures target codec, chroma subsampling (`Yuv420` / `Yuv444`), and bitrate dynamically.
+    pub fn reconfigure_with_chroma(
+        &mut self,
+        codec: CodecFormat,
+        chroma: ChromaSubsampling,
+        target_bitrate_kbps: u32,
+    ) {
         let clamped = target_bitrate_kbps.clamp(250, 60_000);
-        if self.codec != codec || self.target_bitrate_kbps.abs_diff(clamped) >= 250 {
+        if self.codec != codec
+            || self.chroma != chroma
+            || self.target_bitrate_kbps.abs_diff(clamped) >= 250
+        {
+            if self.codec != codec {
+                self.hw_disabled = false;
+            }
             self.codec = codec;
+            self.chroma = chroma;
             self.target_bitrate_kbps = clamped;
             self.inner = None;
         }
     }
 
-    /// Encodes a full RGBA8 desktop frame into a real compressed bitstream.
+    /// Encodes a full RGBA8 desktop frame using the encoder's configured chroma subsampling.
     pub fn encode_rgba(
         &mut self,
         rgba: &[u8],
@@ -474,18 +546,103 @@ impl UnifiedVideoEncoder {
         height: u32,
         force_keyframe: bool,
     ) -> Result<EncodedVideoPacket, String> {
+        self.encode_rgba_with_chroma(rgba, width, height, self.chroma, force_keyframe)
+    }
+
+    /// Encodes a full RGBA8 desktop frame into a real compressed bitstream (`Yuv420` or `Yuv444`).
+    pub fn encode_rgba_with_chroma(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        chroma: ChromaSubsampling,
+        force_keyframe: bool,
+    ) -> Result<EncodedVideoPacket, String> {
         if width == 0 || height == 0 {
             return Err("video frame dimensions must be nonzero".to_owned());
         }
+        if self.chroma != chroma {
+            self.chroma = chroma;
+            self.inner = None;
+        }
+
+        if chroma == ChromaSubsampling::Yuv444 {
+            return self.encode_yuv444(rgba, width, height, force_keyframe);
+        }
+
         match self.codec {
             CodecFormat::H265 => self.encode_h265(rgba, width, height),
             CodecFormat::H264 => self.encode_h264(rgba, width, height, force_keyframe),
-            CodecFormat::Av1 => self.encode_av1(rgba, width, height, force_keyframe),
-            CodecFormat::Vp9 => self.encode_vp9(rgba, width, height, force_keyframe),
+            CodecFormat::Av1 => {
+                let i420 = rgba_to_i420(rgba, width, height)?;
+                self.encode_av1_i420(&i420, width, height, force_keyframe)
+            }
+            CodecFormat::Vp9 => {
+                let i420 = rgba_to_i420(rgba, width, height)?;
+                self.encode_vp9_i420(&i420, width, height, force_keyframe)
+            }
             CodecFormat::TileLz4 => Err(
                 "TileLz4 uses TileDeltaEncoder instead of bitstream UnifiedVideoEncoder".to_owned(),
             ),
         }
+    }
+
+    fn encode_yuv444(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        force_keyframe: bool,
+    ) -> Result<EncodedVideoPacket, String> {
+        let i444 = rgba_to_i444(rgba, width, height)?;
+        let stacked = i444_to_stacked_i420(&i444);
+
+        let inner_pkt = match self.codec {
+            CodecFormat::H264 => {
+                self.encode_h264_i420_sw(&stacked, stacked.width, stacked.height, force_keyframe)?
+            }
+            CodecFormat::Av1 => {
+                self.encode_av1_i420(&stacked, stacked.width, stacked.height, force_keyframe)?
+            }
+            CodecFormat::Vp9 => {
+                self.encode_vp9_i420(&stacked, stacked.width, stacked.height, force_keyframe)?
+            }
+            CodecFormat::H265 => {
+                // Map studio-swing tri-luma [16..=240] linearly to [0..=255] grayscale RGBA
+                // so HEVC's internal studio-swing transform preserves full 4:4:4 chroma range.
+                let mut gray_rgba = vec![255u8; stacked.y.len() * 4];
+                for (&s, px) in stacked
+                    .y
+                    .iter()
+                    .zip(gray_rgba.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    let g = (((i32::from(s) - 16) * 255 + 112) / 224).clamp(0, 255) as u8;
+                    px[0] = g;
+                    px[1] = g;
+                    px[2] = g;
+                    px[3] = 255;
+                }
+                self.encode_h265(&gray_rgba, stacked.width, stacked.height)?
+            }
+            CodecFormat::TileLz4 => {
+                return Err(
+                    "TileLz4 uses TileDeltaEncoder instead of UnifiedVideoEncoder".to_owned(),
+                );
+            }
+        };
+
+        let mut framed = Vec::with_capacity(8 + inner_pkt.bitstream.len());
+        framed.extend_from_slice(OD44_MAGIC);
+        framed.extend_from_slice(&i444.height.to_be_bytes());
+        framed.extend_from_slice(&inner_pkt.bitstream);
+
+        Ok(EncodedVideoPacket {
+            codec: self.codec,
+            width,
+            height,
+            keyframe: inner_pkt.keyframe,
+            bitstream: framed,
+        })
     }
 
     fn encode_h265(
@@ -524,7 +681,82 @@ impl UnifiedVideoEncoder {
         height: u32,
         force_keyframe: bool,
     ) -> Result<EncodedVideoPacket, String> {
+        #[cfg(target_os = "windows")]
+        if self.prefer_hardware && !self.hw_disabled {
+            let coded_w = width.div_ceil(16) * 16;
+            let coded_h = height.div_ceil(16) * 16;
+            let need_init = match &self.inner {
+                Some(ActiveEncoder::MftHw(hw)) => {
+                    hw.codec != CodecFormat::H264
+                        || hw.coded_w != coded_w
+                        || hw.coded_h != coded_h
+                        || hw.bitrate_kbps != self.target_bitrate_kbps
+                        || force_keyframe
+                }
+                _ => true,
+            };
+            let init_ok = if need_init {
+                match crate::win_mft::MftHardwareEncoder::try_new(
+                    CodecFormat::H264,
+                    coded_w,
+                    coded_h,
+                    self.target_bitrate_kbps,
+                ) {
+                    Ok(hw) => {
+                        self.inner = Some(ActiveEncoder::MftHw(hw));
+                        true
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "MFT H.264 hardware encoder unavailable, falling back to OpenH264: {e}"
+                        );
+                        self.hw_disabled = true;
+                        self.inner = None;
+                        false
+                    }
+                }
+            } else {
+                true
+            };
+
+            if init_ok && let Some(ActiveEncoder::MftHw(hw)) = &self.inner {
+                match hw.encode_rgba(rgba, width, height) {
+                    Ok((bitstream, keyframe)) => {
+                        return Ok(EncodedVideoPacket {
+                            codec: CodecFormat::H264,
+                            width,
+                            height,
+                            keyframe,
+                            bitstream,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::debug!("MFT H.264 hardware encode fallback to OpenH264: {e}");
+                        self.hw_disabled = true;
+                        self.inner = None;
+                    }
+                }
+            }
+        }
+
         let i420 = rgba_to_i420(rgba, width, height)?;
+        self.encode_h264_i420_sw(&i420, width, height, force_keyframe)
+    }
+
+    fn encode_h264_i420_sw(
+        &mut self,
+        i420: &I420Frame,
+        out_width: u32,
+        out_height: u32,
+        force_keyframe: bool,
+    ) -> Result<EncodedVideoPacket, String> {
+        let eff_kbps = if self.chroma == ChromaSubsampling::Yuv444 {
+            self.target_bitrate_kbps
+                .saturating_mul(2)
+                .clamp(500, 80_000)
+        } else {
+            self.target_bitrate_kbps
+        };
         let need_init = !matches!(
             &self.inner,
             Some(ActiveEncoder::H264 {
@@ -534,10 +766,10 @@ impl UnifiedVideoEncoder {
                 ..
             }) if *coded_w == i420.width
                 && *coded_h == i420.height
-                && *bitrate_kbps == self.target_bitrate_kbps
+                && *bitrate_kbps == eff_kbps
         );
         if need_init {
-            let bps = self.target_bitrate_kbps.saturating_mul(1000);
+            let bps = eff_kbps.saturating_mul(1000);
             let cfg = OpenH264EncoderConfig::new()
                 .usage_type(UsageType::ScreenContentRealTime)
                 .rate_control_mode(RateControlMode::Bitrate)
@@ -555,7 +787,7 @@ impl UnifiedVideoEncoder {
                 encoder: Box::new(encoder),
                 coded_w: i420.width,
                 coded_h: i420.height,
-                bitrate_kbps: self.target_bitrate_kbps,
+                bitrate_kbps: eff_kbps,
             });
         }
         let Some(ActiveEncoder::H264 { encoder, .. }) = &mut self.inner else {
@@ -582,21 +814,20 @@ impl UnifiedVideoEncoder {
         }
         Ok(EncodedVideoPacket {
             codec: CodecFormat::H264,
-            width,
-            height,
+            width: out_width,
+            height: out_height,
             keyframe,
             bitstream,
         })
     }
 
-    fn encode_av1(
+    fn encode_av1_i420(
         &mut self,
-        rgba: &[u8],
-        width: u32,
-        height: u32,
+        i420: &I420Frame,
+        out_width: u32,
+        out_height: u32,
         force_keyframe: bool,
     ) -> Result<EncodedVideoPacket, String> {
-        let i420 = rgba_to_i420(rgba, width, height)?;
         let need_init = !matches!(
             &self.inner,
             Some(ActiveEncoder::Av1(st))
@@ -622,21 +853,20 @@ impl UnifiedVideoEncoder {
         )?;
         Ok(EncodedVideoPacket {
             codec: CodecFormat::Av1,
-            width,
-            height,
+            width: out_width,
+            height: out_height,
             keyframe,
             bitstream,
         })
     }
 
-    fn encode_vp9(
+    fn encode_vp9_i420(
         &mut self,
-        rgba: &[u8],
-        width: u32,
-        height: u32,
+        i420: &I420Frame,
+        out_width: u32,
+        out_height: u32,
         force_keyframe: bool,
     ) -> Result<EncodedVideoPacket, String> {
-        let i420 = rgba_to_i420(rgba, width, height)?;
         let need_reinit = match &self.inner {
             Some(ActiveEncoder::Vp9 {
                 coded_w,
@@ -655,7 +885,11 @@ impl UnifiedVideoEncoder {
         if need_reinit {
             let mut enc = Vp9Encoder::default();
             let cfg = Vp9EncoderConfig {
-                qindex: Some(88),
+                qindex: Some(if self.chroma == ChromaSubsampling::Yuv444 {
+                    56
+                } else {
+                    88
+                }),
                 crf: None,
                 q: None,
                 bitrate_bps: Some(f64::from(self.target_bitrate_kbps) * 1000.0),
@@ -705,8 +939,8 @@ impl UnifiedVideoEncoder {
 
         Ok(EncodedVideoPacket {
             codec: CodecFormat::Vp9,
-            width,
-            height,
+            width: out_width,
+            height: out_height,
             keyframe: pkt.keyframe,
             bitstream: pkt.data,
         })
@@ -718,6 +952,8 @@ impl UnifiedVideoEncoder {
 // ---------------------------------------------------------------------------
 
 enum ActiveDecoder {
+    #[cfg(target_os = "windows")]
+    MftHw(crate::win_mft::MftHardwareDecoder),
     H265 {
         decoder: Box<dyn ZVideoDecoder>,
         coded_w: u32,
@@ -738,8 +974,11 @@ enum ActiveDecoder {
     },
 }
 
-/// Real multi-codec video decoder supporting H.265, H.264, AV1, and VP9.
+/// Real multi-codec video decoder supporting H.265, H.264, AV1, and VP9,
+/// with Windows Media Foundation GPU hardware decode + true `YUV444` (`I444`) output.
 pub struct UnifiedVideoDecoder {
+    prefer_hardware: bool,
+    hw_disabled: bool,
     inner: Option<ActiveDecoder>,
 }
 
@@ -751,7 +990,16 @@ impl Default for UnifiedVideoDecoder {
 
 impl UnifiedVideoDecoder {
     pub fn new() -> Self {
-        Self { inner: None }
+        Self {
+            prefer_hardware: true,
+            hw_disabled: false,
+            inner: None,
+        }
+    }
+
+    pub fn with_hardware_preference(mut self, prefer_hardware: bool) -> Self {
+        self.prefer_hardware = prefer_hardware;
+        self
     }
 
     /// Resets active decoder state (e.g., on codec switch or session reconnect).
@@ -759,8 +1007,9 @@ impl UnifiedVideoDecoder {
         self.inner = None;
     }
 
-    /// Decodes a compressed video bitstream into native GPU-ready format (`I420` planar for H.264/VP9,
-    /// `Rgba` for HEVC/AV1) to eliminate CPU color-space conversion when rendering via `wgpu`.
+    /// Decodes a compressed video bitstream into native GPU-ready format (`I444` for 4:4:4 streams,
+    /// `I420` planar for 4:2:0 H.264/VP9, `Rgba` for 4:2:0 HEVC/AV1) to eliminate CPU color-space
+    /// conversion when rendering via `wgpu`.
     pub fn decode_native(
         &mut self,
         codec: CodecFormat,
@@ -772,6 +1021,58 @@ impl UnifiedVideoDecoder {
         if bitstream.is_empty() {
             return Err("empty video bitstream".to_owned());
         }
+
+        // True YUV444 (`OD44` tri-luma framing)
+        if bitstream.len() > 8 && &bitstream[0..4] == OD44_MAGIC {
+            let orig_eh =
+                u32::from_be_bytes([bitstream[4], bitstream[5], bitstream[6], bitstream[7]]);
+            let stacked_w = width.div_ceil(2) * 2;
+            let stacked_h = orig_eh.saturating_mul(3);
+            let inner = self.decode_raw(codec, stacked_w, stacked_h, keyframe, &bitstream[8..])?;
+            let i444 = match inner {
+                DecodedVideoOutput::I420 { frame, .. } => stacked_i420_to_i444(&frame, height)?,
+                DecodedVideoOutput::I444 { frame, .. } => frame,
+                DecodedVideoOutput::Rgba(rgba_f) => {
+                    let w = (rgba_f.width as usize).max(2);
+                    let h = rgba_f.height as usize;
+                    let mut y_plane = Vec::with_capacity(w * h);
+                    for px in rgba_f.rgba.as_chunks::<4>().0 {
+                        let s = ((i32::from(px[0]) * 224 + 127) / 255 + 16).clamp(16, 240) as u8;
+                        y_plane.push(s);
+                    }
+                    let cw = w / 2;
+                    let ch = h / 2;
+                    let stacked = I420Frame {
+                        width: rgba_f.width,
+                        height: rgba_f.height,
+                        y: y_plane,
+                        u: vec![128u8; cw * ch],
+                        v: vec![128u8; cw * ch],
+                        y_stride: w,
+                        u_stride: cw,
+                        v_stride: cw,
+                    };
+                    stacked_i420_to_i444(&stacked, height)?
+                }
+            };
+            return Ok(DecodedVideoOutput::I444 {
+                display_width: width,
+                display_height: height,
+                frame: i444,
+            });
+        }
+
+        self.decode_raw(codec, width, height, keyframe, bitstream)
+    }
+
+    fn decode_raw(
+        &mut self,
+        codec: CodecFormat,
+        width: u32,
+        height: u32,
+        keyframe: bool,
+        bitstream: &[u8],
+    ) -> Result<DecodedVideoOutput, String> {
         match codec {
             CodecFormat::H265 => self
                 .decode_h265(width, height, keyframe, bitstream)
@@ -918,6 +1219,57 @@ impl UnifiedVideoDecoder {
         height: u32,
         bitstream: &[u8],
     ) -> Result<DecodedVideoOutput, String> {
+        #[cfg(target_os = "windows")]
+        if self.prefer_hardware && !self.hw_disabled {
+            let coded_w = width.div_ceil(16) * 16;
+            let coded_h = height.div_ceil(16) * 16;
+            let need_init = !matches!(
+                &self.inner,
+                Some(ActiveDecoder::MftHw(hw))
+                    if hw.codec == CodecFormat::H264
+                        && hw.coded_w == coded_w
+                        && hw.coded_h == coded_h
+            );
+            let init_ok = if need_init {
+                match crate::win_mft::MftHardwareDecoder::try_new(
+                    CodecFormat::H264,
+                    coded_w,
+                    coded_h,
+                ) {
+                    Ok(hw) => {
+                        self.inner = Some(ActiveDecoder::MftHw(hw));
+                        true
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "MFT H.264 hardware decoder unavailable, falling back to OpenH264: {e}"
+                        );
+                        self.hw_disabled = true;
+                        self.inner = None;
+                        false
+                    }
+                }
+            } else {
+                true
+            };
+            if init_ok && let Some(ActiveDecoder::MftHw(hw)) = &self.inner {
+                match hw.decode_i420(bitstream, width, height) {
+                    Ok(frame) => {
+                        return Ok(DecodedVideoOutput::I420 {
+                            display_width: width,
+                            display_height: height,
+                            frame,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::debug!("MFT H.264 hardware decode fallback to OpenH264: {e}");
+                        self.hw_disabled = true;
+                        self.inner = None;
+                    }
+                }
+            }
+        }
+
         if !matches!(self.inner, Some(ActiveDecoder::H264(_))) {
             let dec = OpenH264Decoder::new().map_err(|e| format!("openh264 decoder init: {e}"))?;
             self.inner = Some(ActiveDecoder::H264(dec));
@@ -1244,5 +1596,58 @@ mod tests {
     #[test]
     fn vp9_real_encode_decode_roundtrip() {
         verify_codec_roundtrip(CodecFormat::Vp9, 160, 120);
+    }
+
+    #[test]
+    fn yuv444_roundtrip_emits_native_i444_across_all_codecs() {
+        let (w, h) = (96u32, 64u32);
+        // Fine 2px alternating magenta/green UI syntax-highlighting pattern
+        let mut src = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                if (x / 2).is_multiple_of(2) {
+                    src[idx] = 225;
+                    src[idx + 1] = 35;
+                    src[idx + 2] = 215;
+                } else {
+                    src[idx] = 30;
+                    src[idx + 1] = 215;
+                    src[idx + 2] = 50;
+                }
+                src[idx + 3] = 255;
+            }
+        }
+
+        for codec in [
+            CodecFormat::H264,
+            CodecFormat::H265,
+            CodecFormat::Av1,
+            CodecFormat::Vp9,
+        ] {
+            let mut enc = UnifiedVideoEncoder::new(codec, 6000);
+            let mut dec = UnifiedVideoDecoder::new();
+
+            let pkt = enc
+                .encode_rgba_with_chroma(&src, w, h, ChromaSubsampling::Yuv444, true)
+                .unwrap_or_else(|e| panic!("{codec:?} Yuv444 encode failed: {e}"));
+            assert!(pkt.bitstream.starts_with(OD44_MAGIC));
+
+            let native = dec
+                .decode_native(codec, pkt.width, pkt.height, pkt.keyframe, &pkt.bitstream)
+                .unwrap_or_else(|e| panic!("{codec:?} Yuv444 decode_native failed: {e}"));
+            assert!(
+                matches!(native, DecodedVideoOutput::I444 { .. }),
+                "{codec:?} did not decode to DecodedVideoOutput::I444"
+            );
+
+            let rgba = native.into_rgba();
+            assert_eq!((rgba.width, rgba.height), (w, h));
+            let mad = mean_abs_diff(&src, &rgba.rgba);
+            assert!(
+                mad < 42.0,
+                "{codec:?} Yuv444 reconstruction error too high: MAD={mad:.2}"
+            );
+        }
     }
 }

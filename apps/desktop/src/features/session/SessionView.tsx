@@ -14,6 +14,7 @@ import {
   type DisplayInfoWire,
   type KeyboardMode,
   type MouseButtonWire,
+  type RemoteCursorSnapshot,
   type SessionTelemetry,
   type ViewportRect,
 } from '../../lib/api';
@@ -147,6 +148,7 @@ export function SessionView({
   const [chatOpen, setChatOpen] = useState(false);
   const [chatInput, setChatInput] = useState('');
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [remoteCursor, setRemoteCursor] = useState<RemoteCursorSnapshot | null>(null);
   const [hudNotice, setHudNotice] = useState<string | null>(null);
 
   useEffect(() => {
@@ -269,6 +271,14 @@ export function SessionView({
               setMessages((prev) =>
                 hud.messages.length !== prev.length ? hud.messages : prev,
               );
+              if (hud.remoteCursor !== undefined) {
+                setRemoteCursor((prev) =>
+                  prev?.cursorId === hud.remoteCursor?.cursorId &&
+                  prev?.visible === hud.remoteCursor?.visible
+                    ? prev
+                    : (hud.remoteCursor ?? null),
+                );
+              }
             } catch {
               // Transient snapshot error
             }
@@ -310,6 +320,14 @@ export function SessionView({
           setMessages((prev) =>
             frame.messages.length !== prev.length ? frame.messages : prev,
           );
+          if (frame.remoteCursor !== undefined) {
+            setRemoteCursor((prev) =>
+              prev?.cursorId === frame.remoteCursor?.cursorId &&
+              prev?.visible === frame.remoteCursor?.visible
+                ? prev
+                : (frame.remoteCursor ?? null),
+            );
+          }
           const targetDelayMs = drewSomething
             ? Math.max(8, Math.round(1000 / Math.max(15, frame.telemetry.targetFps || 60)))
             : 32;
@@ -792,11 +810,20 @@ export function SessionView({
               const fh = telemetry?.height ?? 720;
               const sw = Math.max(100, stageSize.w);
               const sh = Math.max(100, stageSize.h);
+              const cursorCss =
+                remoteCursor === null
+                  ? undefined
+                  : !remoteCursor.visible
+                    ? 'none'
+                    : remoteCursor.pngDataUrl
+                      ? `url("${remoteCursor.pngDataUrl}") ${remoteCursor.hotX} ${remoteCursor.hotY}, auto`
+                      : undefined;
               if (scaleMode === 'fit') {
                 const factor = Math.min(sw / fw, sh / fh);
                 return {
                   width: `${Math.max(1, Math.round(fw * factor))}px`,
                   height: `${Math.max(1, Math.round(fh * factor))}px`,
+                  cursor: cursorCss,
                 };
               }
               if (scaleMode === 'hidpi') {
@@ -806,6 +833,7 @@ export function SessionView({
                 return {
                   width: `${Math.max(1, Math.round(lw * factor))}px`,
                   height: `${Math.max(1, Math.round(lh * factor))}px`,
+                  cursor: cursorCss,
                 };
               }
               const pct = Number(scaleMode) / 100;
@@ -814,6 +842,7 @@ export function SessionView({
                 height: `${Math.max(1, Math.round((fh * pct) / dpr))}px`,
                 maxWidth: 'none',
                 maxHeight: 'none',
+                cursor: cursorCss,
               };
             })()}
             aria-label={t('session.screen', { id: formatDeviceId(targetId) })}

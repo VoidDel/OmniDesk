@@ -1,7 +1,7 @@
 //! Native Windows screen capture (`DXGI Desktop Duplication` + automatic `GDI BitBlt` fallback),
 //! real multi-monitor enumeration (`EnumDisplayMonitors`), and `ChangeDisplaySettingsExW` resolution control.
 
-use crate::{FrameSource, TileDeltaEncoder};
+use crate::{CapturedCursor, CapturedCursorShape, FrameSource, TileDeltaEncoder};
 use omnidesk_proto::{ChromaSubsampling, DisplayInfoWire, VideoTileWire};
 use std::ffi::OsString;
 use std::mem::size_of;
@@ -19,11 +19,14 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CDS_UPDATEREGISTRY,
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CDS_UPDATEREGISTRY,
     ChangeDisplaySettingsExW, CreateCompatibleBitmap, CreateCompatibleDC, DEVMODEW, DIB_RGB_COLORS,
     DISP_CHANGE_SUCCESSFUL, DM_PELSHEIGHT, DM_PELSWIDTH, DeleteDC, DeleteObject,
     ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW, GetDC, GetDIBits,
-    GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW, ReleaseDC, SRCCOPY, SelectObject,
+    GetMonitorInfoW, GetObjectW, HDC, HMONITOR, MONITORINFOEXW, ReleaseDC, SRCCOPY, SelectObject,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CURSOR_SHOWING, CURSORINFO, GetCursorInfo, GetIconInfo, HCURSOR, ICONINFO,
 };
 use windows::core::{BOOL, Interface, PCWSTR};
 
@@ -390,6 +393,8 @@ pub struct WindowsFrameSource {
     bgrx_buf: Vec<u8>,
     has_frame: bool,
     original_mode: Option<(Vec<u16>, DEVMODEW)>,
+    last_hcursor: isize,
+    cached_cursor_shape: Option<CapturedCursorShape>,
 }
 
 impl WindowsFrameSource {
@@ -425,6 +430,8 @@ impl WindowsFrameSource {
             bgrx_buf: vec![0u8; (w * h * 4) as usize],
             has_frame: false,
             original_mode: None,
+            last_hcursor: 0,
+            cached_cursor_shape: None,
         })
     }
 
@@ -589,6 +596,221 @@ impl FrameSource for WindowsFrameSource {
         let updated = self.active_monitor(self.active_display);
         Ok((updated.info.width, updated.info.height))
     }
+
+    fn capture_cursor(&mut self, display_id: u32) -> Option<CapturedCursor> {
+        let mut ci = CURSORINFO {
+            cbSize: size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetCursorInfo(&mut ci) }.is_err() {
+            return None;
+        }
+        let mon = self.active_monitor(display_id).info.clone();
+        let rel_x = (ci.ptScreenPos.x - mon.x).clamp(0, (mon.width as i32).saturating_sub(1));
+        let rel_y = (ci.ptScreenPos.y - mon.y).clamp(0, (mon.height as i32).saturating_sub(1));
+
+        if (ci.flags.0 & CURSOR_SHOWING.0) == 0 || ci.hCursor.is_invalid() {
+            return Some(CapturedCursor {
+                x: rel_x,
+                y: rel_y,
+                visible: false,
+                shape: None,
+            });
+        }
+
+        let raw_handle = ci.hCursor.0 as isize;
+        if (raw_handle != self.last_hcursor || self.cached_cursor_shape.is_none())
+            && let Some(shape) = extract_win32_cursor_shape(ci.hCursor)
+        {
+            self.last_hcursor = raw_handle;
+            self.cached_cursor_shape = Some(shape);
+        }
+
+        Some(CapturedCursor {
+            x: rel_x,
+            y: rel_y,
+            visible: true,
+            shape: self.cached_cursor_shape.clone(),
+        })
+    }
+}
+
+fn extract_win32_cursor_shape(hcursor: HCURSOR) -> Option<CapturedCursorShape> {
+    let mut ii = ICONINFO::default();
+    if unsafe { GetIconInfo(hcursor.into(), &mut ii) }.is_err() {
+        return None;
+    }
+
+    let result = (|| -> Option<CapturedCursorShape> {
+        let hdc = unsafe { GetDC(None) };
+        if hdc.is_invalid() {
+            return None;
+        }
+
+        let res = if !ii.hbmColor.is_invalid() {
+            let mut bm = BITMAP::default();
+            let got = unsafe {
+                GetObjectW(
+                    ii.hbmColor.into(),
+                    size_of::<BITMAP>() as i32,
+                    Some(&mut bm as *mut _ as *mut _),
+                )
+            };
+            let w = bm.bmWidth.clamp(1, 256) as u32;
+            let h = bm.bmHeight.unsigned_abs().clamp(1, 256);
+            if got == 0 {
+                None
+            } else {
+                let mut bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: w as i32,
+                        biHeight: -(h as i32),
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut bgra = vec![0u8; (w * h * 4) as usize];
+                let lines = unsafe {
+                    GetDIBits(
+                        hdc,
+                        ii.hbmColor,
+                        0,
+                        h,
+                        Some(bgra.as_mut_ptr() as *mut _),
+                        &mut bmi,
+                        DIB_RGB_COLORS,
+                    )
+                };
+                if lines == 0 {
+                    None
+                } else {
+                    let has_alpha = bgra.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
+                    let mut mask_bgra = vec![0u8; (w * h * 4) as usize];
+                    if !has_alpha && !ii.hbmMask.is_invalid() {
+                        let _ = unsafe {
+                            GetDIBits(
+                                hdc,
+                                ii.hbmMask,
+                                0,
+                                h,
+                                Some(mask_bgra.as_mut_ptr() as *mut _),
+                                &mut bmi,
+                                DIB_RGB_COLORS,
+                            )
+                        };
+                    }
+                    let mut rgba = Vec::with_capacity(bgra.len());
+                    for (px, m) in bgra
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(mask_bgra.as_chunks::<4>().0.iter())
+                    {
+                        let a = if has_alpha {
+                            px[3]
+                        } else if m[0] == 0 {
+                            255
+                        } else {
+                            0
+                        };
+                        rgba.extend_from_slice(&[px[2], px[1], px[0], a]);
+                    }
+                    Some(CapturedCursorShape {
+                        hot_x: (ii.xHotspot as u16).min((w as u16).saturating_sub(1)),
+                        hot_y: (ii.yHotspot as u16).min((h as u16).saturating_sub(1)),
+                        width: w as u16,
+                        height: h as u16,
+                        rgba,
+                    })
+                }
+            }
+        } else if !ii.hbmMask.is_invalid() {
+            // Monochrome AND + XOR cursor (e.g. classic Win32 text I-beam)
+            let mut bm = BITMAP::default();
+            let got = unsafe {
+                GetObjectW(
+                    ii.hbmMask.into(),
+                    size_of::<BITMAP>() as i32,
+                    Some(&mut bm as *mut _ as *mut _),
+                )
+            };
+            let w = bm.bmWidth.clamp(1, 256) as u32;
+            let total_h = bm.bmHeight.unsigned_abs().clamp(2, 512);
+            let h = total_h / 2;
+            if got == 0 || h == 0 {
+                None
+            } else {
+                let mut bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: w as i32,
+                        biHeight: -(total_h as i32),
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut mask_buf = vec![0u8; (w * total_h * 4) as usize];
+                let lines = unsafe {
+                    GetDIBits(
+                        hdc,
+                        ii.hbmMask,
+                        0,
+                        total_h,
+                        Some(mask_buf.as_mut_ptr() as *mut _),
+                        &mut bmi,
+                        DIB_RGB_COLORS,
+                    )
+                };
+                if lines == 0 {
+                    None
+                } else {
+                    let half_px = (w * h) as usize;
+                    let all_px = mask_buf.as_chunks::<4>().0;
+                    let mut rgba = Vec::with_capacity(half_px * 4);
+                    for i in 0..half_px {
+                        let and_bit = all_px[i][0] != 0;
+                        let xor_bit = all_px[i + half_px][0] != 0;
+                        let out_px = match (and_bit, xor_bit) {
+                            (false, false) => [0, 0, 0, 255],
+                            (false, true) => [255, 255, 255, 255],
+                            (true, true) => [240, 240, 240, 210],
+                            (true, false) => [0, 0, 0, 0],
+                        };
+                        rgba.extend_from_slice(&out_px);
+                    }
+                    Some(CapturedCursorShape {
+                        hot_x: (ii.xHotspot as u16).min((w as u16).saturating_sub(1)),
+                        hot_y: (ii.yHotspot as u16).min((h as u16).saturating_sub(1)),
+                        width: w as u16,
+                        height: h as u16,
+                        rgba,
+                    })
+                }
+            }
+        } else {
+            None
+        };
+
+        unsafe { ReleaseDC(None, hdc) };
+        res
+    })();
+
+    unsafe {
+        if !ii.hbmColor.is_invalid() {
+            let _ = DeleteObject(ii.hbmColor.into());
+        }
+        if !ii.hbmMask.is_invalid() {
+            let _ = DeleteObject(ii.hbmMask.into());
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -610,6 +832,7 @@ mod tests {
                 assert_eq!(h, displays[0].height);
                 assert!(!tiles.is_empty());
             }
+            let _cursor = src.capture_cursor(0);
         }
     }
 }

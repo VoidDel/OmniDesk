@@ -1,8 +1,16 @@
 //! Keyboard mapping modes, pointer coordinate scaling, and touch-to-pointer translation.
 
+pub mod linux_uinput;
+pub mod mac_input;
 #[cfg(target_os = "windows")]
 pub mod win_input;
 
+#[cfg(target_os = "linux")]
+pub use linux_uinput::LinuxUinputSink;
+pub use linux_uinput::xt_scancode_to_linux_evdev;
+#[cfg(target_os = "macos")]
+pub use mac_input::MacOsInputSink;
+pub use mac_input::xt_scancode_to_macos_keycode;
 #[cfg(target_os = "windows")]
 pub use win_input::{OMNIDESK_SYNTHETIC_EXTRA, WindowsInputSink, send_sas_ctrl_alt_del};
 

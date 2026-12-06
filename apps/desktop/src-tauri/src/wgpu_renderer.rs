@@ -13,7 +13,7 @@
 
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder};
-use omnidesk_media::{DecodedVideoOutput, I420Frame};
+use omnidesk_media::{DecodedVideoOutput, I420Frame, I444Frame};
 use serde::{Deserialize, Serialize};
 use std::sync::mpsc;
 use tauri::{AppHandle, WebviewWindow};
@@ -177,6 +177,7 @@ pub struct WgpuVideoCore {
     u_tex: wgpu::Texture,
     v_tex: wgpu::Texture,
     yuv_size: (u32, u32),
+    uv_size: (u32, u32),
     bind_group: wgpu::BindGroup,
     current_mode: u32,
     display_size: (u32, u32),
@@ -307,6 +308,7 @@ impl WgpuVideoCore {
             u_tex,
             v_tex,
             yuv_size: (4, 4),
+            uv_size: (2, 2),
             bind_group,
             current_mode: MODE_RGBA,
             display_size: (4, 4),
@@ -346,7 +348,7 @@ impl WgpuVideoCore {
             .write_buffer(&self.uniform_buf, 0, &uniforms.to_bytes());
     }
 
-    /// Uploads a decoded video frame (`I420` planar or `Rgba` packed) directly into GPU textures.
+    /// Uploads a decoded video frame (`I420` 4:2:0, `I444` 4:4:4, or `Rgba` packed) directly into GPU textures.
     pub fn upload_decoded_video(&mut self, output: &DecodedVideoOutput) {
         match output {
             DecodedVideoOutput::I420 {
@@ -355,6 +357,13 @@ impl WgpuVideoCore {
                 frame,
             } => {
                 self.upload_i420(*display_width, *display_height, frame);
+            }
+            DecodedVideoOutput::I444 {
+                display_width,
+                display_height,
+                frame,
+            } => {
+                self.upload_i444(*display_width, *display_height, frame);
             }
             DecodedVideoOutput::Rgba(rgba) => {
                 self.upload_full_rgba(rgba.width, rgba.height, &rgba.rgba);
@@ -369,11 +378,12 @@ impl WgpuVideoCore {
         let cw = (tw / 2).max(1);
         let ch = (th / 2).max(1);
 
-        if self.yuv_size != (tw, th) {
+        if self.yuv_size != (tw, th) || self.uv_size != (cw, ch) {
             self.y_tex = create_2d_tex(&self.device, "y-tex", tw, th, wgpu::TextureFormat::R8Unorm);
             self.u_tex = create_2d_tex(&self.device, "u-tex", cw, ch, wgpu::TextureFormat::R8Unorm);
             self.v_tex = create_2d_tex(&self.device, "v-tex", cw, ch, wgpu::TextureFormat::R8Unorm);
             self.yuv_size = (tw, th);
+            self.uv_size = (cw, ch);
             self.rebuild_bind_group();
         }
 
@@ -410,6 +420,31 @@ impl WgpuVideoCore {
 
         // Use BT.601 studio-swing to match omnidesk-media's BT.601 YUV encoder matrix.
         let _ = MODE_I420_BT709;
+        self.current_mode = MODE_I420_BT601;
+        self.display_size = (disp_w.max(1), disp_h.max(1));
+        self.has_frame = true;
+        self.sync_uniforms(tw, th, self.display_size.0, self.display_size.1);
+    }
+
+    /// Uploads planar 8-bit 4:4:4 (`Y`, `U`, `V` at full 1:1 resolution) directly into three `R8Unorm` GPU textures.
+    pub fn upload_i444(&mut self, disp_w: u32, disp_h: u32, frame: &I444Frame) {
+        let tw = frame.width.max(2);
+        let th = frame.height.max(2);
+
+        if self.yuv_size != (tw, th) || self.uv_size != (tw, th) {
+            self.y_tex = create_2d_tex(&self.device, "y-tex", tw, th, wgpu::TextureFormat::R8Unorm);
+            self.u_tex = create_2d_tex(&self.device, "u-tex", tw, th, wgpu::TextureFormat::R8Unorm);
+            self.v_tex = create_2d_tex(&self.device, "v-tex", tw, th, wgpu::TextureFormat::R8Unorm);
+            self.yuv_size = (tw, th);
+            self.uv_size = (tw, th);
+            self.rebuild_bind_group();
+        }
+
+        let stride = frame.stride as u32;
+        write_plane(&self.queue, &self.y_tex, 0, 0, tw, th, &frame.y, stride);
+        write_plane(&self.queue, &self.u_tex, 0, 0, tw, th, &frame.u, stride);
+        write_plane(&self.queue, &self.v_tex, 0, 0, tw, th, &frame.v, stride);
+
         self.current_mode = MODE_I420_BT601;
         self.display_size = (disp_w.max(1), disp_h.max(1));
         self.has_frame = true;
@@ -1056,7 +1091,7 @@ fn write_plane(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use omnidesk_media::yuv::rgba_to_i420;
+    use omnidesk_media::yuv::{rgba_to_i420, rgba_to_i444};
 
     async fn create_headless_core() -> Option<WgpuVideoCore> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
@@ -1147,5 +1182,21 @@ mod tests {
 
         let png = core.readback_png().expect("wgpu png readback");
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // 3. Test Planar I444 (4:4:4) 1px red/blue stripe GPU WGSL shader precision
+        let mut stripe_rgba = vec![0u8; (w * h * 4) as usize];
+        for (i, px) in stripe_rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if i.is_multiple_of(2) {
+                *px = [230, 25, 30, 255];
+            } else {
+                *px = [25, 40, 230, 255];
+            }
+        }
+        let i444 = rgba_to_i444(&stripe_rgba, w, h).expect("rgba_to_i444");
+        core.upload_i444(w, h, &i444);
+        let (_, _, out_444) = core.readback_rgba().expect("wgpu I444 readback");
+        assert!(out_444[0].abs_diff(230) <= 6, "I444 px0 R={}", out_444[0]);
+        assert!(out_444[4].abs_diff(25) <= 6, "I444 px1 R={}", out_444[4]);
+        assert!(out_444[6].abs_diff(230) <= 6, "I444 px1 B={}", out_444[6]);
     }
 }

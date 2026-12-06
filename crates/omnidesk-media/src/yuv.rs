@@ -1,10 +1,10 @@
-//! Fast RGBA8 <-> YUV420p (I420) color-space conversion and macroblock alignment utilities.
+//! Fast RGBA8 <-> YUV420p (`I420`), YUV444p (`I444`), and `NV12` color-space conversion utilities.
 //!
 //! Uses ITU-R BT.601 studio-swing (limited range: Y in 16..=235, U/V in 16..=240)
-//! fixed-point integer arithmetic for broad compatibility across H.264 (OpenH264),
-//! H.265/HEVC, AV1 (rav1e), and VP9 (rusty_vp9).
+//! fixed-point integer arithmetic for broad compatibility across hardware MFT/NVENC/QSV/AMF,
+//! H.264 (OpenH264), H.265/HEVC, AV1 (rav1e), and VP9 (rusty_vp9).
 
-/// Planar 8-bit 4:2:0 YUV image (I420 layout).
+/// Planar 8-bit 4:2:0 YUV image (`I420` layout).
 #[derive(Debug, Clone)]
 pub struct I420Frame {
     pub width: u32,
@@ -17,8 +17,29 @@ pub struct I420Frame {
     pub v_stride: usize,
 }
 
+/// Planar 8-bit 4:4:4 YUV image (`I444` layout — zero chroma subsampling for crisp IDE/UI text).
+#[derive(Debug, Clone)]
+pub struct I444Frame {
+    pub width: u32,
+    pub height: u32,
+    pub y: Vec<u8>,
+    pub u: Vec<u8>,
+    pub v: Vec<u8>,
+    pub stride: usize,
+}
+
+/// Semi-planar 8-bit 4:2:0 `NV12` image (`Y` plane followed by interleaved `UV` plane)
+/// used natively by Windows Media Foundation (`MFVideoFormat_NV12`), D3D11VA, VAAPI, and VideoToolbox.
+#[derive(Debug, Clone)]
+pub struct Nv12Frame {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+    pub stride: usize,
+}
+
 /// Pads an RGBA8 buffer by edge-replicating right/bottom pixels so width and height
-/// are multiples of `align` (e.g., 2 for I420, 16 for HEVC CTUs).
+/// are multiples of `align` (e.g., 2 for I420, 16 for HEVC/MFT macroblocks).
 pub fn pad_rgba_to_multiple(
     rgba: &[u8],
     width: u32,
@@ -80,9 +101,7 @@ pub fn crop_rgba(rgba: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) ->
     out
 }
 
-/// Converts packed RGBA8 into planar I420 (8-bit 4:2:0, BT.601 studio swing).
-/// Odd dimensions are transparently edge-padded to even dimensions.
-pub fn rgba_to_i420(rgba: &[u8], width: u32, height: u32) -> Result<I420Frame, String> {
+fn validate_rgba_len(rgba: &[u8], width: u32, height: u32) -> Result<(), String> {
     let expected = (width as usize)
         .checked_mul(height as usize)
         .and_then(|v| v.checked_mul(4))
@@ -96,6 +115,13 @@ pub fn rgba_to_i420(rgba: &[u8], width: u32, height: u32) -> Result<I420Frame, S
             expected
         ));
     }
+    Ok(())
+}
+
+/// Converts packed RGBA8 into planar I420 (8-bit 4:2:0, BT.601 studio swing).
+/// Odd dimensions are transparently edge-padded to even dimensions.
+pub fn rgba_to_i420(rgba: &[u8], width: u32, height: u32) -> Result<I420Frame, String> {
+    validate_rgba_len(rgba, width, height)?;
 
     let (ew, eh, owned);
     let src = if width.is_multiple_of(2) && height.is_multiple_of(2) {
@@ -177,6 +203,176 @@ pub fn rgba_to_i420(rgba: &[u8], width: u32, height: u32) -> Result<I420Frame, S
     })
 }
 
+/// Converts packed RGBA8 into full-resolution planar I444 (8-bit 4:4:4, BT.601 studio swing).
+pub fn rgba_to_i444(rgba: &[u8], width: u32, height: u32) -> Result<I444Frame, String> {
+    validate_rgba_len(rgba, width, height)?;
+    let (ew, eh, owned);
+    let src = if width.is_multiple_of(2) && height.is_multiple_of(2) {
+        ew = width;
+        eh = height;
+        rgba
+    } else {
+        let (pw, ph, buf) = pad_rgba_to_multiple(rgba, width, height, 2);
+        ew = pw;
+        eh = ph;
+        owned = buf;
+        &owned
+    };
+
+    let w = ew as usize;
+    let h = eh as usize;
+    let total = w * h;
+    let mut y_plane = vec![16u8; total];
+    let mut u_plane = vec![128u8; total];
+    let mut v_plane = vec![128u8; total];
+
+    for (idx, px) in src[..total * 4].as_chunks::<4>().0.iter().enumerate() {
+        let r = i32::from(px[0]);
+        let g = i32::from(px[1]);
+        let b = i32::from(px[2]);
+        let y_val = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+        let u_val = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+        let v_val = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+        y_plane[idx] = y_val.clamp(0, 255) as u8;
+        u_plane[idx] = u_val.clamp(0, 255) as u8;
+        v_plane[idx] = v_val.clamp(0, 255) as u8;
+    }
+
+    Ok(I444Frame {
+        width: ew,
+        height: eh,
+        y: y_plane,
+        u: u_plane,
+        v: v_plane,
+        stride: w,
+    })
+}
+
+/// Packs a full-resolution `I444Frame` (`w × h` per plane) into a tri-luma `I420Frame` (`w × 3h`
+/// with neutral 128 chroma) so any hardware or software 4:2:0 encoder can compress true 4:4:4!
+pub fn i444_to_stacked_i420(frame: &I444Frame) -> I420Frame {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let stacked_h = h * 3;
+    let mut y = Vec::with_capacity(w * stacked_h);
+    y.extend_from_slice(&frame.y[..w * h]);
+    y.extend_from_slice(&frame.u[..w * h]);
+    y.extend_from_slice(&frame.v[..w * h]);
+
+    let cw = w / 2;
+    let ch = stacked_h / 2;
+    I420Frame {
+        width: frame.width,
+        height: frame.height * 3,
+        y,
+        u: vec![128u8; cw * ch],
+        v: vec![128u8; cw * ch],
+        y_stride: w,
+        u_stride: cw,
+        v_stride: cw,
+    }
+}
+
+/// Unpacks a decoded tri-luma `I420Frame` (`w × 3h`) back into a full-resolution `I444Frame` (`w × h`).
+pub fn stacked_i420_to_i444(stacked: &I420Frame, orig_h: u32) -> Result<I444Frame, String> {
+    let eh = orig_h.div_ceil(2) * 2;
+    let w = stacked.width as usize;
+    let h = eh as usize;
+    let plane_bytes = w * h;
+    if stacked.y.len() < plane_bytes * 3 {
+        return Err("decoded stacked 4:4:4 luma buffer too small".to_owned());
+    }
+    Ok(I444Frame {
+        width: stacked.width,
+        height: eh,
+        y: stacked.y[0..plane_bytes].to_vec(),
+        u: stacked.y[plane_bytes..plane_bytes * 2].to_vec(),
+        v: stacked.y[plane_bytes * 2..plane_bytes * 3].to_vec(),
+        stride: w,
+    })
+}
+
+/// Converts packed RGBA8 into semi-planar `NV12` (`align` = 16 for hardware MFT/NVENC/QSV/AMF).
+pub fn rgba_to_nv12(rgba: &[u8], width: u32, height: u32, align: u32) -> Result<Nv12Frame, String> {
+    validate_rgba_len(rgba, width, height)?;
+    let align = align.max(2);
+    let (pw, ph, padded) = pad_rgba_to_multiple(rgba, width, height, align);
+    let i420 = rgba_to_i420(&padded, pw, ph)?;
+    let w = i420.width as usize;
+    let h = i420.height as usize;
+    let mut data = vec![0u8; w * h + w * (h / 2)];
+    data[..w * h].copy_from_slice(&i420.y);
+    let uv_dst = &mut data[w * h..];
+    for (idx, (&u, &v)) in i420.u.iter().zip(i420.v.iter()).enumerate() {
+        uv_dst[idx * 2] = u;
+        uv_dst[idx * 2 + 1] = v;
+    }
+    Ok(Nv12Frame {
+        width: i420.width,
+        height: i420.height,
+        data,
+        stride: w,
+    })
+}
+
+/// De-interleaves semi-planar `NV12` output from hardware decoders into planar `I420Frame`.
+pub fn nv12_to_i420(
+    nv12: &[u8],
+    stride: usize,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<I420Frame, String> {
+    let y_bytes = stride.saturating_mul(src_h as usize);
+    let uv_rows = (src_h as usize) / 2;
+    let needed = y_bytes.saturating_add(stride.saturating_mul(uv_rows));
+    if nv12.len() < needed {
+        return Err(format!(
+            "NV12 buffer too short ({} < {})",
+            nv12.len(),
+            needed
+        ));
+    }
+
+    let ew = (dst_w.min(src_w).max(2)).div_ceil(2) * 2;
+    let eh = (dst_h.min(src_h).max(2)).div_ceil(2) * 2;
+    let w = ew as usize;
+    let h = eh as usize;
+    let cw = w / 2;
+    let ch = h / 2;
+
+    let mut y_out = vec![16u8; w * h];
+    let mut u_out = vec![128u8; cw * ch];
+    let mut v_out = vec![128u8; cw * ch];
+
+    for r in 0..h {
+        let s = r * stride;
+        let d = r * w;
+        y_out[d..d + w].copy_from_slice(&nv12[s..s + w]);
+    }
+    let uv_base = y_bytes;
+    for r in 0..ch {
+        let s = uv_base + r * stride;
+        let d = r * cw;
+        for c in 0..cw {
+            u_out[d + c] = nv12[s + c * 2];
+            v_out[d + c] = nv12[s + c * 2 + 1];
+        }
+    }
+
+    Ok(I420Frame {
+        width: ew,
+        height: eh,
+        y: y_out,
+        u: u_out,
+        v: v_out,
+        y_stride: w,
+        u_stride: cw,
+        v_stride: cw,
+    })
+}
+
 /// Converts planar I420 (BT.601 studio swing) into tightly packed RGBA8.
 #[allow(clippy::too_many_arguments)]
 pub fn i420_to_rgba(
@@ -225,6 +421,39 @@ pub fn i420_to_rgba(
     out
 }
 
+/// Converts planar I444 (BT.601 studio swing) into tightly packed RGBA8 with 1:1 chroma precision.
+pub fn i444_to_rgba(frame: &I444Frame, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let w = dst_w.min(frame.width) as usize;
+    let h = dst_h.min(frame.height) as usize;
+    let mut out = vec![255u8; (dst_w as usize) * (dst_h as usize) * 4];
+    let dst_stride = (dst_w as usize) * 4;
+
+    for row in 0..h {
+        let src_row = row * frame.stride;
+        let out_row = row * dst_stride;
+        for col in 0..w {
+            let idx = src_row + col;
+            if idx >= frame.y.len() || idx >= frame.u.len() || idx >= frame.v.len() {
+                continue;
+            }
+            let c = i32::from(frame.y[idx]) - 16;
+            let d = i32::from(frame.u[idx]) - 128;
+            let e = i32::from(frame.v[idx]) - 128;
+
+            let r = (298 * c + 409 * e + 128) >> 8;
+            let g = (298 * c - 100 * d - 208 * e + 128) >> 8;
+            let b = (298 * c + 516 * d + 128) >> 8;
+
+            let dst = out_row + col * 4;
+            out[dst] = r.clamp(0, 255) as u8;
+            out[dst + 1] = g.clamp(0, 255) as u8;
+            out[dst + 2] = b.clamp(0, 255) as u8;
+            out[dst + 3] = 255;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,12 +485,49 @@ mod tests {
         );
         assert_eq!(back.len(), rgba.len());
 
-        // Check interior pixel (away from 2x2 chroma subsampling boundary).
         let p = ((4 * w + 4) * 4) as usize;
         assert!(back[p].abs_diff(rgba[p]) <= 6);
         assert!(back[p + 1].abs_diff(rgba[p + 1]) <= 6);
         assert!(back[p + 2].abs_diff(rgba[p + 2]) <= 6);
         assert_eq!(back[p + 3], 255);
+    }
+
+    #[test]
+    fn i444_and_nv12_preserve_sharp_single_pixel_edges() {
+        // 1px alternating pure red and pure blue stripes (worst case for 4:2:0 subsampling!)
+        let (w, h) = (16u32, 16u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                if x.is_multiple_of(2) {
+                    rgba[idx] = 230;
+                    rgba[idx + 1] = 25;
+                    rgba[idx + 2] = 30;
+                } else {
+                    rgba[idx] = 25;
+                    rgba[idx + 1] = 40;
+                    rgba[idx + 2] = 230;
+                }
+                rgba[idx + 3] = 255;
+            }
+        }
+
+        let i444 = rgba_to_i444(&rgba, w, h).expect("rgba_to_i444");
+        let stacked = i444_to_stacked_i420(&i444);
+        let unpacked = stacked_i420_to_i444(&stacked, h).expect("unpacked i444");
+        let back_444 = i444_to_rgba(&unpacked, w, h);
+
+        // Every single 1px stripe must retain sharp R & B without 2x2 bleeding!
+        assert!(back_444[0].abs_diff(230) <= 4);
+        assert!(back_444[2].abs_diff(30) <= 4);
+        assert!(back_444[4].abs_diff(25) <= 4);
+        assert!(back_444[6].abs_diff(230) <= 4);
+
+        let nv12 = rgba_to_nv12(&rgba, w, h, 16).expect("nv12");
+        let from_nv12 =
+            nv12_to_i420(&nv12.data, nv12.stride, nv12.width, nv12.height, w, h).expect("i420");
+        assert_eq!((from_nv12.width, from_nv12.height), (w, h));
     }
 
     #[test]

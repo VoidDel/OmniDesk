@@ -55,6 +55,18 @@ export interface WgpuAttachInfo {
   adapterName: string;
 }
 
+export interface RemoteCursorSnapshot {
+  cursorId: number;
+  x: number;
+  y: number;
+  hotX: number;
+  hotY: number;
+  width: number;
+  height: number;
+  visible: boolean;
+  pngDataUrl: string | null;
+}
+
 export interface SessionHudSnapshot {
   rendererBackend: string;
   netRttMs: number;
@@ -63,6 +75,7 @@ export interface SessionHudSnapshot {
   privacyActive: boolean;
   displays: DisplayInfoWire[];
   messages: ChatMessage[];
+  remoteCursor?: RemoteCursorSnapshot | null;
 }
 
 export interface KeyInputPayload {
@@ -259,6 +272,7 @@ export interface BinarySessionFramePayload {
   privacyActive: boolean;
   displays: DisplayInfoWire[];
   messages: ChatMessage[];
+  remoteCursor?: RemoteCursorSnapshot | null;
 }
 
 export function decodeBinarySessionFrame(buffer: ArrayBuffer): BinarySessionFramePayload {
@@ -472,6 +486,7 @@ export const api = {
         privacyActive: false,
         displays: [],
         messages: [],
+        remoteCursor: null,
       };
     }
     return invoke<SessionHudSnapshot>('get_session_hud_snapshot', { sessionId });

@@ -60,6 +60,41 @@ use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 use wgpu_renderer::{ViewportRect, WgpuAttachInfo, WgpuWindowPresenter};
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteCursorSnapshot {
+    pub cursor_id: u64,
+    pub x: i32,
+    pub y: i32,
+    pub hot_x: u16,
+    pub hot_y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub visible: bool,
+    pub png_data_url: Option<String>,
+}
+
+fn encode_cursor_png_data_url(width: u16, height: u16, rgba: &[u8]) -> Option<String> {
+    use base64::Engine as _;
+    use image::ImageEncoder as _;
+    let w = u32::from(width);
+    let h = u32::from(height);
+    if w == 0 || h == 0 || rgba.len() < (w * h * 4) as usize {
+        return None;
+    }
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(
+            &rgba[..(w * h * 4) as usize],
+            w,
+            h,
+            image::ExtendedColorType::Rgba8,
+        )
+        .ok()?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    Some(format!("data:image/png;base64,{b64}"))
+}
+
 pub struct LiveP2pGuiSession {
     pub session: EncryptedUdpPeerSession,
     pub decoder: Option<TileDeltaDecoder>,
@@ -85,6 +120,9 @@ pub struct LiveP2pGuiSession {
     pub tunnel_open_acks: HashMap<u32, oneshot::Sender<Result<(), String>>>,
     pub pty_buffers: HashMap<String, (RingScrollback, bool)>,
     pub bulk_lane: Option<Arc<BulkUdpLane>>,
+    pub cursor_shapes: HashMap<u64, (u16, u16, u16, u16, String)>,
+    pub cursor_state: Option<RemoteCursorSnapshot>,
+    pub remote_privacy_active: Option<bool>,
 }
 
 impl LiveP2pGuiSession {
@@ -185,6 +223,64 @@ impl LiveP2pGuiSession {
                     {
                         lane.set_peer_addr(*host_bulk_addr);
                     }
+                }
+                SessionMessage::CursorShape {
+                    cursor_id,
+                    hot_x,
+                    hot_y,
+                    width,
+                    height,
+                    rgba,
+                } => {
+                    if let Some(url) = encode_cursor_png_data_url(*width, *height, rgba) {
+                        self.cursor_shapes
+                            .insert(*cursor_id, (*hot_x, *hot_y, *width, *height, url.clone()));
+                        let (prev_x, prev_y) =
+                            self.cursor_state.as_ref().map_or((0, 0), |c| (c.x, c.y));
+                        self.cursor_state = Some(RemoteCursorSnapshot {
+                            cursor_id: *cursor_id,
+                            x: prev_x,
+                            y: prev_y,
+                            hot_x: *hot_x,
+                            hot_y: *hot_y,
+                            width: *width,
+                            height: *height,
+                            visible: true,
+                            png_data_url: Some(url),
+                        });
+                    }
+                }
+                SessionMessage::CursorMove { cursor_id, x, y } => {
+                    if *cursor_id == 0 {
+                        self.cursor_state = Some(RemoteCursorSnapshot {
+                            cursor_id: 0,
+                            x: *x,
+                            y: *y,
+                            hot_x: 0,
+                            hot_y: 0,
+                            width: 0,
+                            height: 0,
+                            visible: false,
+                            png_data_url: None,
+                        });
+                    } else if let Some((hx, hy, cw, ch, url)) =
+                        self.cursor_shapes.get(cursor_id).cloned()
+                    {
+                        self.cursor_state = Some(RemoteCursorSnapshot {
+                            cursor_id: *cursor_id,
+                            x: *x,
+                            y: *y,
+                            hot_x: hx,
+                            hot_y: hy,
+                            width: cw,
+                            height: ch,
+                            visible: true,
+                            png_data_url: Some(url),
+                        });
+                    }
+                }
+                SessionMessage::PrivacyModeStatus { enabled, .. } => {
+                    self.remote_privacy_active = Some(*enabled);
                 }
                 SessionMessage::ChatMessage {
                     sender,
@@ -537,6 +633,7 @@ pub struct SessionHudSnapshot {
     pub privacy_active: bool,
     pub displays: Vec<DisplayInfoWire>,
     pub messages: Vec<ChatMessage>,
+    pub remote_cursor: Option<RemoteCursorSnapshot>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -995,6 +1092,9 @@ async fn open_remote_session(
                 tunnel_open_acks: HashMap::new(),
                 pty_buffers: HashMap::new(),
                 bulk_lane,
+                cursor_shapes: HashMap::new(),
+                cursor_state: None,
+                remote_privacy_active: None,
             },
         )))),
     );
@@ -1466,6 +1566,7 @@ struct NativeFrameResult {
     privacy_active: bool,
     displays: Vec<DisplayInfoWire>,
     messages: Vec<ChatMessage>,
+    remote_cursor: Option<RemoteCursorSnapshot>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1477,6 +1578,7 @@ struct BinaryFrameHeader {
     privacy_active: bool,
     displays: Vec<DisplayInfoWire>,
     messages: Vec<ChatMessage>,
+    remote_cursor: Option<RemoteCursorSnapshot>,
 }
 
 async fn poll_session_frame_native(
@@ -1526,6 +1628,7 @@ async fn poll_session_frame_native(
                 privacy_active,
                 displays,
                 messages,
+                remote_cursor: None,
             })
         }
         ActiveRemoteSession::Rdp(rdp) => {
@@ -1601,6 +1704,7 @@ async fn poll_session_frame_native(
                 privacy_active,
                 displays,
                 messages,
+                remote_cursor: None,
             })
         }
         ActiveRemoteSession::P2p(live) => {
@@ -1695,12 +1799,13 @@ async fn poll_session_frame_native(
                         live.force_keyframe = true;
                     }
 
+                    let eff_privacy = live.remote_privacy_active.unwrap_or(privacy_active);
                     let net_rtt_ms = live.net_rtt_ms;
                     if let Some(meta) = state.session_meta.lock().get_mut(session_id) {
                         meta.width = width;
                         meta.height = height;
                         meta.rtt_ms = net_rtt_ms;
-                        meta.privacy_active = privacy_active;
+                        meta.privacy_active = eff_privacy;
                     }
                     let seq = live.seq;
                     live.seq += 1;
@@ -1742,9 +1847,10 @@ async fn poll_session_frame_native(
                         net_rtt_ms,
                         frame_ms,
                         telemetry,
-                        privacy_active,
+                        privacy_active: eff_privacy,
                         displays,
                         messages,
+                        remote_cursor: live.cursor_state.clone(),
                     })
                 }
                 _ => Err("timed out waiting for VideoFrame after audio frames".to_owned()),
@@ -1807,6 +1913,7 @@ fn spawn_wgpu_render_pump(
                             privacy_active: frame.privacy_active,
                             displays: frame.displays,
                             messages: frame.messages,
+                            remote_cursor: frame.remote_cursor,
                         },
                     );
 
@@ -1916,6 +2023,7 @@ fn get_session_hud_snapshot(
         privacy_active: meta.as_ref().is_some_and(|m| m.privacy_active),
         displays: Vec::new(),
         messages,
+        remote_cursor: None,
     })
 }
 
@@ -1954,6 +2062,7 @@ async fn poll_session_frame_binary(
             privacy_active: raw.privacy_active,
             displays: raw.displays.clone(),
             messages: raw.messages.clone(),
+            remote_cursor: raw.remote_cursor.clone(),
         },
     );
     let header = BinaryFrameHeader {
@@ -1963,6 +2072,7 @@ async fn poll_session_frame_binary(
         privacy_active: raw.privacy_active,
         displays: raw.displays,
         messages: raw.messages,
+        remote_cursor: raw.remote_cursor,
     };
     let header_bytes = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
     let mut tiles: Vec<(u32, u32, u32, u32, Vec<u8>)> = Vec::new();

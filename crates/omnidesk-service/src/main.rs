@@ -8,8 +8,8 @@ use omnidesk_fs::{
 };
 use omnidesk_input::{InputSink, RecordedInputSink};
 use omnidesk_media::{
-    FrameSource, SyntheticFrameSource, SystemAudioCapture, TileDeltaDecoder, TileDeltaEncoder,
-    UnifiedVideoEncoder,
+    CursorShapeCache, FrameSource, SyntheticFrameSource, SystemAudioCapture, TileDeltaDecoder,
+    TileDeltaEncoder, UnifiedVideoEncoder,
 };
 #[cfg(not(unix))]
 use omnidesk_net::DEFAULT_WINDOWS_IPC_ADDR;
@@ -122,6 +122,14 @@ struct Cli {
     /// Exit `--rdp-tunnel` after handling one TCP connection (useful for automated verification).
     #[arg(long)]
     once: bool,
+
+    /// Automatically lock the local OS workstation (`LockWorkStation` / `loginctl`) when an active remote session disconnects.
+    #[arg(
+        long,
+        env = "OMNIDESK_AUTO_LOCK_ON_DISCONNECT",
+        default_value_t = false
+    )]
+    auto_lock_on_disconnect: bool,
 }
 
 async fn resolve_console_node(
@@ -175,6 +183,23 @@ fn open_host_capture_and_input() -> (Box<dyn FrameSource>, Box<dyn InputSink>, u
             return (Box::new(win_src), input, w, h, true);
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(mac_src) = omnidesk_media::MacOsFrameSource::open() {
+            let displays = mac_src.displays();
+            let (w, h) = displays
+                .first()
+                .map_or((1920, 1080), |d| (d.width, d.height));
+            tracing::info!(
+                width = w,
+                height = h,
+                displays = displays.len(),
+                "Opened live macOS CoreGraphics desktop capture + CGEvent input sink"
+            );
+            let input: Box<dyn InputSink> = Box::new(omnidesk_input::MacOsInputSink::open(w, h));
+            return (Box::new(mac_src), input, w, h, true);
+        }
+    }
     #[cfg(target_os = "linux")]
     {
         // Pass 0 to default to the host's native X11 resolution.
@@ -190,12 +215,30 @@ fn open_host_capture_and_input() -> (Box<dyn FrameSource>, Box<dyn InputSink>, u
             );
             let input: Box<dyn InputSink> = match omnidesk_input::X11InputSink::open(w, h) {
                 Ok(sink) => Box::new(sink),
+                Err(_) => match omnidesk_input::LinuxUinputSink::open(w, h) {
+                    Ok(uinput) => Box::new(uinput),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "X11 & uinput sinks unavailable; using recorded fallback");
+                        Box::new(RecordedInputSink::new())
+                    }
+                },
+            };
+            return (Box::new(x11_src), input, w, h, true);
+        }
+        // Pure Wayland session fallback (`grim` capture + kernel `/dev/uinput` virtual HID)
+        if let Ok(wl_src) = omnidesk_media::WaylandFrameSource::open() {
+            let displays = wl_src.displays();
+            let (w, h) = displays
+                .first()
+                .map_or((1920, 1080), |d| (d.width, d.height));
+            let input: Box<dyn InputSink> = match omnidesk_input::LinuxUinputSink::open(w, h) {
+                Ok(uinput) => Box::new(uinput),
                 Err(e) => {
-                    tracing::warn!(error = %e, "X11 input sink unavailable; using recorded fallback");
+                    tracing::warn!(error = %e, "Wayland /dev/uinput unavailable; using recorded fallback");
                     Box::new(RecordedInputSink::new())
                 }
             };
-            return (Box::new(x11_src), input, w, h, true);
+            return (Box::new(wl_src), input, w, h, true);
         }
     }
     let src = SyntheticFrameSource::new(1280, 720);
@@ -438,14 +481,19 @@ struct HostRuntimePolicy {
     allow_remote_input: bool,
     allow_clipboard_sync: bool,
     allow_file_transfer: bool,
+    #[serde(default)]
+    auto_lock_on_disconnect: bool,
 }
 
 impl HostRuntimePolicy {
     fn load_or_default(data_dir: &std::path::Path, cli: &Cli) -> Self {
         let path = data_dir.join("host_policy.json");
         if let Ok(raw) = std::fs::read_to_string(&path)
-            && let Ok(parsed) = serde_json::from_str::<Self>(&raw)
+            && let Ok(mut parsed) = serde_json::from_str::<Self>(&raw)
         {
+            if cli.auto_lock_on_disconnect {
+                parsed.auto_lock_on_disconnect = true;
+            }
             return parsed;
         }
         Self {
@@ -454,6 +502,7 @@ impl HostRuntimePolicy {
             allow_remote_input: true,
             allow_clipboard_sync: true,
             allow_file_transfer: true,
+            auto_lock_on_disconnect: cli.auto_lock_on_disconnect,
         }
     }
 
@@ -874,6 +923,9 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                     }
                 };
                 let mut frame_seq: u64 = 0;
+                let mut cursor_cache = CursorShapeCache::default();
+                let mut last_cursor_state: Option<(u64, i32, i32, bool)> = None;
+                let mut resolution_modified = false;
 
                 let session_id_str = session.session_id.to_string();
                 let path_desc = format!("{:?}", session.path);
@@ -921,12 +973,38 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                     "Authenticated and established E2EE P2P remote session"
                 );
 
+                let mut watchdog_tick = tokio::time::interval(Duration::from_secs(1));
+                watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
                 loop {
                     let msg_res = tokio::select! {
                         _ = disconnect_rx.changed() => {
                             tracing::info!(session_id = %session.session_id, "Session terminated via local GUI/IPC");
                             let _ = session.send_message(&SessionMessage::SessionClose).await;
                             break;
+                        }
+                        _ = watchdog_tick.tick() => {
+                            if privacy.poll_watchdog(now_epoch_ms()) {
+                                if let Some(c) = runtime
+                                    .controllers
+                                    .write()
+                                    .iter_mut()
+                                    .find(|c| c.session_id == session_id_str)
+                                {
+                                    c.privacy_active = false;
+                                }
+                                let _ = session
+                                    .send_message(&SessionMessage::PrivacyModeStatus {
+                                        enabled: false,
+                                        backend: privacy.backend_name().to_owned(),
+                                        detail: Some(
+                                            "Privacy shield dismissed by local Ctrl+Alt+P or watchdog"
+                                                .to_owned(),
+                                        ),
+                                    })
+                                    .await;
+                            }
+                            continue;
                         }
                         Some(out_msg) = session_out_rx.recv() => {
                             if let Err(e) = session.send_message(&out_msg).await {
@@ -942,6 +1020,7 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                         Ok(SessionMessage::SetDisplayResolution { width, height, .. }) => {
                             match source.set_target_resolution(width, height) {
                                 Ok((new_w, new_h)) => {
+                                    resolution_modified = width > 0 && height > 0;
                                     enc_w = new_w;
                                     enc_h = new_h;
                                     input_sink.set_capture_dimensions(new_w, new_h);
@@ -994,7 +1073,11 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                             active_codec = codec;
                             active_chroma = chroma;
                             if codec != CodecFormat::TileLz4 {
-                                video_encoder.reconfigure(codec, target_bitrate_kbps);
+                                video_encoder.reconfigure_with_chroma(
+                                    codec,
+                                    chroma,
+                                    target_bitrate_kbps,
+                                );
                             }
                             frame_seq = 0;
                             tracing::info!(
@@ -1040,6 +1123,44 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                                 frame_seq = 0;
                             }
                             let is_kf = keyframe || frame_seq == 0;
+                            if let Some(cur) = source.capture_cursor(active_display_id) {
+                                if !cur.visible {
+                                    if last_cursor_state.is_none_or(|(_, _, _, vis)| vis) {
+                                        let _ = session
+                                            .send_message(&SessionMessage::CursorMove {
+                                                cursor_id: 0,
+                                                x: cur.x,
+                                                y: cur.y,
+                                            })
+                                            .await;
+                                        last_cursor_state = Some((0, cur.x, cur.y, false));
+                                    }
+                                } else if let Some(shape) = cur.shape {
+                                    let (cid, is_new) = cursor_cache.observe_shape(&shape.rgba);
+                                    if is_new || is_kf {
+                                        let _ = session
+                                            .send_message(&SessionMessage::CursorShape {
+                                                cursor_id: cid,
+                                                hot_x: shape.hot_x,
+                                                hot_y: shape.hot_y,
+                                                width: shape.width,
+                                                height: shape.height,
+                                                rgba: shape.rgba,
+                                            })
+                                            .await;
+                                    }
+                                    if last_cursor_state != Some((cid, cur.x, cur.y, true)) {
+                                        let _ = session
+                                            .send_message(&SessionMessage::CursorMove {
+                                                cursor_id: cid,
+                                                x: cur.x,
+                                                y: cur.y,
+                                            })
+                                            .await;
+                                        last_cursor_state = Some((cid, cur.x, cur.y, true));
+                                    }
+                                }
+                            }
                             if active_codec == CodecFormat::TileLz4 {
                                 match source.capture_dirty_tiles(
                                     active_display_id,
@@ -1073,7 +1194,13 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                             } else {
                                 match source.capture_rgba(active_display_id) {
                                     Ok((w, h, rgba)) => {
-                                        match video_encoder.encode_rgba(&rgba, w, h, is_kf) {
+                                        match video_encoder.encode_rgba_with_chroma(
+                                            &rgba,
+                                            w,
+                                            h,
+                                            active_chroma,
+                                            is_kf,
+                                        ) {
                                             Ok(pkt) => {
                                                 let msg = SessionMessage::VideoFrame {
                                                     seq: frame_seq,
@@ -1454,15 +1581,27 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                             } else {
                                 privacy.deactivate(privacy_session_tag)
                             };
-                            if res.is_ok()
-                                && let Some(c) = runtime
-                                    .controllers
-                                    .write()
-                                    .iter_mut()
-                                    .find(|c| c.session_id == session_id_str)
-                            {
-                                c.privacy_active = enable;
-                            }
+                            let (actual_enabled, detail) = match res {
+                                Ok(_) => {
+                                    if let Some(c) = runtime
+                                        .controllers
+                                        .write()
+                                        .iter_mut()
+                                        .find(|c| c.session_id == session_id_str)
+                                    {
+                                        c.privacy_active = enable;
+                                    }
+                                    (enable, None)
+                                }
+                                Err(err) => (false, Some(err.to_string())),
+                            };
+                            let _ = session
+                                .send_message(&SessionMessage::PrivacyModeStatus {
+                                    enabled: actual_enabled,
+                                    backend: privacy.backend_name().to_owned(),
+                                    detail,
+                                })
+                                .await;
                         }
                         Ok(SessionMessage::FileTransferOffer {
                             transfer_id,
@@ -1732,7 +1871,15 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                     }
                     let _ = privacy.heartbeat(privacy_session_tag, now_epoch_ms());
                 }
+                if resolution_modified {
+                    let _ = source.set_target_resolution(0, 0);
+                }
                 let _ = privacy.deactivate(privacy_session_tag);
+                if runtime.policy.read().auto_lock_on_disconnect
+                    && let Err(e) = omnidesk_privacy::lock_local_workstation()
+                {
+                    tracing::warn!(error = %e, "Auto-lock on disconnect failed");
+                }
                 runtime
                     .controllers
                     .write()

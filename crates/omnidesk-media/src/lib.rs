@@ -2,8 +2,11 @@
 
 pub mod audio;
 pub mod codec;
+pub mod hw_probe;
+pub mod mac_capture;
 pub mod qos;
 pub mod video_codec;
+pub mod wayland_capture;
 #[cfg(target_os = "windows")]
 pub mod win_capture;
 #[cfg(target_os = "windows")]
@@ -21,20 +24,51 @@ pub use codec::{
     MediaCodecError, PeerCodecSupport, TILE_SIZE, TileDeltaDecoder, TileDeltaEncoder,
     negotiate_codec,
 };
+pub use hw_probe::{HardwareAccelReport, probe_hardware_acceleration};
+#[cfg(target_os = "macos")]
+pub use mac_capture::{MacOsFrameSource, enumerate_macos_displays};
 pub use qos::{VideoQosController, VideoQosSnapshot};
 pub use video_codec::{
     DecodedRgbaFrame, DecodedVideoOutput, EncodedVideoPacket, UnifiedVideoDecoder,
     UnifiedVideoEncoder, probe_local_codec_support,
 };
+#[cfg(target_os = "linux")]
+pub use wayland_capture::WaylandFrameSource;
+pub use wayland_capture::is_wayland_session;
 #[cfg(target_os = "windows")]
 pub use win_capture::{WindowsFrameSource, enumerate_windows_displays};
 #[cfg(target_os = "windows")]
-pub use win_mft::{WindowsMftCapabilities, probe_windows_mft_codecs};
-pub use yuv::I420Frame;
+pub use win_mft::{
+    MftHardwareDecoder, MftHardwareEncoder, WindowsMftCapabilities, probe_windows_mft_codecs,
+};
+pub use yuv::{I420Frame, I444Frame, Nv12Frame};
+
+/// Hardware cursor RGBA8 bitmap and hotspot captured out-of-band from the desktop surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedCursorShape {
+    pub hot_x: u16,
+    pub hot_y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub rgba: Vec<u8>,
+}
+
+/// Out-of-band OS hardware cursor snapshot (position + visibility + optional shape).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedCursor {
+    pub x: i32,
+    pub y: i32,
+    pub visible: bool,
+    pub shape: Option<CapturedCursorShape>,
+}
 
 pub trait FrameSource: Send {
     fn displays(&self) -> Vec<DisplayInfoWire>;
     fn capture_rgba(&mut self, display_id: u32) -> Result<(u32, u32, Vec<u8>), String>;
+    /// Captures current OS hardware cursor position and RGBA bitmap/hotspot out-of-band.
+    fn capture_cursor(&mut self, _display_id: u32) -> Option<CapturedCursor> {
+        None
+    }
     /// Fast zero-copy path: captures and directly encodes dirty tiles without cloning full 4K/5K RGBA frames.
     fn capture_dirty_tiles(
         &mut self,
@@ -114,6 +148,33 @@ impl FrameSource for SyntheticFrameSource {
         }
         Ok((self.width, self.height))
     }
+
+    fn capture_cursor(&mut self, _display_id: u32) -> Option<CapturedCursor> {
+        let mut rgba = vec![0u8; 16 * 16 * 4];
+        for y in 0..16usize {
+            for x in 0..=(15 - y).min(10) {
+                let idx = (y * 16 + x) * 4;
+                let border = x == 0 || y == 0 || x == (15 - y).min(10);
+                let c = if border { 20 } else { 245 };
+                rgba[idx] = c;
+                rgba[idx + 1] = c;
+                rgba[idx + 2] = c;
+                rgba[idx + 3] = 255;
+            }
+        }
+        Some(CapturedCursor {
+            x: (self.tick % self.width.max(1)) as i32,
+            y: ((self.tick / 2) % self.height.max(1)) as i32,
+            visible: true,
+            shape: Some(CapturedCursorShape {
+                hot_x: 0,
+                hot_y: 0,
+                width: 16,
+                height: 16,
+                rgba,
+            }),
+        })
+    }
 }
 
 /// Deduplicates cursor RGBA bitmaps by hash so shape payloads are transmitted only when changed.
@@ -148,6 +209,13 @@ pub fn probe_system_displays() -> Vec<DisplayInfoWire> {
             return displays;
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        let displays = mac_capture::enumerate_macos_displays();
+        if !displays.is_empty() {
+            return displays;
+        }
+    }
     #[cfg(target_os = "linux")]
     {
         use x11rb::connection::Connection as _;
@@ -165,6 +233,9 @@ pub fn probe_system_displays() -> Vec<DisplayInfoWire> {
                     primary: true,
                 }];
             }
+        }
+        if let Ok(wl) = wayland_capture::WaylandFrameSource::open() {
+            return wl.displays();
         }
     }
     SyntheticFrameSource::new(1280, 720).displays()
@@ -611,6 +682,62 @@ impl FrameSource for X11FrameSource {
 
         self.convert_bgrx_to_rgba(&reply.data)?;
         Ok((self.out_w, self.out_h, self.rgba_scratch.clone()))
+    }
+
+    fn capture_cursor(&mut self, _display_id: u32) -> Option<CapturedCursor> {
+        use x11rb::protocol::xfixes::ConnectionExt as _;
+        let _ = self.conn.xfixes_query_version(4, 0).ok()?.reply().ok()?;
+        let reply = self.conn.xfixes_get_cursor_image().ok()?.reply().ok()?;
+        if reply.width == 0 || reply.height == 0 || reply.width > 256 || reply.height > 256 {
+            return Some(CapturedCursor {
+                x: i32::from(reply.x),
+                y: i32::from(reply.y),
+                visible: false,
+                shape: None,
+            });
+        }
+        let mut rgba = Vec::with_capacity(reply.cursor_image.len() * 4);
+        let mut any_visible = false;
+        for &argb in &reply.cursor_image {
+            let a = ((argb >> 24) & 0xFF) as u8;
+            let r = ((argb >> 16) & 0xFF) as u8;
+            let g = ((argb >> 8) & 0xFF) as u8;
+            let b = (argb & 0xFF) as u8;
+            if a > 0 {
+                any_visible = true;
+            }
+            rgba.extend_from_slice(&[r, g, b, a]);
+        }
+        if !any_visible {
+            return Some(CapturedCursor {
+                x: i32::from(reply.x),
+                y: i32::from(reply.y),
+                visible: false,
+                shape: None,
+            });
+        }
+        let sx = if self.native_w > 0 {
+            (i64::from(reply.x) * i64::from(self.out_w) / i64::from(self.native_w)) as i32
+        } else {
+            i32::from(reply.x)
+        };
+        let sy = if self.native_h > 0 {
+            (i64::from(reply.y) * i64::from(self.out_h) / i64::from(self.native_h)) as i32
+        } else {
+            i32::from(reply.y)
+        };
+        Some(CapturedCursor {
+            x: sx,
+            y: sy,
+            visible: true,
+            shape: Some(CapturedCursorShape {
+                hot_x: reply.xhot.min(reply.width.saturating_sub(1)),
+                hot_y: reply.yhot.min(reply.height.saturating_sub(1)),
+                width: reply.width,
+                height: reply.height,
+                rgba,
+            }),
+        })
     }
 }
 

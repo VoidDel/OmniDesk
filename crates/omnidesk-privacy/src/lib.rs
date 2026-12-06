@@ -16,6 +16,113 @@ pub enum PrivacyError {
     BackendFailure(String),
 }
 
+/// Tag stamped into Win32 `dwExtraInfo` (`"OMNI"`) by `omnidesk-input` so low-level privacy hooks
+/// pass remote synthetic input through while blocking local physical keyboard/mouse tampering.
+pub const OMNIDESK_SYNTHETIC_EXTRA: usize = 0x4F4D_4E49;
+
+/// Filter verdict returned by low-level physical input hooks during active privacy mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LlHookDecision {
+    /// Synthetic remote event injected by OmniDesk (`dwExtraInfo == OMNIDESK_SYNTHETIC_EXTRA`).
+    AllowSynthetic,
+    /// Local physical `Ctrl+Alt+P` emergency escape hotkey.
+    TriggerEmergencyExit,
+    /// Local physical keyboard/mouse input blocked while privacy shield is active.
+    BlockPhysical,
+}
+
+/// Evaluates a low-level keyboard hook event, updating physical `Ctrl`/`Alt` modifier state
+/// and allowing `OMNIDESK_SYNTHETIC_EXTRA` remote events plus `Ctrl+Alt+P` local emergency exit.
+pub fn evaluate_ll_keyboard_filter(
+    vk_code: u32,
+    is_down: bool,
+    dw_extra_info: usize,
+    ctrl_held: &mut bool,
+    alt_held: &mut bool,
+) -> LlHookDecision {
+    if dw_extra_info == OMNIDESK_SYNTHETIC_EXTRA {
+        return LlHookDecision::AllowSynthetic;
+    }
+    match vk_code {
+        0x11 | 0xA2 | 0xA3 => {
+            *ctrl_held = is_down;
+            LlHookDecision::BlockPhysical
+        }
+        0x12 | 0xA4 | 0xA5 => {
+            *alt_held = is_down;
+            LlHookDecision::BlockPhysical
+        }
+        0x50 if is_down && *ctrl_held && *alt_held => LlHookDecision::TriggerEmergencyExit,
+        _ => LlHookDecision::BlockPhysical,
+    }
+}
+
+/// Evaluates a low-level mouse hook event, passing remote `OMNIDESK_SYNTHETIC_EXTRA` events through
+/// while swallowing local physical mouse motion/clicks.
+pub fn evaluate_ll_mouse_filter(dw_extra_info: usize) -> LlHookDecision {
+    if dw_extra_info == OMNIDESK_SYNTHETIC_EXTRA {
+        LlHookDecision::AllowSynthetic
+    } else {
+        LlHookDecision::BlockPhysical
+    }
+}
+
+/// Locks the local OS workstation (`LockWorkStation` on Windows, `loginctl`/`xdg-screensaver` on Linux,
+/// `CGSession -suspend`/`pmset` on macOS) for `auto_lock_on_disconnect` security policy.
+pub fn lock_local_workstation() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        unsafe { windows::Win32::System::Shutdown::LockWorkStation() }
+            .map_err(|e| format!("LockWorkStation failed: {e}"))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::Command;
+        for (prog, args) in [
+            ("loginctl", &["lock-session"][..]),
+            ("xdg-screensaver", &["lock"][..]),
+            ("dm-tool", &["lock"][..]),
+        ] {
+            if Command::new(prog)
+                .args(args)
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                return Ok(());
+            }
+        }
+        Err("no Linux session lock utility succeeded".to_owned())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Command;
+        let cg_session =
+            "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession";
+        if Command::new(cg_session)
+            .arg("-suspend")
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return Ok(());
+        }
+        if Command::new("pmset")
+            .arg("displaysleepnow")
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return Ok(());
+        }
+        Err("macOS lock/sleep command failed".to_owned())
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        Err("unsupported OS for workstation lock".to_owned())
+    }
+}
+
 /// Strategy used by the host OS to conceal physical monitor output during a private remote session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -47,6 +154,10 @@ pub trait PrivacyBackend: Send + Sync {
         session_id: u64,
     ) -> Result<(PrivacyStrategy, Option<String>), PrivacyError>;
     fn release_curtain(&self) -> Result<(), PrivacyError>;
+    /// Returns `true` if the local physical owner dismissed the curtain (e.g. via `Ctrl+Alt+P`).
+    fn poll_external_dismissal(&self) -> bool {
+        false
+    }
 }
 
 /// Default cross-platform adapter supporting Windows DisplayAffinity (`WDA_EXCLUDEFROMCAPTURE`),
@@ -160,6 +271,18 @@ impl PrivacyBackend for SystemPrivacyAdapter {
         }
         Ok(())
     }
+
+    fn poll_external_dismissal(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(handle) = self.win_curtain.lock().as_ref()
+                && handle.was_locally_dismissed()
+            {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 #[derive(Debug)]
@@ -194,6 +317,10 @@ impl PrivacyManager {
 
     pub fn state(&self) -> PrivacyState {
         self.inner.lock().state.clone()
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        self.backend.platform_name()
     }
 
     pub fn activate(&self, session_id: u64, now_ms: u64) -> Result<PrivacyState, PrivacyError> {
@@ -248,22 +375,27 @@ impl PrivacyManager {
     }
 
     /// Periodic watchdog check; automatically releases the privacy curtain if the controlling
-    /// session stops sending heartbeats.
+    /// session stops sending heartbeats OR if the local physical user pressed `Ctrl+Alt+P`.
     pub fn poll_watchdog(&self, now_ms: u64) -> bool {
         let mut guard = self.inner.lock();
         if let PrivacyState::Active {
             owner_session_id, ..
         } = guard.state
-            && now_ms.saturating_sub(guard.last_heartbeat_ms) > guard.timeout_ms
         {
-            warn!(
-                owner_session_id,
-                timeout_ms = guard.timeout_ms,
-                "privacy watchdog expired; restoring physical display visibility"
-            );
-            let _ = self.backend.release_curtain();
-            guard.state = PrivacyState::Inactive;
-            return true;
+            let locally_dismissed = self.backend.poll_external_dismissal();
+            let timed_out = now_ms.saturating_sub(guard.last_heartbeat_ms) > guard.timeout_ms;
+            if locally_dismissed || timed_out {
+                warn!(
+                    owner_session_id,
+                    locally_dismissed,
+                    timed_out,
+                    timeout_ms = guard.timeout_ms,
+                    "privacy shield released by watchdog/local hotkey; restoring physical display"
+                );
+                let _ = self.backend.release_curtain();
+                guard.state = PrivacyState::Inactive;
+                return true;
+            }
         }
         false
     }
@@ -324,5 +456,43 @@ mod tests {
         mgr.trigger_local_emergency_restore()
             .expect("emergency restore");
         assert_eq!(mgr.state(), PrivacyState::Inactive);
+    }
+
+    #[test]
+    fn ll_input_filter_allows_synthetic_blocks_physical_and_preserves_ctrl_alt_p() {
+        let mut ctrl = false;
+        let mut alt = false;
+
+        // Remote synthetic SendInput ('A' down) passes straight through
+        assert_eq!(
+            evaluate_ll_keyboard_filter(0x41, true, OMNIDESK_SYNTHETIC_EXTRA, &mut ctrl, &mut alt),
+            LlHookDecision::AllowSynthetic
+        );
+        assert_eq!(
+            evaluate_ll_mouse_filter(OMNIDESK_SYNTHETIC_EXTRA),
+            LlHookDecision::AllowSynthetic
+        );
+
+        // Local physical mouse & ordinary keys are blocked
+        assert_eq!(evaluate_ll_mouse_filter(0), LlHookDecision::BlockPhysical);
+        assert_eq!(
+            evaluate_ll_keyboard_filter(0x41, true, 0, &mut ctrl, &mut alt),
+            LlHookDecision::BlockPhysical
+        );
+
+        // Local physical Ctrl + Alt + P triggers emergency curtain exit!
+        assert_eq!(
+            evaluate_ll_keyboard_filter(0xA2, true, 0, &mut ctrl, &mut alt),
+            LlHookDecision::BlockPhysical
+        );
+        assert_eq!(
+            evaluate_ll_keyboard_filter(0xA4, true, 0, &mut ctrl, &mut alt),
+            LlHookDecision::BlockPhysical
+        );
+        assert!(ctrl && alt);
+        assert_eq!(
+            evaluate_ll_keyboard_filter(0x50, true, 0, &mut ctrl, &mut alt),
+            LlHookDecision::TriggerEmergencyExit
+        );
     }
 }
