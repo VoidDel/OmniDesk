@@ -235,14 +235,9 @@ export function DevicesView() {
               </div>
             </>
           ) : (
-            <>
-              <div className="user-title-row">
-                <strong>未登录 OmniDesk 账号</strong>
-              </div>
-              <div className="user-sub">
-                未登录仅使用全局默认普通节点（本地设备可正常使用）；登录后可享同账户免密控制、云端设备同步及控制台自建私有服务器。
-              </div>
-            </>
+            <div className="user-title-row">
+              <strong>未登录 OmniDesk 账号</strong>
+            </div>
           )}
         </div>
         <div className="user-actions">
