@@ -25,6 +25,7 @@ const EXTRA_ICONS = {
   ],
   power: ['M12 2v10', 'M18.4 6.6a9 9 0 1 1-12.8 0'],
   chat: ['M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z'],
+  pencil: ['M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z', 'M15 5l4 4'],
 } satisfies Record<string, string[]>;
 
 registerIcons(EXTRA_ICONS);

@@ -142,7 +142,7 @@
 .emptyst p { margin: 0; font-size: .84rem; max-width: 360px; }
 
 /* ---------------------------------------------------------------- home */
-.hero { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr)); }
+.hero { display: flex; flex-direction: column; gap: 16px; }
 .hero-local {
   background:
     radial-gradient(120% 140% at 100% 0%, var(--accent-subtle), transparent 55%),
@@ -153,6 +153,7 @@
 .id-value {
   font-family: var(--font-mono); font-size: 2rem; font-weight: 700; line-height: 1.25;
   letter-spacing: .04em; font-variant-numeric: tabular-nums; user-select: text; margin-right: 6px;
+  white-space: nowrap;
 }
 .code-value { font-family: var(--font-mono); font-size: 1.35rem; font-weight: 600; letter-spacing: .14em; user-select: text; margin-right: 6px; min-width: 7ch; }
 .id-pair { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 16px; align-items: end; }
@@ -166,11 +167,40 @@
 .connect-box input { flex: 1; min-width: 0; border: 0; outline: 0; background: none; font-family: var(--font-mono); font-size: 1.05rem; user-select: text; }
 .connect-box input::placeholder { font-family: var(--font-ui); font-size: .93rem; color: var(--fg-muted); }
 .connect-box > .ic { color: var(--fg-muted); }
+.proto-actions { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+.proto-btn { width: 34px; height: 34px; padding: 0; justify-content: center; }
+.proto-btn .ic { width: 16px; height: 16px; }
 button.card { width: 100%; text-align: start; cursor: pointer; }
 button.card:focus-visible { outline-offset: 2px; }
 .cards .card .ico { background: var(--accent-subtle); color: var(--accent-text, var(--accent)); }
 .cards .card .ico .ic { width: 20px; height: 20px; }
 .cards.tight { margin-top: 0; }
+.fav-card {
+  position: relative; width: 100%; min-height: 82px; text-align: start; cursor: pointer;
+}
+.fav-card:focus-visible { outline: 2px solid var(--border-focus); outline-offset: 2px; }
+.fav-corner {
+  position: absolute; right: 8px; display: inline-flex; align-items: center; gap: 2px;
+  padding: 2px; border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--bg-surface) 92%, transparent);
+  backdrop-filter: blur(6px);
+  opacity: 0; pointer-events: none; transition: opacity var(--dur);
+}
+.fav-top-right { top: 6px; }
+.fav-bottom-right { bottom: 6px; }
+.fav-card:hover .fav-corner,
+.fav-card:focus-within .fav-corner {
+  opacity: 1; pointer-events: auto;
+}
+.fav-corner .iconbtn.sm { width: 26px; height: 26px; padding: 0; }
+.fav-corner .iconbtn.sm .ic { width: 14px; height: 14px; }
+.fav-corner .iconbtn.danger:hover { color: var(--danger, #e5484d); }
+.fav-corner .iconbtn.fav-proto-primary {
+  background: var(--accent-subtle); color: var(--accent-text, var(--accent));
+}
+.fav-corner .iconbtn.fav-proto-primary:hover {
+  background: var(--accent); color: var(--accent-fg);
+}
 
 /* ---------------------------------------------------------------- account */
 .avatar {

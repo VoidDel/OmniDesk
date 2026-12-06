@@ -3,11 +3,29 @@ import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { Icon } from '../../components/Icon';
-import { EmptyState, Panel, Pill } from '../../components/layout';
-import { Select } from '../../components/ui';
-import { api, type VaultEntry } from '../../lib/api';
+import { EmptyState, Field, Panel, Pill } from '../../components/layout';
+import { Modal, Select } from '../../components/ui';
+import { api, type VaultEntry, type VaultProtocol } from '../../lib/api';
 import { useApp } from '../../store/app';
 import { PROTOCOL_ICON } from '../devices/protocol';
+
+function stripProtoPrefix(raw: string): string {
+  return raw.trim().replace(/^(omnidesk|rdp|ssh|sftp):\/\//i, '');
+}
+
+function buildEntryTarget(entry: VaultEntry, proto: VaultProtocol): string {
+  const host = stripProtoPrefix(entry.target);
+  const userPrefix = entry.username ? `${entry.username}@` : '';
+  if (proto === 'ssh') {
+    const portPart = entry.protocol === 'ssh' && entry.port ? `:${entry.port}` : '';
+    return `ssh://${userPrefix}${host}${portPart}`;
+  }
+  if (proto === 'rdp') {
+    const portPart = entry.protocol === 'rdp' && entry.port ? `:${entry.port}` : '';
+    return `rdp://${userPrefix}${host}${portPart}`;
+  }
+  return host;
+}
 
 export function HomeView() {
   const { t } = useTranslation();
@@ -15,20 +33,26 @@ export function HomeView() {
   const oneTimeCode = useApp((s) => s.oneTimeCode);
   const security = useApp((s) => s.settings.security);
   const mode = useApp((s) => s.settings.network.connectionMode);
+  const accountToken = useApp((s) => s.accountToken);
   const saveSettings = useApp((s) => s.saveSettings);
   const rotateCode = useApp((s) => s.rotateCode);
   const connectTo = useApp((s) => s.connectTo);
   const setSection = useApp((s) => s.setSection);
+  const syncCloudVault = useApp((s) => s.syncCloudVault);
   const notify = useApp((s) => s.notify);
   const [target, setTarget] = useState('');
   const [accessCode, setAccessCode] = useState('');
   const [revealCode, setRevealCode] = useState(false);
   const [favorites, setFavorites] = useState<VaultEntry[]>([]);
+  const [renaming, setRenaming] = useState<VaultEntry | null>(null);
+  const [renameAlias, setRenameAlias] = useState('');
+
+  const applyFavorites = (list: VaultEntry[]) => {
+    setFavorites(list.filter((e) => e.favorite).slice(0, 12));
+  };
 
   useEffect(() => {
-    void api
-      .listVaultEntries()
-      .then((list) => setFavorites(list.filter((e) => e.favorite).slice(0, 6)));
+    void api.listVaultEntries().then(applyFavorites);
   }, []);
 
   const copy = (text: string) => {
@@ -36,9 +60,49 @@ export function HomeView() {
     notify(t('common.copied'), 'success');
   };
 
-  const connect = () => {
-    if (!target.trim()) return;
-    void connectTo(target, accessCode.trim() || undefined);
+  const connectByProtocol = (proto: VaultProtocol) => {
+    const clean = stripProtoPrefix(target);
+    if (!clean) return;
+    const dest = proto === 'ssh' ? `ssh://${clean}` : proto === 'rdp' ? `rdp://${clean}` : clean;
+    void connectTo(dest, accessCode.trim() || undefined);
+  };
+
+  const connectSubmit = () => {
+    const raw = target.trim();
+    if (!raw) return;
+    void connectTo(raw, accessCode.trim() || undefined);
+  };
+
+  const connectEntry = (entry: VaultEntry, proto: VaultProtocol = entry.protocol) => {
+    void connectTo(buildEntryTarget(entry, proto), entry.password?.trim() || undefined);
+  };
+
+  const toggleFavorite = async (entry: VaultEntry) => {
+    const updated = await api.upsertVaultEntry({ ...entry, favorite: !entry.favorite });
+    applyFavorites(updated);
+    if (accountToken) void syncCloudVault({ silent: true, pushLocal: true });
+  };
+
+  const startRename = (entry: VaultEntry) => {
+    setRenaming(entry);
+    setRenameAlias(entry.alias);
+  };
+
+  const saveRename = async () => {
+    if (!renaming || !renameAlias.trim()) return;
+    const nextName = renameAlias.trim();
+    const updated = await api.upsertVaultEntry({ ...renaming, alias: nextName });
+    applyFavorites(updated);
+    setRenaming(null);
+    notify(t('devices.toast.saved', { name: nextName }), 'success');
+    if (accountToken) void syncCloudVault({ silent: true, pushLocal: true });
+  };
+
+  const removeEntry = async (entry: VaultEntry) => {
+    const updated = await api.deleteVaultEntry(entry.id);
+    applyFavorites(updated);
+    notify(t('devices.toast.removed', { name: entry.alias }), 'info');
+    if (accountToken) void syncCloudVault({ silent: true, pushLocal: true });
   };
 
   return (
@@ -129,7 +193,7 @@ export function HomeView() {
             className="form-stack"
             onSubmit={(e) => {
               e.preventDefault();
-              connect();
+              connectSubmit();
             }}
           >
             <div className="connect-box">
@@ -142,10 +206,38 @@ export function HomeView() {
                 spellCheck={false}
                 autoComplete="off"
               />
-              <button type="submit" className="btn primary" disabled={!target.trim()}>
-                <Icon name="play" />
-                <span>{t('home.remote.connect')}</span>
-              </button>
+              <div className="proto-actions" role="group" aria-label={t('home.remote.connect')}>
+                <button
+                  type="button"
+                  className="btn primary proto-btn"
+                  disabled={!target.trim()}
+                  title="OmniDesk 远程控制"
+                  aria-label="OmniDesk 远程控制"
+                  onClick={() => connectByProtocol('desk')}
+                >
+                  <Icon name={PROTOCOL_ICON.desk} />
+                </button>
+                <button
+                  type="button"
+                  className="btn outline proto-btn"
+                  disabled={!target.trim()}
+                  title="RDP 远程桌面"
+                  aria-label="RDP 远程桌面"
+                  onClick={() => connectByProtocol('rdp')}
+                >
+                  <Icon name={PROTOCOL_ICON.rdp} />
+                </button>
+                <button
+                  type="button"
+                  className="btn outline proto-btn"
+                  disabled={!target.trim()}
+                  title="SSH 终端"
+                  aria-label="SSH 终端"
+                  onClick={() => connectByProtocol('ssh')}
+                >
+                  <Icon name={PROTOCOL_ICON.ssh} />
+                </button>
+              </div>
             </div>
             <div className="inline-field grow-input">
               <span className="lbl-sm">{t('home.remote.accessCode')}</span>
@@ -195,20 +287,19 @@ export function HomeView() {
         ) : (
           <div className="cards tight">
             {favorites.map((e) => (
-              <button
+              <div
                 key={e.id}
-                type="button"
-                className="card"
+                role="button"
+                tabIndex={0}
+                className="card fav-card"
                 title={t('home.favorites.connectTo', { name: e.alias })}
-                onClick={() =>
-                  void connectTo(
-                    e.protocol === 'ssh'
-                      ? `ssh://${e.username ? `${e.username}@` : ''}${e.target}:${e.port}`
-                      : e.protocol === 'rdp'
-                        ? `rdp://${e.username ? `${e.username}@` : ''}${e.target}:${e.port}`
-                        : e.target,
-                  )
-                }
+                onClick={() => connectEntry(e)}
+                onKeyDown={(ev) => {
+                  if (ev.key === 'Enter' || ev.key === ' ') {
+                    ev.preventDefault();
+                    connectEntry(e);
+                  }
+                }}
               >
                 <span className="ico" aria-hidden="true">
                   <Icon name={PROTOCOL_ICON[e.protocol]} />
@@ -221,11 +312,130 @@ export function HomeView() {
                       : `${e.username ? `${e.username}@` : ''}${e.target}:${e.port}`}
                   </span>
                 </span>
-              </button>
+
+                <div className="fav-corner fav-top-right">
+                  <button
+                    type="button"
+                    className={`iconbtn sm${e.favorite ? ' on' : ''}`}
+                    title={e.favorite ? t('devices.unfavorite') : t('devices.favorite')}
+                    aria-label={e.favorite ? t('devices.unfavorite') : t('devices.favorite')}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      void toggleFavorite(e);
+                    }}
+                  >
+                    <Icon name="star" />
+                  </button>
+                  <button
+                    type="button"
+                    className="iconbtn sm"
+                    title="重命名"
+                    aria-label={`重命名 ${e.alias}`}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      startRename(e);
+                    }}
+                  >
+                    <Icon name="pencil" />
+                  </button>
+                  <button
+                    type="button"
+                    className="iconbtn sm danger"
+                    title={t('common.remove')}
+                    aria-label={t('devices.removeNamed', { name: e.alias })}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      void removeEntry(e);
+                    }}
+                  >
+                    <Icon name="trash" />
+                  </button>
+                </div>
+
+                <div className="fav-corner fav-bottom-right">
+                  <button
+                    type="button"
+                    className="iconbtn sm fav-proto-primary"
+                    title="OmniDesk 远程控制"
+                    aria-label={`OmniDesk 连接 ${e.alias}`}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      connectEntry(e, 'desk');
+                    }}
+                  >
+                    <Icon name={PROTOCOL_ICON.desk} />
+                  </button>
+                  <button
+                    type="button"
+                    className="iconbtn sm"
+                    title="RDP 远程桌面"
+                    aria-label={`RDP 连接 ${e.alias}`}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      connectEntry(e, 'rdp');
+                    }}
+                  >
+                    <Icon name={PROTOCOL_ICON.rdp} />
+                  </button>
+                  <button
+                    type="button"
+                    className="iconbtn sm"
+                    title="SSH 终端"
+                    aria-label={`SSH 连接 ${e.alias}`}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      connectEntry(e, 'ssh');
+                    }}
+                  >
+                    <Icon name={PROTOCOL_ICON.ssh} />
+                  </button>
+                </div>
+              </div>
             ))}
           </div>
         )}
       </Panel>
+
+      {renaming && (
+        <Modal
+          title="重命名设备"
+          onClose={() => setRenaming(null)}
+          closeLabel={t('common.close')}
+          width={380}
+          footer={
+            <>
+              <button type="button" className="btn" onClick={() => setRenaming(null)}>
+                {t('common.cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={!renameAlias.trim()}
+                onClick={() => void saveRename()}
+              >
+                {t('common.save')}
+              </button>
+            </>
+          }
+        >
+          <form
+            onSubmit={(ev) => {
+              ev.preventDefault();
+              void saveRename();
+            }}
+          >
+            <Field label={t('devices.addDialog.alias')} htmlFor="fav-rename-input">
+              <input
+                id="fav-rename-input"
+                className="inp"
+                value={renameAlias}
+                onChange={(ev) => setRenameAlias(ev.target.value)}
+                autoFocus
+              />
+            </Field>
+          </form>
+        </Modal>
+      )}
     </div>
   );
 }
