@@ -20,13 +20,21 @@ jobs:
       matrix:
         include:
           - platform: ubuntu-22.04
+            target: ""
             args: ""
+            service_archive: omnidesk-service-linux-x86_64.tar.gz
           - platform: windows-latest
+            target: ""
             args: ""
+            service_archive: omnidesk-service-windows-x86_64.zip
           - platform: macos-15
+            target: aarch64-apple-darwin
             args: "--target aarch64-apple-darwin"
+            service_archive: omnidesk-service-macos-arm64.tar.gz
           - platform: macos-15
+            target: x86_64-apple-darwin
             args: "--target x86_64-apple-darwin"
+            service_archive: omnidesk-service-macos-x86_64.tar.gz
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
@@ -55,15 +63,39 @@ jobs:
           git config --global --add url."$base".insteadOf "git@github.com:"
       - run: pnpm install --frozen-lockfile
       - name: Build unattended background service binary
-        run: cargo build --release -p omnidesk-service
+        shell: bash
+        run: |
+          if [ -n "${{ matrix.target }}" ]; then
+            cargo build --release --target ${{ matrix.target }} -p omnidesk-service
+          else
+            cargo build --release -p omnidesk-service
+          fi
+      - name: Package unattended service (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          if [ -n "${{ matrix.target }}" ]; then
+            bin_dir="target/${{ matrix.target }}/release"
+          else
+            bin_dir="target/release"
+          fi
+          tar -C "$bin_dir" -czf "${{ matrix.service_archive }}" omnidesk-service
+      - name: Package unattended service (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path target/release/omnidesk-service.exe -DestinationPath ${{ matrix.service_archive }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.service_archive }}
+          path: ${{ matrix.service_archive }}
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           projectPath: apps/desktop
-          tagName: v__VERSION__
-          releaseName: "OmniDesk v__VERSION__"
-          releaseBody: "Cross-platform desktop installers, unattended service daemon, and WebRTC/WebCodecs web client."
+          tagName: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v__VERSION__' }}
+          releaseName: "OmniDesk ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v__VERSION__' }}"
+          releaseBody: "Building release assets..."
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
@@ -94,3 +126,208 @@ jobs:
         with:
           name: omnidesk-web-dist
           path: omnidesk-web-dist.tar.gz
+
+  publish-release:
+    needs: [desktop-and-daemons, web-bundle]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Download extra release bundles
+        uses: actions/download-artifact@v4
+        with:
+          path: release-extras
+          merge-multiple: true
+      - name: Upload extra assets, generate download table & publish Release
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+
+            const { owner, repo } = context.repo;
+            const tag = context.ref.replace(/^refs\/tags\//, '');
+            const isPrerelease = tag.includes('-');
+
+            // 1. Locate draft or existing release for this tag (getReleaseByTag skips drafts)
+            const releases = await github.paginate(github.rest.repos.listReleases, {
+              owner,
+              repo,
+              per_page: 100,
+            });
+            let release = releases.find((r) => r.tag_name === tag);
+            if (!release) {
+              const created = await github.rest.repos.createRelease({
+                owner,
+                repo,
+                tag_name: tag,
+                name: `OmniDesk ${tag}`,
+                draft: true,
+                prerelease: isPrerelease,
+              });
+              release = created.data;
+            }
+
+            // 2. Upload extra packaged assets (omnidesk-service-* and omnidesk-web-dist.tar.gz)
+            const extrasDir = path.join(process.cwd(), 'release-extras');
+            if (fs.existsSync(extrasDir)) {
+              const existingAssets = await github.paginate(github.rest.repos.listReleaseAssets, {
+                owner,
+                repo,
+                release_id: release.id,
+                per_page: 100,
+              });
+              for (const file of fs.readdirSync(extrasDir)) {
+                const filePath = path.join(extrasDir, file);
+                if (!fs.statSync(filePath).isFile()) continue;
+                const dup = existingAssets.find((a) => a.name === file);
+                if (dup) {
+                  await github.rest.repos.deleteReleaseAsset({
+                    owner,
+                    repo,
+                    asset_id: dup.id,
+                  });
+                }
+                await github.rest.repos.uploadReleaseAsset({
+                  owner,
+                  repo,
+                  release_id: release.id,
+                  name: file,
+                  data: fs.readFileSync(filePath),
+                  headers: { 'content-type': 'application/octet-stream' },
+                });
+              }
+            }
+
+            // 3. List all uploaded release assets and build Platform | Architecture table
+            const assets = await github.paginate(github.rest.repos.listReleaseAssets, {
+              owner,
+              repo,
+              release_id: release.id,
+              per_page: 100,
+            });
+
+            function formatSize(bytes) {
+              if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+              return `${(bytes / 1024).toFixed(1)} KB`;
+            }
+
+            function classifyAsset(name) {
+              const lower = name.toLowerCase();
+              let platform = 'Other';
+              let platformOrder = 99;
+              let arch = 'x86_64';
+              let kind = '安装包';
+
+              if (lower.includes('web-dist')) {
+                return { platform: 'Web', platformOrder: 4, arch: '通用 (Browser)', kind: '静态前端包' };
+              }
+
+              if (lower.includes('aarch64') || lower.includes('arm64')) {
+                arch = 'arm64';
+              } else if (lower.includes('universal')) {
+                arch = 'Universal';
+              } else if (lower.includes('x86_64') || lower.includes('amd64') || lower.includes('x64')) {
+                arch = 'x86_64';
+              }
+
+              if (lower.includes('windows') || lower.endsWith('.msi') || lower.endsWith('.exe')) {
+                platform = 'Windows';
+                platformOrder = 1;
+                if (lower.includes('omnidesk-service')) kind = '后台服务 (Service)';
+                else if (lower.endsWith('.msi')) kind = '桌面端 (MSI 安装包)';
+                else if (lower.endsWith('.exe')) kind = '桌面端 (NSIS 安装包)';
+              } else if (lower.includes('macos') || lower.includes('darwin') || lower.endsWith('.dmg') || lower.endsWith('.app.tar.gz')) {
+                platform = 'macOS';
+                platformOrder = 2;
+                if (arch === 'arm64') arch = 'Apple Silicon (arm64)';
+                else if (arch === 'x86_64') arch = 'Intel (x86_64)';
+                if (lower.includes('omnidesk-service')) kind = '后台服务 (Service)';
+                else if (lower.endsWith('.dmg')) kind = '桌面端 (DMG 镜像)';
+                else if (lower.endsWith('.app.tar.gz')) kind = '桌面端 (App 压缩包)';
+              } else if (lower.includes('linux') || lower.endsWith('.appimage') || lower.endsWith('.deb') || lower.endsWith('.rpm')) {
+                platform = 'Linux';
+                platformOrder = 3;
+                if (lower.includes('omnidesk-service')) kind = '后台服务 (Service)';
+                else if (lower.endsWith('.appimage')) kind = '桌面端 (AppImage)';
+                else if (lower.endsWith('.deb')) kind = '桌面端 (DEB 包)';
+                else if (lower.endsWith('.rpm')) kind = '桌面端 (RPM 包)';
+              }
+
+              return { platform, platformOrder, arch, kind };
+            }
+
+            const rows = assets
+              .filter((a) => !a.name.endsWith('.sig'))
+              .map((a) => ({
+                ...classifyAsset(a.name),
+                name: a.name,
+                size: formatSize(a.size),
+                url: a.browser_download_url,
+              }))
+              .sort((a, b) =>
+                a.platformOrder - b.platformOrder ||
+                a.arch.localeCompare(b.arch) ||
+                a.kind.localeCompare(b.kind) ||
+                a.name.localeCompare(b.name)
+              );
+
+            const tableLines = [
+              '| 平台 | 架构 | 产物类型 | 大小 | 下载链接 |',
+              '| --- | --- | --- | --- | --- |',
+              ...rows.map((r) => `| **${r.platform}** | \`${r.arch}\` | ${r.kind} | ${r.size} | [${r.name}](${r.url}) |`),
+            ];
+
+            // 4. Extract curated release notes for this tag from RELEASE_NOTES.md if available
+            let curatedNotes = '';
+            const notesPath = path.join(process.cwd(), 'RELEASE_NOTES.md');
+            if (fs.existsSync(notesPath)) {
+              const raw = fs.readFileSync(notesPath, 'utf8');
+              const escapedTag = tag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+              const regex = new RegExp(`^##\\s+${escapedTag}\\b[^\\n]*\\n([\\s\\S]*?)(?=^##\\s+|$)`, 'm');
+              const match = raw.match(regex);
+              if (match && match[1]) {
+                curatedNotes = match[1].trim();
+              }
+            }
+
+            // 5. Fetch GitHub auto-generated release notes (commit list & full changelog)
+            let autoNotes = '';
+            try {
+              const generated = await github.rest.repos.generateReleaseNotes({
+                owner,
+                repo,
+                tag_name: tag,
+              });
+              autoNotes = (generated.data.body || '').trim();
+            } catch (err) {
+              core.warning(`generateReleaseNotes failed: ${err.message}`);
+            }
+
+            const bodySections = [
+              `## 📦 下载矩阵（平台 | 架构）`,
+              '',
+              ...tableLines,
+            ];
+
+            if (curatedNotes) {
+              bodySections.push('', '---', '', `## 📝 本次发布更新内容（${tag}）`, '', curatedNotes);
+            }
+
+            if (autoNotes) {
+              bodySections.push('', '---', '', '## 🔍 变更记录（Changelog）', '', autoNotes);
+            }
+
+            // 6. Publish the Release automatically (draft: false)
+            await github.rest.repos.updateRelease({
+              owner,
+              repo,
+              release_id: release.id,
+              name: `OmniDesk ${tag}`,
+              body: bodySections.join('\n'),
+              draft: false,
+              prerelease: isPrerelease,
+              make_latest: isPrerelease ? 'false' : 'true',
+            });
