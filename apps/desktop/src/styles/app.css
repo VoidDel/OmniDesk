@@ -465,26 +465,65 @@ button.card:focus-visible { outline-offset: 2px; }
   padding: 16px;
 }
 
-.monitor-summary {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+.panel.monitor-hero {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
   gap: 14px;
+  padding: 16px 18px;
 }
 
-.monitor-stat {
+.monitor-hero-ico {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  flex: none;
   display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 10px 12px;
-  border-radius: var(--radius-md);
-  background: var(--bg-subtle);
+  align-items: center;
+  justify-content: center;
   border: 1px solid var(--border-subtle);
 }
 
-.monitor-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
-  gap: 16px;
+.monitor-hero-ico.ok {
+  background: color-mix(in srgb, var(--success, #22c55e) 14%, var(--bg-surface));
+  border-color: color-mix(in srgb, var(--success, #22c55e) 35%, var(--border-subtle));
+  color: var(--success, #22c55e);
+}
+
+.monitor-hero-ico.warn {
+  background: color-mix(in srgb, var(--warn, #f59e0b) 15%, var(--bg-surface));
+  border-color: color-mix(in srgb, var(--warn, #f59e0b) 38%, var(--border-subtle));
+  color: var(--warn, #f59e0b);
+}
+
+.monitor-hero-ico.danger {
+  background: color-mix(in srgb, var(--danger, #ef4444) 14%, var(--bg-surface));
+  border-color: color-mix(in srgb, var(--danger, #ef4444) 38%, var(--border-subtle));
+  color: var(--danger, #ef4444);
+}
+
+.monitor-hero-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.monitor-hero-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: none;
+}
+
+.monitor-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.86rem;
+  color: var(--fg-secondary);
+  cursor: pointer;
 }
 
 /* My Devices top user card */
