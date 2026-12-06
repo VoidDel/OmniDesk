@@ -142,6 +142,9 @@ export function SessionView({
   const [dpr, setDpr] = useState<number>(() => window.devicePixelRatio || 1);
   const [stageSize, setStageSize] = useState<{ w: number; h: number }>({ w: 1200, h: 700 });
   const [fullscreen, setFullscreen] = useState(false);
+  const [hudPinned, setHudPinned] = useState(false);
+  const [hudHover, setHudHover] = useState(false);
+  const hudHideTimerRef = useRef<number | null>(null);
   const [privacyOn, setPrivacyOn] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
   const [chatInput, setChatInput] = useState('');
@@ -305,20 +308,57 @@ export function SessionView({
     setPrivacyOn(await api.setSessionPrivacy(sessionId, !privacyOn));
   };
 
+  const showFloatingHud = () => {
+    if (hudHideTimerRef.current !== null) {
+      window.clearTimeout(hudHideTimerRef.current);
+      hudHideTimerRef.current = null;
+    }
+    setHudHover(true);
+  };
+
+  const scheduleHideFloatingHud = () => {
+    if (hudPinned) return;
+    if (hudHideTimerRef.current !== null) {
+      window.clearTimeout(hudHideTimerRef.current);
+    }
+    hudHideTimerRef.current = window.setTimeout(() => {
+      setHudHover(false);
+      hudHideTimerRef.current = null;
+    }, 600);
+  };
+
   const toggleFullscreen = async () => {
     const next = !fullscreen;
     try {
-      await getCurrentWindow().setFullscreen(next);
+      await api.setWindowFullscreen(next);
       setFullscreen(next);
+      setHudHover(false);
     } catch {
-      if (next) {
-        await document.documentElement.requestFullscreen?.().catch(() => {});
-      } else {
-        await document.exitFullscreen?.().catch(() => {});
+      try {
+        await getCurrentWindow().setFullscreen(next);
+        setFullscreen(next);
+        setHudHover(false);
+      } catch {
+        if (next) {
+          await document.documentElement.requestFullscreen?.().catch(() => {});
+        } else {
+          await document.exitFullscreen?.().catch(() => {});
+        }
+        setFullscreen(next);
       }
-      setFullscreen(next);
     }
   };
+
+  useEffect(() => {
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if (e.key === 'F11' || (e.ctrlKey && e.altKey && e.key.toLowerCase() === 'f')) {
+        e.preventDefault();
+        void toggleFullscreen();
+      }
+    };
+    window.addEventListener('keydown', onGlobalKey);
+    return () => window.removeEventListener('keydown', onGlobalKey);
+  }, [fullscreen]);
 
   const handleRefreshFrame = async () => {
     await api.requestSessionKeyframe(sessionId).catch(() => {});
@@ -366,7 +406,10 @@ export function SessionView({
   };
 
   const forwardKey = (e: React.KeyboardEvent<HTMLCanvasElement>, pressed: boolean) => {
-    if (e.key === 'F11' && pressed) {
+    if (
+      (e.key === 'F11' || (e.ctrlKey && e.altKey && e.key.toLowerCase() === 'f')) &&
+      pressed
+    ) {
       e.preventDefault();
       void toggleFullscreen();
       return;
@@ -387,9 +430,35 @@ export function SessionView({
         ? 'warn'
         : 'danger';
 
+  const hudShown = !fullscreen || hudPinned || hudHover;
+
   return (
-    <div className={standalone ? 'session standalone' : 'session'}>
-      <div className="hud" role="toolbar" aria-label={t('session.toolbar')}>
+    <div
+      className={[
+        'session',
+        standalone ? 'standalone' : '',
+        fullscreen ? 'is-fullscreen' : '',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+    >
+      {fullscreen && !hudShown && (
+        <div
+          className="fs-edge-trigger"
+          onMouseEnter={showFloatingHud}
+          onClick={showFloatingHud}
+          title="移至顶部边缘显示控制栏 (F11 / Ctrl+Alt+F 退出全屏)"
+        >
+          <span className="fs-handle-pill" />
+        </div>
+      )}
+      <div
+        className={`hud${fullscreen ? ' fs-floating' : ''}${hudShown ? ' visible' : ' hidden'}`}
+        role="toolbar"
+        aria-label={t('session.toolbar')}
+        onMouseEnter={fullscreen ? showFloatingHud : undefined}
+        onMouseLeave={fullscreen ? scheduleHideFloatingHud : undefined}
+      >
         <div className="hud-peer">
           <span className="lrow-ico accent" aria-hidden="true">
             <Icon name="monitor" />
@@ -515,15 +584,27 @@ export function SessionView({
           >
             <Icon name="download" />
           </button>
+          {fullscreen && (
+            <button
+              type="button"
+              className="btn sm"
+              aria-pressed={hudPinned}
+              onClick={() => setHudPinned((v) => !v)}
+              title={hudPinned ? '取消固定顶栏（自动隐藏）' : '固定顶部控制栏'}
+            >
+              <span>{hudPinned ? '已固定' : '固定顶栏'}</span>
+            </button>
+          )}
           <button
             type="button"
-            className="iconbtn"
+            className={fullscreen ? 'btn primary sm' : 'btn sm'}
             aria-pressed={fullscreen}
             onClick={() => void toggleFullscreen()}
-            title={fullscreen ? '退出全屏 (F11)' : '全屏显示 (F11)'}
+            title={fullscreen ? '退出全屏 (F11 / Ctrl+Alt+F)' : '进入真正全屏 (F11 / Ctrl+Alt+F)'}
             aria-label="全屏切换"
           >
-            <Icon name="monitor" />
+            <Icon name={fullscreen ? 'restore' : 'square'} />
+            <span>{fullscreen ? '退出全屏' : '全屏'}</span>
           </button>
           <button
             type="button"

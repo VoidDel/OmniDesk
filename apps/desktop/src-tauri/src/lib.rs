@@ -718,6 +718,33 @@ fn encode_query_component(input: &str) -> String {
 }
 
 #[tauri::command]
+fn set_window_fullscreen(window: tauri::WebviewWindow, fullscreen: bool) -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        // On Windows, clearing decorations before entering fullscreen guarantees true borderless
+        // monitor-covering fullscreen over the taskbar, and restoring decorations on exit.
+        if fullscreen {
+            let _ = window.set_decorations(false);
+            window
+                .set_fullscreen(true)
+                .map_err(|e| format!("failed to enter fullscreen: {e}"))?;
+        } else {
+            window
+                .set_fullscreen(false)
+                .map_err(|e| format!("failed to exit fullscreen: {e}"))?;
+            let _ = window.set_decorations(true);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        window
+            .set_fullscreen(fullscreen)
+            .map_err(|e| format!("failed to toggle fullscreen: {e}"))?;
+    }
+    Ok(fullscreen)
+}
+
+#[tauri::command]
 fn open_transfer_window(
     app: AppHandle,
     session_id: Option<String>,
@@ -1772,6 +1799,7 @@ pub fn run() {
             save_account_session,
             open_remote_session,
             open_session_window,
+            set_window_fullscreen,
             open_transfer_window,
             open_ssh_window,
             open_connection_manager_window,

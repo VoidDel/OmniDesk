@@ -315,6 +315,11 @@ export const api = {
     return invoke<void>('open_session_window', { sessionId, targetId });
   },
 
+  async setWindowFullscreen(fullscreen: boolean): Promise<boolean> {
+    if (!isTauri()) return fullscreen;
+    return invoke<boolean>('set_window_fullscreen', { fullscreen });
+  },
+
   async openTransferWindow(sessionId?: string, targetId?: string): Promise<boolean> {
     if (!isTauri()) return false;
     await invoke<void>('open_transfer_window', {

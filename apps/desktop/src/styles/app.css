@@ -271,6 +271,77 @@ button.card:focus-visible { outline-offset: 2px; }
   min-height: 0;
 }
 
+/* True edge-to-edge fullscreen remote control mode with auto-hiding floating HUD */
+.session.is-fullscreen {
+  padding: 0 !important;
+  gap: 0 !important;
+  background: #000 !important;
+  position: relative;
+}
+
+.session.is-fullscreen .stage {
+  padding: 0 !important;
+  gap: 0 !important;
+  background: #000 !important;
+}
+
+.session.is-fullscreen .stage-canvas canvas {
+  border: none !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+
+.fs-edge-trigger {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 10px;
+  z-index: 50;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  cursor: pointer;
+}
+
+.fs-handle-pill {
+  width: 72px;
+  height: 5px;
+  margin-top: 2px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.35);
+  backdrop-filter: blur(8px);
+  transition: background 150ms ease, width 150ms ease;
+}
+
+.fs-edge-trigger:hover .fs-handle-pill {
+  width: 96px;
+  background: rgba(255, 255, 255, 0.8);
+}
+
+.hud.fs-floating {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 60;
+  background: color-mix(in srgb, var(--bg-surface) 92%, transparent);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+  transition: transform 180ms ease, opacity 180ms ease;
+}
+
+.hud.fs-floating.hidden {
+  transform: translateY(-105%);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.hud.fs-floating.visible {
+  transform: translateY(0);
+  opacity: 1;
+}
+
 .stage-canvas.fit,
 .stage-canvas.hidpi {
   display: flex;
