@@ -42,9 +42,8 @@ async function loadOrMigrateAccount(): Promise<PersistedAccountSession | null> {
 }
 
 async function init() {
-  const [boot, net, acct] = await Promise.all([
+  const [boot, acct] = await Promise.all([
     api.bootstrap(),
-    api.getNetworkStatus().catch(() => null),
     loadOrMigrateAccount(),
   ]);
 
@@ -63,13 +62,6 @@ async function init() {
     oneTimeCode: boot.oneTimeCode,
     directPort: boot.directPort,
     settings: boot.settings,
-    ...(net
-      ? {
-          natKind: net.natKind,
-          observedAddr: net.observedAddr,
-          nodes: net.nodes,
-        }
-      : {}),
     ...(acct
       ? {
           consoleUrl:
@@ -86,9 +78,8 @@ async function init() {
   if (acct?.refreshToken) {
     void useApp.getState().refreshAccountToken();
   }
-  if (!net || net.nodes.length === 0) {
-    void useApp.getState().syncAccountNodes();
-  }
+  void useApp.getState().refreshNetworkStatus();
+  void useApp.getState().syncAccountNodes();
 
   const params = new URLSearchParams(window.location.search);
   const windowMode = params.get('windowMode');

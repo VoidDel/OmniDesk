@@ -10,6 +10,11 @@ export default defineConfig({
   esbuild: {
     jsx: 'automatic',
   },
+  optimizeDeps: {
+    esbuildOptions: {
+      jsx: 'automatic',
+    },
+  },
   clearScreen: false,
   define: {
     __APP_VERSION__: JSON.stringify(pkg.version),
