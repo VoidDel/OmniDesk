@@ -30,6 +30,7 @@ const LAST_ACTIVITY_STORAGE_KEY = 'omnidesk.desktop.last-activity.v1';
 export const SESSION_INACTIVITY_LIMIT_MS = 7 * 24 * 60 * 60 * 1000;
 
 let inFlightAccountRefresh: Promise<string | null> | null = null;
+const handledBrowserAuthCodes = new Set<string>();
 
 function loadLastActivityAt(): number {
   try {
@@ -384,11 +385,20 @@ export const useApp = create<AppStore>((set, get) => ({
     const cleanCode = code.trim();
     const cleanState = state.trim();
     if (!cleanCode || !cleanState) return;
+    if (handledBrowserAuthCodes.has(cleanCode)) return;
     if (!pendingBrowserAuthStates.includes(cleanState)) {
       notify('登录授权校验失败（state 不匹配），请重新点击登录', 'error');
       return;
     }
-    set({ browserAuthWaiting: true });
+    handledBrowserAuthCodes.add(cleanCode);
+    if (handledBrowserAuthCodes.size > 32) {
+      const oldest = handledBrowserAuthCodes.values().next().value;
+      if (oldest) handledBrowserAuthCodes.delete(oldest);
+    }
+    set((s) => ({
+      pendingBrowserAuthStates: s.pendingBrowserAuthStates.filter((st) => st !== cleanState),
+      browserAuthWaiting: true,
+    }));
     try {
       const tokens = await accountServerApi.exchangeDesktopAuth(
         consoleUrl,

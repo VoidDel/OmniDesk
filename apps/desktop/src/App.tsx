@@ -68,6 +68,7 @@ export function App({ platform }: { platform: Platform }) {
   }, [refreshNetworkStatus]);
 
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     void import('@tauri-apps/api/event')
       .then(({ listen }) =>
@@ -90,12 +91,17 @@ export function App({ platform }: { platform: Platform }) {
         }),
       )
       .then((fn) => {
-        unlisten = fn;
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
       })
       .catch(() => {
         // Non-Tauri browser preview
       });
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, [connectTo]);

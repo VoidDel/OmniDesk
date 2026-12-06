@@ -71,4 +71,48 @@ describe('desktop shell bootstrap & URI routing', () => {
     expect(useApp.getState().accountToken).toBeNull();
     spy.mockRestore();
   });
+
+  it('deduplicates duplicate browser auth deep-link callbacks for the same code', async () => {
+    const exSpy = vi.spyOn(accountServerApi, 'exchangeDesktopAuth').mockResolvedValue({
+      accessToken: 'handoff_tok',
+      refreshToken: 'handoff_rt',
+      sessionId: 'sess-handoff',
+      user: {
+        id: 'u-handoff',
+        customerUid: 'U-20000001',
+        serverDeployKey: 'U-20000001.sec',
+        username: 'bob',
+        email: 'bob@example.com',
+        displayName: 'Bob',
+        groupHashHex: 'b'.repeat(64),
+      },
+    });
+    const nmSpy = vi.spyOn(accountServerApi, 'getAccountNetMap').mockResolvedValue({
+      payload: { revision: 1, issued_at_unix: 0, expires_at_unix: 9999999999, signal_nodes: [] },
+      signature: [],
+    });
+    const srvSpy = vi.spyOn(accountServerApi, 'listMyServers').mockResolvedValue([]);
+    const vaultSpy = vi.spyOn(accountServerApi, 'getCloudVault').mockResolvedValue({
+      revision: 0,
+      ciphertextB64: '',
+      blake3Hex: '',
+      updatedAt: 0,
+    });
+    useApp.setState({
+      pendingBrowserAuthStates: ['dedup_state_123456'],
+      accountToken: null,
+      toasts: [],
+    });
+    await Promise.all([
+      useApp.getState().completeBrowserAuth('od_hand_once_only', 'dedup_state_123456'),
+      useApp.getState().completeBrowserAuth('od_hand_once_only', 'dedup_state_123456'),
+    ]);
+    expect(exSpy).toHaveBeenCalledTimes(1);
+    expect(useApp.getState().accountToken).toBe('handoff_tok');
+    expect(useApp.getState().toasts.some((t) => t.tone === 'error')).toBe(false);
+    exSpy.mockRestore();
+    nmSpy.mockRestore();
+    srvSpy.mockRestore();
+    vaultSpy.mockRestore();
+  });
 });
