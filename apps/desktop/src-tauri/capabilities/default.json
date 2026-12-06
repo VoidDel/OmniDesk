@@ -24,6 +24,12 @@
     "core:window:allow-theme",
     "core:window:allow-set-theme",
     "dialog:allow-open",
-    "dialog:allow-save"
+    "dialog:allow-save",
+    "opener:default",
+    "notification:default",
+    "autostart:default",
+    "global-shortcut:default",
+    "window-state:default",
+    "deep-link:default"
   ]
 }

@@ -601,6 +601,47 @@ export const api = {
     return invoke<VaultEntry[]>('delete_vault_entry', { id });
   },
 
+  async exportEncryptedVaultBlob(passphrase: string): Promise<string> {
+    if (!isTauri()) {
+      const { sealVaultBlob } = await import('@omnidesk/ui-shared');
+      const raw = sealVaultBlob(passphrase, new TextEncoder().encode(JSON.stringify(browserVault)));
+      let bin = '';
+      for (let i = 0; i < raw.length; i++) bin += String.fromCharCode(raw[i]!);
+      return btoa(bin);
+    }
+    return invoke<string>('export_encrypted_vault_blob', { passphrase });
+  },
+
+  async importEncryptedVaultBlob(ciphertextB64: string, passphrase: string): Promise<VaultEntry[]> {
+    if (!isTauri()) {
+      const { openVaultBlob } = await import('@omnidesk/ui-shared');
+      const bin = atob(ciphertextB64.trim());
+      const raw = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) raw[i] = bin.charCodeAt(i);
+      const plain = openVaultBlob(passphrase, raw);
+      const parsed = JSON.parse(new TextDecoder().decode(plain)) as Partial<VaultEntry>[];
+      parsed.forEach((item, idx) => {
+        if (!item.alias || !item.target || !item.protocol) return;
+        const proto = item.protocol;
+        const entry: VaultEntry = {
+          id: item.id || `${proto}-${item.target}-${idx}`,
+          alias: item.alias,
+          protocol: proto,
+          target: item.target,
+          port: item.port || (proto === 'ssh' ? 22 : proto === 'rdp' ? 3389 : 36588),
+          username: item.username ?? '',
+          tags: item.tags ?? [proto],
+          favorite: item.favorite ?? false,
+        };
+        const existingIdx = browserVault.findIndex((e) => e.id === entry.id);
+        if (existingIdx >= 0) browserVault[existingIdx] = entry;
+        else browserVault.push(entry);
+      });
+      return [...browserVault];
+    }
+    return invoke<VaultEntry[]>('import_encrypted_vault_blob', { ciphertextB64, passphrase });
+  },
+
   async openPtySession(cols: number, rows: number): Promise<string> {
     if (!isTauri()) return 'mock-pty-01';
     return invoke<string>('open_pty_session', { cols, rows });

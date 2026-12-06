@@ -6,6 +6,7 @@ import { Icon } from '../../components/Icon';
 import { EmptyState, Field, ListRow, Panel, Pill } from '../../components/layout';
 import { Modal, Segmented } from '../../components/ui';
 import { api, type LanPeerRecord, type VaultEntry, type VaultProtocol } from '../../lib/api';
+import { accountServerApi } from '../../lib/consoleClient';
 import { useApp } from '../../store/app';
 import { DEFAULT_PORT, PROTOCOL_ICON } from './protocol';
 
@@ -25,6 +26,9 @@ export function DevicesView() {
   const { t } = useTranslation();
   const connectTo = useApp((s) => s.connectTo);
   const notify = useApp((s) => s.notify);
+  const consoleUrl = useApp((s) => s.consoleUrl);
+  const accountToken = useApp((s) => s.accountToken);
+  const setSection = useApp((s) => s.setSection);
   const [entries, setEntries] = useState<VaultEntry[]>([]);
   const [peers, setPeers] = useState<LanPeerRecord[]>([]);
   const [filter, setFilter] = useState<FilterProto>('all');
@@ -33,6 +37,12 @@ export function DevicesView() {
   const [wolOpen, setWolOpen] = useState(false);
   const [wolMac, setWolMac] = useState('');
   const [wolAddr, setWolAddr] = useState('255.255.255.255:9');
+  const [syncOpen, setSyncOpen] = useState(false);
+  const [vaultPassphrase, setVaultPassphrase] = useState('');
+  const [cloudRev, setCloudRev] = useState<number>(0);
+  const [cloudDigest, setCloudDigest] = useState<string>('');
+  const [cloudCiphertext, setCloudCiphertext] = useState<string>('');
+  const [syncBusy, setSyncBusy] = useState(false);
 
   useEffect(() => {
     void api.listVaultEntries().then(setEntries);
@@ -98,6 +108,76 @@ export function DevicesView() {
     }
   };
 
+  const openCloudVaultModal = async () => {
+    if (!accountToken) {
+      notify('请先在「网络」页面登录 OmniDesk Console 账号后再同步加密地址簿', 'warn');
+      setSection('network');
+      return;
+    }
+    setSyncOpen(true);
+    try {
+      const snap = await accountServerApi.getCloudVault(consoleUrl, accountToken);
+      setCloudRev(snap.revision);
+      setCloudDigest(snap.blake3Hex);
+      setCloudCiphertext(snap.ciphertextB64);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  const pullCloudVault = async () => {
+    if (!accountToken || vaultPassphrase.length < 6) {
+      notify('请输入至少 6 位零知识保险库主口令', 'warn');
+      return;
+    }
+    setSyncBusy(true);
+    try {
+      const snap = await accountServerApi.getCloudVault(consoleUrl, accountToken);
+      setCloudRev(snap.revision);
+      setCloudDigest(snap.blake3Hex);
+      setCloudCiphertext(snap.ciphertextB64);
+      if (!snap.ciphertextB64) {
+        notify('云端保险库当前为空，可直接加密推送本地地址簿', 'info');
+        return;
+      }
+      const merged = await api.importEncryptedVaultBlob(snap.ciphertextB64, vaultPassphrase);
+      setEntries(merged);
+      notify(`已从云端拉取并解密合并地址簿 (Rev #${snap.revision})`, 'success');
+      setSyncOpen(false);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setSyncBusy(false);
+    }
+  };
+
+  const pushCloudVault = async () => {
+    if (!accountToken || vaultPassphrase.length < 6) {
+      notify('请输入至少 6 位零知识保险库主口令', 'warn');
+      return;
+    }
+    setSyncBusy(true);
+    try {
+      const latest = await accountServerApi.getCloudVault(consoleUrl, accountToken);
+      const b64 = await api.exportEncryptedVaultBlob(vaultPassphrase);
+      const saved = await accountServerApi.putCloudVault(
+        consoleUrl,
+        accountToken,
+        latest.revision,
+        b64,
+      );
+      setCloudRev(saved.revision);
+      setCloudDigest(saved.blake3Hex);
+      setCloudCiphertext(saved.ciphertextB64);
+      notify(`零知识加密地址簿已推送至云端 (Rev #${saved.revision})`, 'success');
+      setSyncOpen(false);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setSyncBusy(false);
+    }
+  };
+
   const describe = (e: VaultEntry) =>
     e.protocol === 'desk' ? formatDeviceId(e.target) : `${e.username ? `${e.username}@` : ''}${e.target}:${e.port}`;
 
@@ -126,6 +206,10 @@ export function DevicesView() {
           ]}
         />
         <span className="spacer" />
+        <button type="button" className="btn" onClick={() => void openCloudVaultModal()}>
+          <Icon name="lock" />
+          <span>云端加密同步</span>
+        </button>
         <button type="button" className="btn primary" onClick={() => setDraft({ ...EMPTY_DRAFT })}>
           <Icon name="plus" />
           <span>{t('devices.add')}</span>
@@ -383,6 +467,62 @@ export function DevicesView() {
               value={wolAddr}
               onChange={(e) => setWolAddr(e.target.value)}
               spellCheck={false}
+            />
+          </Field>
+        </Modal>
+      )}
+      {syncOpen && (
+        <Modal
+          title="零知识云端地址簿同步 (Argon2id + AES-256-GCM)"
+          onClose={() => setSyncOpen(false)}
+          closeLabel={t('common.close')}
+          width={460}
+          footer={
+            <>
+              <button type="button" className="btn" onClick={() => setSyncOpen(false)}>
+                {t('common.cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={syncBusy || vaultPassphrase.length < 6}
+                onClick={() => void pullCloudVault()}
+              >
+                <Icon name="download" />
+                <span>拉取解密合并</span>
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={syncBusy || vaultPassphrase.length < 6}
+                onClick={() => void pushCloudVault()}
+              >
+                <Icon name="upload" />
+                <span>加密推送 (#{cloudRev + 1})</span>
+              </button>
+            </>
+          }
+        >
+          <p className="hint">
+            <Icon name="shield" /> 地址簿在本地使用主口令经 Argon2id 派生密钥并封装为 AES-256-GCM 密文，服务端仅存储密文与 BLAKE3 摘要（零知识）。
+          </p>
+          <div className="form-grid">
+            <Field label="云端乐观锁版本">
+              <input className="inp mono" readOnly value={`Revision #${cloudRev}${cloudCiphertext ? '' : ' (空)'}`} />
+            </Field>
+            <Field label="BLAKE3 密文摘要">
+              <input className="inp mono" readOnly value={cloudDigest ? `${cloudDigest.slice(0, 18)}…` : '—'} />
+            </Field>
+          </div>
+          <Field label="保险库零知识主口令 (>= 6 位)" htmlFor="vault-sync-pass">
+            <input
+              id="vault-sync-pass"
+              type="password"
+              className="inp"
+              value={vaultPassphrase}
+              onChange={(e) => setVaultPassphrase(e.target.value)}
+              placeholder="与 Console 端一致的独立加密口令"
+              autoFocus
             />
           </Field>
         </Modal>

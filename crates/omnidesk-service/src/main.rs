@@ -135,7 +135,14 @@ struct Cli {
 async fn resolve_console_node(
     cli: &Cli,
     device_name: &str,
-) -> Result<(omnidesk_net::DiscoveredSignalNode, Option<[u8; 32]>), String> {
+) -> Result<
+    (
+        omnidesk_net::DiscoveredSignalNode,
+        Option<[u8; 32]>,
+        Option<String>,
+    ),
+    String,
+> {
     let client = ConsoleNetClient::new(&cli.console_url)?;
     let mut scheduler = NodeScheduler::default();
     let cache_path = cli.data_dir.join("netmap.cache.bin");
@@ -149,7 +156,7 @@ async fn resolve_console_node(
             &mut scheduler,
         )
         .await?;
-        Ok((node, auth.group_hash))
+        Ok((node, auth.group_hash, Some(auth.access_token)))
     } else {
         let netmap = client.fetch_public_netmap().await?;
         let (node, _, _) = ConsoleNetClient::probe_and_select_nodes(
@@ -159,8 +166,104 @@ async fn resolve_console_node(
             &mut scheduler,
         )
         .await?;
-        Ok((node, None))
+        Ok((node, None, None))
     }
+}
+
+/// Subscribes `omnidesk-service` to Console's real-time `/api/v1/ws` channel so this host
+/// acts as a LAN Proxy Wake-on-LAN forwarder (`wake_on_lan_dispatched`) and receives L1
+/// `account_netmap_updated` signed topology pushes without restarts.
+fn spawn_console_ws_agent(
+    console_url: String,
+    access_token: String,
+    local_device_id: String,
+    data_dir: PathBuf,
+) {
+    tokio::spawn(async move {
+        use futures_util::StreamExt as _;
+        let base = console_url.trim_end_matches('/');
+        let ws_base = if let Some(rest) = base.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = base.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            format!("wss://{base}")
+        };
+        let ws_url = format!("{ws_base}/api/v1/console/ws?token={access_token}");
+
+        loop {
+            if let Ok((mut ws_stream, _)) = tokio_tungstenite::connect_async(&ws_url).await {
+                tracing::info!(device_id = %local_device_id, "Connected host Console WS agent (Proxy WoL + L1 NetMap)");
+                while let Some(Ok(msg)) = ws_stream.next().await {
+                    let Ok(txt) = msg.into_text() else {
+                        continue;
+                    };
+                    let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) else {
+                        continue;
+                    };
+                    match val.get("type").and_then(|v| v.as_str()) {
+                        Some("wake_on_lan_dispatched") => {
+                            let via = val
+                                .get("via_peer_device_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let mac_str = val
+                                .get("mac_address")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let target = val
+                                .get("target_device_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            if (via.is_empty() || via == local_device_id)
+                                && let Ok(mac) = omnidesk_core::parse_mac_address(mac_str)
+                            {
+                                match omnidesk_core::send_wol_magic_packet(
+                                    mac,
+                                    SocketAddr::from(([255, 255, 255, 255], 9)),
+                                )
+                                .await
+                                {
+                                    Ok(_) => {
+                                        let _ = omnidesk_core::send_wol_magic_packet(
+                                            mac,
+                                            SocketAddr::from(([255, 255, 255, 255], 7)),
+                                        )
+                                        .await;
+                                        tracing::info!(
+                                            target_device_id = target,
+                                            mac = mac_str,
+                                            "Broadcast Proxy Wake-on-LAN magic packet onto local LAN"
+                                        );
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(error = %err, mac = mac_str, "Proxy WoL broadcast failed");
+                                    }
+                                }
+                            }
+                        }
+                        Some("account_netmap_updated") => {
+                            if let Some(nm_val) = val.get("netmap")
+                                && let Ok(signed) = serde_json::from_value::<
+                                    omnidesk_proto::SignedNetMap,
+                                >(nm_val.clone())
+                                && let Ok(framed) = omnidesk_proto::encode_frame(&signed)
+                            {
+                                let _ = std::fs::create_dir_all(&data_dir);
+                                let _ = std::fs::write(data_dir.join("netmap.cache.bin"), &framed);
+                                tracing::debug!(
+                                    revision = signed.payload.revision,
+                                    "Updated local netmap.cache.bin from L1 Console WS push"
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    });
 }
 
 fn open_host_capture_and_input() -> (Box<dyn FrameSource>, Box<dyn InputSink>, u32, u32, bool) {
@@ -750,8 +853,16 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
             (generated, format!("file:{code_file}"))
         }
     };
-    let (node, group_hash) =
+    let (node, group_hash, console_token) =
         resolve_console_node(cli, &format!("omnidesk-host-{device_id}")).await?;
+    if let Some(tok) = console_token {
+        spawn_console_ws_agent(
+            cli.console_url.clone(),
+            tok,
+            device_id.clone(),
+            cli.data_dir.clone(),
+        );
+    }
     let ipc_token = load_or_generate_ipc_token()?;
     let initial_policy = HostRuntimePolicy::load_or_default(&cli.data_dir, cli);
     let (disconnect_tx, mut disconnect_rx) = watch::channel(0u64);
@@ -1894,7 +2005,8 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
 
 async fn run_connect(cli: &Cli, target_device_id: &str) -> Result<(), String> {
     let (sk, _vk, my_id) = load_or_generate_device_identity(&cli.data_dir)?;
-    let (node, group_hash) = resolve_console_node(cli, &format!("omnidesk-ctrl-{my_id}")).await?;
+    let (node, group_hash, _) =
+        resolve_console_node(cli, &format!("omnidesk-ctrl-{my_id}")).await?;
     println!(
         "[CTRL] Console {} -> SignedNetMap node {} ({})",
         cli.console_url, node.node_id, node.addr
@@ -2031,7 +2143,7 @@ async fn run_connect(cli: &Cli, target_device_id: &str) -> Result<(), String> {
 
 async fn run_rdp_tunnel(cli: &Cli, target_device_id: &str) -> Result<(), String> {
     let (sk, _vk, my_id) = load_or_generate_device_identity(&cli.data_dir)?;
-    let (node, group_hash) = resolve_console_node(cli, &format!("omnidesk-rdp-{my_id}")).await?;
+    let (node, group_hash, _) = resolve_console_node(cli, &format!("omnidesk-rdp-{my_id}")).await?;
     let listener = TcpListener::bind(("127.0.0.1", cli.local_port))
         .await
         .map_err(|e| format!("bind 127.0.0.1:{} failed: {e}", cli.local_port))?;

@@ -1,12 +1,13 @@
 import { ed25519, x25519 } from '@noble/curves/ed25519';
-import { blake3 } from '@noble/hashes/blake3';
 import { describe, expect, it } from 'vitest';
 
 import {
   WebAeadSessionCipher,
   buildHelloTranscript,
   clientCompleteHandshake,
+  computeSessionTranscriptHash,
   decodeBlindRelayPacket,
+  deriveDeviceId,
   deriveDualPlaneKeys,
   encodeBlindRelayPacket,
   issueHostCertificate,
@@ -19,19 +20,21 @@ describe('OmniDesk Web E2EE Crypto & Blind PeerRelay', () => {
 
     const hostSk = ed25519.utils.randomPrivateKey();
     const hostPk = ed25519.getPublicKey(hostSk);
-    const hostId = '829401552';
+    const hostId = deriveDeviceId(hostPk);
 
     const cert = issueHostCertificate(rootSk, hostId, hostPk, 1_750_000_000n);
 
     const hostEphSk = x25519.utils.randomPrivateKey();
-    const hostEphPk = x25519.getPublicKey(hostEphSk);
+    const hostEphPk = ed25519.getPublicKey(hostEphSk).subarray(0, 0).length === 0
+      ? x25519.getPublicKey(hostEphSk)
+      : x25519.getPublicKey(hostEphSk);
     const transcriptNonce = new Uint8Array(32).fill(7);
     const dtlsFp = new Uint8Array(32).fill(0xab);
 
     const helloTranscript = buildHelloTranscript(hostId, hostEphPk, transcriptNonce, dtlsFp);
     const hostSignature = ed25519.sign(helloTranscript, hostSk);
 
-    const { keys: clientKeys, clientEphemeralPk } = clientCompleteHandshake(
+    const { keys: clientKeys, clientEphemeralPk, clientDeviceId } = clientCompleteHandshake(
       rootPk,
       hostId,
       {
@@ -45,11 +48,14 @@ describe('OmniDesk Web E2EE Crypto & Blind PeerRelay', () => {
     );
 
     const hostShared = x25519.getSharedSecret(hostEphSk, clientEphemeralPk);
-    const merged = new Uint8Array(96);
-    merged.set(transcriptNonce, 0);
-    merged.set(hostEphPk, 32);
-    merged.set(clientEphemeralPk, 64);
-    const hostKeys = deriveDualPlaneKeys(hostShared, blake3(merged), false);
+    const hostTranscriptHash = computeSessionTranscriptHash(
+      hostId,
+      clientDeviceId,
+      transcriptNonce,
+      hostEphPk,
+      clientEphemeralPk,
+    );
+    const hostKeys = deriveDualPlaneKeys(hostShared, hostTranscriptHash, false);
 
     expect(clientKeys.txRtKey).toEqual(hostKeys.rxRtKey);
     expect(clientKeys.rxRtKey).toEqual(hostKeys.txRtKey);

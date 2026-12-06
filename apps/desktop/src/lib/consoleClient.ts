@@ -79,6 +79,13 @@ export interface SignedNetMapWire {
   signature: number[];
 }
 
+export interface CloudVaultSnapshot {
+  revision: number;
+  ciphertextB64: string;
+  blake3Hex: string;
+  updatedAt: number;
+}
+
 export type AccountWsEvent =
   | { type: 'connected'; user_id: string; online_devices: number }
   | { type: 'user_server_updated'; server: PrivateRelayServer }
@@ -192,4 +199,23 @@ export const accountServerApi = {
 
   getAccountNetMap: (baseUrl: string, token: string) =>
     fetchAccountJson<SignedNetMapWire>(baseUrl, '/api/v1/account/netmap', {}, token),
+
+  getCloudVault: (baseUrl: string, token: string) =>
+    fetchAccountJson<CloudVaultSnapshot>(baseUrl, '/api/v1/vault', {}, token),
+
+  putCloudVault: (
+    baseUrl: string,
+    token: string,
+    expectedRevision: number,
+    ciphertextB64: string,
+  ) =>
+    fetchAccountJson<CloudVaultSnapshot>(
+      baseUrl,
+      '/api/v1/vault',
+      {
+        method: 'PUT',
+        body: JSON.stringify({ expectedRevision, ciphertextB64 }),
+      },
+      token,
+    ),
 };

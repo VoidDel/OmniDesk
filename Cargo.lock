@@ -5174,6 +5174,7 @@ name = "omnidesk-service"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "futures-util",
  "omnidesk-core",
  "omnidesk-crypto",
  "omnidesk-fs",
@@ -5189,6 +5190,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
 ]

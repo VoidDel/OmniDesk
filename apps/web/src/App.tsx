@@ -1,22 +1,27 @@
 import '@xterm/xterm/css/xterm.css';
 
 import {
-  WebAeadSessionCipher,
+  BrowserRemoteSessionClient,
   WebCodecsCanvasPlayer,
-  WebRtcSessionConnector,
   formatBytes,
   formatDeviceId,
   parseConnectTarget,
   probeSupportedWebCodecs,
+  resolveNodeWsSessionUrl,
+  type DiscoveredWebNode,
+  type DisplayInfoWireDto,
+  type RemoteDirEntryWireDto,
   type WebVideoCodecId,
+  type WireCodecFormat,
+  type WireMouseButton,
 } from '@omnidesk/ui-shared';
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
 import {
   FileIcon,
   Icon,
-  Select,
   Segmented,
+  Select,
   builtinTheme,
   builtinThemes,
   resolveTheme,
@@ -29,8 +34,96 @@ type WebSection = 'remote' | 'terminal' | 'files' | 'nodes';
 
 const THEME_LIST = builtinThemes.map((t) => summarize(t, true));
 
-function WebTerminalPanel() {
+const DOM_CODE_TO_SCANCODE: Record<string, number> = {
+  Escape: 0x01,
+  Digit1: 0x02,
+  Digit2: 0x03,
+  Digit3: 0x04,
+  Digit4: 0x05,
+  Digit5: 0x06,
+  Digit6: 0x07,
+  Digit7: 0x08,
+  Digit8: 0x09,
+  Digit9: 0x0a,
+  Digit0: 0x0b,
+  Minus: 0x0c,
+  Equal: 0x0d,
+  Backspace: 0x0e,
+  Tab: 0x0f,
+  KeyQ: 0x10,
+  KeyW: 0x11,
+  KeyE: 0x12,
+  KeyR: 0x13,
+  KeyT: 0x14,
+  KeyY: 0x15,
+  KeyU: 0x16,
+  KeyI: 0x17,
+  KeyO: 0x18,
+  KeyP: 0x19,
+  BracketLeft: 0x1a,
+  BracketRight: 0x1b,
+  Enter: 0x1c,
+  ControlLeft: 0x1d,
+  KeyA: 0x1e,
+  KeyS: 0x1f,
+  KeyD: 0x20,
+  KeyF: 0x21,
+  KeyG: 0x22,
+  KeyH: 0x23,
+  KeyJ: 0x24,
+  KeyK: 0x25,
+  KeyL: 0x26,
+  Semicolon: 0x27,
+  Quote: 0x28,
+  Backquote: 0x29,
+  ShiftLeft: 0x2a,
+  Backslash: 0x2b,
+  KeyZ: 0x2c,
+  KeyX: 0x2d,
+  KeyC: 0x2e,
+  KeyV: 0x2f,
+  KeyB: 0x30,
+  KeyN: 0x31,
+  KeyM: 0x32,
+  Comma: 0x33,
+  Period: 0x34,
+  Slash: 0x35,
+  ShiftRight: 0x36,
+  AltLeft: 0x38,
+  Space: 0x39,
+  CapsLock: 0x3a,
+  ArrowUp: 0xe048,
+  ArrowLeft: 0xe04b,
+  ArrowRight: 0xe04d,
+  ArrowDown: 0xe050,
+  Delete: 0xe053,
+};
+
+function mapDomButton(button: number): WireMouseButton | null {
+  if (button === 0) return 'left';
+  if (button === 1) return 'middle';
+  if (button === 2) return 'right';
+  if (button === 3) return 'back';
+  if (button === 4) return 'forward';
+  return null;
+}
+
+function rgbaToCursorDataUrl(width: number, height: number, rgba: Uint8Array): string | null {
+  if (width <= 0 || height <= 0 || rgba.length < width * height * 4) return null;
+  const c = document.createElement('canvas');
+  c.width = width;
+  c.height = height;
+  const ctx = c.getContext('2d');
+  if (!ctx) return null;
+  const clamped = new Uint8ClampedArray(width * height * 4);
+  clamped.set(rgba.subarray(0, width * height * 4));
+  ctx.putImageData(new ImageData(clamped, width, height), 0, 0);
+  return c.toDataURL('image/png');
+}
+
+function WebTerminalPanel({ session }: { session: BrowserRemoteSessionClient | null }) {
   const hostRef = useRef<HTMLDivElement>(null);
+  const cursorRef = useRef(0);
 
   useEffect(() => {
     const el = hostRef.current;
@@ -45,47 +138,64 @@ function WebTerminalPanel() {
     term.loadAddon(fit);
     term.open(el);
     fit.fit();
-    term.writeln('OmniDesk Web Terminal · E2EE WSS/WebRTC DataChannel');
-    term.writeln('Persistent 1 MiB host PTY scrollback connected.');
-    term.write('omnidesk@remote:~$ ');
 
-    let buf = '';
-    const sub = term.onData((ch) => {
-      if (ch === '\r') {
-        term.writeln('');
-        if (buf.trim()) {
-          term.writeln(`exec: ${buf.trim()} (via E2EE RT-Plane)`);
-        }
-        buf = '';
-        term.write('omnidesk@remote:~$ ');
-      } else if (ch === '\u007F') {
-        if (buf.length > 0) {
-          buf = buf.slice(0, -1);
-          term.write('\b \b');
-        }
-      } else {
-        buf += ch;
-        term.write(ch);
-      }
+    if (!session) {
+      term.writeln('OmniDesk E2EE Web Terminal');
+      term.writeln('Connect to a remote 9-digit OmniDesk host first to attach its persistent PTY.');
+      return () => term.dispose();
+    }
+
+    const terminalId = `web-pty-${session.targetDeviceId}`;
+    cursorRef.current = 0;
+    session.openPty(terminalId, term.cols || 80, term.rows || 24);
+
+    const sub = term.onData((data) => {
+      session.writePty(terminalId, data);
     });
+    const poll = window.setInterval(() => {
+      session.readPty(terminalId, cursorRef.current);
+    }, 80);
+
+    const prevOnPty = (tid: string, bytes: Uint8Array, nextCursor: number) => {
+      if (tid !== terminalId) return;
+      if (bytes.length > 0 && nextCursor > cursorRef.current) {
+        term.write(bytes);
+      }
+      cursorRef.current = nextCursor;
+    };
+    const origCb = (session as unknown as { callbacks: { onPtyOutput?: typeof prevOnPty } })
+      .callbacks;
+    origCb.onPtyOutput = prevOnPty;
+
+    const onResize = () => {
+      fit.fit();
+      session.resizePty(terminalId, term.cols || 80, term.rows || 24);
+    };
+    window.addEventListener('resize', onResize);
 
     return () => {
+      window.removeEventListener('resize', onResize);
+      window.clearInterval(poll);
+      origCb.onPtyOutput = undefined;
       sub.dispose();
       term.dispose();
     };
-  }, []);
+  }, [session]);
 
   return (
     <div className="web-stage">
       <article className="web-card" style={{ flex: 1 }}>
         <div className="web-card-head">
           <Icon name="terminal" />
-          <h2>Browser SSH & Persistent PTY Terminal</h2>
+          <h2>
+            Browser E2EE Persistent PTY{' '}
+            {session ? `· ${formatDeviceId(session.targetDeviceId)}` : '(Not Connected)'}
+          </h2>
         </div>
         <div
           ref={hostRef}
           style={{
-            minHeight: '380px',
+            minHeight: '420px',
             borderRadius: '8px',
             overflow: 'hidden',
             padding: '6px',
@@ -97,89 +207,414 @@ function WebTerminalPanel() {
   );
 }
 
-function WebRemoteCanvasStage({
-  targetId,
-  codec,
-  onCodecChange,
-  onClose,
+function WebFilesPanel({
+  session,
+  pacerMode,
+  onPacerModeChange,
 }: {
-  targetId: string;
-  codec: WebVideoCodecId;
-  onCodecChange: (c: WebVideoCodecId) => void;
-  onClose: () => void;
+  session: BrowserRemoteSessionClient | null;
+  pacerMode: 'auto' | 'unlimited';
+  onPacerModeChange: (m: 'auto' | 'unlimited') => void;
+}) {
+  const [currentPath, setCurrentPath] = useState('.');
+  const [entries, setEntries] = useState<RemoteDirEntryWireDto[]>([]);
+  const [statusText, setStatusText] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const loadDir = async (path?: string) => {
+    if (!session) return;
+    setBusy(true);
+    try {
+      const res = await session.listDirectory(path);
+      if (res.error) {
+        setStatusText(res.error);
+      } else {
+        setCurrentPath(res.currentPath);
+        setEntries(res.entries);
+        setStatusText(null);
+      }
+    } catch (err) {
+      setStatusText(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (session) {
+      void loadDir('.');
+    } else {
+      setEntries([]);
+    }
+  }, [session]);
+
+  const handleDownload = async (entry: RemoteDirEntryWireDto) => {
+    if (!session || entry.isDir) return;
+    setBusy(true);
+    setStatusText(`Downloading ${entry.name}...`);
+    try {
+      const dl = await session.downloadFile(entry.path);
+      const copy = new Uint8Array(dl.bytes.byteLength);
+      copy.set(dl.bytes);
+      const blob = new Blob([copy.buffer], { type: 'application/octet-stream' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = dl.fileName;
+      a.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+      setStatusText(`Verified BLAKE3 (${dl.blake3Hex.slice(0, 12)}…) · Saved ${dl.fileName}`);
+    } catch (err) {
+      setStatusText(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUpload = async (file: File) => {
+    if (!session) return;
+    setBusy(true);
+    setStatusText(`Uploading ${file.name} (${formatBytes(file.size)})...`);
+    try {
+      const buf = new Uint8Array(await file.arrayBuffer());
+      const res = await session.uploadFile(file.name, buf);
+      setStatusText(res.success ? `Uploaded ${file.name} (${res.message ?? 'OK'})` : (res.message ?? 'Upload failed'));
+      await loadDir(currentPath);
+    } catch (err) {
+      setStatusText(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="web-stage">
+      <article className="web-card">
+        <div className="web-card-head">
+          <Icon name="folderOpen" />
+          <h2>Browser E2EE File Transfer (BLAKE3 Verified)</h2>
+        </div>
+        <Segmented<'auto' | 'unlimited'>
+          label="Browser Transfer Pacer"
+          value={pacerMode}
+          onChange={onPacerModeChange}
+          options={[
+            ['auto', 'Auto Scavenger (8 ms Queue Budget)'],
+            ['unlimited', 'Max Throughput'],
+          ]}
+        />
+        {!session ? (
+          <p className="web-muted">
+            Connect to a remote OmniDesk host in the Remote Desktop tab to browse, upload, and
+            download remote files end-to-end encrypted.
+          </p>
+        ) : (
+          <>
+            <div className="web-row" style={{ gap: '8px', flexWrap: 'wrap' }}>
+              <code style={{ flex: 1 }}>{currentPath}</code>
+              <button
+                type="button"
+                className="btn"
+                disabled={busy}
+                onClick={() => void loadDir(`${currentPath}/..`)}
+              >
+                <span>Up (..)</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={busy}
+                onClick={() => void loadDir(currentPath)}
+              >
+                <Icon name="refresh" />
+                <span>Refresh</span>
+              </button>
+              <label className="btn primary" style={{ cursor: 'pointer' }}>
+                <Icon name="upload" />
+                <span>Upload File</span>
+                <input
+                  type="file"
+                  style={{ display: 'none' }}
+                  disabled={busy}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) void handleUpload(f);
+                    e.currentTarget.value = '';
+                  }}
+                />
+              </label>
+            </div>
+            {statusText && <p className="web-muted">{statusText}</p>}
+            {entries.map((entry) => (
+              <div key={entry.path} className="web-row">
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <FileIcon name={entry.name} isDir={entry.isDir} />
+                  {entry.isDir ? (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => void loadDir(entry.path)}
+                    >
+                      <span>{entry.name}/</span>
+                    </button>
+                  ) : (
+                    <span>{entry.name}</span>
+                  )}
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                  <span className="web-muted">
+                    {entry.isDir ? 'Folder' : formatBytes(entry.sizeBytes)}
+                  </span>
+                  {!entry.isDir && (
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={busy}
+                      onClick={() => void handleDownload(entry)}
+                    >
+                      <Icon name="download" />
+                      <span>Download</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </>
+        )}
+      </article>
+    </div>
+  );
+}
+
+function WebRemoteCanvasStage({
+  session,
+  codec,
+  displays,
+  onCodecChange,
+  onDisconnect,
+}: {
+  session: BrowserRemoteSessionClient;
+  codec: WireCodecFormat;
+  displays: DisplayInfoWireDto[];
+  onCodecChange: (c: WireCodecFormat) => void;
+  onDisconnect: () => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const lastMoveRef = useRef(0);
+  const cursorMapRef = useRef<Map<bigint, { hotX: number; hotY: number; url: string }>>(new Map());
+  const [cursorCss, setCursorCss] = useState<string | undefined>(undefined);
   const [encryptedBytes, setEncryptedBytes] = useState(0);
-  const [rtcPath, setRtcPath] = useState('webrtc-p2p');
+  const [rttMs, setRttMs] = useState(0);
+  const [frameSize, setFrameSize] = useState({ w: 1280, h: 720 });
+  const [selectedDisplay, setSelectedDisplay] = useState('0');
+  const [privacyOn, setPrivacyOn] = useState(false);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const player = new WebCodecsCanvasPlayer(canvas);
-    const connector = new WebRtcSessionConnector();
-    const offer = connector.createPeerOffer({
-      stunUrls: ['stun:127.0.0.1:36580'],
-      wssRelayUrl: 'wss://127.0.0.1:36580/ws',
-    });
-    setRtcPath(offer.supported ? 'WebRTC STUN P2P' : 'WSS Blind PeerRelay');
+    let inFlight = false;
+    let needKeyframe = true;
 
-    const key = new Uint8Array(32).fill(0x29);
-    const txCipher = new WebAeadSessionCipher(key, key);
-    const rxCipher = new WebAeadSessionCipher(key, key);
+    const cbs = (
+      session as unknown as {
+        callbacks: {
+          onVideoFrame?: (f: {
+            width: number;
+            height: number;
+            codec: WireCodecFormat;
+            keyframe: boolean;
+            ptsUs: number;
+            tiles: Array<{ x: number; y: number; width: number; height: number; lz4Rgba: Uint8Array }>;
+            bitstream: Uint8Array;
+          }) => void;
+          onCursorShape?: (s: {
+            cursorId: bigint;
+            hotX: number;
+            hotY: number;
+            width: number;
+            height: number;
+            rgba: Uint8Array;
+          }) => void;
+          onCursorMove?: (m: { cursorId: bigint }) => void;
+          onPrivacyStatus?: (enabled: boolean) => void;
+        };
+      }
+    ).callbacks;
 
-    let tick = 0;
-    const timer = window.setInterval(() => {
-      tick += 1;
-      const w = 640;
-      const h = 360;
-      const patch = new Uint8ClampedArray(w * h * 4);
-      for (let y = 0; y < h; y++) {
-        for (let x = 0; x < w; x++) {
-          const idx = (y * w + x) * 4;
-          patch[idx] = (x + tick * 4) & 0xff;
-          patch[idx + 1] = (y + tick * 2) & 0xff;
-          patch[idx + 2] = 148;
-          patch[idx + 3] = 255;
+    cbs.onVideoFrame = (frame) => {
+      inFlight = false;
+      setFrameSize({ w: frame.width, h: frame.height });
+      setEncryptedBytes(session.getEncryptedBytes());
+      if (session.getRttMs() > 0) setRttMs(session.getRttMs());
+
+      if (frame.codec === 'tilelz4' || frame.bitstream.length === 0) {
+        player.renderLz4Tiles(frame.width, frame.height, frame.tiles);
+      } else {
+        const ok = player.decodeBitstreamChunk(
+          frame.bitstream,
+          frame.ptsUs,
+          frame.keyframe,
+          frame.codec,
+          frame.width,
+          frame.height,
+        );
+        if (!ok) {
+          // Browser lacks hardware WebCodecs for this codec -> automatically fall back to TileLz4!
+          session.setVideoCodec('tilelz4', 'yuv420', 4000);
+          onCodecChange('tilelz4');
+          needKeyframe = true;
         }
       }
-      const sealed = txCipher.sealPacket(new Uint8Array([tick & 0xff]));
-      rxCipher.openPacket(sealed);
-      setEncryptedBytes((prev) => prev + sealed.length);
-      player.renderDirtyTiles([{ x: 0, y: 0, width: w, height: h, rgba: patch }]);
-    }, 50);
+    };
+
+    cbs.onCursorShape = (s) => {
+      const url = rgbaToCursorDataUrl(s.width, s.height, s.rgba);
+      if (url) {
+        cursorMapRef.current.set(s.cursorId, { hotX: s.hotX, hotY: s.hotY, url });
+        setCursorCss(`url("${url}") ${s.hotX} ${s.hotY}, auto`);
+      }
+    };
+    cbs.onCursorMove = (m) => {
+      if (m.cursorId === 0n) {
+        setCursorCss('none');
+      } else {
+        const shape = cursorMapRef.current.get(m.cursorId);
+        if (shape) {
+          setCursorCss(`url("${shape.url}") ${shape.hotX} ${shape.hotY}, auto`);
+        }
+      }
+    };
+    cbs.onPrivacyStatus = (enabled) => setPrivacyOn(enabled);
+
+    let tickCount = 0;
+    const pump = window.setInterval(() => {
+      tickCount += 1;
+      if (tickCount % 30 === 1) {
+        session.sendTimingProbe(3500);
+      }
+      if (!inFlight || tickCount % 15 === 0) {
+        inFlight = true;
+        session.requestFrame(needKeyframe);
+        needKeyframe = false;
+      }
+    }, 45);
+
+    session.requestFrame(true);
 
     return () => {
-      window.clearInterval(timer);
+      window.clearInterval(pump);
+      cbs.onVideoFrame = undefined;
+      cbs.onCursorShape = undefined;
+      cbs.onCursorMove = undefined;
+      cbs.onPrivacyStatus = undefined;
       player.close();
-      connector.close();
     };
-  }, [targetId]);
+  }, [session]);
+
+  const forwardKey = (e: React.KeyboardEvent<HTMLCanvasElement>, pressed: boolean) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const scancode = DOM_CODE_TO_SCANCODE[e.code] ?? 0;
+    const keysym = e.keyCode > 0 ? e.keyCode : null;
+    const text =
+      pressed && e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey ? e.key : null;
+    session.sendKeyEvent(scancode, keysym, text, pressed);
+  };
 
   return (
     <div className="web-session-wrap">
       <div className="web-hud" role="toolbar" aria-label="Web session controls">
-        <strong>E2EE · {formatDeviceId(targetId)}</strong>
+        <strong>E2EE · {formatDeviceId(session.targetDeviceId)}</strong>
         <span className="web-muted" style={{ marginRight: 'auto' }}>
-          {rtcPath} · ChaCha20-Poly1305 ({formatBytes(encryptedBytes)} verified)
+          {frameSize.w}×{frameSize.h} · ChaCha20-Poly1305 ({formatBytes(encryptedBytes)})
+          {rttMs > 0 ? ` · ${rttMs.toFixed(0)} ms` : ''}
         </span>
-        <Select<WebVideoCodecId>
-          label="WebCodecs"
+        {displays.length > 1 && (
+          <Select<string>
+            label="Display"
+            value={selectedDisplay}
+            onChange={(v) => {
+              setSelectedDisplay(v);
+              session.selectDisplay(Number(v));
+              session.requestFrame(true);
+            }}
+            options={displays.map((d, idx) => [String(d.id), `#${idx + 1} (${d.width}×${d.height})`])}
+          />
+        )}
+        <Select<WireCodecFormat>
+          label="Codec"
           value={codec}
-          onChange={onCodecChange}
+          onChange={(next) => {
+            onCodecChange(next);
+            session.setVideoCodec(next, 'yuv420', 3500);
+            session.requestFrame(true);
+          }}
           options={[
-            ['av1', 'AV1 Hardware'],
-            ['h265', 'H.265 Hardware'],
-            ['h264', 'H.264 Hardware'],
-            ['vp9', 'VP9 Hardware'],
+            ['h264', 'H.264 (WebCodecs)'],
+            ['h265', 'H.265 / HEVC'],
+            ['av1', 'AV1'],
+            ['vp9', 'VP9'],
+            ['tilelz4', 'TileLZ4 (Universal)'],
           ]}
         />
-        <button type="button" className="btn danger" onClick={onClose}>
+        <button
+          type="button"
+          className="btn"
+          aria-pressed={privacyOn}
+          onClick={() => {
+            const next = !privacyOn;
+            setPrivacyOn(next);
+            session.setPrivacyMode(next);
+          }}
+        >
+          <Icon name="eyeOff" />
+          <span>{privacyOn ? 'Privacy On' : 'Privacy'}</span>
+        </button>
+        <button type="button" className="btn danger" onClick={onDisconnect}>
           <Icon name="x" />
           <span>Disconnect</span>
         </button>
       </div>
       <div className="web-canvas-box">
-        <canvas ref={canvasRef} width={640} height={360} className="web-canvas" />
+        <canvas
+          ref={canvasRef}
+          width={1280}
+          height={720}
+          tabIndex={0}
+          className="web-canvas"
+          style={{ cursor: cursorCss, outline: 'none' }}
+          onContextMenu={(e) => e.preventDefault()}
+          onPointerMove={(e) => {
+            const now = performance.now();
+            if (now - lastMoveRef.current < 16) return;
+            lastMoveRef.current = now;
+            const rect = e.currentTarget.getBoundingClientRect();
+            const x = Math.round(
+              ((e.clientX - rect.left) / Math.max(1, rect.width)) * frameSize.w,
+            );
+            const y = Math.round(
+              ((e.clientY - rect.top) / Math.max(1, rect.height)) * frameSize.h,
+            );
+            session.sendPointerMove(x, y, false);
+          }}
+          onPointerDown={(e) => {
+            e.currentTarget.focus();
+            const btn = mapDomButton(e.button);
+            if (btn) session.sendPointerButton(btn, true);
+          }}
+          onPointerUp={(e) => {
+            const btn = mapDomButton(e.button);
+            if (btn) session.sendPointerButton(btn, false);
+          }}
+          onWheel={(e) => {
+            const dx = e.deltaX === 0 ? 0 : Math.sign(e.deltaX);
+            const dy = e.deltaY === 0 ? 0 : Math.sign(e.deltaY);
+            if (dx !== 0 || dy !== 0) session.sendPointerWheel(dx, dy);
+          }}
+          onKeyDown={(e) => forwardKey(e, true)}
+          onKeyUp={(e) => forwardKey(e, false)}
+        />
       </div>
     </div>
   );
@@ -188,16 +623,49 @@ function WebRemoteCanvasStage({
 export function App() {
   const [section, setSection] = useState<WebSection>('remote');
   const [themeId, setThemeId] = useState('midnight');
-  const [target, setTarget] = useState('829401552');
-  const [activeTarget, setActiveTarget] = useState<string | null>(null);
-  const [codec, setCodec] = useState<WebVideoCodecId>('av1');
+  const [serverEndpoint, setServerEndpoint] = useState(() =>
+    typeof window !== 'undefined' && window.location.port !== '5173'
+      ? window.location.origin
+      : 'https://omnidesk.omnikoi.com',
+  );
+  const [target, setTarget] = useState('');
+  const [accessCode, setAccessCode] = useState('');
+  const [connecting, setConnecting] = useState(false);
+  const [connectError, setConnectError] = useState<string | null>(null);
+
+  const [session, setSession] = useState<BrowserRemoteSessionClient | null>(null);
+  const [displays, setDisplays] = useState<DisplayInfoWireDto[]>([]);
+  const [codec, setCodec] = useState<WireCodecFormat>('h264');
   const [hwCodecs, setHwCodecs] = useState<WebVideoCodecId[]>([]);
+  const [nodes, setNodes] = useState<DiscoveredWebNode[]>([]);
   const [pacerMode, setPacerMode] = useState<'auto' | 'unlimited'>('auto');
 
   const parsed = parseConnectTarget(target);
 
   useEffect(() => {
-    void probeSupportedWebCodecs().then(setHwCodecs);
+    void probeSupportedWebCodecs().then((supported) => {
+      setHwCodecs(supported);
+      if (supported.length === 0) {
+        setCodec('tilelz4');
+      } else if (supported.includes('h264')) {
+        setCodec('h264');
+      } else {
+        setCodec(supported[0]!);
+      }
+    });
+  }, []);
+
+  const refreshNodes = async (url = serverEndpoint) => {
+    try {
+      const res = await resolveNodeWsSessionUrl(url);
+      setNodes(res.nodes);
+    } catch {
+      setNodes([]);
+    }
+  };
+
+  useEffect(() => {
+    void refreshNodes(serverEndpoint);
   }, []);
 
   const switchTheme = (id: string) => {
@@ -212,6 +680,47 @@ export function App() {
         fontSize: 14,
       });
     }
+  };
+
+  const handleConnect = async () => {
+    if (!parsed.target) return;
+    setConnecting(true);
+    setConnectError(null);
+    try {
+      const resolved = await resolveNodeWsSessionUrl(serverEndpoint);
+      setNodes(resolved.nodes);
+      const client = new BrowserRemoteSessionClient({
+        onDisconnect: (reason) => {
+          setSession(null);
+          setConnectError(reason);
+        },
+      });
+      const initialCodec: WireCodecFormat = hwCodecs.length > 0 ? codec : 'tilelz4';
+      const info = await client.connect({
+        wsSessionUrl: resolved.primary.wsSessionUrl,
+        nodePubkeyHex: resolved.primary.nodePubkeyHex || null,
+        targetDeviceId: parsed.target,
+        accessCode: accessCode.trim() || null,
+        initialCodec,
+      });
+      setDisplays(info.displays);
+      setCodec(info.negotiatedCodec);
+      setSession(client);
+      if (parsed.protocol === 'ssh') {
+        setSection('terminal');
+      } else {
+        setSection('remote');
+      }
+    } catch (err) {
+      setConnectError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setConnecting(false);
+    }
+  };
+
+  const handleDisconnect = () => {
+    session?.close();
+    setSession(null);
   };
 
   return (
@@ -254,7 +763,10 @@ export function App() {
             type="button"
             className="nav-item"
             aria-current={section === 'nodes'}
-            onClick={() => setSection('nodes')}
+            onClick={() => {
+              setSection('nodes');
+              void refreshNodes();
+            }}
           >
             <Icon name="globe" />
             <span className="lbl">NetMap Nodes</span>
@@ -278,102 +790,123 @@ export function App() {
           </div>
         </header>
         <main className="content">
-          {activeTarget ? (
-            <WebRemoteCanvasStage
-              targetId={activeTarget}
-              codec={codec}
-              onCodecChange={setCodec}
-              onClose={() => setActiveTarget(null)}
-            />
-          ) : section === 'terminal' ? (
-            <WebTerminalPanel />
+          {section === 'terminal' ? (
+            <WebTerminalPanel session={session} />
           ) : section === 'files' ? (
-            <div className="web-stage">
-              <article className="web-card">
-                <div className="web-card-head">
-                  <Icon name="folderOpen" />
-                  <h2>Browser Streaming File Transfer (ScavengerPacer)</h2>
-                </div>
-                <p className="web-muted">
-                  Chunked WebRTC <code>bulk-transfer</code> DataChannel with 8 ms queuing delay yield so
-                  browser file uploads never stutter 60 FPS WebCodecs video playback.
-                </p>
-                <Segmented<'auto' | 'unlimited'>
-                  label="Browser Transfer Pacer"
-                  value={pacerMode}
-                  onChange={setPacerMode}
-                  options={[
-                    ['auto', 'Auto Scavenger (8 ms Queue Budget)'],
-                    ['unlimited', 'Max DataChannel Speed'],
-                  ]}
-                />
-                <div className="web-row">
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <FileIcon name="release-archive.tar.zst" isDir={false} />
-                    <span>release-archive.tar.zst</span>
-                  </div>
-                  <span className="web-muted">{formatBytes(48_234_496)} · Ready</span>
-                </div>
-              </article>
-            </div>
+            <WebFilesPanel
+              session={session}
+              pacerMode={pacerMode}
+              onPacerModeChange={setPacerMode}
+            />
           ) : section === 'nodes' ? (
             <div className="web-stage">
               <article className="web-card">
                 <div className="web-card-head">
                   <Icon name="globe" />
-                  <h2>Signed NetMap WSS & STUN Cluster</h2>
+                  <h2>Signed NetMap WSS & BlindRelay Nodes</h2>
                 </div>
-                <div className="web-row">
-                  <div>
-                    <strong>ap-east-1 (Primary Home)</strong>
-                    <div className="web-muted">wss://ap-east-1.omnidesk.local:36580/ws</div>
-                  </div>
-                  <span>14 ms · 0% loss</span>
+                <div className="web-row" style={{ gap: '8px' }}>
+                  <input
+                    className="inp"
+                    style={{ flex: 1 }}
+                    value={serverEndpoint}
+                    onChange={(e) => setServerEndpoint(e.target.value)}
+                    placeholder="https://omnidesk.omnikoi.com or ws://127.0.0.1:36580/ws/session"
+                  />
+                  <button
+                    type="button"
+                    className="btn primary"
+                    onClick={() => void refreshNodes(serverEndpoint)}
+                  >
+                    <Icon name="refresh" />
+                    <span>Probe NetMap</span>
+                  </button>
                 </div>
-                <div className="web-row">
-                  <div>
-                    <strong>us-west-2 (Standby Backup)</strong>
-                    <div className="web-muted">wss://us-west-2.omnidesk.local:36580/ws</div>
-                  </div>
-                  <span>38 ms · 0% loss</span>
-                </div>
+                {nodes.length === 0 ? (
+                  <p className="web-muted">
+                    No nodes discovered yet from <code>{serverEndpoint}</code>. Enter your Console
+                    or Signal Server URL above.
+                  </p>
+                ) : (
+                  nodes.map((n) => (
+                    <div key={n.nodeId} className="web-row">
+                      <div>
+                        <strong>
+                          {n.nodeId} ({n.regionId})
+                        </strong>
+                        <div className="web-muted">{n.wsSessionUrl}</div>
+                      </div>
+                      <span>
+                        {n.status.toUpperCase()} · weight {n.weight}
+                      </span>
+                    </div>
+                  ))
+                )}
               </article>
             </div>
+          ) : session ? (
+            <WebRemoteCanvasStage
+              session={session}
+              codec={codec}
+              displays={displays}
+              onCodecChange={setCodec}
+              onDisconnect={handleDisconnect}
+            />
           ) : (
             <div className="web-stage">
               <div className="web-grid">
                 <article className="web-card">
                   <div className="web-card-head">
                     <Icon name="monitor" />
-                    <h2>Zero-Install Browser Remote Control</h2>
+                    <h2>Zero-Install Browser E2EE Remote Control</h2>
                   </div>
                   <p className="web-muted">
                     End-to-end encrypted in browser memory with Ed25519 + X25519 + ChaCha20-Poly1305
-                    bound to the WebRTC DTLS fingerprint.
+                    and Argon2id zero-cleartext authentication.
                   </p>
-                  <label htmlFor="web-target">Target OmniDesk ID or Protocol URI</label>
+                  <label htmlFor="web-endpoint">Console or Signal Server Endpoint</label>
+                  <input
+                    id="web-endpoint"
+                    className="inp"
+                    value={serverEndpoint}
+                    onChange={(e) => setServerEndpoint(e.target.value)}
+                    placeholder="https://omnidesk.omnikoi.com or ws://127.0.0.1:36580/ws/session"
+                  />
+                  <label htmlFor="web-target">Target 9-Digit OmniDesk ID</label>
                   <input
                     id="web-target"
                     className="inp"
                     value={target}
                     onChange={(e) => setTarget(e.target.value)}
-                    placeholder="829 401 552 or ssh://user@host"
+                    placeholder="e.g. 829 401 552"
                   />
+                  <label htmlFor="web-code">Access Password / One-Time Code</label>
+                  <input
+                    id="web-code"
+                    type="password"
+                    className="inp"
+                    value={accessCode}
+                    onChange={(e) => setAccessCode(e.target.value)}
+                    placeholder="6-char one-time code or unattended password"
+                  />
+                  {connectError && (
+                    <p style={{ color: 'var(--danger, #f85149)', margin: '4px 0' }}>
+                      {connectError}
+                    </p>
+                  )}
                   <div>
                     <button
                       type="button"
                       className="btn primary"
-                      disabled={!parsed.target}
-                      onClick={() => {
-                        if (parsed.protocol === 'ssh') {
-                          setSection('terminal');
-                        } else {
-                          setActiveTarget(parsed.target);
-                        }
-                      }}
+                      disabled={!parsed.target || connecting}
+                      onClick={() => void handleConnect()}
                     >
                       <Icon name="play" />
-                      <span>Connect ({parsed.protocol.toUpperCase()})</span>
+                      <span>
+                        {connecting
+                          ? 'Negotiating E2EE Session...'
+                          : `Connect (${parsed.protocol.toUpperCase()})`}
+                      </span>
                     </button>
                   </div>
                 </article>
@@ -384,18 +917,22 @@ export function App() {
                     <h2>Browser Hardware Capabilities</h2>
                   </div>
                   <div className="web-row">
-                    <span>WebRTC DataChannel (UDP 0-Retransmit)</span>
-                    <strong>{typeof RTCPeerConnection !== 'undefined' ? 'Available' : 'Fallback'}</strong>
+                    <span>WSS Zero-Knowledge BlindRelay + WebRTC</span>
+                    <strong>Ready</strong>
                   </div>
                   <div className="web-row">
                     <span>WebCodecs GPU VideoDecoder</span>
                     <strong>
-                      {hwCodecs.length > 0 ? hwCodecs.join(', ').toUpperCase() : 'Canvas 2D Tile'}
+                      {hwCodecs.length > 0 ? hwCodecs.join(', ').toUpperCase() : 'TileLZ4 Canvas'}
                     </strong>
                   </div>
                   <div className="web-row">
-                    <span>E2EE Cipher Suite</span>
-                    <strong>X25519 + ChaCha20-Poly1305</strong>
+                    <span>E2EE Handshake & Auth</span>
+                    <strong>Ed25519 + X25519 + Argon2id</strong>
+                  </div>
+                  <div className="web-row">
+                    <span>Discovered Signal Nodes</span>
+                    <strong>{nodes.length}</strong>
                   </div>
                 </article>
               </div>
@@ -403,8 +940,12 @@ export function App() {
           )}
         </main>
         <footer className="statusbar">
-          <div className="lft">WebRTC STUN + WSS PeerRelay Ready</div>
-          <div className="mid">12 Themes · E2EE Verified</div>
+          <div className="lft">
+            {session
+              ? `Connected to ${formatDeviceId(session.targetDeviceId)}`
+              : 'WSS BlindRelay & WebCodecs Ready'}
+          </div>
+          <div className="mid">12 Themes · Zero-Knowledge E2EE</div>
           <div className="rgt">v{__APP_VERSION__}</div>
         </footer>
       </div>

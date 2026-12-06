@@ -15,14 +15,19 @@ pub enum VaultProtocol {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultEntry {
+    #[serde(default)]
     pub id: String,
     pub alias: String,
     pub protocol: VaultProtocol,
     /// 9-digit OmniDesk ID or hostname/IP.
     pub target: String,
+    #[serde(default)]
     pub port: u16,
+    #[serde(default)]
     pub username: String,
+    #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
     pub favorite: bool,
 }
 

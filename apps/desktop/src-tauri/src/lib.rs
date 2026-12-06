@@ -3604,6 +3604,58 @@ fn delete_vault_entry(state: State<'_, Arc<AppState>>, id: String) -> Vec<VaultE
 }
 
 #[tauri::command]
+fn export_encrypted_vault_blob(
+    state: State<'_, Arc<AppState>>,
+    passphrase: String,
+) -> Result<String, String> {
+    if passphrase.len() < 6 {
+        return Err("Vault encryption passphrase must be at least 6 characters".into());
+    }
+    let raw = state.vault.seal_encrypted(&passphrase)?;
+    Ok(base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        &raw,
+    ))
+}
+
+#[tauri::command]
+fn import_encrypted_vault_blob(
+    state: State<'_, Arc<AppState>>,
+    ciphertext_b64: String,
+    passphrase: String,
+) -> Result<Vec<VaultEntry>, String> {
+    let raw = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        ciphertext_b64.trim(),
+    )
+    .map_err(|e| format!("Invalid vault Base64 payload: {e}"))?;
+    let imported = AddressBookVault::unlock_encrypted(&passphrase, &raw)?;
+    for (idx, mut entry) in imported.list().into_iter().enumerate() {
+        if entry.port == 0 {
+            entry.port = match entry.protocol {
+                omnidesk_core::VaultProtocol::Ssh => 22,
+                omnidesk_core::VaultProtocol::Rdp => 3389,
+                omnidesk_core::VaultProtocol::Desk => 36588,
+            };
+        }
+        if entry.id.trim().is_empty() {
+            let existing_id = state
+                .vault
+                .list()
+                .into_iter()
+                .find(|e| e.protocol == entry.protocol && e.target == entry.target)
+                .map(|e| e.id);
+            entry.id = existing_id.unwrap_or_else(|| {
+                format!("{:?}-{}-{idx}", entry.protocol, entry.target).to_lowercase()
+            });
+        }
+        state.vault.upsert(entry);
+    }
+    persist_encrypted_vault(&state.vault, &state.vault_key_phrase);
+    Ok(state.vault.list())
+}
+
+#[tauri::command]
 fn open_pty_session(
     state: State<'_, Arc<AppState>>,
     cols: u16,
@@ -4233,6 +4285,8 @@ pub fn run() {
             list_vault_entries,
             upsert_vault_entry,
             delete_vault_entry,
+            export_encrypted_vault_blob,
+            import_encrypted_vault_blob,
             open_pty_session,
             open_remote_pty_session,
             open_ssh_session,
