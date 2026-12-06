@@ -77,11 +77,15 @@ async function init() {
               ? acct.consoleUrl
               : 'https://omnidesk.omnikoi.com',
           accountToken: acct.accountToken,
+          accountRefreshToken: acct.refreshToken ?? null,
           accountUser: acct.accountUser,
         }
       : {}),
   });
 
+  if (acct?.refreshToken) {
+    void useApp.getState().refreshAccountToken();
+  }
   if (!net || net.nodes.length === 0) {
     void useApp.getState().syncAccountNodes();
   }

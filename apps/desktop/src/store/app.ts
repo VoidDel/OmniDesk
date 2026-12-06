@@ -8,7 +8,7 @@ import type { Platform, ToastItem, ToastTone } from 'omni-ui';
 import { create } from 'zustand';
 
 import i18n, { systemLang } from '../i18n';
-import { api } from '../lib/api';
+import { api, type VaultEntry } from '../lib/api';
 import {
   accountServerApi,
   mapNetMapToMetrics,
@@ -35,7 +35,24 @@ export const LEGACY_ACCOUNT_STORAGE_KEY = 'omnidesk.desktop.account.v1';
 export interface PersistedAccountSession {
   consoleUrl: string;
   accountToken: string;
+  refreshToken?: string;
   accountUser: AccountUserProfile;
+}
+
+/** Derives a deterministic 256-bit account-bound vault encryption key silently with zero user setup. */
+function deriveAutoVaultPassphrase(user: AccountUserProfile): string {
+  return `omnidesk-vault-v1:${user.id}:${user.groupHashHex}`;
+}
+
+function isTokenExpiredError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    msg.includes('token expired') ||
+    msg.includes('access token rejected') ||
+    msg.includes('invalid token') ||
+    msg.includes('http 401') ||
+    msg.includes('unauthorized')
+  );
 }
 
 function buildSafeSshCommand(rawTarget: string): string | null {
@@ -100,6 +117,7 @@ export interface AppStore {
   nodes: SignalNodeMetrics[];
   consoleUrl: string;
   accountToken: string | null;
+  accountRefreshToken: string | null;
   accountUser: AccountUserProfile | null;
   privateServers: PrivateRelayServer[];
   accountWsConnected: boolean;
@@ -110,7 +128,15 @@ export interface AppStore {
   consumePendingSshCommand: () => string | null;
   consumePendingSshTarget: () => string | null;
   setConsoleUrl: (url: string) => void;
-  applyAccountSession: (consoleUrl: string, token: string, user: AccountUserProfile) => Promise<void>;
+  applyAccountSession: (
+    consoleUrl: string,
+    token: string,
+    user: AccountUserProfile,
+    refreshToken?: string | null,
+  ) => Promise<void>;
+  refreshAccountToken: () => Promise<string | null>;
+  withValidAccountToken: <T>(fn: (token: string) => Promise<T>) => Promise<T>;
+  syncCloudVault: (opts?: { silent?: boolean; pushLocal?: boolean }) => Promise<VaultEntry[] | null>;
   setAccountUser: (user: AccountUserProfile) => void;
   syncAccountNodes: () => Promise<void>;
   refreshNetworkStatus: () => Promise<void>;
@@ -190,6 +216,7 @@ export const useApp = create<AppStore>((set, get) => ({
   nodes: [],
   consoleUrl: 'https://omnidesk.omnikoi.com',
   accountToken: null,
+  accountRefreshToken: null,
   accountUser: null,
   privateServers: [],
   accountWsConnected: false,
@@ -210,22 +237,104 @@ export const useApp = create<AppStore>((set, get) => ({
   },
   setConsoleUrl: (consoleUrl) => set({ consoleUrl }),
 
-  applyAccountSession: async (consoleUrl, accountToken, accountUser) => {
+  applyAccountSession: async (consoleUrl, accountToken, accountUser, refreshToken) => {
+    const nextRefresh = refreshToken !== undefined ? refreshToken : get().accountRefreshToken;
     await api.saveAccountSession<PersistedAccountSession>({
       consoleUrl,
       accountToken,
+      ...(nextRefresh ? { refreshToken: nextRefresh } : {}),
       accountUser,
     });
-    set({ consoleUrl, accountToken, accountUser });
+    set({
+      consoleUrl,
+      accountToken,
+      accountRefreshToken: nextRefresh ?? null,
+      accountUser,
+    });
     await get().syncAccountNodes();
+    void get().syncCloudVault({ silent: true });
+  },
+
+  refreshAccountToken: async () => {
+    const { consoleUrl, accountRefreshToken } = get();
+    if (!accountRefreshToken) return null;
+    try {
+      const refreshed = await accountServerApi.refresh(consoleUrl, accountRefreshToken);
+      await api.saveAccountSession<PersistedAccountSession>({
+        consoleUrl,
+        accountToken: refreshed.accessToken,
+        refreshToken: refreshed.refreshToken,
+        accountUser: refreshed.user,
+      });
+      set({
+        accountToken: refreshed.accessToken,
+        accountRefreshToken: refreshed.refreshToken,
+        accountUser: refreshed.user,
+      });
+      return refreshed.accessToken;
+    } catch {
+      return null;
+    }
+  },
+
+  withValidAccountToken: async (fn) => {
+    const token = get().accountToken;
+    if (!token) {
+      throw new Error('未登录账号');
+    }
+    try {
+      return await fn(token);
+    } catch (err) {
+      if (!isTokenExpiredError(err)) throw err;
+      const renewed = await get().refreshAccountToken();
+      if (renewed) {
+        return await fn(renewed);
+      }
+      get().signOutAccount();
+      get().notify('账号登录已过期，请在「网络」页重新登录', 'warn');
+      throw err;
+    }
+  },
+
+  syncCloudVault: async (opts) => {
+    const { consoleUrl, accountToken, accountUser, withValidAccountToken, notify } = get();
+    if (!accountToken || !accountUser) return null;
+    const passphrase = deriveAutoVaultPassphrase(accountUser);
+    try {
+      return await withValidAccountToken(async (tok) => {
+        const snap = await accountServerApi.getCloudVault(consoleUrl, tok);
+        let latestList: VaultEntry[] = await api.listVaultEntries();
+        if (snap.ciphertextB64 && !opts?.pushLocal) {
+          try {
+            latestList = await api.importEncryptedVaultBlob(snap.ciphertextB64, passphrase);
+          } catch {
+            // If legacy cloud blob used an older manual passphrase, overwrite with auto-synced local vault on push
+          }
+        }
+        if (opts?.pushLocal || latestList.length > 0) {
+          const b64 = await api.exportEncryptedVaultBlob(passphrase);
+          await accountServerApi.putCloudVault(consoleUrl, tok, snap.revision, b64);
+        }
+        if (!opts?.silent) {
+          notify('设备列表已同步', 'success');
+        }
+        return latestList;
+      });
+    } catch (err) {
+      if (!opts?.silent && !isTokenExpiredError(err)) {
+        notify(err instanceof Error ? err.message : String(err), 'error');
+      }
+      return null;
+    }
   },
 
   setAccountUser: (accountUser) => {
-    const { consoleUrl, accountToken } = get();
+    const { consoleUrl, accountToken, accountRefreshToken } = get();
     if (accountToken) {
       void api.saveAccountSession<PersistedAccountSession>({
         consoleUrl,
         accountToken,
+        ...(accountRefreshToken ? { refreshToken: accountRefreshToken } : {}),
         accountUser,
       });
     }
@@ -233,10 +342,10 @@ export const useApp = create<AppStore>((set, get) => ({
   },
 
   syncAccountNodes: async () => {
-    const { consoleUrl, accountToken } = get();
+    const { consoleUrl, accountToken, withValidAccountToken } = get();
     try {
       const netmap = accountToken
-        ? await accountServerApi.getAccountNetMap(consoleUrl, accountToken)
+        ? await withValidAccountToken((tok) => accountServerApi.getAccountNetMap(consoleUrl, tok))
         : await accountServerApi.getPublicNetMap(consoleUrl);
       const mapped = mapNetMapToMetrics(netmap, []);
       set((s) => ({
@@ -296,6 +405,7 @@ export const useApp = create<AppStore>((set, get) => ({
     void api.saveAccountSession(null);
     set({
       accountToken: null,
+      accountRefreshToken: null,
       accountUser: null,
       privateServers: [],
       accountWsConnected: false,

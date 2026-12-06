@@ -46,7 +46,7 @@ function SignIn() {
         setMfaTicket(res.mfaTicket);
         return;
       }
-      await applyAccountSession(consoleUrl, res.accessToken, res.user);
+      await applyAccountSession(consoleUrl, res.accessToken, res.user, res.refreshToken);
       setPassword('');
       notify(t('network.account.toast.signedIn', { name: res.user.username }), 'success');
     });
@@ -58,7 +58,7 @@ function SignIn() {
       setMfaTicket(null);
       setMfaCode('');
       setPassword('');
-      await applyAccountSession(consoleUrl, res.accessToken, res.user);
+      await applyAccountSession(consoleUrl, res.accessToken, res.user, res.refreshToken);
       notify(t('network.account.toast.signedIn', { name: res.user.username }), 'success');
     });
 
