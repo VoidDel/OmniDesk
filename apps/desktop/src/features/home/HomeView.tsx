@@ -377,7 +377,7 @@ export function HomeView() {
               <div className="proto-actions" role="group" aria-label={t('home.remote.connect')}>
                 <button
                   type="submit"
-                  className="btn primary proto-btn"
+                  className="btn outline proto-btn"
                   disabled={!target.trim()}
                   title="OmniDesk 远程控制"
                   aria-label="OmniDesk 远程控制"

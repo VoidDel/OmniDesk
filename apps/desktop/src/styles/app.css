@@ -185,12 +185,13 @@
 .connect-box:focus-within { border-color: var(--border-focus); box-shadow: 0 0 0 3px var(--accent-subtle); }
 .connect-box input { min-width: 0; border: 0; outline: 0; background: none; font-family: var(--font-mono); font-size: 1rem; user-select: text; }
 .connect-box input::placeholder { font-family: var(--font-ui); font-size: .9rem; color: var(--fg-muted); }
-.connect-box .connect-target-inp { flex: 1.4; }
-.connect-box .connect-code-inp { flex: 0.7; max-width: 170px; }
+.connect-box .connect-target-inp { flex: 1; }
+.connect-box .connect-code-inp { flex: 0.9; }
 .connect-box .connect-sep { width: 1px; height: 20px; background: var(--border-subtle); flex: none; }
 .connect-box > .ic { color: var(--fg-muted); flex: none; }
 .proto-actions { display: inline-flex; align-items: center; gap: 6px; flex: none; }
 .proto-btn { width: 34px; height: 34px; padding: 0; justify-content: center; }
+.proto-btn:not(:disabled):hover { border-color: var(--accent); color: var(--accent); background: var(--accent-subtle); }
 .proto-btn .ic { width: 16px; height: 16px; }
 button.card { width: 100%; text-align: start; cursor: pointer; }
 button.card:focus-visible { outline-offset: 2px; }
