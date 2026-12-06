@@ -1353,7 +1353,7 @@ fn set_window_fullscreen(window: tauri::WebviewWindow, fullscreen: bool) -> Resu
 }
 
 #[tauri::command]
-fn open_transfer_window(
+async fn open_transfer_window(
     app: AppHandle,
     session_id: Option<String>,
     target_id: Option<String>,
@@ -1394,7 +1394,7 @@ fn open_transfer_window(
 }
 
 #[tauri::command]
-fn open_ssh_window(
+async fn open_ssh_window(
     app: AppHandle,
     target: Option<String>,
     command: Option<String>,
@@ -1431,7 +1431,7 @@ fn open_ssh_window(
 }
 
 #[tauri::command]
-fn open_connection_manager_window(app: AppHandle) -> Result<(), String> {
+async fn open_connection_manager_window(app: AppHandle) -> Result<(), String> {
     if let Some(existing) = app.get_webview_window("cm-monitor") {
         let _ = existing.show();
         let _ = existing.set_focus();
@@ -3959,14 +3959,15 @@ fn import_encrypted_vault_blob(
 }
 
 #[tauri::command]
-fn open_pty_session(
+async fn open_pty_session(
     state: State<'_, Arc<AppState>>,
     cols: u16,
     rows: u16,
 ) -> Result<String, String> {
-    let id = state
-        .pty_manager
-        .spawn_shell(cols, rows, None)
+    let app_state = Arc::clone(state.inner());
+    let id = tokio::task::spawn_blocking(move || app_state.pty_manager.spawn_shell(cols, rows, None))
+        .await
+        .map_err(|e| format!("failed to join PTY spawn task: {e}"))?
         .map_err(|e| e.to_string())?;
     state.ssh_records.lock().insert(
         id.clone(),

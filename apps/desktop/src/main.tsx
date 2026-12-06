@@ -1,5 +1,5 @@
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { StrictMode } from 'react';
+import { Component, StrictMode, type ErrorInfo, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 
 import 'omni-ui/styles.css';
@@ -21,6 +21,47 @@ import {
   useApp,
   type PersistedAccountSession,
 } from './store/app';
+
+class WindowErrorBoundary extends Component<
+  { children: ReactNode },
+  { error: string | null }
+> {
+  state: { error: string | null } = { error: null };
+
+  static getDerivedStateFromError(err: unknown): { error: string } {
+    return { error: err instanceof Error ? err.message : String(err) };
+  }
+
+  componentDidCatch(err: unknown, info: ErrorInfo) {
+    console.error('[OmniDesk] Window render error:', err, info.componentStack);
+  }
+
+  render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <div className="standalone-tool-root" style={{ padding: 24, justifyContent: 'center', alignItems: 'center' }}>
+        <div className="panel" style={{ maxWidth: 460, width: '100%', padding: 20 }}>
+          <h3 style={{ margin: '0 0 8px' }}>窗口渲染异常</h3>
+          <p className="hint mono" style={{ margin: '0 0 16px', wordBreak: 'break-word' }}>
+            {this.state.error}
+          </p>
+          <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+            <button type="button" className="btn" onClick={() => window.location.reload()}>
+              重新加载
+            </button>
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => void getCurrentWindow().close().catch(() => window.close())}
+            >
+              关闭窗口
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+}
 
 async function loadOrMigrateAccount(): Promise<PersistedAccountSession | null> {
   const encrypted = await api.loadAccountSession<PersistedAccountSession>().catch(() => null);
@@ -104,14 +145,16 @@ async function init() {
   if (windowMode === 'transfer') {
     createRoot(document.getElementById('root')!).render(
       <StrictMode>
-        <div className="standalone-tool-root">
-          <FileTransferView
-            standalone
-            sessionId={popupSessionId ?? undefined}
-            targetId={popupTargetId ?? undefined}
-          />
-          <StandaloneToastHost />
-        </div>
+        <WindowErrorBoundary>
+          <div className="standalone-tool-root">
+            <FileTransferView
+              standalone
+              sessionId={popupSessionId ?? undefined}
+              targetId={popupTargetId ?? undefined}
+            />
+            <StandaloneToastHost />
+          </div>
+        </WindowErrorBoundary>
       </StrictMode>,
     );
     return;
@@ -120,15 +163,17 @@ async function init() {
   if (windowMode === 'ssh') {
     createRoot(document.getElementById('root')!).render(
       <StrictMode>
-        <div className="standalone-tool-root">
-          <TerminalView
-            standalone
-            sessionId={popupSessionId ?? undefined}
-            initialTarget={params.get('target') ?? undefined}
-            initialCommand={params.get('cmd') ?? undefined}
-          />
-          <StandaloneToastHost />
-        </div>
+        <WindowErrorBoundary>
+          <div className="standalone-tool-root">
+            <TerminalView
+              standalone
+              sessionId={popupSessionId ?? undefined}
+              initialTarget={params.get('target') ?? undefined}
+              initialCommand={params.get('cmd') ?? undefined}
+            />
+            <StandaloneToastHost />
+          </div>
+        </WindowErrorBoundary>
       </StrictMode>,
     );
     return;
@@ -137,7 +182,9 @@ async function init() {
   if (windowMode === 'banner') {
     createRoot(document.getElementById('root')!).render(
       <StrictMode>
-        <ControlledBannerView />
+        <WindowErrorBoundary>
+          <ControlledBannerView />
+        </WindowErrorBoundary>
       </StrictMode>,
     );
     return;
@@ -146,7 +193,9 @@ async function init() {
   if (windowMode === 'consent') {
     createRoot(document.getElementById('root')!).render(
       <StrictMode>
-        <IncomingConsentView />
+        <WindowErrorBoundary>
+          <IncomingConsentView />
+        </WindowErrorBoundary>
       </StrictMode>,
     );
     return;
@@ -155,10 +204,12 @@ async function init() {
   if (windowMode === 'cm') {
     createRoot(document.getElementById('root')!).render(
       <StrictMode>
-        <div className="standalone-tool-root">
-          <ControlledMonitorView standalone />
-          <StandaloneToastHost />
-        </div>
+        <WindowErrorBoundary>
+          <div className="standalone-tool-root">
+            <ControlledMonitorView standalone />
+            <StandaloneToastHost />
+          </div>
+        </WindowErrorBoundary>
       </StrictMode>,
     );
     return;
@@ -171,14 +222,16 @@ async function init() {
     };
     createRoot(document.getElementById('root')!).render(
       <StrictMode>
-        <div className="standalone-session-root">
-          <SessionView
-            sessionId={popupSessionId}
-            targetId={popupTargetId}
-            standalone
-            onClose={() => void closeStandalone()}
-          />
-        </div>
+        <WindowErrorBoundary>
+          <div className="standalone-session-root">
+            <SessionView
+              sessionId={popupSessionId}
+              targetId={popupTargetId}
+              standalone
+              onClose={() => void closeStandalone()}
+            />
+          </div>
+        </WindowErrorBoundary>
       </StrictMode>,
     );
     return;
@@ -186,9 +239,39 @@ async function init() {
 
   createRoot(document.getElementById('root')!).render(
     <StrictMode>
-      <App platform={boot.platform} />
+      <WindowErrorBoundary>
+        <App platform={boot.platform} />
+      </WindowErrorBoundary>
     </StrictMode>,
   );
 }
 
-void init();
+void init().catch((err) => {
+  const msg = err instanceof Error ? err.message : String(err);
+  console.error('[OmniDesk] Bootstrap failed:', err);
+  const rootEl = document.getElementById('root');
+  if (rootEl) {
+    createRoot(rootEl).render(
+      <div className="standalone-tool-root" style={{ padding: 24, justifyContent: 'center', alignItems: 'center' }}>
+        <div className="panel" style={{ maxWidth: 460, width: '100%', padding: 20 }}>
+          <h3 style={{ margin: '0 0 8px' }}>窗口初始化失败</h3>
+          <p className="hint mono" style={{ margin: '0 0 16px', wordBreak: 'break-word' }}>
+            {msg}
+          </p>
+          <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+            <button type="button" className="btn" onClick={() => window.location.reload()}>
+              重试
+            </button>
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => void getCurrentWindow().close().catch(() => window.close())}
+            >
+              关闭窗口
+            </button>
+          </div>
+        </div>
+      </div>,
+    );
+  }
+});

@@ -268,7 +268,14 @@ impl SshSessionManager {
             known_hosts: Arc::clone(&self.known_hosts),
         };
 
-        let mut handle = client::connect_stream(config, stream, handler).await?;
+        let mut handle = tokio::time::timeout(
+            Duration::from_secs(15),
+            client::connect_stream(config, stream, handler),
+        )
+        .await
+        .map_err(|_| {
+            SshClientError::Io(format!("SSH handshake timed out for {host_label}"))
+        })??;
 
         let auth_res = match creds {
             SshCredentials::Password(password) => {

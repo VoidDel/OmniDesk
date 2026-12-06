@@ -84,6 +84,7 @@ export function TerminalView({
   const [sshSecret, setSshSecret] = useState('');
   const [sshViaP2p, setSshViaP2p] = useState(Boolean(effectiveP2pSessionId));
   const [sshConnectTrigger, setSshConnectTrigger] = useState(0);
+  const [connecting, setConnecting] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
 
   const hostRef = useRef<HTMLDivElement>(null);
@@ -144,12 +145,21 @@ export function TerminalView({
     let cursor = 0;
     setPtyId(null);
     setConnectError(null);
+    setConnecting(false);
+
+    const safeFit = () => {
+      try {
+        fit.fit();
+      } catch {
+        // Ignore transient 0-size / minimized layout measurements.
+      }
+    };
 
     const openRaf = window.requestAnimationFrame(() => {
       if (!active) return;
       term.open(container);
       opened = true;
-      fit.fit();
+      safeFit();
       term.focus();
 
       const cols = term.cols || 80;
@@ -157,9 +167,26 @@ export function TerminalView({
 
       if (mode === 'ssh' && sshConnectTrigger === 0) {
         term.writeln('\x1b[36m[OmniDesk Pure-Rust russh SSHv2 Engine]\x1b[0m');
-        term.writeln('请在上方填写 SSH 主机、认证凭据后点击「建立 SSHv2 会话」...');
+        const cleanDigits = sshHost.replace(/\s+/g, '');
+        if (/^\d{9}$/.test(cleanDigits) && !sshViaP2p) {
+          term.writeln(
+            `\x1b[33m[提示] ${formatDeviceId(cleanDigits)} 看起来是 OmniDesk 设备 ID，而非 SSH 服务器地址。\x1b[0m`,
+          );
+          term.writeln(
+            '若需免 22 端口直达该设备终端，请先建立远程控制后再打开「P2P 远端终端」；直连 SSH 请在上方填写目标 IP 或域名。',
+          );
+        } else {
+          term.writeln('请在上方填写 SSH 主机、认证凭据后点击「建立 SSHv2 会话」...');
+        }
         return;
       }
+
+      if (mode === 'ssh') {
+        term.writeln(
+          `\x1b[36m[正在连接 ${sshUser.trim() || 'root'}@${sshHost.trim()}:${Number(sshPort) || 22}...]\x1b[0m`,
+        );
+      }
+      setConnecting(true);
 
       const openPromise =
         mode === 'p2p' && effectiveP2pSessionId
@@ -184,11 +211,13 @@ export function TerminalView({
             return;
           }
           currentPtyId = id;
+          setConnecting(false);
           setPtyId(id);
         })
         .catch((err) => {
           if (!active) return;
           const msg = err instanceof Error ? err.message : String(err);
+          setConnecting(false);
           setConnectError(msg);
           term.writeln(`\x1b[31m[连接失败] ${msg}\x1b[0m`);
         });
@@ -211,7 +240,7 @@ export function TerminalView({
 
     const refit = () => {
       if (!opened) return;
-      fit.fit();
+      safeFit();
       if (currentPtyId) void api.resizePtySession(currentPtyId, term.cols, term.rows);
     };
     const resizeObs = new ResizeObserver(refit);
@@ -225,8 +254,14 @@ export function TerminalView({
       attributeFilter: ['style', 'data-appearance'],
     });
 
+    const onBeforeUnload = () => {
+      if (currentPtyId) void api.closePtySession(currentPtyId);
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+
     return () => {
       active = false;
+      window.removeEventListener('beforeunload', onBeforeUnload);
       window.cancelAnimationFrame(openRaf);
       window.clearInterval(pollTimer);
       resizeObs.disconnect();
@@ -282,6 +317,8 @@ export function TerminalView({
               <Pill tone="ok">{t('terminal.connected')}</Pill>
             ) : connectError ? (
               <Pill tone="danger">连接失败</Pill>
+            ) : connecting ? (
+              <Pill tone="muted">连接中...</Pill>
             ) : (
               <Pill tone="muted">{mode === 'ssh' && sshConnectTrigger === 0 ? '待连接' : t('terminal.starting')}</Pill>
             )}
@@ -408,11 +445,11 @@ export function TerminalView({
               <button
                 type="button"
                 className="btn primary"
-                disabled={!sshHost.trim() || !sshSecret}
+                disabled={connecting || !sshHost.trim() || !sshSecret}
                 onClick={() => setSshConnectTrigger((n) => n + 1)}
               >
                 <Icon name="play" />
-                <span>建立 SSHv2 会话</span>
+                <span>{connecting ? '连接中...' : '建立 SSHv2 会话'}</span>
               </button>
             </div>
           </div>
