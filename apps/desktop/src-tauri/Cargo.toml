@@ -29,6 +29,7 @@ omnidesk-net.workspace = true
 omnidesk-privacy.workspace = true
 omnidesk-proto.workspace = true
 omnidesk-rdp.workspace = true
+omnidesk-service.workspace = true
 omnidesk-ssh.workspace = true
 
 tauri.workspace = true

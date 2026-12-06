@@ -4997,6 +4997,7 @@ dependencies = [
  "omnidesk-privacy",
  "omnidesk-proto",
  "omnidesk-rdp",
+ "omnidesk-service",
  "omnidesk-ssh",
  "parking_lot",
  "serde",

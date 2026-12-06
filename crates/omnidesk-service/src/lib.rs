@@ -1,5 +1,7 @@
 //! Cross-platform unattended service manifests, OS login/desktop session tracker, and local IPC handler.
 
+pub mod host_runtime;
+
 use omnidesk_privacy::{PrivacyManager, PrivacyState};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};

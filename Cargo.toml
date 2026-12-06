@@ -35,6 +35,7 @@ omnidesk-fs = { path = "crates/omnidesk-fs" }
 omnidesk-ssh = { path = "crates/omnidesk-ssh" }
 omnidesk-rdp = { path = "crates/omnidesk-rdp" }
 omnidesk-core = { path = "crates/omnidesk-core" }
+omnidesk-service = { path = "crates/omnidesk-service" }
 
 tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
 tauri-build = "2"

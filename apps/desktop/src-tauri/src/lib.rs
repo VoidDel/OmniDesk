@@ -4387,6 +4387,96 @@ fn spawn_lan_discovery_worker(state: Arc<AppState>) {
     });
 }
 
+fn spawn_embedded_host_worker(state: Arc<AppState>) {
+    tauri::async_runtime::spawn(async move {
+        // Yield if a standalone privileged `omnidesk-service` system daemon is already running.
+        if send_daemon_ipc_request(&DaemonIpcRequest::GetStatus)
+            .await
+            .is_ok()
+        {
+            tracing::info!("External omnidesk-service daemon detected via local IPC; skipping embedded host");
+            return;
+        }
+
+        let data_dir = desktop_data_dir();
+        let settings = state.settings.read().clone();
+
+        // Load optional persisted Console account session so embedded host joins the user's group.
+        let mut access_token: Option<String> = None;
+        let mut group_hash: Option<[u8; 32]> = None;
+        let mut console_url = settings.network.console_url.clone();
+        if let Ok(blob) = std::fs::read(account_session_path())
+            && let Ok(plain) = open_vault_blob(&state.vault_key_phrase, &blob)
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&plain)
+        {
+            if let Some(u) = val
+                .get("consoleUrl")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                console_url = u.trim().to_owned();
+            }
+            if let Some(t) = val
+                .get("accountToken")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                access_token = Some(t.trim().to_owned());
+            }
+            if let Some(gh_hex) = val
+                .get("accountUser")
+                .and_then(|u| u.get("groupHashHex"))
+                .and_then(|v| v.as_str())
+            {
+                let h = gh_hex.trim();
+                if h.len() == 64 {
+                    let mut arr = [0u8; 32];
+                    let mut ok = true;
+                    for i in 0..32 {
+                        if let Ok(b) = u8::from_str_radix(&h[i * 2..i * 2 + 2], 16) {
+                            arr[i] = b;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        group_hash = Some(arr);
+                    }
+                }
+            }
+        }
+
+        let cfg = omnidesk_service::host_runtime::HostDaemonConfig {
+            console_url,
+            username: None,
+            password: None,
+            access_token,
+            group_hash,
+            access_password: None,
+            allow_control: settings.security.allow_incoming_control,
+            allow_same_account_direct: settings.security.allow_same_account_direct,
+            auto_lock_on_disconnect: settings.security.auto_lock_on_disconnect,
+            data_dir,
+        };
+
+        tracing::info!(
+            device_id = %state.device_id,
+            console = %cfg.console_url,
+            "Starting embedded unattended P2P host runtime inside desktop app"
+        );
+        loop {
+            match omnidesk_service::host_runtime::run_host_daemon(&cfg).await {
+                Ok(()) => break,
+                Err(err) => {
+                    tracing::warn!(error = %err, "Embedded host runtime exited; restarting in 5s");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            }
+        }
+    });
+}
+
 fn setup_tray_icon(app: &AppHandle) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "tray_show", "Show OmniDesk", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "tray_quit", "Quit OmniDesk", true, None::<&str>)?;
@@ -4465,6 +4555,7 @@ pub fn run() {
         .setup(move |app| {
             create_main_window(app.handle(), &initial_settings)?;
             let _ = setup_tray_icon(app.handle());
+            spawn_embedded_host_worker(Arc::clone(&setup_state));
             spawn_lan_discovery_worker(setup_state);
             spawn_controlled_guard_watcher(app.handle().clone());
             {

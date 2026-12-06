@@ -2,6 +2,7 @@
 //! (with automatic Blind Relay fallback), and X25519 + ChaCha20-Poly1305 E2EE UDP peer session.
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use futures_util::{SinkExt, StreamExt};
 use omnidesk_crypto::{
     AeadSessionCipher, HostHandshake, client_complete_handshake_with_identity, compute_auth_proof,
     derive_device_id, derive_password_verifier, generate_identity_keypair, generate_one_time_code,
@@ -22,6 +23,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
 use uuid::Uuid;
 
 use crate::netmap::NetMapStore;
@@ -158,6 +160,7 @@ pub struct DiscoveredSignalNode {
     pub node_id: String,
     pub addr: SocketAddr,
     pub stun_alt_port: u16,
+    pub ws_port: u16,
     pub node_pubkey: [u8; 32],
 }
 
@@ -168,6 +171,138 @@ impl DiscoveredSignalNode {
         } else {
             Some(SocketAddr::new(self.addr.ip(), self.stun_alt_port))
         }
+    }
+
+    /// WebSocket session bridge URL (`ws://<ip>:<ws_port>/ws/session`) used as an automatic
+    /// TCP fallback whenever direct UDP signaling/relay is blocked by a proxy or firewall.
+    pub fn ws_session_url(&self) -> String {
+        let port = if self.ws_port > 0 {
+            self.ws_port
+        } else {
+            self.addr.port()
+        };
+        match self.addr.ip() {
+            std::net::IpAddr::V4(v4) => format!("ws://{v4}:{port}/ws/session"),
+            std::net::IpAddr::V6(v6) => format!("ws://[{v6}]:{port}/ws/session"),
+        }
+    }
+}
+
+/// Local loopback UDP <-> remote WebSocket (`/ws/session`) bridge so clients and hosts behind
+/// UDP-blocking proxies (e.g. TCP-only TUN/Clash/Surge) or strict firewalls transparently
+/// complete `RegisterPeer`, signaling, and zero-knowledge `0x52` E2EE blind-relay over TCP.
+pub struct LocalWsUdpBridge {
+    pub local_server_addr: SocketAddr,
+    pub ws_url: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl LocalWsUdpBridge {
+    pub async fn connect(ws_url: String) -> Result<Arc<Self>, String> {
+        let (ws_stream, _) =
+            tokio::time::timeout(Duration::from_secs(5), tokio_tungstenite::connect_async(&ws_url))
+                .await
+                .map_err(|_| format!("WebSocket fallback timed out connecting to {ws_url}"))?
+                .map_err(|e| format!("WebSocket fallback connect failed ({ws_url}): {e}"))?;
+
+        let bridge_udp = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("LocalWsUdpBridge bind failed: {e}"))?;
+        let local_server_addr = bridge_udp
+            .local_addr()
+            .map_err(|e| format!("LocalWsUdpBridge local_addr failed: {e}"))?;
+
+        let (mut ws_tx, mut ws_rx) = ws_stream.split();
+        let task = tokio::spawn(async move {
+            let mut udp_buf = vec![0u8; 65_536];
+            let mut client_addr: Option<SocketAddr> = None;
+            let mut ping_tick = tokio::time::interval(Duration::from_secs(25));
+            ping_tick.tick().await;
+            loop {
+                tokio::select! {
+                    udp_res = bridge_udp.recv_from(&mut udp_buf) => {
+                        match udp_res {
+                            Ok((n, src)) if n > 0 => {
+                                if let Some(bound) = client_addr {
+                                    if src != bound {
+                                        continue;
+                                    }
+                                } else {
+                                    client_addr = Some(src);
+                                }
+                                if ws_tx
+                                    .send(WsMessage::Binary(udp_buf[..n].to_vec().into()))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(_) => break,
+                        }
+                    }
+                    ws_item = ws_rx.next() => {
+                        match ws_item {
+                            Some(Ok(WsMessage::Binary(bin))) => {
+                                if let Some(dst) = client_addr {
+                                    // Rewrite PeerRelayReady's outer relay_addr to our local bridge
+                                    // socket so subsequent `0x52` blind-relay frames also traverse WS.
+                                    let outbound = if let Ok((
+                                        SignalEnvelope::PeerRelayReady {
+                                            session_id,
+                                            relay_addr: _,
+                                            session_tag,
+                                            grant,
+                                        },
+                                        _,
+                                    )) = decode_frame::<SignalEnvelope>(&bin)
+                                    {
+                                        encode_frame(&SignalEnvelope::PeerRelayReady {
+                                            session_id,
+                                            relay_addr: local_server_addr,
+                                            session_tag,
+                                            grant,
+                                        })
+                                        .map(|b| b.to_vec())
+                                        .unwrap_or_else(|_| bin.to_vec())
+                                    } else {
+                                        bin.to_vec()
+                                    };
+                                    let _ = bridge_udp.send_to(&outbound, dst).await;
+                                }
+                            }
+                            Some(Ok(WsMessage::Ping(p))) => {
+                                let _ = ws_tx.send(WsMessage::Pong(p)).await;
+                            }
+                            Some(Ok(WsMessage::Pong(_))) | Some(Ok(WsMessage::Text(_))) => {}
+                            _ => break,
+                        }
+                    }
+                    _ = ping_tick.tick() => {
+                        if ws_tx.send(WsMessage::Ping(Vec::new().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Arc::new(Self {
+            local_server_addr,
+            ws_url,
+            task,
+        }))
+    }
+
+    pub fn is_alive(&self) -> bool {
+        !self.task.is_finished()
+    }
+}
+
+impl Drop for LocalWsUdpBridge {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -617,6 +752,7 @@ impl ConsoleNetClient {
             node_id: node.node_id.clone(),
             addr,
             stun_alt_port: node.stun_alt_port,
+            ws_port: node.ws_port,
             node_pubkey: node.node_pubkey,
         })
     }
@@ -741,6 +877,7 @@ impl ConsoleNetClient {
                 node_id: n.node_id.clone(),
                 addr,
                 stun_alt_port: n.stun_alt_port,
+                ws_port: n.ws_port,
                 node_pubkey: n.node_pubkey,
             })
         };
@@ -782,14 +919,29 @@ pub struct EncryptedUdpPeerSession {
     bulk_cipher: Option<AeadSessionCipher>,
     next_msg_id: u32,
     reassembly: FragmentReassemblyMap,
+    _ws_bridge: Option<Arc<LocalWsUdpBridge>>,
 }
 
 type FragmentReassemblyMap = HashMap<u32, (u16, Vec<Option<Vec<u8>>>)>;
 
 impl EncryptedUdpPeerSession {
+    /// Attaches an optional `LocalWsUdpBridge` so the TCP/WS tunnel stays alive for the session's lifetime.
+    pub fn attach_ws_bridge(&mut self, bridge: Option<Arc<LocalWsUdpBridge>>) {
+        self._ws_bridge = bridge;
+    }
+
+    /// Returns `true` if this session is tunneled through a local UDP <-> WebSocket `/ws/session` bridge.
+    pub fn is_ws_bridged(&self) -> bool {
+        self._ws_bridge.is_some()
+    }
+
     /// Takes the HKDF-derived `Bulk-UDP-Plane` `(bulk_channel_token, AeadSessionCipher)`
     /// so a dedicated `BulkUdpLane` socket can run zero-HoL file transfers concurrently.
+    /// Returns `None` when tunneled over WebSocket so bulk data stays on the primary E2EE tunnel.
     pub fn take_bulk_cipher(&mut self) -> Option<([u8; 16], AeadSessionCipher)> {
+        if self._ws_bridge.is_some() {
+            return None;
+        }
         self.bulk_cipher
             .take()
             .map(|c| (self.bulk_channel_token, c))
@@ -1052,31 +1204,43 @@ pub async fn register_with_signal_server_with_options(
         .map_err(|e| e.to_string())?;
 
     let mut buf = vec![0u8; 8192];
-    let deadline = Instant::now() + Duration::from_secs(6);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut next_retry = Instant::now() + Duration::from_millis(1200);
     loop {
-        let rem = deadline.saturating_duration_since(Instant::now());
+        let now_inst = Instant::now();
+        let rem = deadline.saturating_duration_since(now_inst);
         if rem.is_zero() {
             return Err(format!("RegisterPeer timed out to {server_addr}"));
         }
-        let (n, src) = tokio::time::timeout(rem, socket.recv_from(&mut buf))
-            .await
-            .map_err(|_| format!("RegisterPeer timed out to {server_addr}"))?
-            .map_err(|e| e.to_string())?;
-        if src != server_addr {
-            continue;
-        }
-        if let Ok((env, _)) = decode_frame::<SignalEnvelope>(&buf[..n]) {
-            match env {
-                SignalEnvelope::RegisterAck {
-                    observed_addr,
-                    host_cert,
-                    ..
-                } => return Ok((observed_addr, host_cert)),
-                SignalEnvelope::Error { code, message } => {
-                    return Err(format!("RegisterPeer error {code}: {message}"));
+        let step_wait = rem.min(next_retry.saturating_duration_since(now_inst));
+        match tokio::time::timeout(step_wait, socket.recv_from(&mut buf)).await {
+            Err(_) => {
+                if Instant::now() >= deadline {
+                    return Err(format!("RegisterPeer timed out to {server_addr}"));
                 }
-                _ => {}
+                let _ = socket.send_to(&bytes, server_addr).await;
+                next_retry = Instant::now() + Duration::from_millis(1200);
+                continue;
             }
+            Ok(Ok((n, src))) => {
+                if src != server_addr {
+                    continue;
+                }
+                if let Ok((env, _)) = decode_frame::<SignalEnvelope>(&buf[..n]) {
+                    match env {
+                        SignalEnvelope::RegisterAck {
+                            observed_addr,
+                            host_cert,
+                            ..
+                        } => return Ok((observed_addr, host_cert)),
+                        SignalEnvelope::Error { code, message } => {
+                            return Err(format!("RegisterPeer error {code}: {message}"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Err(e)) => return Err(e.to_string()),
         }
     }
 }
@@ -1169,7 +1333,7 @@ pub async fn connect_to_remote_host_with_mode(
             .map_err(|e| e.to_string())?,
     );
     let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
-    let (mut my_nat_profile, _) = probe_nat_profile(
+    let (mut my_nat_profile, udp_rtt) = probe_nat_profile(
         &socket,
         server_node.addr,
         server_node.stun_alt_addr(),
@@ -1177,17 +1341,58 @@ pub async fn connect_to_remote_host_with_mode(
     )
     .await;
 
-    // Ephemeral outbound controller sockets must NEVER advertise peer_relay_assist = true
-    let (my_pub_addr, _) = register_with_signal_server_with_options(
-        &socket,
-        server_node.addr,
-        client_sk,
-        &my_device_id,
-        group_hash,
-        Some(my_nat_profile.clone()),
-        false,
-    )
-    .await?;
+    let mut ws_bridge: Option<Arc<LocalWsUdpBridge>> = None;
+    let mut effective_server_addr = server_node.addr;
+    let mut effective_mode = mode;
+
+    // Fast-path: if UDP STUN echo succeeded, register directly over UDP; if UDP is blocked
+    // (e.g. TCP-only proxy/TUN or strict firewall), transparently fall back to `/ws/session`.
+    let udp_reg_res = if udp_rtt.is_some() {
+        register_with_signal_server_with_options(
+            &socket,
+            server_node.addr,
+            client_sk,
+            &my_device_id,
+            group_hash,
+            Some(my_nat_profile.clone()),
+            false,
+        )
+        .await
+    } else {
+        Err(format!("UDP STUN unreachable to {}", server_node.addr))
+    };
+
+    let (my_pub_addr, _) = match udp_reg_res {
+        Ok(res) => res,
+        Err(udp_err) => {
+            let ws_url = server_node.ws_session_url();
+            tracing::warn!(
+                server = %server_node.addr,
+                ws_url = %ws_url,
+                error = %udp_err,
+                "Direct UDP signaling failed; falling back to TCP WebSocket /ws/session bridge"
+            );
+            let bridge = LocalWsUdpBridge::connect(ws_url).await.map_err(|ws_err| {
+                format!("{udp_err}; WebSocket fallback failed: {ws_err}")
+            })?;
+            effective_server_addr = bridge.local_server_addr;
+            if effective_mode != ConnectionMode::ForceDirect {
+                effective_mode = ConnectionMode::PeerRelay;
+            }
+            let res = register_with_signal_server_with_options(
+                &socket,
+                effective_server_addr,
+                client_sk,
+                &my_device_id,
+                group_hash,
+                Some(my_nat_profile.clone()),
+                false,
+            )
+            .await?;
+            ws_bridge = Some(bridge);
+            res
+        }
+    };
     if my_nat_profile.public_v4.is_none() && my_pub_addr.is_ipv4() {
         my_nat_profile.public_v4 = Some(my_pub_addr);
     }
@@ -1207,14 +1412,14 @@ pub async fn connect_to_remote_host_with_mode(
             target_device_id,
         ),
         target_device_id: target_device_id.to_owned(),
-        mode,
+        mode: effective_mode,
         controller_profile: my_nat_profile.clone(),
         group_hash,
     };
     socket
         .send_to(
             &encode_frame(&intent).map_err(|e| e.to_string())?,
-            server_node.addr,
+            effective_server_addr,
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -1226,7 +1431,7 @@ pub async fn connect_to_remote_host_with_mode(
             .await
             .map_err(|_| "ConnectIntent timed out waiting for HostCandidatesAck".to_owned())?
             .map_err(|e| e.to_string())?;
-        if src != server_node.addr {
+        if src != effective_server_addr {
             continue;
         }
         if let Ok((env, _)) = decode_frame::<SignalEnvelope>(&buf[..n]) {
@@ -1245,11 +1450,11 @@ pub async fn connect_to_remote_host_with_mode(
     };
 
     let punch_start = Instant::now();
-    let path = match mode {
+    let path = match effective_mode {
         ConnectionMode::PeerRelay => {
             request_blind_relay_path(
                 &socket,
-                server_node.addr,
+                effective_server_addr,
                 session_id,
                 &my_device_id,
                 target_device_id,
@@ -1292,7 +1497,7 @@ pub async fn connect_to_remote_host_with_mode(
                 Err(_) => {
                     request_blind_relay_path(
                         &socket,
-                        server_node.addr,
+                        effective_server_addr,
                         session_id,
                         &my_device_id,
                         target_device_id,
@@ -1335,6 +1540,7 @@ pub async fn connect_to_remote_host_with_mode(
         )),
         next_msg_id: 1,
         reassembly: HashMap::new(),
+        _ws_bridge: ws_bridge,
     })
 }
 
@@ -1392,62 +1598,109 @@ async fn wait_for_host_relay(
 }
 
 /// Host-side: accepts one incoming `WakeAndPunch` (or `PeerRelayReady`) on a registered UDP socket,
-/// optionally servicing blind `PeerRelay` slots (`PeerRelaySlotPrepare` + `0x52` packets) while idle.
-pub async fn accept_incoming_p2p_session_with_relay(
+/// periodically refreshing `RegisterPeer` every 30s to prevent server TTL eviction and optionally
+/// servicing blind `PeerRelay` slots (`PeerRelaySlotPrepare` + `0x52` packets) while idle.
+#[allow(clippy::too_many_arguments)]
+pub async fn accept_incoming_p2p_session_with_keepalive(
     socket: Arc<UdpSocket>,
     server_addr: SocketAddr,
     host_sk: &SigningKey,
     host_device_id: &str,
-    host_cert: HostCertificateWire,
+    mut host_cert: HostCertificateWire,
     peer_relay: Option<Arc<BlindPeerRelayNode>>,
+    nat_profile: Option<NatProfile>,
+    group_hash: Option<[u8; 32]>,
+    ws_bridge: Option<Arc<LocalWsUdpBridge>>,
 ) -> Result<EncryptedUdpPeerSession, String> {
     let mut buf = vec![0u8; 65_536];
+    let mut refresh_tick = tokio::time::interval(Duration::from_secs(30));
+    refresh_tick.tick().await;
+    let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
+    let peer_relay_assist = peer_relay.is_some() && ws_bridge.is_none();
+
     let (session_id, peer_device_id, requested_mode, controller_profile) = loop {
-        let (n, src) = socket
-            .recv_from(&mut buf)
-            .await
-            .map_err(|e| e.to_string())?;
-        let raw = &buf[..n];
-        // Service blind PeerRelay forwarding when configured on this host socket.
-        if raw.first() == Some(&PEER_RELAY_MAGIC)
-            && let Some(relay) = &peer_relay
-        {
-            if let Some((dst, out)) = relay.route_datagram(src, raw, now_unix()) {
-                let _ = socket.send_to(&out, dst).await;
+        tokio::select! {
+            _ = refresh_tick.tick() => {
+                if let Some(ref br) = ws_bridge
+                    && !br.is_alive()
+                {
+                    return Err("WebSocket signaling bridge closed".into());
+                }
+                let now = now_unix();
+                let profile = nat_profile.clone().unwrap_or_else(|| NatProfile {
+                    mapping: NatMappingKind::EndpointIndependent,
+                    public_v4: None,
+                    public_v6: None,
+                    upnp_mapped_v4: None,
+                    lan_addrs: gather_lan_candidates(local_port),
+                });
+                let reg = SignalEnvelope::RegisterPeer {
+                    device_id: host_device_id.to_owned(),
+                    identity_pubkey: host_sk.verifying_key().to_bytes(),
+                    issued_at_unix: now,
+                    pop_signature: sign_register_pop(host_sk, host_device_id, now),
+                    nat_profile: profile,
+                    peer_relay_assist,
+                    max_relay_kbps: if peer_relay_assist { 10_000 } else { 0 },
+                    group_hash,
+                };
+                if let Ok(bytes) = encode_frame(&reg) {
+                    let _ = socket.send_to(&bytes, server_addr).await;
+                }
             }
-            continue;
-        }
-        if src != server_addr {
-            continue;
-        }
-        if let Ok((env, _)) = decode_frame::<SignalEnvelope>(raw) {
-            match env {
-                SignalEnvelope::WakeAndPunch {
-                    session_id,
-                    from_device_id,
-                    mode,
-                    controller_profile,
-                } => break (session_id, from_device_id, mode, controller_profile),
-                SignalEnvelope::PeerRelaySlotPrepare { grant } => {
-                    if let Some(relay) = &peer_relay {
-                        if let Err(err) = relay.authorize_slot(&grant, now_unix()) {
-                            tracing::warn!(error = %err, "Rejected invalid PeerRelaySlotPrepare grant");
-                        } else {
-                            tracing::info!(
-                                grant_id = %grant.payload.grant_id,
-                                max_kbps = grant.payload.max_kbps,
-                                "Authorized blind PeerRelay slot on host socket"
-                            );
+            recv_res = socket.recv_from(&mut buf) => {
+                let (n, src) = recv_res.map_err(|e| e.to_string())?;
+                let raw = &buf[..n];
+                // Service blind PeerRelay forwarding when configured on this host socket.
+                if raw.first() == Some(&PEER_RELAY_MAGIC)
+                    && let Some(relay) = &peer_relay
+                {
+                    if let Some((dst, out)) = relay.route_datagram(src, raw, now_unix()) {
+                        let _ = socket.send_to(&out, dst).await;
+                    }
+                    continue;
+                }
+                if src != server_addr {
+                    continue;
+                }
+                if let Ok((env, _)) = decode_frame::<SignalEnvelope>(raw) {
+                    match env {
+                        SignalEnvelope::RegisterAck { host_cert: refreshed, .. } => {
+                            host_cert = refreshed;
                         }
+                        SignalEnvelope::WakeAndPunch {
+                            session_id,
+                            from_device_id,
+                            mode,
+                            controller_profile,
+                        } => break (session_id, from_device_id, mode, controller_profile),
+                        SignalEnvelope::PeerRelaySlotPrepare { grant } => {
+                            if let Some(relay) = &peer_relay {
+                                if let Err(err) = relay.authorize_slot(&grant, now_unix()) {
+                                    tracing::warn!(error = %err, "Rejected invalid PeerRelaySlotPrepare grant");
+                                } else {
+                                    tracing::info!(
+                                        grant_id = %grant.payload.grant_id,
+                                        max_kbps = grant.payload.max_kbps,
+                                        "Authorized blind PeerRelay slot on host socket"
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                _ => {}
             }
         }
     };
 
     let punch_start = Instant::now();
-    let path = match requested_mode {
+    let effective_mode = if ws_bridge.is_some() && requested_mode != ConnectionMode::ForceDirect {
+        ConnectionMode::PeerRelay
+    } else {
+        requested_mode
+    };
+    let path = match effective_mode {
         ConnectionMode::PeerRelay => wait_for_host_relay(&socket, server_addr, session_id).await?,
         ConnectionMode::ForceDirect => {
             let candidates = build_punch_candidates(&controller_profile, 64, 42);
@@ -1507,10 +1760,35 @@ pub async fn accept_incoming_p2p_session_with_relay(
                 )),
                 next_msg_id: 1,
                 reassembly: HashMap::new(),
+                _ws_bridge: ws_bridge,
             });
         }
     }
     Err("Host E2EE handshake timed out waiting for ClientKeyExchange".into())
+}
+
+/// Host-side: accepts one incoming `WakeAndPunch` (or `PeerRelayReady`) on a registered UDP socket,
+/// optionally servicing blind `PeerRelay` slots (`PeerRelaySlotPrepare` + `0x52` packets) while idle.
+pub async fn accept_incoming_p2p_session_with_relay(
+    socket: Arc<UdpSocket>,
+    server_addr: SocketAddr,
+    host_sk: &SigningKey,
+    host_device_id: &str,
+    host_cert: HostCertificateWire,
+    peer_relay: Option<Arc<BlindPeerRelayNode>>,
+) -> Result<EncryptedUdpPeerSession, String> {
+    accept_incoming_p2p_session_with_keepalive(
+        socket,
+        server_addr,
+        host_sk,
+        host_device_id,
+        host_cert,
+        peer_relay,
+        None,
+        None,
+        None,
+    )
+    .await
 }
 
 /// Host-side convenience wrapper without blind PeerRelay assistance.

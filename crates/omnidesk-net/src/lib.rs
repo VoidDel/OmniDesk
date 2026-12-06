@@ -27,7 +27,8 @@ pub use netmap::{DnsBootstrapHint, NetMapError, NetMapStore, parse_dns_bootstrap
 pub use p2p_session::{
     CLIENT_USER_AGENT, ConsoleAuthSession, ConsoleNetClient, DEFAULT_CONSOLE_URL,
     DIRECT_E2EE_MAGIC, DiscoveredSignalNode, EncryptedUdpPeerSession, HostAuthPolicy,
-    P2pTransportPath, accept_incoming_p2p_session, accept_incoming_p2p_session_with_relay,
+    LocalWsUdpBridge, P2pTransportPath, accept_incoming_p2p_session,
+    accept_incoming_p2p_session_with_keepalive, accept_incoming_p2p_session_with_relay,
     authenticate_client_session, authenticate_host_session, connect_to_remote_host,
     connect_to_remote_host_with_mode, load_or_generate_access_code,
     load_or_generate_device_identity, probe_nat_profile, probe_stun_echo,
