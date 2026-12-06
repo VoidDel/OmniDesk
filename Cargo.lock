@@ -3151,6 +3151,7 @@ name = "omnidesk-media"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "libc",
  "lz4_flex",
  "omnidesk-proto",
  "parking_lot",
@@ -3239,6 +3240,11 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "omnidesk-core",
+ "omnidesk-crypto",
+ "omnidesk-fs",
+ "omnidesk-input",
+ "omnidesk-media",
+ "omnidesk-net",
  "omnidesk-privacy",
  "omnidesk-proto",
  "parking_lot",

@@ -46,7 +46,39 @@ pub fn sanitize_relative_path(rel: &str) -> Result<PathBuf, FsError> {
     let mut clean = PathBuf::new();
     for comp in candidate.components() {
         match comp {
-            Component::Normal(seg) => clean.push(seg),
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                let stem = s.split('.').next().unwrap_or("").to_ascii_uppercase();
+                let reserved = matches!(
+                    stem.as_str(),
+                    "CON"
+                        | "PRN"
+                        | "AUX"
+                        | "NUL"
+                        | "COM1"
+                        | "COM2"
+                        | "COM3"
+                        | "COM4"
+                        | "COM5"
+                        | "COM6"
+                        | "COM7"
+                        | "COM8"
+                        | "COM9"
+                        | "LPT1"
+                        | "LPT2"
+                        | "LPT3"
+                        | "LPT4"
+                        | "LPT5"
+                        | "LPT6"
+                        | "LPT7"
+                        | "LPT8"
+                        | "LPT9"
+                );
+                if reserved {
+                    return Err(FsError::UnsafePath(rel.to_owned()));
+                }
+                clean.push(seg);
+            }
             _ => return Err(FsError::UnsafePath(rel.to_owned())),
         }
     }
@@ -159,8 +191,8 @@ impl ResumableReceiver {
         if let Some(parent) = final_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let part_path = final_path.with_extension("omnipart");
-        let digest_path = final_path.with_extension("omnipart.digest");
+        let part_path = PathBuf::from(format!("{}.omnipart", final_path.display()));
+        let digest_path = PathBuf::from(format!("{}.omnipart.digest", final_path.display()));
 
         let sidecar = if digest_path.exists() && part_path.exists() {
             let raw = fs::read(&digest_path)?;

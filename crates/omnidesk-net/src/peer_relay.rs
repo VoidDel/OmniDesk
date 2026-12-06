@@ -17,6 +17,9 @@ struct RelaySlot {
     leg_b: Option<SocketAddr>,
     bytes_forwarded: u64,
     max_bytes: u64,
+    max_bytes_per_sec: u64,
+    window_sec: i64,
+    window_bytes: u64,
     expires_at_unix: i64,
 }
 
@@ -36,6 +39,12 @@ impl BlindPeerRelayNode {
         }
     }
 
+    pub fn from_pubkey_bytes(pubkey_bytes: &[u8; 32], max_slots: usize) -> Result<Self, String> {
+        let vk = VerifyingKey::from_bytes(pubkey_bytes)
+            .map_err(|_| "invalid signaling Ed25519 public key bytes".to_owned())?;
+        Ok(Self::new(vk, max_slots))
+    }
+
     /// Registers an authorized splice slot after verifying the signaling server's Ed25519 grant.
     pub fn authorize_slot(
         &self,
@@ -43,11 +52,13 @@ impl BlindPeerRelayNode {
         now_unix: i64,
     ) -> Result<(), String> {
         verify_peer_relay_grant(&self.signal_vk, grant, now_unix).map_err(|e| e.to_string())?;
+        self.slots.retain(|_, s| now_unix <= s.expires_at_unix);
         if self.slots.len() >= self.max_slots
             && !self.slots.contains_key(&grant.payload.session_tag)
         {
             return Err("peer relay slot capacity reached".to_owned());
         }
+        let max_bytes_per_sec = u64::from(grant.payload.max_kbps.max(64)).saturating_mul(1000) / 8;
         self.slots.insert(
             grant.payload.session_tag,
             RelaySlot {
@@ -55,6 +66,9 @@ impl BlindPeerRelayNode {
                 leg_b: None,
                 bytes_forwarded: 0,
                 max_bytes: grant.payload.max_bytes,
+                max_bytes_per_sec,
+                window_sec: now_unix,
+                window_bytes: 0,
                 expires_at_unix: grant.payload.expires_at_unix,
             },
         );
@@ -98,6 +112,15 @@ impl BlindPeerRelayNode {
         if next_bytes > slot.max_bytes {
             return None;
         }
+        if slot.window_sec != now_unix {
+            slot.window_sec = now_unix;
+            slot.window_bytes = 0;
+        }
+        let next_window = slot.window_bytes.saturating_add(datagram.len() as u64);
+        if slot.max_bytes_per_sec > 0 && next_window > slot.max_bytes_per_sec {
+            return None;
+        }
+        slot.window_bytes = next_window;
         slot.bytes_forwarded = next_bytes;
         Some((dst, encode_blind_relay_packet(&tag, ciphertext).to_vec()))
     }

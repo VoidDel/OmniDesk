@@ -2,17 +2,26 @@
 
 use clap::Parser;
 use omnidesk_crypto::generate_one_time_code;
-use omnidesk_fs::list_local_directory;
+use omnidesk_fs::{
+    FileTransferManifest, ResumableReceiver, TransferChunkWire, build_chunks_for_bytes,
+    list_local_directory,
+};
 use omnidesk_input::{InputSink, RecordedInputSink};
 use omnidesk_media::{FrameSource, SyntheticFrameSource, TileDeltaDecoder, TileDeltaEncoder};
+#[cfg(not(unix))]
+use omnidesk_net::DEFAULT_WINDOWS_IPC_ADDR;
 use omnidesk_net::{
-    ConsoleNetClient, DEFAULT_CONSOLE_URL, DEFAULT_UNIX_IPC_SOCKET, DEFAULT_WINDOWS_IPC_ADDR,
-    DaemonControllerInfo, DaemonIpcRequest, DaemonIpcResponse, DaemonStatusSnapshot,
-    DaemonTransferInfo, EncryptedUdpPeerSession, FALLBACK_UNIX_IPC_SOCKET, HostAuthPolicy,
-    P2pTransportPath, accept_incoming_p2p_session, authenticate_client_session,
-    authenticate_host_session, connect_to_remote_host, load_or_generate_access_code,
-    load_or_generate_device_identity, register_with_signal_server,
+    BlindPeerRelayNode, ConsoleNetClient, DEFAULT_CONSOLE_URL, DaemonControllerInfo,
+    DaemonIpcEnvelope, DaemonIpcRequest, DaemonIpcResponse, DaemonStatusSnapshot,
+    DaemonTransferInfo, EncryptedUdpPeerSession, HostAuthPolicy, NodeScheduler, P2pTransportPath,
+    accept_incoming_p2p_session_with_relay, authenticate_client_session, authenticate_host_session,
+    connect_to_remote_host, load_or_generate_access_code, load_or_generate_device_identity,
+    load_or_generate_ipc_token, probe_nat_profile, register_with_signal_server_with_options,
+    verify_ipc_token,
 };
+#[cfg(unix)]
+use omnidesk_net::{DEFAULT_UNIX_IPC_SOCKET, FALLBACK_UNIX_IPC_SOCKET};
+use omnidesk_privacy::PrivacyManager;
 use omnidesk_proto::{
     ChromaSubsampling, CodecFormat, DisplayInfoWire, RemoteDirEntryWire, SessionMessage,
 };
@@ -114,14 +123,28 @@ async fn resolve_console_node(
     device_name: &str,
 ) -> Result<(omnidesk_net::DiscoveredSignalNode, Option<[u8; 32]>), String> {
     let client = ConsoleNetClient::new(&cli.console_url)?;
+    let mut scheduler = NodeScheduler::default();
+    let cache_path = cli.data_dir.join("netmap.cache.bin");
     if let (Some(user), Some(pass)) = (&cli.username, &cli.password) {
         let auth = client.login(user, pass, device_name).await?;
         let netmap = client.fetch_account_netmap(&auth.access_token).await?;
-        let node = ConsoleNetClient::select_online_node(&netmap)?;
+        let (node, _, _) = ConsoleNetClient::probe_and_select_nodes(
+            &netmap,
+            None,
+            Some(&cache_path),
+            &mut scheduler,
+        )
+        .await?;
         Ok((node, auth.group_hash))
     } else {
         let netmap = client.fetch_public_netmap().await?;
-        let node = ConsoleNetClient::select_online_node(&netmap)?;
+        let (node, _, _) = ConsoleNetClient::probe_and_select_nodes(
+            &netmap,
+            None,
+            Some(&cache_path),
+            &mut scheduler,
+        )
+        .await?;
         Ok((node, None))
     }
 }
@@ -133,7 +156,13 @@ fn open_host_capture_and_input() -> (Box<dyn FrameSource>, Box<dyn InputSink>, u
         if let Ok(x11_src) = omnidesk_media::X11FrameSource::open(0) {
             let (w, h) = x11_src.output_dimensions();
             let (nw, nh) = x11_src.native_dimensions();
-            tracing::info!(native_w = nw, native_h = nh, stream_w = w, stream_h = h, "Opened live X11 desktop capture (native resolution)");
+            tracing::info!(
+                native_w = nw,
+                native_h = nh,
+                stream_w = w,
+                stream_h = h,
+                "Opened live X11 desktop capture (native resolution)"
+            );
             let input: Box<dyn InputSink> = match omnidesk_input::X11InputSink::open(w, h) {
                 Ok(sink) => Box::new(sink),
                 Err(e) => {
@@ -145,7 +174,13 @@ fn open_host_capture_and_input() -> (Box<dyn FrameSource>, Box<dyn InputSink>, u
         }
     }
     let src = SyntheticFrameSource::new(1280, 720);
-    (Box::new(src), Box::new(RecordedInputSink::new()), 1280, 720, false)
+    (
+        Box::new(src),
+        Box::new(RecordedInputSink::new()),
+        1280,
+        720,
+        false,
+    )
 }
 
 async fn bridge_tcp_over_session(
@@ -238,6 +273,7 @@ impl HostRuntimePolicy {
 struct HostRuntimeState {
     device_id: String,
     data_dir: PathBuf,
+    ipc_token: String,
     started_at: Instant,
     signal_server: String,
     observed_public_addr: RwLock<Option<String>>,
@@ -281,7 +317,10 @@ impl HostRuntimeState {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&code_path, std::fs::Permissions::from_mode(0o600));
+                    let _ = std::fs::set_permissions(
+                        &code_path,
+                        std::fs::Permissions::from_mode(0o600),
+                    );
                 }
                 tracing::info!(device_id = %self.device_id, "Rotated host access code via local IPC");
                 DaemonIpcResponse::AccessCode { code: next }
@@ -358,10 +397,18 @@ where
     if let Ok(n) = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line)).await
         && n.unwrap_or(0) > 0
     {
-        let resp = match serde_json::from_str::<DaemonIpcRequest>(line.trim()) {
-            Ok(req) => runtime.handle_ipc(req),
+        let resp = match serde_json::from_str::<DaemonIpcEnvelope>(line.trim()) {
+            Ok(env) => {
+                if verify_ipc_token(&env.auth_token, &runtime.ipc_token) {
+                    runtime.handle_ipc(env.request)
+                } else {
+                    DaemonIpcResponse::Error {
+                        message: "unauthorized local IPC token".to_owned(),
+                    }
+                }
+            }
             Err(e) => DaemonIpcResponse::Error {
-                message: format!("invalid IPC request: {e}"),
+                message: format!("invalid IPC request envelope: {e}"),
             },
         };
         if let Ok(out) = serde_json::to_string(&resp) {
@@ -387,11 +434,12 @@ fn spawn_daemon_ipc_server(runtime: Arc<HostRuntimeState>) {
                 let path = PathBuf::from(path_str);
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent)?;
-                    let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755));
+                    let _ =
+                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
                 }
                 let _ = std::fs::remove_file(&path);
                 let listener = UnixListener::bind(&path)?;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666));
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
                 Ok((listener, path))
             };
 
@@ -457,12 +505,15 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
             (generated, format!("file:{code_file}"))
         }
     };
-    let (node, group_hash) = resolve_console_node(cli, &format!("omnidesk-host-{device_id}")).await?;
+    let (node, group_hash) =
+        resolve_console_node(cli, &format!("omnidesk-host-{device_id}")).await?;
+    let ipc_token = load_or_generate_ipc_token()?;
     let initial_policy = HostRuntimePolicy::load_or_default(&cli.data_dir, cli);
     let (disconnect_tx, mut disconnect_rx) = watch::channel(0u64);
     let runtime = Arc::new(HostRuntimeState {
         device_id: device_id.clone(),
         data_dir: cli.data_dir.clone(),
+        ipc_token,
         started_at: Instant::now(),
         signal_server: node.addr.to_string(),
         observed_public_addr: RwLock::new(None),
@@ -473,6 +524,11 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
         disconnect_tx,
     });
     spawn_daemon_ipc_server(Arc::clone(&runtime));
+    let peer_relay = BlindPeerRelayNode::from_pubkey_bytes(&node.node_pubkey, 8)
+        .ok()
+        .map(Arc::new);
+    let privacy = PrivacyManager::with_system_adapter();
+    let recv_dir = cli.data_dir.join("received-files");
 
     tracing::info!(
         device_id = %device_id,
@@ -480,7 +536,8 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
         signal_node = %node.node_id,
         signal_addr = %node.addr,
         auth_mode = %password_source,
-        "Resolved signal node from Console SignedNetMap (access password authentication enforced, local IPC active)"
+        peer_relay_ready = peer_relay.is_some(),
+        "Resolved signal node from Console SignedNetMap (access password authentication enforced, authenticated IPC & PeerRelay active)"
     );
 
     let mut failed_auth: HashMap<String, (u32, Instant)> = HashMap::new();
@@ -491,8 +548,19 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                 .await
                 .map_err(|e| e.to_string())?,
         );
-        let (obs_addr, host_cert) =
-            register_with_signal_server(&socket, node.addr, &sk, &device_id, group_hash).await?;
+        let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
+        let (nat_profile, _) =
+            probe_nat_profile(&socket, node.addr, node.stun_alt_addr(), local_port).await;
+        let (obs_addr, host_cert) = register_with_signal_server_with_options(
+            &socket,
+            node.addr,
+            &sk,
+            &device_id,
+            group_hash,
+            Some(nat_profile),
+            peer_relay.is_some(),
+        )
+        .await?;
         *runtime.observed_public_addr.write() = Some(obs_addr.to_string());
         tracing::info!(
             device_id = %device_id,
@@ -505,12 +573,13 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
             node.addr
         );
 
-        match accept_incoming_p2p_session(
+        match accept_incoming_p2p_session_with_relay(
             Arc::clone(&socket),
             node.addr,
             &sk,
             &device_id,
             host_cert,
+            peer_relay.clone(),
         )
         .await
         {
@@ -563,29 +632,28 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                     expected_codes: &[live_code.as_str()],
                 };
 
-                let auth_method = match authenticate_host_session(&mut session, &auth_policy, displays)
-                    .await
-                {
-                    Ok(method) => method,
-                    Err(err) => {
-                        if live_policy.allow_incoming_control {
-                            let entry = failed_auth
-                                .entry(session.peer_device_id.clone())
-                                .or_insert((0, Instant::now()));
-                            entry.0 = entry.0.saturating_add(1);
-                            entry.1 = Instant::now();
+                let auth_method =
+                    match authenticate_host_session(&mut session, &auth_policy, displays).await {
+                        Ok(method) => method,
+                        Err(err) => {
+                            if live_policy.allow_incoming_control {
+                                let entry = failed_auth
+                                    .entry(session.peer_device_id.clone())
+                                    .or_insert((0, Instant::now()));
+                                entry.0 = entry.0.saturating_add(1);
+                                entry.1 = Instant::now();
+                            }
+                            tracing::warn!(
+                                session_id = %session.session_id,
+                                peer = %session.peer_device_id,
+                                allow_control = live_policy.allow_incoming_control,
+                                allow_same_account_direct = live_policy.allow_same_account_direct,
+                                error = %err,
+                                "Rejected remote session"
+                            );
+                            continue;
                         }
-                        tracing::warn!(
-                            session_id = %session.session_id,
-                            peer = %session.peer_device_id,
-                            allow_control = live_policy.allow_incoming_control,
-                            allow_same_account_direct = live_policy.allow_same_account_direct,
-                            error = %err,
-                            "Rejected remote session"
-                        );
-                        continue;
-                    }
-                };
+                    };
                 failed_auth.remove(&session.peer_device_id);
 
                 let mut enc_w = cap_w;
@@ -608,6 +676,8 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                 });
                 // Clear any pending disconnect trigger before entering active session loop.
                 let _ = disconnect_rx.borrow_and_update();
+                let mut active_receivers: HashMap<String, ResumableReceiver> = HashMap::new();
+                let privacy_session_tag = (session.session_id.as_u128() as u64).max(1);
 
                 tracing::info!(
                     session_id = %session.session_id,
@@ -812,20 +882,279 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                                         let _ = child.wait();
                                     }
                                 }
-                                tracing::debug!(bytes = text.len(), "Received remote clipboard sync");
+                                tracing::debug!(
+                                    bytes = text.len(),
+                                    "Received remote clipboard sync"
+                                );
+                            }
+                        }
+                        Ok(SessionMessage::PrivacyModeToggle { enable }) => {
+                            let now_ms = now_epoch_ms();
+                            let res = if enable {
+                                privacy.activate(privacy_session_tag, now_ms)
+                            } else {
+                                privacy.deactivate(privacy_session_tag)
+                            };
+                            if res.is_ok()
+                                && let Some(c) = runtime
+                                    .controllers
+                                    .write()
+                                    .iter_mut()
+                                    .find(|c| c.session_id == session_id_str)
+                            {
+                                c.privacy_active = enable;
+                            }
+                        }
+                        Ok(SessionMessage::FileTransferOffer {
+                            transfer_id,
+                            relative_path,
+                            total_bytes,
+                            chunk_size,
+                            total_chunks,
+                            mtime_unix,
+                            file_blake3_hex,
+                            compressed,
+                        }) => {
+                            if !runtime.policy.read().allow_file_transfer {
+                                let _ = session
+                                    .send_message(&SessionMessage::FileTransferComplete {
+                                        transfer_id,
+                                        success: false,
+                                        message: Some(
+                                            "File transfer disabled by host policy".into(),
+                                        ),
+                                    })
+                                    .await;
+                                continue;
+                            }
+                            let manifest = FileTransferManifest {
+                                transfer_id: transfer_id.clone(),
+                                relative_path: relative_path.clone(),
+                                total_bytes,
+                                chunk_size,
+                                total_chunks,
+                                mtime_unix,
+                                file_blake3_hex,
+                                compressed,
+                            };
+                            match ResumableReceiver::open(&recv_dir, manifest) {
+                                Ok(rx) => {
+                                    active_receivers.insert(transfer_id.clone(), rx);
+                                    let mut transfers = runtime.transfers.write();
+                                    transfers.insert(
+                                        0,
+                                        DaemonTransferInfo {
+                                            transfer_id,
+                                            session_id: session_id_str.clone(),
+                                            peer_device_id: session.peer_device_id.clone(),
+                                            direction: "upload".to_owned(),
+                                            file_name: relative_path.clone(),
+                                            source_path: "remote".to_owned(),
+                                            target_path: recv_dir
+                                                .join(&relative_path)
+                                                .display()
+                                                .to_string(),
+                                            bytes_total: total_bytes,
+                                            bytes_transferred: 0,
+                                            status: "in_progress".to_owned(),
+                                            started_at_ms: now_epoch_ms(),
+                                        },
+                                    );
+                                    transfers.truncate(64);
+                                }
+                                Err(err) => {
+                                    let _ = session
+                                        .send_message(&SessionMessage::FileTransferComplete {
+                                            transfer_id,
+                                            success: false,
+                                            message: Some(err.to_string()),
+                                        })
+                                        .await;
+                                }
+                            }
+                        }
+                        Ok(SessionMessage::FileTransferChunk {
+                            transfer_id,
+                            chunk_index,
+                            uncompressed_len,
+                            chunk_blake3,
+                            compressed,
+                            payload,
+                        }) => {
+                            if let Some(rx) = active_receivers.get_mut(&transfer_id) {
+                                let wire = TransferChunkWire {
+                                    chunk_index,
+                                    uncompressed_len,
+                                    chunk_blake3,
+                                    compressed,
+                                    payload,
+                                };
+                                match rx.write_chunk(&wire) {
+                                    Ok(()) => {
+                                        if let Some(t) = runtime
+                                            .transfers
+                                            .write()
+                                            .iter_mut()
+                                            .find(|t| t.transfer_id == transfer_id)
+                                        {
+                                            t.bytes_transferred = t
+                                                .bytes_transferred
+                                                .saturating_add(u64::from(uncompressed_len))
+                                                .min(t.bytes_total);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(transfer_id = %transfer_id, error = %err, "Failed writing incoming file chunk");
+                                    }
+                                }
+                            }
+                        }
+                        Ok(SessionMessage::FileTransferComplete { transfer_id, .. }) => {
+                            if let Some(rx) = active_receivers.remove(&transfer_id) {
+                                let (ok, msg) = match rx.finalize() {
+                                    Ok(final_path) => {
+                                        (true, Some(final_path.display().to_string()))
+                                    }
+                                    Err(err) => (false, Some(err.to_string())),
+                                };
+                                if let Some(t) = runtime
+                                    .transfers
+                                    .write()
+                                    .iter_mut()
+                                    .find(|t| t.transfer_id == transfer_id)
+                                {
+                                    t.status = if ok { "completed" } else { "failed" }.to_owned();
+                                    if ok {
+                                        t.bytes_transferred = t.bytes_total;
+                                    }
+                                }
+                                let _ = session
+                                    .send_message(&SessionMessage::FileTransferComplete {
+                                        transfer_id,
+                                        success: ok,
+                                        message: msg,
+                                    })
+                                    .await;
+                            }
+                        }
+                        Ok(SessionMessage::FileDownloadRequest {
+                            request_id,
+                            remote_path,
+                        }) => {
+                            let transfer_id = format!("dl-{request_id}");
+                            if !runtime.policy.read().allow_file_transfer {
+                                let _ = session
+                                    .send_message(&SessionMessage::FileTransferComplete {
+                                        transfer_id,
+                                        success: false,
+                                        message: Some(
+                                            "File transfer disabled by host policy".into(),
+                                        ),
+                                    })
+                                    .await;
+                                continue;
+                            }
+                            let path = std::path::Path::new(&remote_path);
+                            let file_name = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("download.bin")
+                                .to_owned();
+                            match std::fs::read(path) {
+                                Ok(bytes) => {
+                                    let mtime_unix = std::fs::metadata(path)
+                                        .and_then(|m| m.modified())
+                                        .ok()
+                                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                        .map_or(0, |d| d.as_secs() as i64);
+                                    match build_chunks_for_bytes(
+                                        &transfer_id,
+                                        &file_name,
+                                        &bytes,
+                                        mtime_unix,
+                                        24 * 1024,
+                                    ) {
+                                        Ok((manifest, chunks)) => {
+                                            let _ = session
+                                                .send_message(&SessionMessage::FileTransferOffer {
+                                                    transfer_id: manifest.transfer_id.clone(),
+                                                    relative_path: manifest.relative_path.clone(),
+                                                    total_bytes: manifest.total_bytes,
+                                                    chunk_size: manifest.chunk_size,
+                                                    total_chunks: manifest.total_chunks,
+                                                    mtime_unix: manifest.mtime_unix,
+                                                    file_blake3_hex: manifest.file_blake3_hex,
+                                                    compressed: manifest.compressed,
+                                                })
+                                                .await;
+                                            for ch in chunks {
+                                                let _ = session
+                                                    .send_message(
+                                                        &SessionMessage::FileTransferChunk {
+                                                            transfer_id: manifest
+                                                                .transfer_id
+                                                                .clone(),
+                                                            chunk_index: ch.chunk_index,
+                                                            uncompressed_len: ch.uncompressed_len,
+                                                            chunk_blake3: ch.chunk_blake3,
+                                                            compressed: ch.compressed,
+                                                            payload: ch.payload,
+                                                        },
+                                                    )
+                                                    .await;
+                                            }
+                                            let _ = session
+                                                .send_message(
+                                                    &SessionMessage::FileTransferComplete {
+                                                        transfer_id: manifest.transfer_id,
+                                                        success: true,
+                                                        message: Some(format!(
+                                                            "Sent {} bytes",
+                                                            manifest.total_bytes
+                                                        )),
+                                                    },
+                                                )
+                                                .await;
+                                        }
+                                        Err(err) => {
+                                            let _ = session
+                                                .send_message(
+                                                    &SessionMessage::FileTransferComplete {
+                                                        transfer_id,
+                                                        success: false,
+                                                        message: Some(err.to_string()),
+                                                    },
+                                                )
+                                                .await;
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    let _ = session
+                                        .send_message(&SessionMessage::FileTransferComplete {
+                                            transfer_id,
+                                            success: false,
+                                            message: Some(err.to_string()),
+                                        })
+                                        .await;
+                                }
                             }
                         }
                         Ok(SessionMessage::SessionClose) => {
                             tracing::info!(session_id = %session.session_id, "Peer closed E2EE session cleanly");
                             break;
                         }
-                        Ok(_) => {}
+                        Ok(_) => {
+                            let _ = privacy.poll_watchdog(now_epoch_ms());
+                        }
                         Err(e) => {
                             tracing::info!(session_id = %session.session_id, reason = %e, "Session ended");
                             break;
                         }
                     }
+                    let _ = privacy.heartbeat(privacy_session_tag, now_epoch_ms());
                 }
+                let _ = privacy.deactivate(privacy_session_tag);
                 runtime
                     .controllers
                     .write()
@@ -915,7 +1244,10 @@ async fn run_connect(cli: &Cli, target_device_id: &str) -> Result<(), String> {
                 ppm.push(px[2]);
             }
             std::fs::write(ppm_path, &ppm).map_err(|e| e.to_string())?;
-            println!("[CTRL] Saved remote XFCE screenshot to {}", ppm_path.display());
+            println!(
+                "[CTRL] Saved remote XFCE screenshot to {}",
+                ppm_path.display()
+            );
         }
 
         // Inject a real pointer move into remote XFCE desktop and request delta frame

@@ -2,6 +2,8 @@
 //! background daemon with the `omnidesk-desktop` GUI (Unix Domain Socket on Linux/macOS,
 //! loopback TCP on Windows).
 
+use rand::RngCore;
+use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -80,6 +82,13 @@ pub enum DaemonIpcRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonIpcEnvelope {
+    pub auth_token: String,
+    pub request: DaemonIpcRequest,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DaemonIpcResponse {
     Status { snapshot: DaemonStatusSnapshot },
@@ -87,6 +96,104 @@ pub enum DaemonIpcResponse {
     PolicyUpdated { snapshot: DaemonStatusSnapshot },
     Disconnected { count: usize },
     Error { message: String },
+}
+
+/// Resolves the per-user local IPC authentication token file path.
+pub fn default_ipc_token_path() -> PathBuf {
+    if let Ok(explicit) = std::env::var("OMNIDESK_IPC_TOKEN_FILE") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        return PathBuf::from(local_app_data)
+            .join("OmniDesk")
+            .join("ipc.token");
+    }
+    #[cfg(unix)]
+    if let Ok(xdg_runtime) = std::env::var("XDG_RUNTIME_DIR") {
+        return PathBuf::from(xdg_runtime)
+            .join("omnidesk")
+            .join("ipc.token");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("omnidesk")
+            .join("ipc.token");
+    }
+    std::env::temp_dir().join("omnidesk-ipc.token")
+}
+
+/// Loads or creates a 256-bit hex IPC authentication token with strict owner-only permissions.
+pub fn load_or_generate_ipc_token() -> Result<String, String> {
+    if let Ok(env_tok) = std::env::var("OMNIDESK_IPC_TOKEN") {
+        let trimmed = env_tok.trim();
+        if trimmed.len() >= 16 {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    let path = default_ipc_token_path();
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        let trimmed = raw.trim();
+        if trimmed.len() >= 32 {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    let mut token = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(token, "{b:02x}");
+    }
+    std::fs::write(&path, format!("{token}\n")).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(token)
+}
+
+/// Reads the existing local IPC authentication token for client requests.
+pub fn read_ipc_token() -> Option<String> {
+    if let Ok(env_tok) = std::env::var("OMNIDESK_IPC_TOKEN") {
+        let trimmed = env_tok.trim();
+        if trimmed.len() >= 16 {
+            return Some(trimmed.to_owned());
+        }
+    }
+    let path = default_ipc_token_path();
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| s.len() >= 32)
+}
+
+/// Constant-time verification of an incoming IPC authentication token.
+pub fn verify_ipc_token(provided: &str, expected: &str) -> bool {
+    let a = provided.as_bytes();
+    let b = expected.as_bytes();
+    if a.len() != b.len() || a.is_empty() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// Resolves the preferred Unix socket path to connect to (`OMNIDESK_IPC_SOCKET`, then system socket, then fallback).
@@ -103,9 +210,14 @@ pub fn candidate_unix_socket_paths() -> Vec<PathBuf> {
     out
 }
 
-/// Sends a single JSON-RPC request to the local `omnidesk-service` daemon with a short timeout.
+/// Sends a single authenticated JSON-RPC request to the local `omnidesk-service` daemon.
 pub async fn send_daemon_ipc_request(req: &DaemonIpcRequest) -> Result<DaemonIpcResponse, String> {
-    let payload = serde_json::to_string(req).map_err(|e| e.to_string())?;
+    let auth_token = read_ipc_token().unwrap_or_default();
+    let envelope = DaemonIpcEnvelope {
+        auth_token,
+        request: req.clone(),
+    };
+    let payload = serde_json::to_string(&envelope).map_err(|e| e.to_string())?;
     let line = format!("{payload}\n");
 
     #[cfg(unix)]
@@ -119,16 +231,22 @@ pub async fn send_daemon_ipc_request(req: &DaemonIpcRequest) -> Result<DaemonIpc
             match tokio::time::timeout(Duration::from_millis(500), UnixStream::connect(&path)).await
             {
                 Ok(Ok(mut stream)) => {
-                    tokio::time::timeout(Duration::from_millis(800), stream.write_all(line.as_bytes()))
-                        .await
-                        .map_err(|_| "IPC write timed out".to_owned())?
-                        .map_err(|e| format!("IPC write failed: {e}"))?;
+                    tokio::time::timeout(
+                        Duration::from_millis(800),
+                        stream.write_all(line.as_bytes()),
+                    )
+                    .await
+                    .map_err(|_| "IPC write timed out".to_owned())?
+                    .map_err(|e| format!("IPC write failed: {e}"))?;
                     let mut reader = BufReader::new(stream);
                     let mut resp_line = String::new();
-                    tokio::time::timeout(Duration::from_millis(1000), reader.read_line(&mut resp_line))
-                        .await
-                        .map_err(|_| "IPC read timed out".to_owned())?
-                        .map_err(|e| format!("IPC read failed: {e}"))?;
+                    tokio::time::timeout(
+                        Duration::from_millis(1000),
+                        reader.read_line(&mut resp_line),
+                    )
+                    .await
+                    .map_err(|_| "IPC read timed out".to_owned())?
+                    .map_err(|e| format!("IPC read failed: {e}"))?;
                     return serde_json::from_str::<DaemonIpcResponse>(resp_line.trim())
                         .map_err(|e| format!("invalid daemon IPC response: {e}"));
                 }
@@ -151,16 +269,22 @@ pub async fn send_daemon_ipc_request(req: &DaemonIpcRequest) -> Result<DaemonIpc
                 .await
                 .map_err(|_| format!("connect {addr} timed out"))?
                 .map_err(|e| format!("connect {addr} failed: {e}"))?;
-        tokio::time::timeout(Duration::from_millis(800), stream.write_all(line.as_bytes()))
-            .await
-            .map_err(|_| "IPC write timed out".to_owned())?
-            .map_err(|e| format!("IPC write failed: {e}"))?;
+        tokio::time::timeout(
+            Duration::from_millis(800),
+            stream.write_all(line.as_bytes()),
+        )
+        .await
+        .map_err(|_| "IPC write timed out".to_owned())?
+        .map_err(|e| format!("IPC write failed: {e}"))?;
         let mut reader = BufReader::new(stream);
         let mut resp_line = String::new();
-        tokio::time::timeout(Duration::from_millis(1000), reader.read_line(&mut resp_line))
-            .await
-            .map_err(|_| "IPC read timed out".to_owned())?
-            .map_err(|e| format!("IPC read failed: {e}"))?;
+        tokio::time::timeout(
+            Duration::from_millis(1000),
+            reader.read_line(&mut resp_line),
+        )
+        .await
+        .map_err(|_| "IPC read timed out".to_owned())?
+        .map_err(|e| format!("IPC read failed: {e}"))?;
         serde_json::from_str::<DaemonIpcResponse>(resp_line.trim())
             .map_err(|e| format!("invalid daemon IPC response: {e}"))
     }

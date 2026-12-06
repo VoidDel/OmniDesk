@@ -12,18 +12,21 @@ pub mod scheduler;
 use omnidesk_proto::ConnectionMode;
 
 pub use daemon_ipc::{
-    DEFAULT_UNIX_IPC_SOCKET, DEFAULT_WINDOWS_IPC_ADDR, DaemonControllerInfo, DaemonIpcRequest,
-    DaemonIpcResponse, DaemonStatusSnapshot, DaemonTransferInfo, FALLBACK_UNIX_IPC_SOCKET,
-    candidate_unix_socket_paths, send_daemon_ipc_request,
+    DEFAULT_UNIX_IPC_SOCKET, DEFAULT_WINDOWS_IPC_ADDR, DaemonControllerInfo, DaemonIpcEnvelope,
+    DaemonIpcRequest, DaemonIpcResponse, DaemonStatusSnapshot, DaemonTransferInfo,
+    FALLBACK_UNIX_IPC_SOCKET, candidate_unix_socket_paths, default_ipc_token_path,
+    load_or_generate_ipc_token, read_ipc_token, send_daemon_ipc_request, verify_ipc_token,
 };
 pub use dual_plane::{BulkUdpRouteKind, DualPlaneRoutes, RtRouteKind, plan_dual_plane_routes};
 pub use netmap::{DnsBootstrapHint, NetMapError, NetMapStore, parse_dns_bootstrap_txt};
 pub use p2p_session::{
     CLIENT_USER_AGENT, ConsoleAuthSession, ConsoleNetClient, DEFAULT_CONSOLE_URL,
     DIRECT_E2EE_MAGIC, DiscoveredSignalNode, EncryptedUdpPeerSession, HostAuthPolicy,
-    P2pTransportPath, accept_incoming_p2p_session, authenticate_client_session,
-    authenticate_host_session, connect_to_remote_host, load_or_generate_access_code,
-    load_or_generate_device_identity, register_with_signal_server,
+    P2pTransportPath, accept_incoming_p2p_session, accept_incoming_p2p_session_with_relay,
+    authenticate_client_session, authenticate_host_session, connect_to_remote_host,
+    connect_to_remote_host_with_mode, load_or_generate_access_code,
+    load_or_generate_device_identity, probe_nat_profile, probe_stun_echo,
+    register_with_signal_server, register_with_signal_server_with_options,
 };
 pub use peer_relay::{BlindPeerRelayNode, RelayProvider};
 pub use punch::{

@@ -5,20 +5,23 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::Utc;
 use omnidesk_core::{
     AddressBookVault, AuditEvent, AuditKind, AuditLogRing, ChatMessage, EncryptedSessionPipeline,
-    LanPeerRecord, SessionTelemetry, VaultEntry, VaultProtocol, derive_device_id,
-    parse_mac_address, send_wol_magic_packet,
+    LanBeacon, LanDiscoveryNode, LanPeerRecord, SessionTelemetry, VaultEntry, VaultProtocol,
+    derive_device_id, parse_mac_address, send_wol_magic_packet,
 };
-use omnidesk_crypto::{generate_identity_keypair, generate_one_time_code};
+use omnidesk_crypto::{
+    generate_identity_keypair, generate_one_time_code, open_vault_blob, seal_vault_blob,
+};
 use omnidesk_fs::{
-    DirectoryEntryInfo, PacerMode, PacerSnapshot, PacerTelemetryInput, ScavengerPacer,
+    DirectoryEntryInfo, FileTransferManifest, PacerMode, PacerSnapshot, PacerTelemetryInput,
+    ResumableReceiver, ScavengerPacer, TransferChunkWire, build_chunks_for_bytes,
     list_local_directory,
 };
 use omnidesk_input::KeyboardMode;
 use omnidesk_media::TileDeltaDecoder;
 use omnidesk_net::{
-    ConsoleNetClient, DaemonIpcRequest, DaemonIpcResponse, EncryptedUdpPeerSession,
-    authenticate_client_session, connect_to_remote_host, load_or_generate_access_code,
-    load_or_generate_device_identity, send_daemon_ipc_request,
+    ConsoleNetClient, DaemonIpcRequest, DaemonIpcResponse, EncryptedUdpPeerSession, NodeScheduler,
+    authenticate_client_session, connect_to_remote_host_with_mode, load_or_generate_access_code,
+    load_or_generate_device_identity, probe_nat_profile, send_daemon_ipc_request,
 };
 use omnidesk_privacy::{PrivacyManager, PrivacyState};
 use omnidesk_proto::{
@@ -33,7 +36,11 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{
+    AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+};
 use uuid::Uuid;
 
 pub struct LiveP2pGuiSession {
@@ -126,6 +133,8 @@ pub struct AppState {
     pub lan_peers: RwLock<Vec<LanPeerRecord>>,
     pub session_chats: Mutex<HashMap<String, Vec<ChatMessage>>>,
     pub vault: AddressBookVault,
+    pub vault_key_phrase: String,
+    pub scheduler: Mutex<NodeScheduler>,
     pub pty_manager: PersistentPtyManager,
     pub pacer: Mutex<ScavengerPacer>,
 }
@@ -155,6 +164,38 @@ fn desktop_data_dir() -> std::path::PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("omnidesk-desktop"))
 }
 
+fn local_storage_passphrase(data_dir: &Path) -> String {
+    if let Ok((sk, _, _)) = load_or_generate_device_identity(data_dir) {
+        let mut s = String::with_capacity(64);
+        for b in sk.to_bytes() {
+            use std::fmt::Write as _;
+            let _ = write!(s, "{b:02x}");
+        }
+        format!("omnidesk-local-vault-v1:{s}")
+    } else {
+        "omnidesk-local-vault-v1:ephemeral".to_owned()
+    }
+}
+
+fn encrypted_vault_path() -> std::path::PathBuf {
+    desktop_data_dir().join("vault.enc")
+}
+
+fn persist_encrypted_vault(vault: &AddressBookVault, key_phrase: &str) {
+    let path = encrypted_vault_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(blob) = vault.seal_encrypted(key_phrase) {
+        let _ = std::fs::write(&path, blob);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
 impl AppState {
     pub fn new() -> Self {
         let data_dir = desktop_data_dir();
@@ -164,8 +205,9 @@ impl AppState {
                 let (_, vk) = generate_identity_keypair();
                 derive_device_id(vk.as_bytes())
             });
-        let initial_code = load_or_generate_access_code(&data_dir)
-            .unwrap_or_else(|_| generate_one_time_code());
+        let vault_key_phrase = local_storage_passphrase(&data_dir);
+        let initial_code =
+            load_or_generate_access_code(&data_dir).unwrap_or_else(|_| generate_one_time_code());
         let now_ms = now_epoch_ms();
         let audit = AuditLogRing::new(256);
         audit.record(
@@ -194,38 +236,44 @@ impl AppState {
             },
         ];
 
-        let default_vault = AddressBookVault::new(vec![
-            VaultEntry {
-                id: "desk-01".to_owned(),
-                alias: "Design Workstation".to_owned(),
-                protocol: VaultProtocol::Desk,
-                target: "310482915".to_owned(),
-                port: 36588,
-                username: "designer".to_owned(),
-                tags: vec!["lan".to_owned(), "gpu".to_owned()],
-                favorite: true,
-            },
-            VaultEntry {
-                id: "rdp-01".to_owned(),
-                alias: "Windows Build Host (P2P Mux)".to_owned(),
-                protocol: VaultProtocol::Rdp,
-                target: "10.20.4.18".to_owned(),
-                port: 3389,
-                username: "Administrator".to_owned(),
-                tags: vec!["rdp".to_owned(), "ci".to_owned()],
-                favorite: true,
-            },
-            VaultEntry {
-                id: "ssh-01".to_owned(),
-                alias: "Core Signaling Node".to_owned(),
-                protocol: VaultProtocol::Ssh,
-                target: "192.168.1.10".to_owned(),
-                port: 22,
-                username: "devops".to_owned(),
-                tags: vec!["ssh".to_owned(), "infra".to_owned()],
-                favorite: false,
-            },
-        ]);
+        let vault_path = encrypted_vault_path();
+        let loaded_vault = std::fs::read(&vault_path)
+            .ok()
+            .and_then(|bytes| AddressBookVault::unlock_encrypted(&vault_key_phrase, &bytes).ok())
+            .unwrap_or_else(|| {
+                AddressBookVault::new(vec![
+                    VaultEntry {
+                        id: "desk-01".to_owned(),
+                        alias: "Design Workstation".to_owned(),
+                        protocol: VaultProtocol::Desk,
+                        target: "310482915".to_owned(),
+                        port: 36588,
+                        username: "designer".to_owned(),
+                        tags: vec!["lan".to_owned(), "gpu".to_owned()],
+                        favorite: true,
+                    },
+                    VaultEntry {
+                        id: "rdp-01".to_owned(),
+                        alias: "Windows Build Host (P2P Mux)".to_owned(),
+                        protocol: VaultProtocol::Rdp,
+                        target: "10.20.4.18".to_owned(),
+                        port: 3389,
+                        username: "Administrator".to_owned(),
+                        tags: vec!["rdp".to_owned(), "ci".to_owned()],
+                        favorite: true,
+                    },
+                    VaultEntry {
+                        id: "ssh-01".to_owned(),
+                        alias: "Core Signaling Node".to_owned(),
+                        protocol: VaultProtocol::Ssh,
+                        target: "192.168.1.10".to_owned(),
+                        port: 22,
+                        username: "devops".to_owned(),
+                        tags: vec!["ssh".to_owned(), "infra".to_owned()],
+                        favorite: false,
+                    },
+                ])
+            });
 
         let loaded_settings = settings_file_path()
             .and_then(|p| std::fs::read_to_string(p).ok())
@@ -244,7 +292,9 @@ impl AppState {
             audit,
             lan_peers: RwLock::new(default_peers),
             session_chats: Mutex::new(HashMap::new()),
-            vault: default_vault,
+            vault: loaded_vault,
+            vault_key_phrase,
+            scheduler: Mutex::new(NodeScheduler::default()),
             pty_manager: PersistentPtyManager::new(),
             pacer: Mutex::new(ScavengerPacer::new(
                 PacerMode::AutoScavenger,
@@ -372,10 +422,11 @@ async fn bootstrap(state: State<'_, Arc<AppState>>) -> Result<BootstrapPayload, 
 }
 
 fn account_session_path() -> std::path::PathBuf {
-    directories::ProjectDirs::from("com", "omnidesk", "OmniDesk")
-        .map(|d| d.data_local_dir().to_path_buf())
-        .unwrap_or_else(|| std::env::temp_dir().join("omnidesk-desktop"))
-        .join("account-session.json")
+    desktop_data_dir().join("account-session.enc")
+}
+
+fn legacy_account_session_path() -> std::path::PathBuf {
+    desktop_data_dir().join("account-session.json")
 }
 
 #[tauri::command]
@@ -385,10 +436,35 @@ async fn get_network_status(
     let console_url = state.settings.read().network.console_url.clone();
     let mut nodes = Vec::new();
     let mut observed_addr = None;
+    let mut nat_kind = "unknown".to_owned();
+    let cache_path = desktop_data_dir().join("netmap.cache.bin");
 
     if let Ok(client) = ConsoleNetClient::new(&console_url)
         && let Ok(netmap) = client.fetch_public_netmap().await
     {
+        let mut sched = NodeScheduler::default();
+        let selected_and_probes =
+            ConsoleNetClient::probe_and_select_nodes(&netmap, None, Some(&cache_path), &mut sched)
+                .await
+                .ok();
+        let selected_id = selected_and_probes
+            .as_ref()
+            .map(|(home, _, _)| home.node_id.clone());
+
+        if let Some((home, _, _)) = &selected_and_probes
+            && let Ok(sock) = tokio::net::UdpSocket::bind("0.0.0.0:0").await
+        {
+            let local_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
+            let (profile, _) =
+                probe_nat_profile(&sock, home.addr, home.stun_alt_addr(), local_port).await;
+            nat_kind = format!("{:?}", profile.mapping).to_lowercase();
+            observed_addr = profile
+                .public_v4
+                .or(profile.public_v6)
+                .map(|a| a.to_string());
+        }
+
+        let probes = selected_and_probes.map(|(_, _, p)| p).unwrap_or_default();
         for (idx, n) in netmap
             .payload
             .signal_nodes
@@ -396,23 +472,7 @@ async fn get_network_status(
             .filter(|n| n.status != omnidesk_proto::NodeLifecycle::Offline)
             .enumerate()
         {
-            let mut rtt_ms = 25.0_f64;
-            if let Some(&addr) = n.ipv4_addrs.first() {
-                let t0 = Instant::now();
-                if let Ok(Ok(stream)) = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    tokio::net::TcpStream::connect(addr),
-                )
-                .await
-                {
-                    rtt_ms = (t0.elapsed().as_secs_f64() * 1000.0).max(1.0);
-                    if observed_addr.is_none()
-                        && let Ok(local) = stream.local_addr()
-                    {
-                        observed_addr = Some(local.to_string());
-                    }
-                }
-            }
+            let sample = probes.get(&n.node_id).copied().unwrap_or_default();
             let max_bps = if n.telemetry.max_bandwidth_bps > 0 {
                 n.telemetry.max_bandwidth_bps
             } else {
@@ -420,22 +480,25 @@ async fn get_network_status(
             };
             let avail_mbps =
                 ((max_bps.saturating_sub(n.telemetry.used_bandwidth_bps)) / 1_000_000).max(1);
+            let is_selected = selected_id
+                .as_deref()
+                .map_or(idx == 0, |id| id == n.node_id);
             nodes.push(serde_json::json!({
                 "nodeId": n.node_id,
                 "region": format!("{} ({})", n.region_id, n.host_domain),
-                "rttMs": (rtt_ms * 10.0).round() / 10.0,
-                "jitterMs": 1.2,
-                "lossRatio": n.telemetry.server_egress_loss,
+                "rttMs": (sample.rtt_ewma_ms * 10.0).round() / 10.0,
+                "jitterMs": (sample.jitter_ewma_ms * 10.0).round() / 10.0,
+                "lossRatio": sample.loss_ratio.max(f64::from(n.telemetry.server_egress_loss)),
                 "availableMbps": avail_mbps,
                 "activeUsers": n.telemetry.active_users,
                 "maxUsers": if n.telemetry.max_users > 0 { n.telemetry.max_users } else { 10_000 },
-                "selected": idx == 0,
+                "selected": is_selected,
             }));
         }
     }
 
     Ok(NetworkStatusPayload {
-        nat_kind: "endpoint_independent".to_owned(),
+        nat_kind,
         observed_addr,
         direct_port: 36588,
         nodes,
@@ -443,26 +506,60 @@ async fn get_network_status(
 }
 
 #[tauri::command]
-fn load_account_session() -> Result<Option<serde_json::Value>, String> {
-    let path = account_session_path();
-    if !path.exists() {
-        return Ok(None);
+fn load_account_session(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Option<serde_json::Value>, String> {
+    let enc_path = account_session_path();
+    if enc_path.exists() {
+        let blob = std::fs::read(&enc_path).map_err(|e| e.to_string())?;
+        let plain = open_vault_blob(&state.vault_key_phrase, &blob)
+            .map_err(|e| format!("failed to decrypt account session: {e}"))?;
+        let val: serde_json::Value = serde_json::from_slice(&plain).map_err(|e| e.to_string())?;
+        return Ok(Some(val));
     }
-    let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-    Ok(Some(val))
+    let legacy = legacy_account_session_path();
+    if legacy.exists() {
+        let raw = std::fs::read_to_string(&legacy).map_err(|e| e.to_string())?;
+        let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        // Migrate legacy plaintext file to encrypted storage automatically
+        if let Ok(bytes) = serde_json::to_vec(&val)
+            && let Ok(blob) = seal_vault_blob(&state.vault_key_phrase, &bytes)
+            && std::fs::write(&enc_path, blob).is_ok()
+        {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&enc_path, std::fs::Permissions::from_mode(0o600));
+            }
+            let _ = std::fs::remove_file(&legacy);
+        }
+        return Ok(Some(val));
+    }
+    Ok(None)
 }
 
 #[tauri::command]
-fn save_account_session(session: Option<serde_json::Value>) -> Result<(), String> {
+fn save_account_session(
+    state: State<'_, Arc<AppState>>,
+    session: Option<serde_json::Value>,
+) -> Result<(), String> {
     let path = account_session_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
+    let _ = std::fs::remove_file(legacy_account_session_path());
     match session {
         Some(val) => {
-            let text = serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?;
-            std::fs::write(&path, text).map_err(|e| e.to_string())
+            let plain = serde_json::to_vec(&val).map_err(|e| e.to_string())?;
+            let blob = seal_vault_blob(&state.vault_key_phrase, &plain)
+                .map_err(|e| format!("failed to encrypt account session: {e}"))?;
+            std::fs::write(&path, blob).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+            Ok(())
         }
         None => {
             if path.exists() {
@@ -609,8 +706,15 @@ async fn open_remote_session(
         return Err("AUTH_REQUIRED:请输入对方设备的验证码或访问密码".to_owned());
     }
 
-    let node = ConsoleNetClient::select_online_node(&netmap)?;
-    let mut p2p = connect_to_remote_host(&node, &sk, &clean_target, group_hash).await?;
+    let cache_path = data_dir.join("netmap.cache.bin");
+    let mut temp_sched = NodeScheduler::default();
+    let (node, _, _) =
+        ConsoleNetClient::probe_and_select_nodes(&netmap, None, Some(&cache_path), &mut temp_sched)
+            .await?;
+    let preferred_mode = state.settings.read().network.connection_mode;
+    let mut p2p =
+        connect_to_remote_host_with_mode(&node, &sk, &clean_target, group_hash, preferred_mode)
+            .await?;
     let displays = authenticate_client_session(&mut p2p, code_opt.as_deref(), group_hash).await?;
     let (init_w, init_h) = displays
         .first()
@@ -970,9 +1074,7 @@ async fn disconnect_controlled_peer(
 }
 
 #[tauri::command]
-async fn disconnect_all_controlled_peers(
-    state: State<'_, Arc<AppState>>,
-) -> Result<usize, String> {
+async fn disconnect_all_controlled_peers(state: State<'_, Arc<AppState>>) -> Result<usize, String> {
     let daemon_count = match send_daemon_ipc_request(&DaemonIpcRequest::DisconnectAll).await {
         Ok(DaemonIpcResponse::Disconnected { count }) => count,
         _ => 0,
@@ -1429,7 +1531,7 @@ async fn list_remote_directory(
 }
 
 #[tauri::command]
-fn send_file_to_remote(
+async fn send_file_to_remote(
     state: State<'_, Arc<AppState>>,
     session_id: String,
     local_path: String,
@@ -1440,24 +1542,114 @@ fn send_file_to_remote(
         .and_then(|n| n.to_str())
         .unwrap_or(&local_path)
         .to_owned();
-    let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let bytes = std::fs::read(p).map_err(|e| format!("failed to read local file: {e}"))?;
+    let size = bytes.len() as u64;
+    let mtime_unix = std::fs::metadata(p)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs() as i64);
+
+    let transfer_id = Uuid::new_v4().to_string();
     let peer_id = state
         .session_meta
         .lock()
         .get(&session_id)
         .map(|m| m.peer_device_id.clone())
         .unwrap_or_else(|| "remote".to_owned());
+
+    let (manifest, chunks) =
+        build_chunks_for_bytes(&transfer_id, &file_name, &bytes, mtime_unix, 24 * 1024)
+            .map_err(|e| format!("failed to chunk file: {e}"))?;
+
+    let session_arc = state.sessions.lock().get(&session_id).cloned();
+    let mut final_status = "completed".to_owned();
+    let mut result_msg = format!("Uploaded {file_name} ({size} bytes)");
+
+    if let Some(arc) = session_arc {
+        let mut guard = arc.lock().await;
+        if let ActiveRemoteSession::P2p(live) = &mut *guard {
+            live.session
+                .send_message(&SessionMessage::FileTransferOffer {
+                    transfer_id: manifest.transfer_id.clone(),
+                    relative_path: manifest.relative_path.clone(),
+                    total_bytes: manifest.total_bytes,
+                    chunk_size: manifest.chunk_size,
+                    total_chunks: manifest.total_chunks,
+                    mtime_unix: manifest.mtime_unix,
+                    file_blake3_hex: manifest.file_blake3_hex.clone(),
+                    compressed: manifest.compressed,
+                })
+                .await?;
+
+            for ch in &chunks {
+                // Consult ScavengerPacer before sending each bulk chunk
+                {
+                    let mut pacer = state.pacer.lock();
+                    let q_delay = (live.net_rtt_ms * 0.25).min(20.0);
+                    let _ = pacer.update(PacerTelemetryInput {
+                        estimated_link_kbps: 20_000,
+                        video_target_kbps: 2_500,
+                        rt_queuing_delay_ms: q_delay,
+                        bulk_queuing_delay_ms: q_delay,
+                        screen_in_motion: false,
+                    });
+                }
+                live.session
+                    .send_message(&SessionMessage::FileTransferChunk {
+                        transfer_id: manifest.transfer_id.clone(),
+                        chunk_index: ch.chunk_index,
+                        uncompressed_len: ch.uncompressed_len,
+                        chunk_blake3: ch.chunk_blake3,
+                        compressed: ch.compressed,
+                        payload: ch.payload.clone(),
+                    })
+                    .await?;
+            }
+
+            live.session
+                .send_message(&SessionMessage::FileTransferComplete {
+                    transfer_id: manifest.transfer_id.clone(),
+                    success: true,
+                    message: None,
+                })
+                .await?;
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+                match live.session.recv_message(rem).await {
+                    Ok(SessionMessage::FileTransferComplete {
+                        transfer_id: tid,
+                        success,
+                        message,
+                    }) if tid == manifest.transfer_id => {
+                        if !success {
+                            final_status = "failed".to_owned();
+                            result_msg = message
+                                .unwrap_or_else(|| "Remote host rejected file transfer".to_owned());
+                        } else if let Some(m) = message {
+                            result_msg = format!("Saved remotely at {m}");
+                        }
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
     let rec = TransferMonitorEntry {
-        transfer_id: Uuid::new_v4().to_string(),
+        transfer_id,
         session_id: session_id.clone(),
         peer_device_id: peer_id.clone(),
         direction: "upload".to_owned(),
         file_name: file_name.clone(),
-        source_path: local_path.clone(),
+        source_path: local_path,
         target_path: format!("remote:/{file_name}"),
         bytes_total: size,
-        bytes_transferred: size,
-        status: "completed".to_owned(),
+        bytes_transferred: if final_status == "completed" { size } else { 0 },
+        status: final_status.clone(),
         started_at_ms: now_epoch_ms(),
     };
     {
@@ -1469,13 +1661,17 @@ fn send_file_to_remote(
         now_epoch_ms(),
         AuditKind::SessionAccepted,
         &peer_id,
-        format!("File upload queued/sent: {file_name} ({size} bytes)"),
+        format!("File upload {final_status}: {file_name} ({size} bytes)"),
     );
-    Ok(format!("Queued upload: {local_path}"))
+    if final_status == "failed" {
+        Err(result_msg)
+    } else {
+        Ok(result_msg)
+    }
 }
 
 #[tauri::command]
-fn pull_file_from_remote(
+async fn pull_file_from_remote(
     state: State<'_, Arc<AppState>>,
     session_id: String,
     remote_path: String,
@@ -1492,18 +1688,127 @@ fn pull_file_from_remote(
         .get(&session_id)
         .map(|m| m.peer_device_id.clone())
         .unwrap_or_else(|| "remote".to_owned());
-    let dest = local_dir.unwrap_or_else(|| ".".to_owned());
+    let dest = local_dir
+        .filter(|d| !d.trim().is_empty())
+        .unwrap_or_else(|| desktop_data_dir().join("downloads").display().to_string());
+
+    let session_arc = state
+        .sessions
+        .lock()
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "No active session for file download".to_owned())?;
+
+    let req_id = now_epoch_ms();
+    let mut bytes_total = 0u64;
+    let mut bytes_transferred = 0u64;
+    let mut final_status = "failed".to_owned();
+    let mut saved_path_str = dest.clone();
+
+    {
+        let mut guard = session_arc.lock().await;
+        if let ActiveRemoteSession::P2p(live) = &mut *guard {
+            live.session
+                .send_message(&SessionMessage::FileDownloadRequest {
+                    request_id: req_id,
+                    remote_path: remote_path.clone(),
+                })
+                .await?;
+
+            let mut receiver: Option<ResumableReceiver> = None;
+            let mut active_tid = format!("dl-{req_id}");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+                match live.session.recv_message(rem).await {
+                    Ok(SessionMessage::FileTransferOffer {
+                        transfer_id,
+                        relative_path,
+                        total_bytes,
+                        chunk_size,
+                        total_chunks,
+                        mtime_unix,
+                        file_blake3_hex,
+                        compressed,
+                    }) => {
+                        active_tid = transfer_id.clone();
+                        bytes_total = total_bytes;
+                        let manifest = FileTransferManifest {
+                            transfer_id,
+                            relative_path,
+                            total_bytes,
+                            chunk_size,
+                            total_chunks,
+                            mtime_unix,
+                            file_blake3_hex,
+                            compressed,
+                        };
+                        receiver = Some(
+                            ResumableReceiver::open(Path::new(&dest), manifest)
+                                .map_err(|e| format!("failed to open local receiver: {e}"))?,
+                        );
+                    }
+                    Ok(SessionMessage::FileTransferChunk {
+                        transfer_id,
+                        chunk_index,
+                        uncompressed_len,
+                        chunk_blake3,
+                        compressed,
+                        payload,
+                    }) if transfer_id == active_tid => {
+                        if let Some(rx) = receiver.as_mut() {
+                            rx.write_chunk(&TransferChunkWire {
+                                chunk_index,
+                                uncompressed_len,
+                                chunk_blake3,
+                                compressed,
+                                payload,
+                            })
+                            .map_err(|e| format!("chunk verify/write failed: {e}"))?;
+                            bytes_transferred = bytes_transferred
+                                .saturating_add(u64::from(uncompressed_len))
+                                .min(bytes_total);
+                        }
+                    }
+                    Ok(SessionMessage::FileTransferComplete {
+                        transfer_id,
+                        success,
+                        message,
+                    }) if transfer_id == active_tid => {
+                        if !success {
+                            return Err(
+                                message.unwrap_or_else(|| "Remote host download failed".to_owned())
+                            );
+                        }
+                        if let Some(rx) = receiver.take() {
+                            let final_path = rx
+                                .finalize()
+                                .map_err(|e| format!("BLAKE3 verification failed: {e}"))?;
+                            saved_path_str = final_path.display().to_string();
+                            bytes_transferred = bytes_total;
+                            final_status = "completed".to_owned();
+                        }
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(e) => return Err(format!("download timed out: {e}")),
+                }
+            }
+        } else {
+            return Err("Loopback demo session does not host remote files".to_owned());
+        }
+    }
+
     let rec = TransferMonitorEntry {
-        transfer_id: Uuid::new_v4().to_string(),
+        transfer_id: format!("dl-{req_id}"),
         session_id: session_id.clone(),
         peer_device_id: peer_id.clone(),
         direction: "download".to_owned(),
         file_name: file_name.clone(),
-        source_path: remote_path.clone(),
-        target_path: dest,
-        bytes_total: 0,
-        bytes_transferred: 0,
-        status: "completed".to_owned(),
+        source_path: remote_path,
+        target_path: saved_path_str.clone(),
+        bytes_total,
+        bytes_transferred,
+        status: final_status.clone(),
         started_at_ms: now_epoch_ms(),
     };
     {
@@ -1515,9 +1820,9 @@ fn pull_file_from_remote(
         now_epoch_ms(),
         AuditKind::SessionAccepted,
         &peer_id,
-        format!("File download queued: {file_name}"),
+        format!("File download {final_status}: {file_name} -> {saved_path_str}"),
     );
-    Ok(format!("Queued download: {remote_path}"))
+    Ok(format!("Downloaded to {saved_path_str}"))
 }
 
 #[tauri::command]
@@ -1537,20 +1842,36 @@ fn launch_rdp_session(target: String, _username: Option<String>) -> Result<Strin
 }
 
 #[tauri::command]
-fn set_session_privacy(
+async fn set_session_privacy(
     state: State<'_, Arc<AppState>>,
     session_id: String,
     enabled: bool,
 ) -> Result<bool, String> {
     let tag = session_numeric_tag(&session_id);
     let now_ms = now_epoch_ms();
-    if enabled {
-        state
-            .privacy
-            .activate(tag, now_ms)
-            .map_err(|e| e.to_string())?;
-    } else {
-        state.privacy.deactivate(tag).map_err(|e| e.to_string())?;
+    let session_arc = state.sessions.lock().get(&session_id).cloned();
+    if let Some(arc) = session_arc {
+        let mut guard = arc.lock().await;
+        match &mut *guard {
+            ActiveRemoteSession::P2p(live) => {
+                live.session
+                    .send_message(&SessionMessage::PrivacyModeToggle { enable: enabled })
+                    .await?;
+            }
+            ActiveRemoteSession::Loopback(_) => {
+                if enabled {
+                    state
+                        .privacy
+                        .activate(tag, now_ms)
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    state.privacy.deactivate(tag).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
+    if let Some(meta) = state.session_meta.lock().get_mut(&session_id) {
+        meta.privacy_active = enabled;
     }
     state.audit.record(
         now_ms,
@@ -1613,19 +1934,50 @@ fn list_audit_events(state: State<'_, Arc<AppState>>) -> Vec<AuditEvent> {
 }
 
 #[tauri::command]
-fn send_session_chat(
+async fn send_session_chat(
     state: State<'_, Arc<AppState>>,
     session_id: String,
     body: String,
-) -> Vec<ChatMessage> {
+) -> Result<Vec<ChatMessage>, String> {
+    let ts = now_epoch_ms();
+    let mut remote_reply: Option<ChatMessage> = None;
+    let session_arc = state.sessions.lock().get(&session_id).cloned();
+    if let Some(arc) = session_arc {
+        let mut guard = arc.lock().await;
+        if let ActiveRemoteSession::P2p(live) = &mut *guard
+            && live
+                .session
+                .send_message(&SessionMessage::ChatMessage {
+                    sender: state.device_id.clone(),
+                    text: body.clone(),
+                    sent_at_ms: i64::try_from(ts).unwrap_or(0),
+                })
+                .await
+                .is_ok()
+            && let Ok(SessionMessage::ChatMessage {
+                sender,
+                text,
+                sent_at_ms,
+            }) = live.session.recv_message(Duration::from_millis(400)).await
+        {
+            remote_reply = Some(ChatMessage {
+                sender_id: sender,
+                body: text,
+                timestamp_ms: u64::try_from(sent_at_ms).unwrap_or(ts).max(now_epoch_ms()),
+            });
+        }
+    }
     let mut chats = state.session_chats.lock();
     let list = chats.entry(session_id).or_default();
     list.push(ChatMessage {
         sender_id: state.device_id.clone(),
         body,
-        timestamp_ms: now_epoch_ms(),
+        timestamp_ms: ts,
     });
-    list.clone()
+    if let Some(reply) = remote_reply {
+        list.push(reply);
+    }
+    Ok(list.clone())
 }
 
 #[tauri::command]
@@ -1635,12 +1987,16 @@ fn list_vault_entries(state: State<'_, Arc<AppState>>) -> Vec<VaultEntry> {
 
 #[tauri::command]
 fn upsert_vault_entry(state: State<'_, Arc<AppState>>, entry: VaultEntry) -> Vec<VaultEntry> {
-    state.vault.upsert(entry)
+    let list = state.vault.upsert(entry);
+    persist_encrypted_vault(&state.vault, &state.vault_key_phrase);
+    list
 }
 
 #[tauri::command]
 fn delete_vault_entry(state: State<'_, Arc<AppState>>, id: String) -> Vec<VaultEntry> {
-    state.vault.remove(&id)
+    let list = state.vault.remove(&id);
+    persist_encrypted_vault(&state.vault, &state.vault_key_phrase);
+    list
 }
 
 #[tauri::command]
@@ -1776,18 +2132,140 @@ fn create_main_window(app: &AppHandle, settings: &Settings) -> tauri::Result<()>
     Ok(())
 }
 
+fn spawn_lan_discovery_worker(state: Arc<AppState>) {
+    tauri::async_runtime::spawn(async move {
+        let hostname = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| format!("omnidesk-{}", state.device_id));
+        let platform = if cfg!(target_os = "windows") {
+            "windows"
+        } else if cfg!(target_os = "macos") {
+            "mac"
+        } else {
+            "linux"
+        };
+        let beacon = LanBeacon {
+            device_id: state.device_id.clone(),
+            hostname,
+            platform: platform.to_owned(),
+            direct_port: 36588,
+            mac_address: None,
+            timestamp_ms: now_epoch_ms(),
+        };
+        let node = match LanDiscoveryNode::bind("0.0.0.0:36587".parse().unwrap(), beacon.clone())
+            .await
+        {
+            Ok(n) => n,
+            Err(_) => match LanDiscoveryNode::bind("0.0.0.0:0".parse().unwrap(), beacon).await {
+                Ok(n) => n,
+                Err(_) => return,
+            },
+        };
+        let broadcast_addr: SocketAddr = "255.255.255.255:36587".parse().unwrap();
+        let mut announce_tick = tokio::time::interval(Duration::from_secs(10));
+        loop {
+            tokio::select! {
+                _ = announce_tick.tick() => {
+                    let now_ms = now_epoch_ms();
+                    let _ = node.announce_to(broadcast_addr, now_ms).await;
+                    let _ = node.prune_stale(45_000, now_ms);
+                    let live = node.list_peers();
+                    if !live.is_empty() {
+                        *state.lan_peers.write() = live;
+                    }
+                }
+                res = node.recv_once(now_epoch_ms()) => {
+                    if let Ok(Some(_)) = res {
+                        let live = node.list_peers();
+                        if !live.is_empty() {
+                            *state.lan_peers.write() = live;
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn setup_tray_icon(app: &AppHandle) -> tauri::Result<()> {
+    let show_item = MenuItem::with_id(app, "tray_show", "Show OmniDesk", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "tray_quit", "Quit OmniDesk", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+
+    let mut builder = TrayIconBuilder::with_id("omnidesk-tray")
+        .menu(&menu)
+        .tooltip("OmniDesk")
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "tray_show" => {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.show();
+                    let _ = win.unminimize();
+                    let _ = win.set_focus();
+                }
+            }
+            "tray_quit" => {
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+                && let Some(win) = tray.app_handle().get_webview_window("main")
+            {
+                let _ = win.show();
+                let _ = win.unminimize();
+                let _ = win.set_focus();
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder.build(app)?;
+    Ok(())
+}
+
 pub fn run() {
     let state = Arc::new(AppState::new());
     let initial_settings = state.settings.read().clone();
+    let setup_state = Arc::clone(&state);
+    let close_state = Arc::clone(&state);
 
     tauri::Builder::default()
         .manage(state)
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.show();
+                let _ = win.unminimize();
+                let _ = win.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
+        .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .plugin(tauri_plugin_notification::init())
+        .on_window_event(move |window, event| {
+            if window.label() == "main"
+                && let WindowEvent::CloseRequested { api, .. } = event
+                && close_state.settings.read().close_to_tray
+            {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .setup(move |app| {
             create_main_window(app.handle(), &initial_settings)?;
+            let _ = setup_tray_icon(app.handle());
+            spawn_lan_discovery_worker(setup_state);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
