@@ -113,20 +113,20 @@ impl PrivacyBackend for SystemPrivacyAdapter {
                     }
                 }
             }
-            return Ok((
+            Ok((
                 PrivacyStrategy::DisplayExclusionCurtain,
                 Some(format!("win-curtain-{session_id}")),
-            ));
+            ))
         }
 
         #[cfg(target_os = "linux")]
         {
             let has_x11 = Self::probe_linux_x11_available();
             info!(session_id, has_x11, "engaged Linux privacy desktop curtain");
-            return Ok((
+            Ok((
                 PrivacyStrategy::CompositeOverlay,
                 Some(format!("vdisp-linux-{session_id}")),
-            ));
+            ))
         }
 
         #[cfg(not(any(target_os = "windows", target_os = "linux")))]

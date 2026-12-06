@@ -220,6 +220,8 @@ pub struct TileDeltaDecoder {
     canvas_rgba: Vec<u8>,
 }
 
+pub type DecodedRgbaTile = (u16, u16, u16, u16, Vec<u8>);
+
 impl TileDeltaDecoder {
     pub fn new(width: u32, height: u32) -> Self {
         Self {
@@ -229,11 +231,11 @@ impl TileDeltaDecoder {
         }
     }
 
-    /// Decompresses incoming dirty tiles directly for incremental Canvas `putImageData` rendering
+    /// Decompresses incoming dirty tiles directly for incremental GPU texture sub-region rendering
     /// without allocating or re-encoding a full 4K/5K framebuffer.
     pub fn decode_dirty_tiles(
         tiles: &[VideoTileWire],
-    ) -> Result<Vec<(u16, u16, u16, u16, Vec<u8>)>, MediaCodecError> {
+    ) -> Result<Vec<DecodedRgbaTile>, MediaCodecError> {
         let mut out = Vec::with_capacity(tiles.len());
         for tile in tiles {
             let raw = lz4_flex::decompress_size_prepended(&tile.lz4_rgba)

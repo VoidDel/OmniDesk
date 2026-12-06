@@ -58,7 +58,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
     let s = s.trim();
-    if !s.len().is_multiple_of(2) {
+    if s.len() % 2 != 0 {
         return Err("odd hex length".into());
     }
     let mut out = Vec::with_capacity(s.len() / 2);
@@ -558,8 +558,10 @@ pub struct EncryptedUdpPeerSession {
     socket: Arc<UdpSocket>,
     cipher: AeadSessionCipher,
     next_msg_id: u32,
-    reassembly: HashMap<u32, (u16, Vec<Option<Vec<u8>>>)>,
+    reassembly: FragmentReassemblyMap,
 }
+
+type FragmentReassemblyMap = HashMap<u32, (u16, Vec<Option<Vec<u8>>>)>;
 
 impl EncryptedUdpPeerSession {
     pub async fn send_message(&mut self, msg: &SessionMessage) -> Result<usize, String> {

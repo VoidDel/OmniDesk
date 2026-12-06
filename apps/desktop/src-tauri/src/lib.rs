@@ -1,7 +1,7 @@
 pub mod material;
 pub mod settings;
+pub mod wgpu_renderer;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::Utc;
 use omnidesk_core::{
     AddressBookVault, AuditEvent, AuditKind, AuditLogRing, ChatMessage, EncryptedSessionPipeline,
@@ -18,7 +18,8 @@ use omnidesk_fs::{
 };
 use omnidesk_input::{KeyboardMode, build_key_message};
 use omnidesk_media::{
-    OpusAudioDecoder, SystemAudioPlayer, TileDeltaDecoder, UnifiedVideoDecoder, VideoQosController,
+    DecodedVideoOutput, OpusAudioDecoder, SystemAudioPlayer, TileDeltaDecoder, UnifiedVideoDecoder,
+    VideoQosController,
 };
 use omnidesk_net::{
     ConsoleNetClient, DaemonIpcRequest, DaemonIpcResponse, EncryptedUdpPeerSession, NodeScheduler,
@@ -37,13 +38,15 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tauri::{
-    AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 use uuid::Uuid;
+use wgpu_renderer::{ViewportRect, WgpuAttachInfo, WgpuWindowPresenter};
 
 pub struct LiveP2pGuiSession {
     pub session: EncryptedUdpPeerSession,
@@ -68,7 +71,7 @@ pub struct LiveP2pGuiSession {
 }
 
 pub enum ActiveRemoteSession {
-    Loopback(EncryptedSessionPipeline),
+    Loopback(Box<EncryptedSessionPipeline>),
     P2p(Box<LiveP2pGuiSession>),
 }
 
@@ -130,11 +133,18 @@ pub struct ControlledMonitorSnapshot {
     pub recent_events: Vec<AuditEvent>,
 }
 
+pub struct WgpuSessionController {
+    pub presenter: Mutex<WgpuWindowPresenter>,
+    pub stop: AtomicBool,
+}
+
 pub struct AppState {
     pub device_id: String,
     pub one_time_code: RwLock<String>,
     pub settings: RwLock<Settings>,
     pub sessions: Mutex<HashMap<String, Arc<tokio::sync::Mutex<ActiveRemoteSession>>>>,
+    pub wgpu_sessions: Mutex<HashMap<String, Arc<WgpuSessionController>>>,
+    pub hud_snapshots: Mutex<HashMap<String, SessionHudSnapshot>>,
     pub session_meta: Mutex<HashMap<String, SessionMonitorEntry>>,
     pub transfer_records: Mutex<Vec<TransferMonitorEntry>>,
     pub ssh_records: Mutex<HashMap<String, SshMonitorEntry>>,
@@ -295,6 +305,8 @@ impl AppState {
             one_time_code: RwLock::new(initial_code),
             settings: RwLock::new(loaded_settings),
             sessions: Mutex::new(HashMap::new()),
+            wgpu_sessions: Mutex::new(HashMap::new()),
+            hud_snapshots: Mutex::new(HashMap::new()),
             session_meta: Mutex::new(HashMap::new()),
             transfer_records: Mutex::new(Vec::new()),
             ssh_records: Mutex::new(HashMap::new()),
@@ -334,24 +346,14 @@ pub struct BootstrapPayload {
     pub settings: Settings,
 }
 
+/// Zero-pixel lightweight HUD telemetry & session state snapshot (replaces legacy Base64 frame polling).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DecodedTilePayload {
-    pub x: u16,
-    pub y: u16,
-    pub width: u16,
-    pub height: u16,
-    pub rgba_base64: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionFramePayload {
-    pub rgba_base64: String,
-    pub tiles: Vec<DecodedTilePayload>,
+pub struct SessionHudSnapshot {
+    pub renderer_backend: String,
     pub net_rtt_ms: f64,
     pub frame_ms: f64,
-    pub telemetry: SessionTelemetry,
+    pub telemetry: Option<SessionTelemetry>,
     pub privacy_active: bool,
     pub displays: Vec<DisplayInfoWire>,
     pub messages: Vec<ChatMessage>,
@@ -644,7 +646,7 @@ async fn open_remote_session(
         state.sessions.lock().insert(
             session_id.clone(),
             Arc::new(tokio::sync::Mutex::new(ActiveRemoteSession::Loopback(
-                pipeline,
+                Box::new(pipeline),
             ))),
         );
         state.session_meta.lock().insert(
@@ -803,13 +805,16 @@ async fn open_session_window(
     let label = format!("session-{}", session_id.replace('-', ""));
     let url = format!("index.html?sessionId={session_id}&targetId={target_id}");
     let title = format!("OmniDesk — {target_id} ({remote_w}×{remote_h})");
-    let win = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
+    let builder = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
         .title(title)
         .inner_size(win_w, win_h)
         .min_inner_size(640.0, 420.0)
         .decorations(true)
         .resizable(true)
-        .visible(true)
+        .transparent(true)
+        .background_color(tauri::window::Color(0, 0, 0, 0))
+        .visible(true);
+    let win = builder
         .build()
         .map_err(|e| format!("failed to open standalone session window: {e}"))?;
 
@@ -817,6 +822,10 @@ async fn open_session_window(
     let sid_clone = session_id.clone();
     win.on_window_event(move |event| {
         if matches!(event, tauri::WindowEvent::Destroyed) {
+            if let Some(ctrl) = state_clone.wgpu_sessions.lock().remove(&sid_clone) {
+                ctrl.stop.store(true, Ordering::Relaxed);
+            }
+            state_clone.hud_snapshots.lock().remove(&sid_clone);
             let tag = session_numeric_tag(&sid_clone);
             let _ = state_clone.privacy.deactivate(tag);
             state_clone.sessions.lock().remove(&sid_clone);
@@ -1023,7 +1032,7 @@ async fn get_controlled_monitor_snapshot(
                 controllers.push(entry.clone());
             }
         }
-        controllers.sort_by(|a, b| b.connected_at_ms.cmp(&a.connected_at_ms));
+        controllers.sort_by_key(|a| std::cmp::Reverse(a.connected_at_ms));
     }
     {
         let local_xfers = state.transfer_records.lock();
@@ -1032,13 +1041,13 @@ async fn get_controlled_monitor_snapshot(
                 transfers.push(tr.clone());
             }
         }
-        transfers.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms));
+        transfers.sort_by_key(|a| std::cmp::Reverse(a.started_at_ms));
     }
 
     let ssh_sessions = {
         let map = state.ssh_records.lock();
         let mut list: Vec<SshMonitorEntry> = map.values().cloned().collect();
-        list.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms));
+        list.sort_by_key(|a| std::cmp::Reverse(a.started_at_ms));
         list
     };
 
@@ -1196,9 +1205,14 @@ async fn send_session_clipboard(
     }
 }
 
-struct RawFrameResult {
-    full_rgba: Option<Vec<u8>>,
-    tiles: Vec<(u16, u16, u16, u16, Vec<u8>)>,
+enum NativeFramePixels {
+    Decoded(DecodedVideoOutput),
+    FullRgba(Vec<u8>),
+    DirtyTiles(Vec<(u16, u16, u16, u16, Vec<u8>)>),
+}
+
+struct NativeFrameResult {
+    pixels: NativeFramePixels,
     net_rtt_ms: f64,
     frame_ms: f64,
     telemetry: SessionTelemetry,
@@ -1218,10 +1232,10 @@ struct BinaryFrameHeader {
     messages: Vec<ChatMessage>,
 }
 
-async fn poll_session_frame_raw(
+async fn poll_session_frame_native(
     state: &Arc<AppState>,
     session_id: &str,
-) -> Result<RawFrameResult, String> {
+) -> Result<NativeFrameResult, String> {
     let now_ms = now_epoch_ms();
     let tag = session_numeric_tag(session_id);
     let _ = state.privacy.heartbeat(tag, now_ms);
@@ -1257,11 +1271,10 @@ async fn poll_session_frame_raw(
                 .get(session_id)
                 .cloned()
                 .unwrap_or_default();
-            Ok(RawFrameResult {
-                full_rgba: Some(rgba),
-                tiles: Vec::new(),
+            Ok(NativeFrameResult {
+                pixels: NativeFramePixels::FullRgba(rgba),
                 net_rtt_ms: 1.0,
-                frame_ms: 1.5,
+                frame_ms: 1.2,
                 telemetry,
                 privacy_active,
                 displays,
@@ -1271,7 +1284,7 @@ async fn poll_session_frame_raw(
         ActiveRemoteSession::P2p(live) => {
             let should_probe = live
                 .last_probe_at
-                .map_or(true, |t| t.elapsed() >= Duration::from_secs(2));
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
             if should_probe {
                 let probe_start = Instant::now();
                 if live
@@ -1343,18 +1356,19 @@ async fn poll_session_frame_raw(
                         live.qos.set_dimensions(width, height);
                     }
 
-                    let (full_rgba, decoded_tiles, dirty_tiles, wire_bytes) =
+                    let (pixels, dirty_tiles, wire_bytes) =
                         if !bitstream.is_empty() && codec != CodecFormat::TileLz4 {
+                            // Zero-CPU-conversion planar I420 for H.264/VP9, RGBA for HEVC/AV1!
                             let decoded = live
                                 .video_decoder
-                                .decode_to_rgba(codec, width, height, keyframe, &bitstream)?;
-                            (Some(decoded.rgba), Vec::new(), 1usize, bitstream.len())
+                                .decode_native(codec, width, height, keyframe, &bitstream)?;
+                            (NativeFramePixels::Decoded(decoded), 1usize, bitstream.len())
                         } else {
                             let dt = tiles.len();
                             let wb: usize = tiles.iter().map(|t| t.lz4_rgba.len()).sum();
                             let dec_tiles = TileDeltaDecoder::decode_dirty_tiles(&tiles)
                                 .map_err(|e| e.to_string())?;
-                            (None, dec_tiles, dt, wb)
+                            (NativeFramePixels::DirtyTiles(dec_tiles), dt, wb)
                         };
 
                     let frame_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1411,9 +1425,8 @@ async fn poll_session_frame_raw(
                     } else {
                         live.displays.clone()
                     };
-                    Ok(RawFrameResult {
-                        full_rgba,
-                        tiles: decoded_tiles,
+                    Ok(NativeFrameResult {
+                        pixels,
                         net_rtt_ms,
                         frame_ms,
                         telemetry,
@@ -1428,50 +1441,209 @@ async fn poll_session_frame_raw(
     }
 }
 
+fn spawn_wgpu_render_pump(
+    state: Arc<AppState>,
+    session_id: String,
+    controller: Arc<WgpuSessionController>,
+    backend_label: String,
+) {
+    tauri::async_runtime::spawn(async move {
+        while !controller.stop.load(Ordering::Relaxed) {
+            if !state.sessions.lock().contains_key(&session_id) {
+                break;
+            }
+            match poll_session_frame_native(&state, &session_id).await {
+                Ok(frame) => {
+                    if controller.stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let target_fps = frame.telemetry.target_fps.max(15);
+                    let w = frame.telemetry.width;
+                    let h = frame.telemetry.height;
+                    let drew = {
+                        let mut presenter = controller.presenter.lock();
+                        match &frame.pixels {
+                            NativeFramePixels::Decoded(dec) => {
+                                presenter.core.upload_decoded_video(dec);
+                                presenter.present();
+                                true
+                            }
+                            NativeFramePixels::FullRgba(rgba) => {
+                                presenter.core.upload_full_rgba(w, h, rgba);
+                                presenter.present();
+                                true
+                            }
+                            NativeFramePixels::DirtyTiles(tiles) => {
+                                if !tiles.is_empty() || !presenter.core.has_frame() {
+                                    presenter.core.upload_dirty_tiles(w, h, tiles);
+                                    presenter.present();
+                                    !tiles.is_empty()
+                                } else {
+                                    false
+                                }
+                            }
+                        }
+                    };
+
+                    state.hud_snapshots.lock().insert(
+                        session_id.clone(),
+                        SessionHudSnapshot {
+                            renderer_backend: backend_label.clone(),
+                            net_rtt_ms: frame.net_rtt_ms,
+                            frame_ms: frame.frame_ms,
+                            telemetry: Some(frame.telemetry),
+                            privacy_active: frame.privacy_active,
+                            displays: frame.displays,
+                            messages: frame.messages,
+                        },
+                    );
+
+                    let delay_ms = if drew {
+                        (1000 / u64::from(target_fps)).clamp(8, 33)
+                    } else {
+                        28
+                    };
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+            }
+        }
+        state.wgpu_sessions.lock().remove(&session_id);
+    });
+}
+
 #[tauri::command]
-async fn poll_session_frame(
+async fn attach_session_wgpu(
+    app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, Arc<AppState>>,
     session_id: String,
-) -> Result<SessionFramePayload, String> {
-    let raw = poll_session_frame_raw(&state, &session_id).await?;
-    let rgba_base64 = raw
-        .full_rgba
-        .as_deref()
-        .map(|b| BASE64.encode(b))
+    viewport: ViewportRect,
+) -> Result<WgpuAttachInfo, String> {
+    if !state.sessions.lock().contains_key(&session_id) {
+        return Err("session not found".to_owned());
+    }
+    if let Some(prev) = state.wgpu_sessions.lock().remove(&session_id) {
+        prev.stop.store(true, Ordering::Relaxed);
+    }
+
+    // Request a fresh keyframe so the newly bound wgpu swapchain fills immediately.
+    let session_arc = state.sessions.lock().get(&session_id).cloned();
+    if let Some(handle) = session_arc {
+        let mut guard = handle.lock().await;
+        if let ActiveRemoteSession::P2p(live) = &mut *guard {
+            live.force_keyframe = true;
+        }
+    }
+
+    let presenter = WgpuWindowPresenter::attach(&app, window, viewport).await?;
+    let info = presenter.attach_info();
+    let backend_label = info.backend.clone();
+    let controller = Arc::new(WgpuSessionController {
+        presenter: Mutex::new(presenter),
+        stop: AtomicBool::new(false),
+    });
+    state
+        .wgpu_sessions
+        .lock()
+        .insert(session_id.clone(), Arc::clone(&controller));
+
+    spawn_wgpu_render_pump(
+        Arc::clone(state.inner()),
+        session_id,
+        controller,
+        backend_label,
+    );
+    Ok(info)
+}
+
+#[tauri::command]
+fn set_session_viewport(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    viewport: ViewportRect,
+) -> Result<(), String> {
+    if let Some(ctrl) = state.wgpu_sessions.lock().get(&session_id).cloned() {
+        let mut presenter = ctrl.presenter.lock();
+        presenter.set_viewport(viewport);
+        presenter.present();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn detach_session_wgpu(state: State<'_, Arc<AppState>>, session_id: String) -> Result<(), String> {
+    if let Some(ctrl) = state.wgpu_sessions.lock().remove(&session_id) {
+        ctrl.stop.store(true, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn get_session_hud_snapshot(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+) -> Result<SessionHudSnapshot, String> {
+    if let Some(snap) = state.hud_snapshots.lock().get(&session_id).cloned() {
+        return Ok(snap);
+    }
+    let meta = state.session_meta.lock().get(&session_id).cloned();
+    let messages = state
+        .session_chats
+        .lock()
+        .get(&session_id)
+        .cloned()
         .unwrap_or_default();
-    let tiles = raw
-        .tiles
-        .into_iter()
-        .map(|(x, y, tw, th, buf)| DecodedTilePayload {
-            x,
-            y,
-            width: tw,
-            height: th,
-            rgba_base64: BASE64.encode(&buf),
-        })
-        .collect();
-    Ok(SessionFramePayload {
-        rgba_base64,
-        tiles,
-        net_rtt_ms: raw.net_rtt_ms,
-        frame_ms: raw.frame_ms,
-        telemetry: raw.telemetry,
-        privacy_active: raw.privacy_active,
-        displays: raw.displays,
-        messages: raw.messages,
+    Ok(SessionHudSnapshot {
+        renderer_backend: "wgpu".to_owned(),
+        net_rtt_ms: meta.as_ref().map_or(0.0, |m| m.rtt_ms),
+        frame_ms: 0.0,
+        telemetry: None,
+        privacy_active: meta.as_ref().is_some_and(|m| m.privacy_active),
+        displays: Vec::new(),
+        messages,
     })
 }
 
-/// Zero-Base64 binary IPC frame transport for direct WebGL2 `texSubImage2D` GPU texture upload.
-/// Binary layout: `[header_len: u32 LE | header_json | tile_count: u32 LE | (x, y, w, h, len, rgba_bytes)...]`.
+#[tauri::command]
+fn capture_session_screenshot_png(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+) -> Result<tauri::ipc::Response, String> {
+    let ctrl = state
+        .wgpu_sessions
+        .lock()
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "wgpu renderer is not active for this session".to_owned())?;
+    let png = ctrl.presenter.lock().core.readback_png()?;
+    Ok(tauri::ipc::Response::new(png))
+}
+
+/// Binary IPC fallback frame transport (WebGL2 fallback when native `wgpu` adapter is unavailable).
+/// Zero Base64 encoding: `[header_len: u32 LE | header_json | tile_count: u32 LE | (x, y, w, h, len, rgba_bytes)...]`.
 #[tauri::command]
 async fn poll_session_frame_binary(
     state: State<'_, Arc<AppState>>,
     session_id: String,
 ) -> Result<tauri::ipc::Response, String> {
-    let raw = poll_session_frame_raw(&state, &session_id).await?;
+    let raw = poll_session_frame_native(&state, &session_id).await?;
     let w = raw.telemetry.width;
     let h = raw.telemetry.height;
+    state.hud_snapshots.lock().insert(
+        session_id,
+        SessionHudSnapshot {
+            renderer_backend: "WebGL2".to_owned(),
+            net_rtt_ms: raw.net_rtt_ms,
+            frame_ms: raw.frame_ms,
+            telemetry: Some(raw.telemetry.clone()),
+            privacy_active: raw.privacy_active,
+            displays: raw.displays.clone(),
+            messages: raw.messages.clone(),
+        },
+    );
     let header = BinaryFrameHeader {
         net_rtt_ms: raw.net_rtt_ms,
         frame_ms: raw.frame_ms,
@@ -1481,13 +1653,20 @@ async fn poll_session_frame_binary(
         messages: raw.messages,
     };
     let header_bytes = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
-    let mut tiles: Vec<(u32, u32, u32, u32, Vec<u8>)> = raw
-        .tiles
-        .into_iter()
-        .map(|(x, y, tw, th, b)| (u32::from(x), u32::from(y), u32::from(tw), u32::from(th), b))
-        .collect();
-    if let Some(full) = raw.full_rgba {
-        tiles.push((0, 0, w, h, full));
+    let mut tiles: Vec<(u32, u32, u32, u32, Vec<u8>)> = Vec::new();
+    match raw.pixels {
+        NativeFramePixels::Decoded(dec) => {
+            let rgba_frame = dec.into_rgba();
+            tiles.push((0, 0, rgba_frame.width, rgba_frame.height, rgba_frame.rgba));
+        }
+        NativeFramePixels::FullRgba(full) => {
+            tiles.push((0, 0, w, h, full));
+        }
+        NativeFramePixels::DirtyTiles(dirty) => {
+            for (x, y, tw, th, b) in dirty {
+                tiles.push((u32::from(x), u32::from(y), u32::from(tw), u32::from(th), b));
+            }
+        }
     }
 
     let pixel_bytes: usize = tiles.iter().map(|(_, _, _, _, b)| 20 + b.len()).sum();
@@ -2123,6 +2302,10 @@ async fn set_session_privacy(
 
 #[tauri::command]
 fn close_remote_session(state: State<'_, Arc<AppState>>, session_id: String) {
+    if let Some(ctrl) = state.wgpu_sessions.lock().remove(&session_id) {
+        ctrl.stop.store(true, Ordering::Relaxed);
+    }
+    state.hud_snapshots.lock().remove(&session_id);
     let tag = session_numeric_tag(&session_id);
     let _ = state.privacy.deactivate(tag);
     state.sessions.lock().remove(&session_id);
@@ -2522,7 +2705,11 @@ pub fn run() {
             set_session_resolution,
             request_session_keyframe,
             send_session_clipboard,
-            poll_session_frame,
+            attach_session_wgpu,
+            set_session_viewport,
+            detach_session_wgpu,
+            get_session_hud_snapshot,
+            capture_session_screenshot_png,
             poll_session_frame_binary,
             configure_session_media,
             set_session_audio_muted,

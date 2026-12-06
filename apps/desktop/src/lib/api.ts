@@ -39,20 +39,27 @@ export interface ChatMessage {
   timestampMs: number;
 }
 
-export interface DecodedTilePayload {
+export interface ViewportRect {
   x: number;
   y: number;
   width: number;
   height: number;
-  rgbaBase64: string;
+  surfaceWidth: number;
+  surfaceHeight: number;
+  fullscreen: boolean;
 }
 
-export interface SessionFramePayload {
-  rgbaBase64: string;
-  tiles?: DecodedTilePayload[];
-  netRttMs?: number;
-  frameMs?: number;
-  telemetry: SessionTelemetry;
+export interface WgpuAttachInfo {
+  active: boolean;
+  backend: string;
+  adapterName: string;
+}
+
+export interface SessionHudSnapshot {
+  rendererBackend: string;
+  netRttMs: number;
+  frameMs: number;
+  telemetry: SessionTelemetry | null;
   privacyActive: boolean;
   displays: DisplayInfoWire[];
   messages: ChatMessage[];
@@ -437,8 +444,41 @@ export const api = {
     return invoke<void>('send_session_clipboard', { sessionId, text });
   },
 
-  async pollSessionFrame(sessionId: string): Promise<SessionFramePayload> {
-    return invoke<SessionFramePayload>('poll_session_frame', { sessionId });
+  async attachSessionWgpu(sessionId: string, viewport: ViewportRect): Promise<WgpuAttachInfo> {
+    if (!isTauri()) {
+      throw new Error('wgpu native surface requires Tauri desktop runtime');
+    }
+    return invoke<WgpuAttachInfo>('attach_session_wgpu', { sessionId, viewport });
+  },
+
+  async setSessionViewport(sessionId: string, viewport: ViewportRect): Promise<void> {
+    if (!isTauri()) return;
+    return invoke<void>('set_session_viewport', { sessionId, viewport });
+  },
+
+  async detachSessionWgpu(sessionId: string): Promise<void> {
+    if (!isTauri()) return;
+    return invoke<void>('detach_session_wgpu', { sessionId });
+  },
+
+  async getSessionHudSnapshot(sessionId: string): Promise<SessionHudSnapshot> {
+    if (!isTauri()) {
+      return {
+        rendererBackend: 'WebGL2',
+        netRttMs: 1,
+        frameMs: 1,
+        telemetry: null,
+        privacyActive: false,
+        displays: [],
+        messages: [],
+      };
+    }
+    return invoke<SessionHudSnapshot>('get_session_hud_snapshot', { sessionId });
+  },
+
+  async captureSessionScreenshotPng(sessionId: string): Promise<Uint8Array> {
+    const raw = await invoke<ArrayBuffer>('capture_session_screenshot_png', { sessionId });
+    return new Uint8Array(raw);
   },
 
   async pollSessionFrameBinary(sessionId: string): Promise<BinarySessionFramePayload> {

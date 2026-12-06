@@ -23,13 +23,14 @@ pub use codec::{
 };
 pub use qos::{VideoQosController, VideoQosSnapshot};
 pub use video_codec::{
-    DecodedRgbaFrame, EncodedVideoPacket, UnifiedVideoDecoder, UnifiedVideoEncoder,
-    probe_local_codec_support,
+    DecodedRgbaFrame, DecodedVideoOutput, EncodedVideoPacket, UnifiedVideoDecoder,
+    UnifiedVideoEncoder, probe_local_codec_support,
 };
 #[cfg(target_os = "windows")]
 pub use win_capture::{WindowsFrameSource, enumerate_windows_displays};
 #[cfg(target_os = "windows")]
 pub use win_mft::{WindowsMftCapabilities, probe_windows_mft_codecs};
+pub use yuv::I420Frame;
 
 pub trait FrameSource: Send {
     fn displays(&self) -> Vec<DisplayInfoWire>;

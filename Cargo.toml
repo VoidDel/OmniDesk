@@ -112,6 +112,8 @@ zvidlib-hevc-encoder = { version = "0.5", default-features = false }
 zvidlib-core = { version = "0.5", default-features = false }
 mousiki = "0.2"
 cpal = "0.18"
+wgpu = "24"
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [profile.release]
 lto = "thin"

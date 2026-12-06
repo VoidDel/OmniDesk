@@ -9,7 +9,7 @@
 //! and support on-demand IDR/keyframe generation and dynamic runtime codec switching.
 
 use crate::codec::PeerCodecSupport;
-use crate::yuv::{crop_rgba, i420_to_rgba, pad_rgba_to_multiple, rgba_to_i420};
+use crate::yuv::{I420Frame, crop_rgba, i420_to_rgba, pad_rgba_to_multiple, rgba_to_i420};
 use omnidesk_proto::CodecFormat;
 use openh264::OpenH264API;
 use openh264::decoder::Decoder as OpenH264Decoder;
@@ -61,6 +61,66 @@ pub struct DecodedRgbaFrame {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+}
+
+/// Native GPU-ready decoded picture emitted by [`UnifiedVideoDecoder::decode_native`].
+/// Allows `wgpu` to upload planar I420 (`Y`, `U`, `V`) directly into `R8Unorm` GPU textures
+/// and run BT.601/BT.709 color conversion in a WGSL fragment shader without CPU YUV->RGBA overhead.
+#[derive(Debug, Clone)]
+pub enum DecodedVideoOutput {
+    I420 {
+        display_width: u32,
+        display_height: u32,
+        frame: I420Frame,
+    },
+    Rgba(DecodedRgbaFrame),
+}
+
+impl DecodedVideoOutput {
+    pub fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::I420 {
+                display_width,
+                display_height,
+                ..
+            } => (*display_width, *display_height),
+            Self::Rgba(f) => (f.width, f.height),
+        }
+    }
+
+    pub fn into_rgba(self) -> DecodedRgbaFrame {
+        match self {
+            Self::Rgba(f) => f,
+            Self::I420 {
+                display_width,
+                display_height,
+                frame,
+            } => {
+                let raw = i420_to_rgba(
+                    &frame.y,
+                    frame.y_stride,
+                    &frame.u,
+                    frame.u_stride,
+                    &frame.v,
+                    frame.v_stride,
+                    frame.width,
+                    frame.height,
+                );
+                let rgba = crop_rgba(
+                    &raw,
+                    frame.width,
+                    frame.height,
+                    display_width,
+                    display_height,
+                );
+                DecodedRgbaFrame {
+                    width: display_width,
+                    height: display_height,
+                    rgba,
+                }
+            }
+        }
+    }
 }
 
 /// Reports real local codec support (all 4 bitstream codecs + TileLz4 are compiled in).
@@ -296,6 +356,7 @@ impl Av1EncoderState {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_i420(
         &mut self,
         y: &[u8],
@@ -356,14 +417,14 @@ impl Av1EncoderState {
 enum ActiveEncoder {
     H265(HevcWorkerEncoder),
     H264 {
-        encoder: OpenH264Encoder,
+        encoder: Box<OpenH264Encoder>,
         coded_w: u32,
         coded_h: u32,
         bitrate_kbps: u32,
     },
-    Av1(Av1EncoderState),
+    Av1(Box<Av1EncoderState>),
     Vp9 {
-        encoder: Vp9Encoder,
+        encoder: Box<Vp9Encoder>,
         coded_w: u32,
         coded_h: u32,
         bitrate_kbps: u32,
@@ -491,7 +552,7 @@ impl UnifiedVideoEncoder {
             let encoder = OpenH264Encoder::with_api_config(OpenH264API::from_source(), cfg)
                 .map_err(|e| format!("openh264 encoder init: {e}"))?;
             self.inner = Some(ActiveEncoder::H264 {
-                encoder,
+                encoder: Box::new(encoder),
                 coded_w: i420.width,
                 coded_h: i420.height,
                 bitrate_kbps: self.target_bitrate_kbps,
@@ -545,7 +606,7 @@ impl UnifiedVideoEncoder {
         );
         if need_init {
             let st = Av1EncoderState::new(i420.width, i420.height, self.target_bitrate_kbps)?;
-            self.inner = Some(ActiveEncoder::Av1(st));
+            self.inner = Some(ActiveEncoder::Av1(Box::new(st)));
         }
         let Some(ActiveEncoder::Av1(st)) = &mut self.inner else {
             unreachable!();
@@ -612,7 +673,7 @@ impl UnifiedVideoEncoder {
             enc.configure(&cfg)
                 .map_err(|e| format!("vp9 configure: {e:?}"))?;
             self.inner = Some(ActiveEncoder::Vp9 {
-                encoder: enc,
+                encoder: Box::new(enc),
                 coded_w: i420.width,
                 coded_h: i420.height,
                 bitrate_kbps: self.target_bitrate_kbps,
@@ -672,7 +733,7 @@ enum ActiveDecoder {
         frame_idx: u64,
     },
     Vp9 {
-        decoder: Vp9Decoder,
+        decoder: Box<Vp9Decoder>,
         pts: i64,
     },
 }
@@ -698,6 +759,34 @@ impl UnifiedVideoDecoder {
         self.inner = None;
     }
 
+    /// Decodes a compressed video bitstream into native GPU-ready format (`I420` planar for H.264/VP9,
+    /// `Rgba` for HEVC/AV1) to eliminate CPU color-space conversion when rendering via `wgpu`.
+    pub fn decode_native(
+        &mut self,
+        codec: CodecFormat,
+        width: u32,
+        height: u32,
+        keyframe: bool,
+        bitstream: &[u8],
+    ) -> Result<DecodedVideoOutput, String> {
+        if bitstream.is_empty() {
+            return Err("empty video bitstream".to_owned());
+        }
+        match codec {
+            CodecFormat::H265 => self
+                .decode_h265(width, height, keyframe, bitstream)
+                .map(DecodedVideoOutput::Rgba),
+            CodecFormat::H264 => self.decode_h264_i420(width, height, bitstream),
+            CodecFormat::Av1 => self
+                .decode_av1(width, height, keyframe, bitstream)
+                .map(DecodedVideoOutput::Rgba),
+            CodecFormat::Vp9 => self.decode_vp9_i420(width, height, bitstream),
+            CodecFormat::TileLz4 => Err(
+                "TileLz4 uses TileDeltaDecoder instead of bitstream UnifiedVideoDecoder".to_owned(),
+            ),
+        }
+    }
+
     /// Decodes a compressed video bitstream into tightly packed RGBA8 cropped to `(width, height)`.
     pub fn decode_to_rgba(
         &mut self,
@@ -707,18 +796,8 @@ impl UnifiedVideoDecoder {
         keyframe: bool,
         bitstream: &[u8],
     ) -> Result<DecodedRgbaFrame, String> {
-        if bitstream.is_empty() {
-            return Err("empty video bitstream".to_owned());
-        }
-        match codec {
-            CodecFormat::H265 => self.decode_h265(width, height, keyframe, bitstream),
-            CodecFormat::H264 => self.decode_h264(width, height, bitstream),
-            CodecFormat::Av1 => self.decode_av1(width, height, keyframe, bitstream),
-            CodecFormat::Vp9 => self.decode_vp9(width, height, bitstream),
-            CodecFormat::TileLz4 => Err(
-                "TileLz4 uses TileDeltaDecoder instead of bitstream UnifiedVideoDecoder".to_owned(),
-            ),
-        }
+        self.decode_native(codec, width, height, keyframe, bitstream)
+            .map(DecodedVideoOutput::into_rgba)
     }
 
     fn decode_h265(
@@ -833,12 +912,12 @@ impl UnifiedVideoDecoder {
         })
     }
 
-    fn decode_h264(
+    fn decode_h264_i420(
         &mut self,
         width: u32,
         height: u32,
         bitstream: &[u8],
-    ) -> Result<DecodedRgbaFrame, String> {
+    ) -> Result<DecodedVideoOutput, String> {
         if !matches!(self.inner, Some(ActiveDecoder::H264(_))) {
             let dec = OpenH264Decoder::new().map_err(|e| format!("openh264 decoder init: {e}"))?;
             self.inner = Some(ActiveDecoder::H264(dec));
@@ -851,13 +930,23 @@ impl UnifiedVideoDecoder {
             .map_err(|e| format!("openh264 decode: {e}"))?;
         let yuv = maybe_yuv.ok_or_else(|| "openh264 decoded no picture yet".to_owned())?;
         let (dw, dh) = yuv.dimensions();
-        let mut raw_rgba = vec![0u8; dw * dh * 4];
-        yuv.write_rgba8(&mut raw_rgba);
-        let rgba = crop_rgba(&raw_rgba, dw as u32, dh as u32, width, height);
-        Ok(DecodedRgbaFrame {
+        let (ys, us, vs) = yuv.strides();
+        let frame = pack_i420_planes(
+            yuv.y(),
+            ys,
+            yuv.u(),
+            us,
+            yuv.v(),
+            vs,
+            dw as u32,
+            dh as u32,
             width,
             height,
-            rgba,
+        );
+        Ok(DecodedVideoOutput::I420 {
+            display_width: width,
+            display_height: height,
+            frame,
         })
     }
 
@@ -947,15 +1036,15 @@ impl UnifiedVideoDecoder {
         })
     }
 
-    fn decode_vp9(
+    fn decode_vp9_i420(
         &mut self,
         width: u32,
         height: u32,
         bitstream: &[u8],
-    ) -> Result<DecodedRgbaFrame, String> {
+    ) -> Result<DecodedVideoOutput, String> {
         if !matches!(self.inner, Some(ActiveDecoder::Vp9 { .. })) {
             self.inner = Some(ActiveDecoder::Vp9 {
-                decoder: Vp9Decoder::new(),
+                decoder: Box::new(Vp9Decoder::new()),
                 pts: 0,
             });
         }
@@ -974,7 +1063,7 @@ impl UnifiedVideoDecoder {
         if frame.planes.len() < 3 || frame.strides.len() < 3 {
             return Err("vp9 decoded frame missing YUV planes".to_owned());
         }
-        let decoded_rgba = i420_to_rgba(
+        let packed = pack_i420_planes(
             &frame.planes[0],
             frame.strides[0],
             &frame.planes[1],
@@ -983,13 +1072,74 @@ impl UnifiedVideoDecoder {
             frame.strides[2],
             frame.width,
             frame.height,
-        );
-        let rgba = crop_rgba(&decoded_rgba, frame.width, frame.height, width, height);
-        Ok(DecodedRgbaFrame {
             width,
             height,
-            rgba,
+        );
+        Ok(DecodedVideoOutput::I420 {
+            display_width: width,
+            display_height: height,
+            frame: packed,
         })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_i420_planes(
+    y_src: &[u8],
+    y_stride: usize,
+    u_src: &[u8],
+    u_stride: usize,
+    v_src: &[u8],
+    v_stride: usize,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> I420Frame {
+    let ew = (dst_w.min(src_w).max(2)).div_ceil(2) * 2;
+    let eh = (dst_h.min(src_h).max(2)).div_ceil(2) * 2;
+    let w = ew as usize;
+    let h = eh as usize;
+    let cw = w / 2;
+    let ch = h / 2;
+
+    let mut y_out = vec![16u8; w * h];
+    let mut u_out = vec![128u8; cw * ch];
+    let mut v_out = vec![128u8; cw * ch];
+
+    let copy_w = w.min(src_w as usize);
+    let copy_h = h.min(src_h as usize);
+    for r in 0..copy_h {
+        let s = r * y_stride;
+        let d = r * w;
+        if s + copy_w <= y_src.len() {
+            y_out[d..d + copy_w].copy_from_slice(&y_src[s..s + copy_w]);
+        }
+    }
+
+    let copy_cw = cw.min((src_w as usize).div_ceil(2));
+    let copy_ch = ch.min((src_h as usize).div_ceil(2));
+    for r in 0..copy_ch {
+        let su = r * u_stride;
+        let sv = r * v_stride;
+        let d = r * cw;
+        if su + copy_cw <= u_src.len() {
+            u_out[d..d + copy_cw].copy_from_slice(&u_src[su..su + copy_cw]);
+        }
+        if sv + copy_cw <= v_src.len() {
+            v_out[d..d + copy_cw].copy_from_slice(&v_src[sv..sv + copy_cw]);
+        }
+    }
+
+    I420Frame {
+        width: ew,
+        height: eh,
+        y: y_out,
+        u: u_out,
+        v: v_out,
+        y_stride: w,
+        u_stride: cw,
+        v_stride: cw,
     }
 }
 

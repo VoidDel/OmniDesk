@@ -213,11 +213,40 @@ button.card:focus-visible { outline-offset: 2px; }
 .hud .sel { height: 28px; font-size: .84rem; }
 .stage { flex: 1; min-height: 0; display: flex; gap: 12px; padding: 12px; background: var(--bg-subtle); }
 .stage-canvas { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: center; }
-.stage-canvas canvas {
-  max-width: 100%; max-height: 100%; border-radius: var(--radius-md);
-  border: 1px solid var(--border-default); box-shadow: var(--shadow-1); background: var(--bg-surface); cursor: crosshair; outline: none;
+.remote-viewport {
+  position: relative;
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-1);
+  background: var(--bg-surface);
+  cursor: crosshair;
+  outline: none;
+  overflow: hidden;
 }
-.stage-canvas canvas:focus-visible { border-color: var(--border-focus); box-shadow: 0 0 0 2px var(--accent-subtle), var(--shadow-1); }
+.remote-viewport.is-wgpu {
+  background: transparent !important;
+  box-shadow: none;
+}
+.remote-viewport:focus-visible { border-color: var(--border-focus); box-shadow: 0 0 0 2px var(--accent-subtle); }
+.stage-canvas canvas {
+  max-width: 100%; max-height: 100%; background: transparent; cursor: crosshair; outline: none;
+}
+/* Native wgpu Surface transparent WebView cutout (doc/02-system-architecture.md §3) */
+:root[data-wgpu-session="true"],
+:root[data-wgpu-session="true"] body,
+:root[data-wgpu-session="true"] #root,
+:root[data-wgpu-session="true"] .window,
+:root[data-wgpu-session="true"] .main,
+:root[data-wgpu-session="true"] .standalone-session-root,
+.session.wgpu-active,
+.session.wgpu-active .stage,
+.session.wgpu-active .stage-canvas,
+.session.is-fullscreen.wgpu-active,
+.session.is-fullscreen.wgpu-active .stage {
+  background: transparent !important;
+}
 .chat { width: 300px; flex: none; }
 .chat .panel-bd { flex: 1; min-height: 0; }
 .chat-log { flex: 1; min-height: 120px; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
@@ -285,6 +314,7 @@ button.card:focus-visible { outline-offset: 2px; }
   background: #000 !important;
 }
 
+.session.is-fullscreen .remote-viewport,
 .session.is-fullscreen .stage-canvas canvas {
   border: none !important;
   border-radius: 0 !important;
@@ -350,6 +380,8 @@ button.card:focus-visible { outline-offset: 2px; }
   overflow: hidden;
 }
 
+.stage-canvas.fit .remote-viewport,
+.stage-canvas.hidpi .remote-viewport,
 .stage-canvas.fit canvas,
 .stage-canvas.hidpi canvas {
   max-width: 100%;
@@ -365,6 +397,8 @@ button.card:focus-visible { outline-offset: 2px; }
   overflow: auto;
 }
 
+.stage-canvas.zoom .remote-viewport,
+.stage-canvas.actual .remote-viewport,
 .stage-canvas.zoom canvas,
 .stage-canvas.actual canvas {
   max-width: none;

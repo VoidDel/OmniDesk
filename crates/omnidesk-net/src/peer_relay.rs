@@ -153,7 +153,7 @@ mod tests {
         AeadSessionCipher, HostHandshake, client_complete_handshake, generate_identity_keypair,
         issue_host_certificate, sign_peer_relay_grant,
     };
-    use omnidesk_proto::{PeerRelayGrantPayload, SessionMessage};
+    use omnidesk_proto::PeerRelayGrantPayload;
     use uuid::Uuid;
 
     #[tokio::test]

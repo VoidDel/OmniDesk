@@ -138,10 +138,12 @@ export function FileTransferView({
       let inMotion = false;
       if (activeSession) {
         try {
-          const frame = await api.pollSessionFrame(activeSession.sessionId);
-          videoTargetKbps = frame.telemetry.targetBitrateKbps;
-          rtQueueMs = frame.telemetry.queuingDelayMs;
-          inMotion = frame.telemetry.dirtyTiles > 2;
+          const hud = await api.getSessionHudSnapshot(activeSession.sessionId);
+          if (hud.telemetry) {
+            videoTargetKbps = hud.telemetry.targetBitrateKbps;
+            rtQueueMs = hud.telemetry.queuingDelayMs;
+            inMotion = hud.telemetry.dirtyTiles > 2;
+          }
         } catch {
           // Session idle
         }

@@ -15,6 +15,7 @@ import {
   type KeyboardMode,
   type MouseButtonWire,
   type SessionTelemetry,
+  type ViewportRect,
 } from '../../lib/api';
 import { useApp } from '../../store/app';
 import { WebGlTileRenderer } from './WebGlCanvasRenderer';
@@ -119,10 +120,12 @@ export function SessionView({
   const { t } = useTranslation();
   const localDeviceId = useApp((s) => s.deviceId);
   const stageRef = useRef<HTMLDivElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const chatLogRef = useRef<HTMLDivElement>(null);
   const lastMoveSentRef = useRef<number>(0);
 
+  const [wgpuBackend, setWgpuBackend] = useState<string | null>(null);
   const [telemetry, setTelemetry] = useState<SessionTelemetry | null>(null);
   const [netRttMs, setNetRttMs] = useState<number | null>(null);
   const [frameMs, setFrameMs] = useState<number | null>(null);
@@ -175,12 +178,111 @@ export function SessionView({
     }, 2200);
   };
 
+  const computeViewportRect = (isFs = fullscreen): ViewportRect => {
+    const scale = window.devicePixelRatio || 1;
+    const el = viewportRef.current ?? stageRef.current;
+    const r = el?.getBoundingClientRect();
+    const surfaceWidth = Math.max(1, Math.round(window.innerWidth * scale));
+    const surfaceHeight = Math.max(1, Math.round(window.innerHeight * scale));
+    if (!r || r.width <= 0 || r.height <= 0) {
+      return {
+        x: 0,
+        y: Math.round(48 * scale),
+        width: surfaceWidth,
+        height: Math.max(1, surfaceHeight - Math.round(48 * scale)),
+        surfaceWidth,
+        surfaceHeight,
+        fullscreen: isFs,
+      };
+    }
+    return {
+      x: Math.max(0, Math.round(r.left * scale)),
+      y: Math.max(0, Math.round(r.top * scale)),
+      width: Math.max(1, Math.round(r.width * scale)),
+      height: Math.max(1, Math.round(r.height * scale)),
+      surfaceWidth,
+      surfaceHeight,
+      fullscreen: isFs,
+    };
+  };
+
+  useEffect(() => {
+    if (!wgpuBackend) return;
+    const syncVp = () => {
+      void api.setSessionViewport(sessionId, computeViewportRect()).catch(() => {});
+    };
+    syncVp();
+    const vpEl = viewportRef.current;
+    let ro: ResizeObserver | null = null;
+    if (vpEl && typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(syncVp);
+      ro.observe(vpEl);
+    }
+    window.addEventListener('resize', syncVp);
+    return () => {
+      window.removeEventListener('resize', syncVp);
+      ro?.disconnect();
+    };
+  }, [
+    wgpuBackend,
+    sessionId,
+    fullscreen,
+    scaleMode,
+    dpr,
+    stageSize.w,
+    stageSize.h,
+    chatOpen,
+    telemetry?.width,
+    telemetry?.height,
+  ]);
+
   useEffect(() => {
     let active = true;
     let renderer: WebGlTileRenderer | null = null;
+    let attachedWgpu = false;
+
     const pump = async () => {
-      // Ensure a full keyframe is delivered whenever this Canvas mounts (e.g. StrictMode remount).
       await api.requestSessionKeyframe(sessionId).catch(() => {});
+
+      // Primary path (Plan C): Native Rust wgpu surface bound directly to the OS window handle,
+      // eliminating 100% of pixel copies across Tauri/WebView IPC.
+      try {
+        const info = await api.attachSessionWgpu(sessionId, computeViewportRect());
+        if (active && info.active) {
+          attachedWgpu = true;
+          setWgpuBackend(info.backend);
+          document.documentElement.dataset.wgpuSession = 'true';
+
+          while (active) {
+            try {
+              const hud = await api.getSessionHudSnapshot(sessionId);
+              if (!active) return;
+              if (hud.telemetry) {
+                setTelemetry(hud.telemetry);
+              }
+              if (hud.netRttMs > 0) setNetRttMs(hud.netRttMs);
+              if (hud.frameMs > 0) setFrameMs(hud.frameMs);
+              setPrivacyOn(hud.privacyActive);
+              if (hud.displays.length > 0) {
+                setDisplays(hud.displays);
+              }
+              setMessages((prev) =>
+                hud.messages.length !== prev.length ? hud.messages : prev,
+              );
+            } catch {
+              // Transient snapshot error
+            }
+            await new Promise((r) => window.setTimeout(r, 120));
+          }
+          return;
+        }
+      } catch {
+        // Fallback path (Plan B): Binary WebGL2 texture upload (zero Base64) if wgpu is unavailable.
+      }
+
+      setWgpuBackend(null);
+      delete document.documentElement.dataset.wgpuSession;
+
       while (active) {
         try {
           const frame = await api.pollSessionFrameBinary(sessionId);
@@ -195,7 +297,6 @@ export function SessionView({
             if (frame.tiles.length > 0) {
               drewSomething = renderer.renderTiles(frame.tiles);
             } else if (needResize) {
-              // Texture was just resized/allocated; request a fresh keyframe to fill it.
               await api.requestSessionKeyframe(sessionId).catch(() => {});
             }
           }
@@ -213,17 +314,18 @@ export function SessionView({
             ? Math.max(8, Math.round(1000 / Math.max(15, frame.telemetry.targetFps || 60)))
             : 32;
           await new Promise((r) => window.setTimeout(r, targetDelayMs));
-          continue;
         } catch {
-          // Transient poll error; brief backoff before retry
           await new Promise((r) => window.setTimeout(r, 150));
-          continue;
         }
       }
     };
     void pump();
     return () => {
       active = false;
+      if (attachedWgpu) {
+        void api.detachSessionWgpu(sessionId).catch(() => {});
+      }
+      delete document.documentElement.dataset.wgpuSession;
       renderer?.dispose();
       renderer = null;
     };
@@ -369,7 +471,24 @@ export function SessionView({
     }
   };
 
-  const takeScreenshot = () => {
+  const takeScreenshot = async () => {
+    if (wgpuBackend) {
+      try {
+        const pngBytes = await api.captureSessionScreenshotPng(sessionId);
+        const blob = new Blob([pngBytes.buffer as ArrayBuffer], { type: 'image/png' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `omnidesk-${targetId}-${Date.now()}.png`;
+        a.click();
+        window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+        flashNotice('已通过 wgpu 原生管线保存远程截图');
+        return;
+      } catch {
+        flashNotice('截图失败：尚未收到首帧画面');
+        return;
+      }
+    }
     const canvas = canvasRef.current;
     if (!canvas) return;
     const a = document.createElement('a');
@@ -385,7 +504,7 @@ export function SessionView({
     setChatInput('');
   };
 
-  const forwardKey = (e: React.KeyboardEvent<HTMLCanvasElement>, pressed: boolean) => {
+  const forwardKey = (e: React.KeyboardEvent<HTMLElement>, pressed: boolean) => {
     if (
       (e.key === 'F11' || (e.ctrlKey && e.altKey && e.key.toLowerCase() === 'f')) &&
       pressed
@@ -418,6 +537,7 @@ export function SessionView({
         'session',
         standalone ? 'standalone' : '',
         fullscreen ? 'is-fullscreen' : '',
+        wgpuBackend ? 'wgpu-active' : '',
       ]
         .filter(Boolean)
         .join(' ')}
@@ -451,7 +571,8 @@ export function SessionView({
           {telemetry && (
             <Pill tone={quality} dot>
               <span className="num">
-                {telemetry.codec.toUpperCase()} · {telemetry.width}×{telemetry.height}
+                {wgpuBackend ?? 'WebGL2'} · {telemetry.codec.toUpperCase()} · {telemetry.width}×
+                {telemetry.height}
                 {dpr > 1 ? ` · ${dpr.toFixed(dpr % 1 === 0 ? 0 : 2)}x HiDPI` : ''} · Ping{' '}
                 {(netRttMs ?? telemetry.rttMs).toFixed(0)} ms
                 {frameMs !== null ? ` · 帧 ${frameMs.toFixed(0)} ms` : ''}
@@ -573,7 +694,7 @@ export function SessionView({
           <button
             type="button"
             className="iconbtn"
-            onClick={takeScreenshot}
+            onClick={() => void takeScreenshot()}
             title="截取当前远端画面 (PNG)"
             aria-label="截取当前远端画面"
           >
@@ -660,9 +781,12 @@ export function SessionView({
           ref={stageRef}
           className={`stage-canvas ${scaleMode === 'fit' ? 'fit' : scaleMode === 'hidpi' ? 'hidpi' : 'zoom'}`}
         >
-          <canvas
-            ref={canvasRef}
+          <div
+            id="remote-viewport"
+            ref={viewportRef}
+            className={`remote-viewport${wgpuBackend ? ' is-wgpu' : ''}`}
             tabIndex={0}
+            role="application"
             style={(() => {
               const fw = telemetry?.width ?? 1280;
               const fh = telemetry?.height ?? 720;
@@ -696,7 +820,7 @@ export function SessionView({
             onContextMenu={(e) => e.preventDefault()}
             onPointerMove={(e) => {
               const now = performance.now();
-              if (now - lastMoveSentRef.current < 25) return;
+              if (now - lastMoveSentRef.current < 16) return;
               lastMoveSentRef.current = now;
               const rect = e.currentTarget.getBoundingClientRect();
               const w = telemetry?.width ?? 800;
@@ -723,7 +847,14 @@ export function SessionView({
             }}
             onKeyDown={(e) => forwardKey(e, true)}
             onKeyUp={(e) => forwardKey(e, false)}
-          />
+          >
+            {!wgpuBackend && (
+              <canvas
+                ref={canvasRef}
+                style={{ width: '100%', height: '100%', display: 'block' }}
+              />
+            )}
+          </div>
         </div>
         {chatOpen && (
           <Panel
