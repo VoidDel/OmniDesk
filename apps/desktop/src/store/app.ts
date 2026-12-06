@@ -163,6 +163,8 @@ export interface AppStore {
   accountUser: AccountUserProfile | null;
   privateServers: PrivateRelayServer[];
   accountWsConnected: boolean;
+  pendingBrowserAuthStates: string[];
+  browserAuthWaiting: boolean;
   toasts: ToastItem[];
   recordRecentConnection: (entry: Omit<RecentConnectionRecord, 'id' | 'lastConnectedAt'>) => void;
   renameRecentConnection: (id: string, alias: string) => void;
@@ -173,6 +175,8 @@ export interface AppStore {
   consumePendingSshCommand: () => string | null;
   consumePendingSshTarget: () => string | null;
   setConsoleUrl: (url: string) => void;
+  startBrowserLogin: () => Promise<void>;
+  completeBrowserAuth: (code: string, state: string) => Promise<void>;
   applyAccountSession: (
     consoleUrl: string,
     token: string,
@@ -268,6 +272,8 @@ export const useApp = create<AppStore>((set, get) => ({
   accountUser: null,
   privateServers: [],
   accountWsConnected: false,
+  pendingBrowserAuthStates: [],
+  browserAuthWaiting: false,
   toasts: [],
 
   recordRecentConnection: (entry) => {
@@ -319,6 +325,61 @@ export const useApp = create<AppStore>((set, get) => ({
     return tgt;
   },
   setConsoleUrl: (consoleUrl) => set({ consoleUrl }),
+
+  startBrowserLogin: async () => {
+    const { consoleUrl, deviceId, notify } = get();
+    const bytes = new Uint8Array(16);
+    if (typeof globalThis.crypto?.getRandomValues === 'function') {
+      globalThis.crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < bytes.length; i++) {
+        bytes[i] = Math.floor(Math.random() * 256);
+      }
+    }
+    const authState = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    set((s) => ({
+      pendingBrowserAuthStates: [...s.pendingBrowserAuthStates.slice(-4), authState],
+      browserAuthWaiting: true,
+    }));
+    try {
+      await api.beginBrowserAuth(consoleUrl, authState, `OmniDesk-${deviceId}`);
+      notify('已在浏览器打开 OmniDesk 控制台，登录或注册后将自动回传登录状态', 'info');
+    } catch (err) {
+      set({ browserAuthWaiting: false });
+      notify(err instanceof Error ? err.message : String(err), 'error');
+    }
+  },
+
+  completeBrowserAuth: async (code, state) => {
+    const { consoleUrl, deviceId, pendingBrowserAuthStates, applyAccountSession, notify } = get();
+    const cleanCode = code.trim();
+    const cleanState = state.trim();
+    if (!cleanCode || !cleanState) return;
+    if (!pendingBrowserAuthStates.includes(cleanState)) {
+      notify('登录授权校验失败（state 不匹配），请重新点击登录', 'error');
+      return;
+    }
+    set({ browserAuthWaiting: true });
+    try {
+      const tokens = await accountServerApi.exchangeDesktopAuth(
+        consoleUrl,
+        cleanCode,
+        cleanState,
+        `OmniDesk-${deviceId}`,
+      );
+      await applyAccountSession(
+        consoleUrl,
+        tokens.accessToken,
+        tokens.user,
+        tokens.refreshToken,
+      );
+      set({ pendingBrowserAuthStates: [], browserAuthWaiting: false });
+      notify(`欢迎回来，${tokens.user.displayName || tokens.user.username}`, 'success');
+    } catch (err) {
+      set({ browserAuthWaiting: false });
+      notify(err instanceof Error ? err.message : '完成浏览器登录失败', 'error');
+    }
+  },
 
   applyAccountSession: async (consoleUrl, accountToken, accountUser, refreshToken) => {
     const nextRefresh = refreshToken !== undefined ? refreshToken : get().accountRefreshToken;
@@ -374,7 +435,7 @@ export const useApp = create<AppStore>((set, get) => ({
         return await fn(renewed);
       }
       get().signOutAccount();
-      get().notify('账号登录已过期，请在「设置 → 网络」重新登录', 'warn');
+      get().notify('账号登录已过期，请在「我的设备」重新登录', 'warn');
       throw err;
     }
   },
@@ -427,14 +488,27 @@ export const useApp = create<AppStore>((set, get) => ({
   syncAccountNodes: async () => {
     const { consoleUrl, accountToken, withValidAccountToken } = get();
     try {
-      const netmap = accountToken
-        ? await withValidAccountToken((tok) => accountServerApi.getAccountNetMap(consoleUrl, tok))
-        : await accountServerApi.getPublicNetMap(consoleUrl);
-      const mapped = mapNetMapToMetrics(netmap, []);
-      set((s) => ({
-        privateServers: [],
-        nodes: mapped.length > 0 ? mapped : s.nodes,
-      }));
+      if (accountToken) {
+        const [netmap, privateServers] = await withValidAccountToken(async (tok) => {
+          const [nm, srvs] = await Promise.all([
+            accountServerApi.getAccountNetMap(consoleUrl, tok),
+            accountServerApi.listMyServers(consoleUrl, tok).catch(() => [] as PrivateRelayServer[]),
+          ]);
+          return [nm, srvs] as const;
+        });
+        const mapped = mapNetMapToMetrics(netmap, privateServers);
+        set((s) => ({
+          privateServers,
+          nodes: mapped.length > 0 ? mapped : s.nodes,
+        }));
+      } else {
+        const netmap = await accountServerApi.getPublicNetMap(consoleUrl);
+        const mapped = mapNetMapToMetrics(netmap, []);
+        set((s) => ({
+          privateServers: [],
+          nodes: mapped.length > 0 ? mapped : s.nodes,
+        }));
+      }
     } catch {
       // Ignore transient network errors when offline
     }
@@ -492,6 +566,8 @@ export const useApp = create<AppStore>((set, get) => ({
       accountUser: null,
       privateServers: [],
       accountWsConnected: false,
+      pendingBrowserAuthStates: [],
+      browserAuthWaiting: false,
     });
   },
 

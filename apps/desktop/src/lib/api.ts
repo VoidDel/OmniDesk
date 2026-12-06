@@ -864,4 +864,22 @@ export const api = {
     }
     return invoke<PacerSnapshot>('evaluate_scavenger_pacer', { mode, input });
   },
+
+  async beginBrowserAuth(consoleUrl: string, state: string, deviceName: string): Promise<string> {
+    if (!isTauri()) {
+      const base = consoleUrl.trim().replace(/\/+$/, '');
+      const url = `${base}/?desktop_auth=1&state=${encodeURIComponent(state)}&device=${encodeURIComponent(deviceName)}`;
+      globalThis.open?.(url, '_blank', 'noopener,noreferrer');
+      return url;
+    }
+    return invoke<string>('begin_browser_auth', { consoleUrl, state, deviceName });
+  },
+
+  async openExternalUrl(url: string): Promise<void> {
+    if (!isTauri()) {
+      globalThis.open?.(url, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    await invoke<void>('open_external_url', { url });
+  },
 };

@@ -4479,6 +4479,182 @@ fn spawn_embedded_host_worker(state: Arc<AppState>) {
     });
 }
 
+fn percent_encode_query(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn percent_decode_query(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Ok(s), true) = (
+                std::str::from_utf8(&bytes[i + 1..i + 3]),
+                bytes[i + 1].is_ascii_hexdigit() && bytes[i + 2].is_ascii_hexdigit(),
+            )
+            && let Ok(val) = u8::from_str_radix(s, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn extract_auth_callback_params(request_line: &str) -> Option<(String, String)> {
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?;
+    if !method.eq_ignore_ascii_case("GET") {
+        return None;
+    }
+    let path_and_query = parts.next()?;
+    let (path, query) = path_and_query.split_once('?')?;
+    if path != "/callback" {
+        return None;
+    }
+    let mut code = None;
+    let mut state = None;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k {
+                "code" => code = Some(percent_decode_query(v)),
+                "state" => state = Some(percent_decode_query(v)),
+                _ => {}
+            }
+        }
+    }
+    match (code, state) {
+        (Some(c), Some(s)) if !c.is_empty() && !s.is_empty() => Some((c, s)),
+        _ => None,
+    }
+}
+
+#[tauri::command]
+async fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt as _;
+    let clean = url.trim();
+    if !(clean.starts_with("https://") || clean.starts_with("http://")) {
+        return Err("Only http:// or https:// URLs are permitted".into());
+    }
+    app.opener()
+        .open_url(clean, None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn begin_browser_auth(
+    app: AppHandle,
+    console_url: String,
+    state: String,
+    device_name: String,
+) -> Result<String, String> {
+    use tauri::Emitter as _;
+    use tauri_plugin_opener::OpenerExt as _;
+
+    let base = console_url.trim().trim_end_matches('/').to_owned();
+    if !(base.starts_with("https://") || base.starts_with("http://")) {
+        return Err("Invalid console URL".into());
+    }
+    let expected_state = state.trim().to_owned();
+    if !(8..=128).contains(&expected_state.len())
+        || !expected_state
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("Invalid browser auth state".into());
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("Failed to bind local auth callback listener: {e}"))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let encoded_device = percent_encode_query(device_name.trim());
+    let auth_url = format!(
+        "{base}/?desktop_auth=1&state={expected_state}&device={encoded_device}&callback_port={port}"
+    );
+
+    let app_clone = app.clone();
+    let console_home = base.clone();
+    tauri::async_runtime::spawn(async move {
+        let deadline = Instant::now() + Duration::from_secs(600);
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let accept_res = tokio::time::timeout(remaining, listener.accept()).await;
+            let Ok(Ok((mut stream, _))) = accept_res else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await
+            else {
+                continue;
+            };
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req.lines().next().unwrap_or_default();
+
+            if first_line.starts_with("OPTIONS ") {
+                let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Private-Network: true\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes()).await;
+                continue;
+            }
+
+            if let Some((code, cb_state)) = extract_auth_callback_params(first_line)
+                && cb_state == expected_state
+            {
+                let html = format!(
+                    "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"/><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/><title>OmniDesk 登录成功</title><style>body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:system-ui,-apple-system,Segoe UI,sans-serif;background:#0f172a;color:#f8fafc}}.card{{max-width:420px;padding:32px;border-radius:16px;background:#1e293b;border:1px solid rgba(148,163,184,.2);text-align:center;box-shadow:0 20px 50px rgba(0,0,0,.4)}}.ok{{width:52px;height:52px;margin:0 auto 16px;border-radius:50%;background:rgba(34,197,94,.16);color:#4ade80;display:flex;align-items:center;justify-content:center;font-size:26px}}h1{{margin:0 0 8px;font-size:20px}}p{{margin:0 0 20px;color:#94a3b8;font-size:14px;line-height:1.6}}a{{display:inline-block;padding:10px 18px;border-radius:10px;background:#3b82f6;color:#fff;text-decoration:none;font-size:14px;font-weight:600}}</style></head><body><div class=\"card\"><div class=\"ok\">&#10003;</div><h1>OmniDesk 桌面端已自动登录</h1><p>登录状态已安全回传至 OmniDesk 客户端，您可以直接返回客户端并关闭此页面。</p><a href=\"{console_home}/\">前往 Web 控制台</a></div><script>setTimeout(function(){{window.close();}},1800);</script></body></html>"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html.len(),
+                    html
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+
+                if let Some(win) = app_clone.get_webview_window("main") {
+                    let _ = win.show();
+                    let _ = win.unminimize();
+                    let _ = win.set_focus();
+                }
+                let deep = format!(
+                    "omnidesk://auth?code={}&state={}",
+                    percent_encode_query(&code),
+                    percent_encode_query(&cb_state)
+                );
+                let _ = app_clone.emit("omnidesk-deep-link", deep);
+                break;
+            }
+
+            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    app.opener()
+        .open_url(&auth_url, None::<&str>)
+        .map_err(|e| format!("Failed to open browser: {e}"))?;
+    Ok(auth_url)
+}
+
 fn setup_tray_icon(app: &AppHandle) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "tray_show", "Show OmniDesk", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "tray_quit", "Quit OmniDesk", true, None::<&str>)?;
@@ -4528,11 +4704,17 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(state)
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            use tauri::Emitter as _;
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.show();
                 let _ = win.unminimize();
                 let _ = win.set_focus();
+            }
+            for arg in args {
+                if arg.starts_with("omnidesk://") {
+                    let _ = app.emit("omnidesk-deep-link", arg);
+                }
             }
         }))
         .plugin(tauri_plugin_autostart::init(
@@ -4585,6 +4767,8 @@ pub fn run() {
             get_network_status,
             load_account_session,
             save_account_session,
+            begin_browser_auth,
+            open_external_url,
             open_remote_session,
             open_session_window,
             set_window_fullscreen,

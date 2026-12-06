@@ -6,7 +6,7 @@
   "shell": {
     "nav": {
       "remote": "远程控制",
-      "devices": "设备",
+      "devices": "我的设备",
       "terminals": "终端",
       "transfers": "文件传输",
       "network": "网络",

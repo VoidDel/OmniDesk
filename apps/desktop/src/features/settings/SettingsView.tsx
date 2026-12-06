@@ -4,7 +4,6 @@ import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { Logo } from '../../components/Icon';
-import { AccountRelayPanel } from '../network/AccountRelayPanel';
 import { NetworkStatus } from '../network/NetworkView';
 import { EmptyState, ListRow, Pill, SettingGroup, SettingRow } from '../../components/layout';
 import { Segmented, Select, Switch } from '../../components/ui';
@@ -184,39 +183,10 @@ function NetworkSettings() {
   const { t } = useTranslation();
   const network = useApp((s) => s.settings.network);
   const save = useApp((s) => s.saveSettings);
-  const notify = useApp((s) => s.notify);
-  const [servers, setServers] = useState(network.bootstrapServers.join(', '));
-
-  const applyServers = () => {
-    const parsed = servers
-      .split(/[,\s]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    void save((s) => (s.network.bootstrapServers = parsed));
-    notify(t('settings.network.serversSaved'), 'success');
-  };
 
   return (
     <>
-      <AccountRelayPanel />
       <NetworkStatus />
-      <SettingGroup title={t('settings.network.servers')}>
-        <SettingRow title={t('settings.network.bootstrap')} desc={t('settings.network.bootstrapDesc')} col>
-          <div className="inline-field grow-input">
-            <input
-              className="inp mono"
-              value={servers}
-              onChange={(e) => setServers(e.target.value)}
-              placeholder="203.0.113.10:36580"
-              spellCheck={false}
-              aria-label={t('settings.network.bootstrap')}
-            />
-            <button type="button" className="btn outline" onClick={applyServers}>
-              {t('common.save')}
-            </button>
-          </div>
-        </SettingRow>
-      </SettingGroup>
       <SettingGroup title={t('settings.network.traversal')}>
         <SettingRow title={t('settings.network.ipv6')} desc={t('settings.network.ipv6Desc')}>
           <Switch

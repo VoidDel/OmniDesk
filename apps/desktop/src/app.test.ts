@@ -16,4 +16,10 @@ describe('desktop shell bootstrap & URI routing', () => {
     await useApp.getState().connectTo('ssh://bad;rm -rf /@192.168.1.10');
     expect(useApp.getState().consumePendingSshCommand()).toBeNull();
   });
+
+  it('rejects browser auth callbacks with an unrecognized state nonce', async () => {
+    useApp.setState({ pendingBrowserAuthStates: ['valid_state_123456'], accountToken: null });
+    await useApp.getState().completeBrowserAuth('od_hand_dummy', 'forged_state_999999');
+    expect(useApp.getState().accountToken).toBeNull();
+  });
 });

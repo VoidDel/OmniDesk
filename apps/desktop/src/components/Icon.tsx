@@ -28,6 +28,8 @@ const EXTRA_ICONS = {
   pencil: ['M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z', 'M15 5l4 4'],
   share: ['M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8', 'M16 6l-4-4-4 4', 'M12 2v13'],
   clock: ['circle:12,12,9', 'M12 7v5l3 2'],
+  user: ['circle:12,8,4', 'M4 20a8 8 0 0 1 16 0'],
+  externalLink: ['M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6', 'M15 3h6v6', 'M10 14L21 3'],
 } satisfies Record<string, string[]>;
 
 registerIcons(EXTRA_ICONS);

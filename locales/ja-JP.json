@@ -6,7 +6,7 @@
   "shell": {
     "nav": {
       "remote": "リモート操作",
-      "devices": "デバイス",
+      "devices": "マイデバイス",
       "terminals": "ターミナル",
       "transfers": "ファイル転送",
       "network": "ネットワーク",

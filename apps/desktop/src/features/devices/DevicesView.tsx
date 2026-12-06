@@ -31,7 +31,13 @@ export function DevicesView() {
   const { t } = useTranslation();
   const connectTo = useApp((s) => s.connectTo);
   const notify = useApp((s) => s.notify);
+  const consoleUrl = useApp((s) => s.consoleUrl);
   const accountToken = useApp((s) => s.accountToken);
+  const accountUser = useApp((s) => s.accountUser);
+  const privateServers = useApp((s) => s.privateServers);
+  const browserAuthWaiting = useApp((s) => s.browserAuthWaiting);
+  const startBrowserLogin = useApp((s) => s.startBrowserLogin);
+  const signOutAccount = useApp((s) => s.signOutAccount);
   const syncCloudVault = useApp((s) => s.syncCloudVault);
   const [entries, setEntries] = useState<VaultEntry[]>([]);
   const [query, setQuery] = useState('');
@@ -200,8 +206,78 @@ export function DevicesView() {
     />
   );
 
+  const signedIn = Boolean(accountToken && accountUser);
+  const displayName = accountUser?.displayName || accountUser?.username || '';
+  const avatarInitial = displayName.trim().slice(0, 1).toUpperCase() || 'U';
+
   return (
     <div className="pg">
+      <section className="panel user-card" aria-label="用户账号">
+        <div className={`user-avatar${signedIn ? ' signed-in' : ''}`} aria-hidden="true">
+          {signedIn ? <span>{avatarInitial}</span> : <Icon name="user" />}
+        </div>
+        <div className="user-meta">
+          {signedIn && accountUser ? (
+            <>
+              <div className="user-title-row">
+                <strong>{displayName}</strong>
+                <Pill tone="ok">已登录 · 自动同步</Pill>
+                {privateServers.length > 0 && (
+                  <Pill tone="accent" dot={false}>
+                    自建服务器 {privateServers.length} 台
+                  </Pill>
+                )}
+              </div>
+              <div className="user-sub">
+                <span className="mono">{accountUser.customerUid}</span>
+                <span>·</span>
+                <span>{accountUser.email}</span>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="user-title-row">
+                <strong>未登录 OmniDesk 账号</strong>
+              </div>
+              <div className="user-sub">
+                登录后自动云端同步「我的设备」与自建服务器；未登录也可直接使用本地设备列表。
+              </div>
+            </>
+          )}
+        </div>
+        <div className="user-actions">
+          {signedIn ? (
+            <>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => void api.openExternalUrl(consoleUrl)}
+              >
+                <Icon name="externalLink" />
+                <span>控制台</span>
+              </button>
+              <button type="button" className="btn" disabled={syncBusy} onClick={() => void syncNow()}>
+                <Icon name="refresh" />
+                <span>{syncBusy ? '同步中…' : '同步设备'}</span>
+              </button>
+              <button type="button" className="btn ghost" onClick={() => signOutAccount()}>
+                <Icon name="logout" />
+                <span>退出登录</span>
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => void startBrowserLogin()}
+            >
+              <Icon name="externalLink" />
+              <span>{browserAuthWaiting ? '等待浏览器登录…' : '登录 / 注册'}</span>
+            </button>
+          )}
+        </div>
+      </section>
+
       <div className="pg-bar">
         <label className="searchbox">
           <Icon name="search" />
@@ -214,12 +290,6 @@ export function DevicesView() {
           />
         </label>
         <span className="spacer" />
-        {accountToken && (
-          <button type="button" className="btn" disabled={syncBusy} onClick={() => void syncNow()}>
-            <Icon name="refresh" />
-            <span>{syncBusy ? '同步中…' : '同步设备'}</span>
-          </button>
-        )}
         <button type="button" className="btn primary" onClick={() => setDraft({ ...EMPTY_DRAFT })}>
           <Icon name="plus" />
           <span>{t('devices.add')}</span>
@@ -227,27 +297,13 @@ export function DevicesView() {
       </div>
 
       <Panel
-        icon="star"
-        title="收藏"
-        desc="在首页「连接记录」、发现页或下方设备列表中点亮星标即可加入收藏栏。"
-        actions={<Pill tone="accent" dot={false}>共 {favoriteEntries.length} 台</Pill>}
-        list
-      >
-        {favoriteEntries.length === 0 ? (
-          <EmptyState
-            icon="star"
-            title="还没有收藏的设备"
-            desc="点击任意设备右侧的星号即可快速加入收藏栏。"
-          />
-        ) : (
-          <div className="list">{favoriteEntries.map(renderDeviceRow)}</div>
-        )}
-      </Panel>
-
-      <Panel
         icon="grid"
-        title={t('devices.saved.title')}
-        desc={t('devices.saved.desc')}
+        title="我的设备"
+        desc={
+          signedIn
+            ? '已开启账号自动加密同步，增删改设备会自动同步到名下所有设备。'
+            : '保存在本机，未登录也可直接使用；登录后将自动与账号云端同步。'
+        }
         actions={<Pill tone="accent" dot={false}>{t('devices.saved.count', { count: entries.length })}</Pill>}
         list
       >
@@ -267,6 +323,24 @@ export function DevicesView() {
           />
         ) : (
           <div className="list">{visible.map(renderDeviceRow)}</div>
+        )}
+      </Panel>
+
+      <Panel
+        icon="star"
+        title="我的收藏"
+        desc="在首页「连接记录」、发现页或上方「我的设备」中点亮星标即可加入我的收藏。"
+        actions={<Pill tone="accent" dot={false}>共 {favoriteEntries.length} 台</Pill>}
+        list
+      >
+        {favoriteEntries.length === 0 ? (
+          <EmptyState
+            icon="star"
+            title="还没有收藏的设备"
+            desc="点击任意设备右侧的星号即可快速加入我的收藏。"
+          />
+        ) : (
+          <div className="list">{favoriteEntries.map(renderDeviceRow)}</div>
         )}
       </Panel>
 

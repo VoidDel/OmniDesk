@@ -6,7 +6,7 @@
   "shell": {
     "nav": {
       "remote": "Remote Control",
-      "devices": "Devices",
+      "devices": "My Devices",
       "terminals": "Terminal",
       "transfers": "File Transfer",
       "network": "Network",

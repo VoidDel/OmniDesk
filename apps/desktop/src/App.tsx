@@ -70,6 +70,16 @@ export function App({ platform }: { platform: Platform }) {
       .then(({ listen }) =>
         listen<string>('omnidesk-deep-link', (ev) => {
           const raw = String(ev.payload ?? '').trim();
+          if (/^omnidesk:\/\/auth(?:\?|$)/i.test(raw)) {
+            const qIdx = raw.indexOf('?');
+            const params = new URLSearchParams(qIdx >= 0 ? raw.slice(qIdx + 1) : '');
+            const code = params.get('code')?.trim() ?? '';
+            const state = params.get('state')?.trim() ?? '';
+            if (code && state) {
+              void useApp.getState().completeBrowserAuth(code, state);
+            }
+            return;
+          }
           const m = raw.match(/^omnidesk:\/\/connect\/([^/?#]+)/i);
           if (m?.[1]) {
             void connectTo(decodeURIComponent(m[1]));

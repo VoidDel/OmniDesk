@@ -197,6 +197,15 @@ export const accountServerApi = {
       body: JSON.stringify({ refreshToken }),
     }),
 
+  exchangeDesktopAuth: (baseUrl: string, code: string, state: string, deviceName: string) =>
+    fetchAccountJson<AccountAuthTokens>(baseUrl, '/api/v1/auth/desktop-exchange', {
+      method: 'POST',
+      body: JSON.stringify({ code, state, deviceName }),
+    }),
+
+  listMyServers: (baseUrl: string, token: string) =>
+    fetchAccountJson<PrivateRelayServer[]>(baseUrl, '/api/v1/user-servers', {}, token),
+
   reportSessionEvent: (
     baseUrl: string,
     token: string,

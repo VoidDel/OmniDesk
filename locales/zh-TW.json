@@ -6,7 +6,7 @@
   "shell": {
     "nav": {
       "remote": "遠端控制",
-      "devices": "裝置",
+      "devices": "我的裝置",
       "terminals": "終端機",
       "transfers": "檔案傳輸",
       "network": "網路",

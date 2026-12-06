@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { Icon } from '../../components/Icon';
-import { EmptyState, ListRow, Panel, Pill, Stat } from '../../components/layout';
+import { ListRow, Panel, Pill, Stat } from '../../components/layout';
 import { ProgressBar, Tabs } from '../../components/ui';
 import { useApp } from '../../store/app';
 import { AccountRelayPanel } from './AccountRelayPanel';
@@ -39,6 +39,8 @@ export function NetworkView() {
 export function NetworkStatus() {
   const { t } = useTranslation();
   const nodes = useApp((s) => s.nodes);
+  const accountToken = useApp((s) => s.accountToken);
+  const privateServers = useApp((s) => s.privateServers);
   const natKind = useApp((s) => s.natKind);
   const observedAddr = useApp((s) => s.observedAddr);
   const directPort = useApp((s) => s.directPort);
@@ -47,6 +49,7 @@ export function NetworkStatus() {
 
   const onlineNodes = nodes.filter((n) => n.online !== false);
   const active = onlineNodes.find((n) => n.selected) ?? onlineNodes[0];
+  const showSelfHosted = Boolean(accountToken) && privateServers.length > 0;
 
   const natLabel =
     natKind === 'endpoint_independent'
@@ -90,45 +93,42 @@ export function NetworkStatus() {
         />
       </div>
 
-      <Panel
-        icon="shareNodes"
-        title={t('network.nodes.title')}
-        desc={t('network.nodes.desc')}
-        actions={
-          <button type="button" className="btn" onClick={() => void syncAccountNodes()}>
-            <Icon name="refresh" />
-            <span>{t('network.account.sync')}</span>
-          </button>
-        }
-        list
-      >
-        {onlineNodes.length === 0 ? (
-          <EmptyState
-            icon="shareNodes"
-            title={t('network.nodes.emptyTitle')}
-            desc={t('network.nodes.emptyDesc')}
-          />
-        ) : (
+      {showSelfHosted && (
+        <Panel
+          icon="shareNodes"
+          title="自建服务器"
+          desc="已在控制台创建并同步到当前账号的私有中继服务器。"
+          actions={
+            <button type="button" className="btn" onClick={() => void syncAccountNodes()}>
+              <Icon name="refresh" />
+              <span>{t('network.account.sync')}</span>
+            </button>
+          }
+          list
+        >
           <div className="list">
-            {onlineNodes.map((n) => {
-              const load = n.activeUsers / Math.max(1, n.maxUsers);
+            {privateServers.map((srv) => {
+              const maxBps = Math.max(1, srv.maxRelayMbps * 1_000_000);
+              const load = Math.min(1, srv.usedBandwidthBps / maxBps);
               return (
                 <ListRow
-                  key={n.nodeId}
+                  key={srv.serverId}
                   icon="drive"
-                  tone={n.selected ? 'ok' : undefined}
-                  title={n.region}
+                  tone={srv.online ? 'ok' : undefined}
+                  title={srv.alias || srv.hostname || srv.serverId}
                   badge={
-                    n.selected ? <Pill tone="ok">{t('network.nodes.current')}</Pill> : undefined
+                    srv.online ? (
+                      <Pill tone="ok">在线</Pill>
+                    ) : (
+                      <Pill tone="muted" dot={false}>
+                        离线
+                      </Pill>
+                    )
                   }
                   sub={
                     <span className="mono">
-                      {n.nodeId} ·{' '}
-                      {t('network.nodes.metrics', {
-                        rtt: n.rttMs,
-                        loss: (n.lossRatio * 100).toFixed(1),
-                        mbps: n.availableMbps,
-                      })}
+                      {srv.regionId} · {srv.publicAddr} · 中继{' '}
+                      {srv.relayEnabled ? `已开启 (${srv.maxRelayMbps} Mbps)` : '已关闭'}
                     </span>
                   }
                   meta={
@@ -142,8 +142,8 @@ export function NetworkStatus() {
               );
             })}
           </div>
-        )}
-      </Panel>
+        </Panel>
+      )}
     </>
   );
 }
