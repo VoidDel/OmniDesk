@@ -1106,7 +1106,7 @@ mod tests {
         // 1. Test Planar I420 -> WGSL YUV-to-RGB shader roundtrip
         let (w, h) = (64u32, 48u32);
         let mut src_rgba = vec![0u8; (w * h * 4) as usize];
-        for px in src_rgba.chunks_exact_mut(4) {
+        for px in src_rgba.as_chunks_mut::<4>().0 {
             px[0] = 200;
             px[1] = 110;
             px[2] = 60;
@@ -1133,7 +1133,7 @@ mod tests {
 
         // 2. Test incremental RGBA dirty-tile upload + PNG screenshot readback
         let mut tile = vec![0u8; 16 * 16 * 4];
-        for px in tile.chunks_exact_mut(4) {
+        for px in tile.as_chunks_mut::<4>().0 {
             px[0] = 30;
             px[1] = 220;
             px[2] = 140;

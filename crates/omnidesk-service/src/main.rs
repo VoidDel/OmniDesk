@@ -14,7 +14,7 @@ use omnidesk_media::{
 #[cfg(not(unix))]
 use omnidesk_net::DEFAULT_WINDOWS_IPC_ADDR;
 use omnidesk_net::{
-    BlindPeerRelayNode, ConsoleNetClient, DEFAULT_CONSOLE_URL, DaemonControllerInfo,
+    BlindPeerRelayNode, BulkUdpLane, ConsoleNetClient, DEFAULT_CONSOLE_URL, DaemonControllerInfo,
     DaemonIpcEnvelope, DaemonIpcRequest, DaemonIpcResponse, DaemonStatusSnapshot,
     DaemonTransferInfo, EncryptedUdpPeerSession, HostAuthPolicy, NodeScheduler, P2pTransportPath,
     accept_incoming_p2p_session_with_relay, authenticate_client_session, authenticate_host_session,
@@ -28,19 +28,22 @@ use omnidesk_privacy::PrivacyManager;
 use omnidesk_proto::{
     ChromaSubsampling, CodecFormat, DisplayInfoWire, RemoteDirEntryWire, SessionMessage,
 };
+use omnidesk_rdp::{INITIAL_CHANNEL_CREDITS, MuxFrame, PortForwardMux};
 use omnidesk_service::{
     ServiceSupervisor, generate_macos_launch_agent, generate_macos_launch_daemon,
     generate_systemd_unit,
 };
+use omnidesk_ssh::PersistentPtyManager;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -251,6 +254,176 @@ async fn bridge_tcp_over_session(
     Ok(())
 }
 
+async fn recv_bulk_lane_opt(lane: Option<&BulkUdpLane>) -> Result<SessionMessage, String> {
+    match lane {
+        Some(l) => l.recv_message(Duration::from_secs(3600)).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn send_file_plane_message(
+    session: &mut EncryptedUdpPeerSession,
+    bulk_lane: Option<&BulkUdpLane>,
+    msg: &SessionMessage,
+) {
+    if let Some(lane) = bulk_lane
+        && lane.peer_addr().is_some()
+        && lane.send_message(msg).await.is_ok()
+    {
+        return;
+    }
+    let _ = session.send_message(msg).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_host_mux_tunnel(
+    channel_id: u32,
+    target_host: String,
+    target_port: u16,
+    initial_credits: u32,
+    mux: Arc<PortForwardMux>,
+    tunnel_writers: &mut HashMap<u32, mpsc::UnboundedSender<Vec<u8>>>,
+    out_tx: mpsc::Sender<SessionMessage>,
+    emit_open_ack: bool,
+) {
+    let open_frame = MuxFrame::Open {
+        channel_id,
+        target_host: target_host.clone(),
+        target_port,
+        initial_credits,
+    };
+    let accepted = matches!(
+        mux.accept_remote_open(&open_frame),
+        Ok(MuxFrame::OpenAck { accepted: true, .. })
+    );
+    if !accepted {
+        tokio::spawn(async move {
+            if emit_open_ack {
+                let _ = out_tx
+                    .send(SessionMessage::TunnelOpenAck {
+                        channel_id,
+                        accepted: false,
+                        error: Some("PortForwardMux channel limit reached".to_owned()),
+                    })
+                    .await;
+            }
+            let _ = out_tx
+                .send(SessionMessage::TunnelClose { channel_id })
+                .await;
+        });
+        return;
+    }
+
+    let (wr_tx, mut wr_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    tunnel_writers.insert(channel_id, wr_tx);
+
+    tokio::spawn(async move {
+        let endpoint = format!("{target_host}:{target_port}");
+        let tcp = match tokio::time::timeout(
+            Duration::from_secs(6),
+            TcpStream::connect((target_host.as_str(), target_port)),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(e)) => {
+                mux.close_channel(channel_id);
+                if emit_open_ack {
+                    let _ = out_tx
+                        .send(SessionMessage::TunnelOpenAck {
+                            channel_id,
+                            accepted: false,
+                            error: Some(format!("TCP connect to {endpoint} failed: {e}")),
+                        })
+                        .await;
+                }
+                let _ = out_tx
+                    .send(SessionMessage::TunnelClose { channel_id })
+                    .await;
+                return;
+            }
+            Err(_) => {
+                mux.close_channel(channel_id);
+                if emit_open_ack {
+                    let _ = out_tx
+                        .send(SessionMessage::TunnelOpenAck {
+                            channel_id,
+                            accepted: false,
+                            error: Some(format!("TCP connect to {endpoint} timed out")),
+                        })
+                        .await;
+                }
+                let _ = out_tx
+                    .send(SessionMessage::TunnelClose { channel_id })
+                    .await;
+                return;
+            }
+        };
+
+        let _ = tcp.set_nodelay(true);
+        if emit_open_ack {
+            let _ = out_tx
+                .send(SessionMessage::TunnelOpenAck {
+                    channel_id,
+                    accepted: true,
+                    error: None,
+                })
+                .await;
+        }
+
+        let (mut rd, mut wr) = tcp.into_split();
+        let mux_wr = Arc::clone(&mux);
+        let out_wr = out_tx.clone();
+        let writer_task = tokio::spawn(async move {
+            while let Some(chunk) = wr_rx.recv().await {
+                let len = u32::try_from(chunk.len()).unwrap_or(0);
+                if wr.write_all(&chunk).await.is_err() {
+                    break;
+                }
+                if let Ok(Some(MuxFrame::WindowUpdate { delta_credits, .. })) =
+                    mux_wr.on_rx_drained(channel_id, len)
+                {
+                    let _ = out_wr
+                        .send(SessionMessage::TunnelAck {
+                            channel_id,
+                            ack_seq: delta_credits,
+                        })
+                        .await;
+                }
+            }
+            let _ = wr.shutdown().await;
+        });
+
+        let mut buf = vec![0u8; 8192];
+        let mut seq: u32 = 0;
+        loop {
+            match rd.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    seq = seq.wrapping_add(1);
+                    if out_tx
+                        .send(SessionMessage::TunnelData {
+                            channel_id,
+                            seq,
+                            payload: buf[..n].to_vec(),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+
+        writer_task.abort();
+        mux.close_channel(channel_id);
+        let _ = out_tx
+            .send(SessionMessage::TunnelClose { channel_id })
+            .await;
+    });
+}
+
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -303,6 +476,7 @@ struct HostRuntimeState {
     policy: RwLock<HostRuntimePolicy>,
     controllers: RwLock<Vec<DaemonControllerInfo>>,
     transfers: RwLock<Vec<DaemonTransferInfo>>,
+    pty_manager: PersistentPtyManager,
     disconnect_tx: watch::Sender<u64>,
 }
 
@@ -543,6 +717,7 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
         policy: RwLock::new(initial_policy),
         controllers: RwLock::new(Vec::new()),
         transfers: RwLock::new(Vec::new()),
+        pty_manager: PersistentPtyManager::new(),
         disconnect_tx,
     });
     spawn_daemon_ipc_server(Arc::clone(&runtime));
@@ -717,6 +892,23 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                 let _ = disconnect_rx.borrow_and_update();
                 let mut active_receivers: HashMap<String, ResumableReceiver> = HashMap::new();
                 let privacy_session_tag = (session.session_id.as_u128() as u64).max(1);
+                let mux = Arc::new(PortForwardMux::new());
+                let mut tunnel_writers: HashMap<u32, mpsc::UnboundedSender<Vec<u8>>> =
+                    HashMap::new();
+                let (session_out_tx, mut session_out_rx) = mpsc::channel::<SessionMessage>(256);
+
+                let bulk_lane = if let Some((bulk_token, bulk_cipher)) = session.take_bulk_cipher()
+                {
+                    let hint = match session.path {
+                        P2pTransportPath::DirectUdp(addr) => addr,
+                        P2pTransportPath::BlindRelay { relay_addr, .. } => relay_addr,
+                    };
+                    BulkUdpLane::bind_for_peer(hint, bulk_token, bulk_cipher, None)
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
 
                 tracing::info!(
                     session_id = %session.session_id,
@@ -725,6 +917,7 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                     path = ?session.path,
                     live_capture = is_real_capture,
                     capture = format!("{enc_w}x{enc_h}"),
+                    bulk_udp_ready = bulk_lane.is_some(),
                     "Authenticated and established E2EE P2P remote session"
                 );
 
@@ -735,6 +928,14 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                             let _ = session.send_message(&SessionMessage::SessionClose).await;
                             break;
                         }
+                        Some(out_msg) = session_out_rx.recv() => {
+                            if let Err(e) = session.send_message(&out_msg).await {
+                                tracing::warn!(error = %e, "Failed sending multiplexed tunnel message");
+                                break;
+                            }
+                            continue;
+                        }
+                        Ok(bulk_msg) = recv_bulk_lane_opt(bulk_lane.as_ref()) => Ok(bulk_msg),
                         res = session.recv_message(Duration::from_secs(60)) => res,
                     };
                     match msg_res {
@@ -927,34 +1128,229 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                             | SessionMessage::PointerWheel { .. }
                             | SessionMessage::KeyEvent { .. }),
                         ) => {
-                            if runtime.policy.read().allow_remote_input {
-                                if let Err(e) = input_sink.dispatch(&ev) {
-                                    tracing::warn!(error = %e, "Input dispatch failed");
-                                }
+                            if runtime.policy.read().allow_remote_input
+                                && let Err(e) = input_sink.dispatch(&ev)
+                            {
+                                tracing::warn!(error = %e, "Input dispatch failed");
                             }
                         }
                         Ok(SessionMessage::TunnelOpen {
                             channel_id,
                             remote_port,
                         }) => {
-                            let target = format!("127.0.0.1:{remote_port}");
-                            tracing::info!(channel_id, target = %target, "Opening localhost P2P TCP tunnel");
-                            match TcpStream::connect(&target).await {
-                                Ok(tcp) => {
-                                    let _ = tcp.set_nodelay(true);
-                                    if let Err(e) =
-                                        bridge_tcp_over_session(&mut session, channel_id, tcp).await
-                                    {
-                                        tracing::warn!(error = %e, "Tunnel bridge ended");
-                                    }
-                                    break;
-                                }
-                                Err(e) => {
-                                    tracing::warn!(error = %e, target = %target, "Localhost tunnel connect failed");
+                            if !runtime.policy.read().allow_remote_input {
+                                let _ = session
+                                    .send_message(&SessionMessage::TunnelClose { channel_id })
+                                    .await;
+                                continue;
+                            }
+                            tracing::info!(
+                                channel_id,
+                                remote_port,
+                                "Opening multiplexed localhost P2P TCP tunnel"
+                            );
+                            spawn_host_mux_tunnel(
+                                channel_id,
+                                "127.0.0.1".to_owned(),
+                                remote_port,
+                                INITIAL_CHANNEL_CREDITS,
+                                Arc::clone(&mux),
+                                &mut tunnel_writers,
+                                session_out_tx.clone(),
+                                false,
+                            );
+                        }
+                        Ok(SessionMessage::TunnelOpenHost {
+                            channel_id,
+                            target_host,
+                            target_port,
+                            initial_credits,
+                        }) => {
+                            if !runtime.policy.read().allow_remote_input {
+                                let _ = session
+                                    .send_message(&SessionMessage::TunnelOpenAck {
+                                        channel_id,
+                                        accepted: false,
+                                        error: Some(
+                                            "Remote port forwarding disabled by host policy"
+                                                .to_owned(),
+                                        ),
+                                    })
+                                    .await;
+                                continue;
+                            }
+                            tracing::info!(
+                                channel_id,
+                                target_host = %target_host,
+                                target_port,
+                                "Opening multiplexed host/LAN P2P TCP tunnel"
+                            );
+                            spawn_host_mux_tunnel(
+                                channel_id,
+                                target_host,
+                                target_port,
+                                initial_credits.max(65_536),
+                                Arc::clone(&mux),
+                                &mut tunnel_writers,
+                                session_out_tx.clone(),
+                                true,
+                            );
+                        }
+                        Ok(SessionMessage::TunnelData {
+                            channel_id,
+                            payload,
+                            ..
+                        }) => {
+                            if let Some(tx) = tunnel_writers.get(&channel_id)
+                                && tx.send(payload).is_err()
+                            {
+                                tunnel_writers.remove(&channel_id);
+                            }
+                        }
+                        Ok(SessionMessage::TunnelAck {
+                            channel_id,
+                            ack_seq,
+                        }) => {
+                            let _ = mux.apply_window_update(channel_id, ack_seq.max(65_536));
+                        }
+                        Ok(SessionMessage::TunnelClose { channel_id }) => {
+                            mux.close_channel(channel_id);
+                            tunnel_writers.remove(&channel_id);
+                        }
+                        Ok(SessionMessage::PtyOpen {
+                            terminal_id,
+                            cols,
+                            rows,
+                            shell,
+                        }) => {
+                            if !runtime.policy.read().allow_remote_input {
+                                let _ = session
+                                    .send_message(&SessionMessage::PtyOpened {
+                                        terminal_id,
+                                        shell: String::new(),
+                                        error: Some(
+                                            "Remote terminal disabled by host policy".to_owned(),
+                                        ),
+                                    })
+                                    .await;
+                                continue;
+                            }
+                            let custom = shell
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|prog| (prog, &[][..]));
+                            match runtime.pty_manager.open_or_attach_shell(
+                                Some(&terminal_id),
+                                cols,
+                                rows,
+                                custom,
+                            ) {
+                                Ok((actual_id, shell_name, _reattached)) => {
                                     let _ = session
-                                        .send_message(&SessionMessage::TunnelClose { channel_id })
+                                        .send_message(&SessionMessage::PtyOpened {
+                                            terminal_id: actual_id.clone(),
+                                            shell: shell_name,
+                                            error: None,
+                                        })
+                                        .await;
+                                    if let Ok((initial_bytes, next_cursor)) =
+                                        runtime.pty_manager.read_output(&actual_id, 0)
+                                        && !initial_bytes.is_empty()
+                                    {
+                                        let active = runtime.pty_manager.is_active(&actual_id);
+                                        let _ = session
+                                            .send_message(&SessionMessage::PtyOutput {
+                                                terminal_id: actual_id,
+                                                data: initial_bytes,
+                                                next_cursor,
+                                                active,
+                                            })
+                                            .await;
+                                    }
+                                }
+                                Err(err) => {
+                                    let _ = session
+                                        .send_message(&SessionMessage::PtyOpened {
+                                            terminal_id,
+                                            shell: String::new(),
+                                            error: Some(err.to_string()),
+                                        })
                                         .await;
                                 }
+                            }
+                        }
+                        Ok(SessionMessage::PtyInput { terminal_id, data }) => {
+                            if runtime.policy.read().allow_remote_input {
+                                let _ = runtime.pty_manager.write_input(&terminal_id, &data);
+                            }
+                        }
+                        Ok(SessionMessage::PtyRead {
+                            terminal_id,
+                            cursor,
+                        }) => match runtime.pty_manager.read_output(&terminal_id, cursor) {
+                            Ok((data, next_cursor)) => {
+                                let active = runtime.pty_manager.is_active(&terminal_id);
+                                let _ = session
+                                    .send_message(&SessionMessage::PtyOutput {
+                                        terminal_id,
+                                        data,
+                                        next_cursor,
+                                        active,
+                                    })
+                                    .await;
+                            }
+                            Err(_) => {
+                                let _ = session
+                                    .send_message(&SessionMessage::PtyOutput {
+                                        terminal_id,
+                                        data: Vec::new(),
+                                        next_cursor: cursor,
+                                        active: false,
+                                    })
+                                    .await;
+                            }
+                        },
+                        Ok(SessionMessage::PtyResize {
+                            terminal_id,
+                            cols,
+                            rows,
+                        }) => {
+                            let _ =
+                                runtime
+                                    .pty_manager
+                                    .resize_with_redraw(&terminal_id, cols, rows);
+                        }
+                        Ok(SessionMessage::PtyClose { terminal_id }) => {
+                            runtime.pty_manager.close_session(&terminal_id);
+                        }
+                        Ok(SessionMessage::BulkPlaneBind {
+                            bulk_token,
+                            client_bulk_addr,
+                        }) => {
+                            if bulk_token == session.bulk_channel_token
+                                && let Some(lane) = &bulk_lane
+                                && let Ok(local_bulk) = lane.local_addr()
+                            {
+                                if let Some(caddr) = client_bulk_addr {
+                                    lane.set_peer_addr(caddr);
+                                }
+                                let advertised_ip = match session.path {
+                                    P2pTransportPath::DirectUdp(peer)
+                                        if peer.ip().is_loopback() =>
+                                    {
+                                        peer.ip()
+                                    }
+                                    _ => obs_addr.ip(),
+                                };
+                                let host_bulk_addr =
+                                    SocketAddr::new(advertised_ip, local_bulk.port());
+                                let _ = session
+                                    .send_message(&SessionMessage::BulkPlaneReady {
+                                        bulk_token,
+                                        host_bulk_addr,
+                                    })
+                                    .await;
                             }
                         }
                         Ok(SessionMessage::DirectoryListRequest { request_id, path }) => {
@@ -1079,15 +1475,18 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                             compressed,
                         }) => {
                             if !runtime.policy.read().allow_file_transfer {
-                                let _ = session
-                                    .send_message(&SessionMessage::FileTransferComplete {
+                                send_file_plane_message(
+                                    &mut session,
+                                    bulk_lane.as_ref(),
+                                    &SessionMessage::FileTransferComplete {
                                         transfer_id,
                                         success: false,
                                         message: Some(
                                             "File transfer disabled by host policy".into(),
                                         ),
-                                    })
-                                    .await;
+                                    },
+                                )
+                                .await;
                                 continue;
                             }
                             let manifest = FileTransferManifest {
@@ -1126,13 +1525,16 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                                     transfers.truncate(64);
                                 }
                                 Err(err) => {
-                                    let _ = session
-                                        .send_message(&SessionMessage::FileTransferComplete {
+                                    send_file_plane_message(
+                                        &mut session,
+                                        bulk_lane.as_ref(),
+                                        &SessionMessage::FileTransferComplete {
                                             transfer_id,
                                             success: false,
                                             message: Some(err.to_string()),
-                                        })
-                                        .await;
+                                        },
+                                    )
+                                    .await;
                                 }
                             }
                         }
@@ -1191,13 +1593,16 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                                         t.bytes_transferred = t.bytes_total;
                                     }
                                 }
-                                let _ = session
-                                    .send_message(&SessionMessage::FileTransferComplete {
+                                send_file_plane_message(
+                                    &mut session,
+                                    bulk_lane.as_ref(),
+                                    &SessionMessage::FileTransferComplete {
                                         transfer_id,
                                         success: ok,
                                         message: msg,
-                                    })
-                                    .await;
+                                    },
+                                )
+                                .await;
                             }
                         }
                         Ok(SessionMessage::FileDownloadRequest {
@@ -1206,15 +1611,18 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                         }) => {
                             let transfer_id = format!("dl-{request_id}");
                             if !runtime.policy.read().allow_file_transfer {
-                                let _ = session
-                                    .send_message(&SessionMessage::FileTransferComplete {
+                                send_file_plane_message(
+                                    &mut session,
+                                    bulk_lane.as_ref(),
+                                    &SessionMessage::FileTransferComplete {
                                         transfer_id,
                                         success: false,
                                         message: Some(
                                             "File transfer disabled by host policy".into(),
                                         ),
-                                    })
-                                    .await;
+                                    },
+                                )
+                                .await;
                                 continue;
                             }
                             let path = std::path::Path::new(&remote_path);
@@ -1238,8 +1646,10 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                                         24 * 1024,
                                     ) {
                                         Ok((manifest, chunks)) => {
-                                            let _ = session
-                                                .send_message(&SessionMessage::FileTransferOffer {
+                                            send_file_plane_message(
+                                                &mut session,
+                                                bulk_lane.as_ref(),
+                                                &SessionMessage::FileTransferOffer {
                                                     transfer_id: manifest.transfer_id.clone(),
                                                     relative_path: manifest.relative_path.clone(),
                                                     total_bytes: manifest.total_bytes,
@@ -1248,58 +1658,63 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                                                     mtime_unix: manifest.mtime_unix,
                                                     file_blake3_hex: manifest.file_blake3_hex,
                                                     compressed: manifest.compressed,
-                                                })
-                                                .await;
+                                                },
+                                            )
+                                            .await;
                                             for ch in chunks {
-                                                let _ = session
-                                                    .send_message(
-                                                        &SessionMessage::FileTransferChunk {
-                                                            transfer_id: manifest
-                                                                .transfer_id
-                                                                .clone(),
-                                                            chunk_index: ch.chunk_index,
-                                                            uncompressed_len: ch.uncompressed_len,
-                                                            chunk_blake3: ch.chunk_blake3,
-                                                            compressed: ch.compressed,
-                                                            payload: ch.payload,
-                                                        },
-                                                    )
-                                                    .await;
-                                            }
-                                            let _ = session
-                                                .send_message(
-                                                    &SessionMessage::FileTransferComplete {
-                                                        transfer_id: manifest.transfer_id,
-                                                        success: true,
-                                                        message: Some(format!(
-                                                            "Sent {} bytes",
-                                                            manifest.total_bytes
-                                                        )),
+                                                send_file_plane_message(
+                                                    &mut session,
+                                                    bulk_lane.as_ref(),
+                                                    &SessionMessage::FileTransferChunk {
+                                                        transfer_id: manifest.transfer_id.clone(),
+                                                        chunk_index: ch.chunk_index,
+                                                        uncompressed_len: ch.uncompressed_len,
+                                                        chunk_blake3: ch.chunk_blake3,
+                                                        compressed: ch.compressed,
+                                                        payload: ch.payload,
                                                     },
                                                 )
                                                 .await;
+                                            }
+                                            send_file_plane_message(
+                                                &mut session,
+                                                bulk_lane.as_ref(),
+                                                &SessionMessage::FileTransferComplete {
+                                                    transfer_id: manifest.transfer_id,
+                                                    success: true,
+                                                    message: Some(format!(
+                                                        "Sent {} bytes",
+                                                        manifest.total_bytes
+                                                    )),
+                                                },
+                                            )
+                                            .await;
                                         }
                                         Err(err) => {
-                                            let _ = session
-                                                .send_message(
-                                                    &SessionMessage::FileTransferComplete {
-                                                        transfer_id,
-                                                        success: false,
-                                                        message: Some(err.to_string()),
-                                                    },
-                                                )
-                                                .await;
+                                            send_file_plane_message(
+                                                &mut session,
+                                                bulk_lane.as_ref(),
+                                                &SessionMessage::FileTransferComplete {
+                                                    transfer_id,
+                                                    success: false,
+                                                    message: Some(err.to_string()),
+                                                },
+                                            )
+                                            .await;
                                         }
                                     }
                                 }
                                 Err(err) => {
-                                    let _ = session
-                                        .send_message(&SessionMessage::FileTransferComplete {
+                                    send_file_plane_message(
+                                        &mut session,
+                                        bulk_lane.as_ref(),
+                                        &SessionMessage::FileTransferComplete {
                                             transfer_id,
                                             success: false,
                                             message: Some(err.to_string()),
-                                        })
-                                        .await;
+                                        },
+                                    )
+                                    .await;
                                 }
                             }
                         }
@@ -1387,7 +1802,9 @@ async fn run_connect(cli: &Cli, target_device_id: &str) -> Result<(), String> {
             .apply_tiles(&tiles)
             .map_err(|e| format!("tile decode failed: {e}"))?;
         let non_black = rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[0] > 10 || px[1] > 10 || px[2] > 10)
             .count();
         println!(
@@ -1401,7 +1818,7 @@ async fn run_connect(cli: &Cli, target_device_id: &str) -> Result<(), String> {
         );
         if let Some(ppm_path) = &cli.save_ppm {
             let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
-            for px in rgba.chunks_exact(4) {
+            for px in rgba.as_chunks::<4>().0 {
                 ppm.push(px[0]);
                 ppm.push(px[1]);
                 ppm.push(px[2]);
@@ -1557,11 +1974,11 @@ async fn main() {
         return;
     }
 
-    if let Some(target) = cli.connect.as_deref() {
-        if let Err(e) = run_connect(&cli, target).await {
-            eprintln!("Connect failed: {e}");
-            std::process::exit(1);
-        }
+    if let Some(target) = cli.connect.as_deref()
+        && let Err(e) = run_connect(&cli, target).await
+    {
+        eprintln!("Connect failed: {e}");
+        std::process::exit(1);
     }
 }
 

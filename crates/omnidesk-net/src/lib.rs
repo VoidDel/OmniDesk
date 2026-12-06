@@ -17,7 +17,10 @@ pub use daemon_ipc::{
     FALLBACK_UNIX_IPC_SOCKET, candidate_unix_socket_paths, default_ipc_token_path,
     load_or_generate_ipc_token, read_ipc_token, send_daemon_ipc_request, verify_ipc_token,
 };
-pub use dual_plane::{BulkUdpRouteKind, DualPlaneRoutes, RtRouteKind, plan_dual_plane_routes};
+pub use dual_plane::{
+    BULK_UDP_MAGIC, BulkUdpLane, BulkUdpRouteKind, DualPlaneRoutes, RtRouteKind,
+    plan_dual_plane_routes,
+};
 pub use netmap::{DnsBootstrapHint, NetMapError, NetMapStore, parse_dns_bootstrap_txt};
 pub use p2p_session::{
     CLIENT_USER_AGENT, ConsoleAuthSession, ConsoleNetClient, DEFAULT_CONSOLE_URL,

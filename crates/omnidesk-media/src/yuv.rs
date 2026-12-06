@@ -98,7 +98,7 @@ pub fn rgba_to_i420(rgba: &[u8], width: u32, height: u32) -> Result<I420Frame, S
     }
 
     let (ew, eh, owned);
-    let src = if width % 2 == 0 && height % 2 == 0 {
+    let src = if width.is_multiple_of(2) && height.is_multiple_of(2) {
         ew = width;
         eh = height;
         rgba

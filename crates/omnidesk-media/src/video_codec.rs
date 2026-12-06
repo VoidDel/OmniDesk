@@ -1187,7 +1187,7 @@ mod tests {
     fn mean_abs_diff(a: &[u8], b: &[u8]) -> f64 {
         assert_eq!(a.len(), b.len());
         let mut sum = 0u64;
-        for (pa, pb) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+        for (pa, pb) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()) {
             sum += u64::from(pa[0].abs_diff(pb[0]));
             sum += u64::from(pa[1].abs_diff(pb[1]));
             sum += u64::from(pa[2].abs_diff(pb[2]));

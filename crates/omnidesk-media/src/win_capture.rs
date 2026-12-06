@@ -513,7 +513,7 @@ impl FrameSource for WindowsFrameSource {
     fn capture_rgba(&mut self, display_id: u32) -> Result<(u32, u32, Vec<u8>), String> {
         let (w, h) = self.capture_bgrx_frame(display_id)?;
         let mut rgba = Vec::with_capacity(self.bgrx_buf.len());
-        for px in self.bgrx_buf.chunks_exact(4) {
+        for px in self.bgrx_buf.as_chunks::<4>().0 {
             rgba.push(px[2]);
             rgba.push(px[1]);
             rgba.push(px[0]);

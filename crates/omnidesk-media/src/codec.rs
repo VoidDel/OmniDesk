@@ -53,14 +53,12 @@ pub fn negotiate_codec(host: PeerCodecSupport, viewers: &[PeerCodecSupport]) -> 
 #[inline]
 fn fxhash_slice(mut hash: u64, bytes: &[u8]) -> u64 {
     const K: u64 = 0x517cc1b727220a95;
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = u64::from_ne_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_ne_bytes(*chunk);
         hash = (hash.rotate_left(5) ^ word).wrapping_mul(K);
     }
-    for &b in chunks.remainder() {
+    for &b in rem {
         hash = (hash.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
     }
     hash
@@ -130,7 +128,7 @@ impl TileDeltaEncoder {
                 let mut copy_off = (y0 as usize) * stride + (x0 as usize) * 4;
                 for _ in 0..th {
                     let row_src = &bgrx[copy_off..copy_off + row_bytes];
-                    for px in row_src.chunks_exact(4) {
+                    for px in row_src.as_chunks::<4>().0 {
                         raw_tile.push(px[2]);
                         raw_tile.push(px[1]);
                         raw_tile.push(px[0]);

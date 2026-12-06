@@ -58,7 +58,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
     let s = s.trim();
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err("odd hex length".into());
     }
     let mut out = Vec::with_capacity(s.len() / 2);
@@ -555,8 +555,10 @@ pub struct EncryptedUdpPeerSession {
     pub path: P2pTransportPath,
     pub handshake_rtt_ms: u64,
     pub transcript_hash: [u8; 32],
+    pub bulk_channel_token: [u8; 16],
     socket: Arc<UdpSocket>,
     cipher: AeadSessionCipher,
+    bulk_cipher: Option<AeadSessionCipher>,
     next_msg_id: u32,
     reassembly: FragmentReassemblyMap,
 }
@@ -564,6 +566,17 @@ pub struct EncryptedUdpPeerSession {
 type FragmentReassemblyMap = HashMap<u32, (u16, Vec<Option<Vec<u8>>>)>;
 
 impl EncryptedUdpPeerSession {
+    /// Takes the HKDF-derived `Bulk-UDP-Plane` `(bulk_channel_token, AeadSessionCipher)`
+    /// so a dedicated `BulkUdpLane` socket can run zero-HoL file transfers concurrently.
+    pub fn take_bulk_cipher(&mut self) -> Option<([u8; 16], AeadSessionCipher)> {
+        self.bulk_cipher
+            .take()
+            .map(|c| (self.bulk_channel_token, c))
+    }
+
+    pub fn local_socket_addr(&self) -> Option<SocketAddr> {
+        self.socket.local_addr().ok()
+    }
     pub async fn send_message(&mut self, msg: &SessionMessage) -> Result<usize, String> {
         let framed = encode_frame(msg).map_err(|e| e.to_string())?;
         let msg_id = self.next_msg_id;
@@ -609,7 +622,7 @@ impl EncryptedUdpPeerSession {
                     total_wire_bytes += wire.len();
                 }
             }
-            if total_chunks > 8 && (idx + 1) % 8 == 0 {
+            if total_chunks > 8 && (idx + 1).is_multiple_of(8) {
                 tokio::time::sleep(Duration::from_micros(400)).await;
             }
         }
@@ -1092,8 +1105,13 @@ pub async fn connect_to_remote_host_with_mode(
         path,
         handshake_rtt_ms,
         transcript_hash: client_keys.transcript_hash,
+        bulk_channel_token: client_keys.bulk_channel_token,
         socket,
         cipher: AeadSessionCipher::new(&client_keys.tx_rt_key, &client_keys.rx_rt_key),
+        bulk_cipher: Some(AeadSessionCipher::new(
+            &client_keys.tx_bulk_key,
+            &client_keys.rx_bulk_key,
+        )),
         next_msg_id: 1,
         reassembly: HashMap::new(),
     })
@@ -1259,8 +1277,13 @@ pub async fn accept_incoming_p2p_session_with_relay(
                 path,
                 handshake_rtt_ms: punch_start.elapsed().as_millis() as u64,
                 transcript_hash: host_keys.transcript_hash,
+                bulk_channel_token: host_keys.bulk_channel_token,
                 socket,
                 cipher: AeadSessionCipher::new(&host_keys.tx_rt_key, &host_keys.rx_rt_key),
+                bulk_cipher: Some(AeadSessionCipher::new(
+                    &host_keys.tx_bulk_key,
+                    &host_keys.rx_bulk_key,
+                )),
                 next_msg_id: 1,
                 reassembly: HashMap::new(),
             });

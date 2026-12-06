@@ -118,6 +118,7 @@ async function init() {
         <div className="standalone-tool-root">
           <TerminalView
             standalone
+            sessionId={popupSessionId ?? undefined}
             initialTarget={params.get('target') ?? undefined}
             initialCommand={params.get('cmd') ?? undefined}
           />

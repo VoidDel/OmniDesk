@@ -380,11 +380,12 @@ export const api = {
     return true;
   },
 
-  async openSshWindow(target?: string, command?: string): Promise<boolean> {
+  async openSshWindow(target?: string, command?: string, sessionId?: string): Promise<boolean> {
     if (!isTauri()) return false;
     await invoke<void>('open_ssh_window', {
       target: target ?? null,
       command: command ?? null,
+      sessionId: sessionId ?? null,
     });
     return true;
   },
@@ -590,6 +591,42 @@ export const api = {
     return invoke<string>('open_pty_session', { cols, rows });
   },
 
+  async openRemotePtySession(
+    p2pSessionId: string,
+    cols: number,
+    rows: number,
+  ): Promise<string> {
+    if (!isTauri()) return `p2p-pty-mock-${p2pSessionId}`;
+    return invoke<string>('open_remote_pty_session', { p2pSessionId, cols, rows });
+  },
+
+  async openSshSession(params: {
+    host: string;
+    port: number;
+    username: string;
+    authKind: 'password' | 'private_key';
+    secret: string;
+    passphrase?: string;
+    strictHostKey?: boolean;
+    viaSessionId?: string;
+    cols: number;
+    rows: number;
+  }): Promise<string> {
+    if (!isTauri()) return 'ssh-mock-01';
+    return invoke<string>('open_ssh_session', {
+      host: params.host,
+      port: params.port,
+      username: params.username,
+      authKind: params.authKind,
+      secret: params.secret,
+      passphrase: params.passphrase ?? null,
+      strictHostKey: params.strictHostKey ?? false,
+      viaSessionId: params.viaSessionId ?? null,
+      cols: params.cols,
+      rows: params.rows,
+    });
+  },
+
   async writePtyInput(sessionId: string, data: string): Promise<void> {
     if (!isTauri()) return;
     return invoke<void>('write_pty_input', { sessionId, data });
@@ -637,8 +674,16 @@ export const api = {
     });
   },
 
-  async sendFileToRemote(sessionId: string, localPath: string): Promise<string> {
-    return invoke<string>('send_file_to_remote', { sessionId, localPath });
+  async sendFileToRemote(
+    sessionId: string,
+    localPath: string,
+    remoteDir?: string,
+  ): Promise<string> {
+    return invoke<string>('send_file_to_remote', {
+      sessionId,
+      localPath,
+      remoteDir: remoteDir ?? null,
+    });
   },
 
   async pullFileFromRemote(
@@ -653,13 +698,40 @@ export const api = {
     });
   },
 
-  async launchRdpSession(target: string, username?: string): Promise<string> {
+  async openP2pTcpTunnel(
+    sessionId: string,
+    targetHost: string,
+    targetPort: number,
+    localPort?: number,
+  ): Promise<number> {
+    return invoke<number>('open_p2p_tcp_tunnel', {
+      sessionId,
+      targetHost,
+      targetPort,
+      localPort: localPort ?? null,
+    });
+  },
+
+  async launchRdpSession(
+    target: string,
+    opts?: {
+      username?: string;
+      password?: string;
+      domain?: string;
+      viaSessionId?: string;
+      useNativeClient?: boolean;
+    },
+  ): Promise<string> {
     if (!isTauri()) {
       throw new Error('RDP launch requires the desktop client');
     }
     return invoke<string>('launch_rdp_session', {
       target,
-      username: username ?? null,
+      username: opts?.username ?? null,
+      password: opts?.password ?? null,
+      domain: opts?.domain ?? null,
+      viaSessionId: opts?.viaSessionId ?? null,
+      useNativeClient: opts?.useNativeClient ?? false,
     });
   },
 

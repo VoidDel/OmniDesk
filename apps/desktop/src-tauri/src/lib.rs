@@ -22,15 +22,24 @@ use omnidesk_media::{
     VideoQosController,
 };
 use omnidesk_net::{
-    ConsoleNetClient, DaemonIpcRequest, DaemonIpcResponse, EncryptedUdpPeerSession, NodeScheduler,
-    authenticate_client_session, connect_to_remote_host_with_mode, load_or_generate_access_code,
-    load_or_generate_device_identity, probe_nat_profile, send_daemon_ipc_request,
+    BulkUdpLane, BulkUdpRouteKind, ConsoleNetClient, DaemonIpcRequest, DaemonIpcResponse,
+    EncryptedUdpPeerSession, NodeScheduler, P2pTransportPath, authenticate_client_session,
+    connect_to_remote_host_with_mode, load_or_generate_access_code,
+    load_or_generate_device_identity, plan_dual_plane_routes, probe_nat_profile,
+    send_daemon_ipc_request,
 };
 use omnidesk_privacy::{PrivacyManager, PrivacyState};
 use omnidesk_proto::{
     ChromaSubsampling, CodecFormat, DisplayInfoWire, MouseButtonWire, SessionMessage,
 };
-use omnidesk_ssh::PersistentPtyManager;
+use omnidesk_rdp::{
+    INITIAL_CHANNEL_CREDITS, IronRdpClientSession, IronRdpConnectOptions, MuxFrame, PortForwardMux,
+    RdpFrameOutcome, RdpSessionProfile, RdpTransportMode, generate_rdp_launch_config,
+};
+use omnidesk_ssh::{
+    DEFAULT_PTY_RING_BYTES, HostKeyPolicy, KnownHostsStore, PersistentPtyManager, RingScrollback,
+    SshCredentials, SshSessionManager,
+};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use settings::Settings;
@@ -45,6 +54,9 @@ use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 use wgpu_renderer::{ViewportRect, WgpuAttachInfo, WgpuWindowPresenter};
 
@@ -68,11 +80,151 @@ pub struct LiveP2pGuiSession {
     pub negotiated_codec: CodecFormat,
     pub chroma: ChromaSubsampling,
     pub keyboard_mode: KeyboardMode,
+    pub mux: Arc<PortForwardMux>,
+    pub tunnel_inbound: HashMap<u32, mpsc::UnboundedSender<Vec<u8>>>,
+    pub tunnel_open_acks: HashMap<u32, oneshot::Sender<Result<(), String>>>,
+    pub pty_buffers: HashMap<String, (RingScrollback, bool)>,
+    pub bulk_lane: Option<Arc<BulkUdpLane>>,
+}
+
+impl LiveP2pGuiSession {
+    /// Demultiplexes interleaved Opus audio, remote PTY output, PortForwardMux TCP tunnel data,
+    /// Dual-Plane control, and chat frames while waiting for a message matching `pred`.
+    pub async fn recv_matching<F>(
+        &mut self,
+        session_id: &str,
+        session_chats: &Mutex<HashMap<String, Vec<ChatMessage>>>,
+        timeout: Duration,
+        mut pred: F,
+    ) -> Result<SessionMessage, String>
+    where
+        F: FnMut(&SessionMessage) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err("timed out waiting for expected P2P session message".to_owned());
+            }
+            let msg = self.session.recv_message(rem).await?;
+            let matched = pred(&msg);
+
+            match &msg {
+                SessionMessage::AudioFrame { opus_packet, .. } => {
+                    if !self.audio_muted
+                        && let (Some(dec), Some(player)) =
+                            (self.audio_decoder.as_mut(), self.audio_player.as_ref())
+                        && let Ok(pcm) = dec.decode_f32(opus_packet)
+                    {
+                        player.push_pcm_f32(&pcm);
+                    }
+                }
+                SessionMessage::PtyOutput {
+                    terminal_id,
+                    data,
+                    active,
+                    ..
+                } => {
+                    let entry = self
+                        .pty_buffers
+                        .entry(terminal_id.clone())
+                        .or_insert_with(|| (RingScrollback::new(DEFAULT_PTY_RING_BYTES), true));
+                    if !data.is_empty() {
+                        entry.0.push_bytes(data);
+                    }
+                    entry.1 = *active;
+                }
+                SessionMessage::TunnelOpenAck {
+                    channel_id,
+                    accepted,
+                    error,
+                } => {
+                    if let Some(tx) = self.tunnel_open_acks.remove(channel_id) {
+                        let res = if *accepted {
+                            Ok(())
+                        } else {
+                            Err(error
+                                .clone()
+                                .unwrap_or_else(|| "remote tunnel rejected".to_owned()))
+                        };
+                        let _ = tx.send(res);
+                    }
+                }
+                SessionMessage::TunnelData {
+                    channel_id,
+                    payload,
+                    ..
+                } => {
+                    if let Some(tx) = self.tunnel_inbound.get(channel_id)
+                        && tx.send(payload.clone()).is_err()
+                    {
+                        self.tunnel_inbound.remove(channel_id);
+                    }
+                }
+                SessionMessage::TunnelAck {
+                    channel_id,
+                    ack_seq,
+                } => {
+                    let _ = self
+                        .mux
+                        .apply_window_update(*channel_id, (*ack_seq).max(65_536));
+                }
+                SessionMessage::TunnelClose { channel_id } => {
+                    self.mux.close_channel(*channel_id);
+                    self.tunnel_inbound.remove(channel_id);
+                    if let Some(tx) = self.tunnel_open_acks.remove(channel_id) {
+                        let _ = tx.send(Err("remote tunnel closed".to_owned()));
+                    }
+                }
+                SessionMessage::BulkPlaneReady {
+                    bulk_token,
+                    host_bulk_addr,
+                } => {
+                    if let Some(lane) = &self.bulk_lane
+                        && lane.bulk_token() == *bulk_token
+                    {
+                        lane.set_peer_addr(*host_bulk_addr);
+                    }
+                }
+                SessionMessage::ChatMessage {
+                    sender,
+                    text,
+                    sent_at_ms,
+                } if !matched => {
+                    let ts = u64::try_from(*sent_at_ms).unwrap_or(0).max(now_epoch_ms());
+                    session_chats
+                        .lock()
+                        .entry(session_id.to_owned())
+                        .or_default()
+                        .push(ChatMessage {
+                            sender_id: sender.clone(),
+                            body: text.clone(),
+                            timestamp_ms: ts,
+                        });
+                }
+                _ => {}
+            }
+
+            if matched {
+                return Ok(msg);
+            }
+        }
+    }
+}
+
+pub struct LiveRdpGuiSession {
+    pub client: IronRdpClientSession,
+    pub width: u32,
+    pub height: u32,
+    pub seq: u64,
+    pub last_frame_at: Instant,
+    pub tunnel_port: Option<u16>,
 }
 
 pub enum ActiveRemoteSession {
     Loopback(Box<EncryptedSessionPipeline>),
     P2p(Box<LiveP2pGuiSession>),
+    Rdp(Box<LiveRdpGuiSession>),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -156,6 +308,9 @@ pub struct AppState {
     pub vault_key_phrase: String,
     pub scheduler: Mutex<NodeScheduler>,
     pub pty_manager: PersistentPtyManager,
+    pub ssh_manager: SshSessionManager,
+    pub remote_pty_map: Mutex<HashMap<String, (String, String)>>,
+    pub tunnel_listeners: Mutex<HashMap<u16, tauri::async_runtime::JoinHandle<()>>>,
     pub pacer: Mutex<ScavengerPacer>,
 }
 
@@ -199,6 +354,28 @@ fn local_storage_passphrase(data_dir: &Path) -> String {
 
 fn encrypted_vault_path() -> std::path::PathBuf {
     desktop_data_dir().join("vault.enc")
+}
+
+fn known_hosts_path() -> std::path::PathBuf {
+    desktop_data_dir().join("known_hosts.json")
+}
+
+fn load_known_hosts_store() -> Arc<KnownHostsStore> {
+    let map = std::fs::read_to_string(known_hosts_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str::<HashMap<String, String>>(&raw).ok())
+        .unwrap_or_default();
+    Arc::new(KnownHostsStore::from_map(map))
+}
+
+fn persist_known_hosts_store(store: &KnownHostsStore) {
+    let path = known_hosts_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&store.snapshot_map()) {
+        let _ = std::fs::write(path, json);
+    }
 }
 
 fn persist_encrypted_vault(vault: &AddressBookVault, key_phrase: &str) {
@@ -318,6 +495,9 @@ impl AppState {
             vault_key_phrase,
             scheduler: Mutex::new(NodeScheduler::default()),
             pty_manager: PersistentPtyManager::new(),
+            ssh_manager: SshSessionManager::new(load_known_hosts_store()),
+            remote_pty_map: Mutex::new(HashMap::new()),
+            tunnel_listeners: Mutex::new(HashMap::new()),
             pacer: Mutex::new(ScavengerPacer::new(
                 PacerMode::AutoScavenger,
                 12_000,
@@ -733,6 +913,60 @@ async fn open_remote_session(
         .map_or((1280, 720), |d| (d.width.max(320), d.height.max(200)));
     let path_desc = format!("{:?}", p2p.path);
     let handshake_rtt = p2p.handshake_rtt_ms as f64;
+
+    // Negotiate Dual-Plane Bulk-UDP socket so file transfers never block RT-Plane video/input/PTY!
+    let mut bulk_lane = None;
+    if let Some((bulk_token, bulk_cipher)) = p2p.take_bulk_cipher() {
+        let (direct_opt, relay_opt, peer_hint) = match p2p.path {
+            P2pTransportPath::DirectUdp(addr) => (Some((addr, 0.0)), None, addr),
+            P2pTransportPath::BlindRelay {
+                relay_addr,
+                session_tag,
+            } => (None, Some((relay_addr, session_tag)), relay_addr),
+        };
+        if let Ok(lane) = BulkUdpLane::bind_for_peer(peer_hint, bulk_token, bulk_cipher, None).await
+        {
+            let client_bulk_addr = lane.local_addr().ok();
+            let _ = p2p
+                .send_message(&SessionMessage::BulkPlaneBind {
+                    bulk_token,
+                    client_bulk_addr,
+                })
+                .await;
+            if let Ok(SessionMessage::BulkPlaneReady {
+                bulk_token: ready_tok,
+                host_bulk_addr,
+            }) = p2p.recv_message(Duration::from_millis(450)).await
+                && ready_tok == bulk_token
+            {
+                let target_bulk_addr = if let Some(routes) = plan_dual_plane_routes(
+                    direct_opt,
+                    relay_opt,
+                    None,
+                    Some(host_bulk_addr),
+                    bulk_token,
+                ) {
+                    match routes.bulk_udp_plane {
+                        BulkUdpRouteKind::DedicatedBulkUdpSocket(a)
+                        | BulkUdpRouteKind::OpportunisticDirectUdp(a) => a,
+                        BulkUdpRouteKind::PeerRelayBulkUdp { .. } => host_bulk_addr,
+                    }
+                } else {
+                    host_bulk_addr
+                };
+                lane.set_peer_addr(target_bulk_addr);
+                // Punch/prime NAT pinhole on the dedicated Bulk-UDP socket
+                let _ = lane
+                    .send_message(&SessionMessage::BulkPlaneBind {
+                        bulk_token,
+                        client_bulk_addr,
+                    })
+                    .await;
+            }
+            bulk_lane = Some(Arc::new(lane));
+        }
+    }
+
     state.sessions.lock().insert(
         session_id.clone(),
         Arc::new(tokio::sync::Mutex::new(ActiveRemoteSession::P2p(Box::new(
@@ -756,6 +990,11 @@ async fn open_remote_session(
                 negotiated_codec: CodecFormat::H264,
                 chroma: ChromaSubsampling::Yuv420,
                 keyboard_mode: KeyboardMode::Auto,
+                mux: Arc::new(PortForwardMux::new()),
+                tunnel_inbound: HashMap::new(),
+                tunnel_open_acks: HashMap::new(),
+                pty_buffers: HashMap::new(),
+                bulk_lane,
             },
         )))),
     );
@@ -794,6 +1033,7 @@ async fn open_session_window(
         let guard = handle.lock().await;
         match &*guard {
             ActiveRemoteSession::P2p(live) => (live.width, live.height),
+            ActiveRemoteSession::Rdp(rdp) => (rdp.width, rdp.height),
             ActiveRemoteSession::Loopback(_) => (1280, 720),
         }
     } else {
@@ -921,6 +1161,7 @@ fn open_ssh_window(
     app: AppHandle,
     target: Option<String>,
     command: Option<String>,
+    session_id: Option<String>,
 ) -> Result<(), String> {
     let label = format!("ssh-{}", &Uuid::new_v4().simple().to_string()[..12]);
     let mut url = "index.html?windowMode=ssh".to_owned();
@@ -931,6 +1172,10 @@ fn open_ssh_window(
     if let Some(c) = command.as_deref().filter(|s| !s.trim().is_empty()) {
         url.push_str("&cmd=");
         url.push_str(&encode_query_component(c));
+    }
+    if let Some(sid) = session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        url.push_str("&sessionId=");
+        url.push_str(&encode_query_component(sid));
     }
     let title = match target.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(t) => format!("OmniDesk SSH 终端 — {t}"),
@@ -1164,6 +1409,7 @@ async fn set_session_resolution(
             live.force_keyframe = true;
             Ok(())
         }
+        ActiveRemoteSession::Rdp(_) => Ok(()),
     }
 }
 
@@ -1202,6 +1448,7 @@ async fn send_session_clipboard(
     match &mut *guard {
         ActiveRemoteSession::Loopback(pipe) => pipe.send_input(&msg).map(|_| ()),
         ActiveRemoteSession::P2p(live) => live.session.send_message(&msg).await.map(|_| ()),
+        ActiveRemoteSession::Rdp(_) => Ok(()),
     }
 }
 
@@ -1281,6 +1528,81 @@ async fn poll_session_frame_native(
                 messages,
             })
         }
+        ActiveRemoteSession::Rdp(rdp) => {
+            let t0 = Instant::now();
+            let outcome = rdp
+                .client
+                .step_pdu(Duration::from_millis(16))
+                .await
+                .map_err(|e| e.to_string())?;
+            let (rw, rh) = rdp.client.dimensions();
+            rdp.width = u32::from(rw);
+            rdp.height = u32::from(rh);
+            let frame_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            rdp.last_frame_at = Instant::now();
+            let seq = rdp.seq;
+            rdp.seq += 1;
+
+            let (pixels, dirty_tiles, wire_bytes) = match outcome {
+                RdpFrameOutcome::Terminated => {
+                    return Err("RDP server terminated session".to_owned());
+                }
+                RdpFrameOutcome::Updated(rects) => {
+                    let rgba = rdp.client.rgba_bytes().to_vec();
+                    let bytes_len = rgba.len();
+                    (
+                        NativeFramePixels::FullRgba(rgba),
+                        rects.len().max(1),
+                        bytes_len,
+                    )
+                }
+                RdpFrameOutcome::Idle if seq == 0 => {
+                    let rgba = rdp.client.rgba_bytes().to_vec();
+                    let bytes_len = rgba.len();
+                    (NativeFramePixels::FullRgba(rgba), 1, bytes_len)
+                }
+                RdpFrameOutcome::Idle => (NativeFramePixels::DirtyTiles(Vec::new()), 0, 0),
+            };
+
+            let telemetry = SessionTelemetry {
+                seq,
+                width: rdp.width,
+                height: rdp.height,
+                codec: CodecFormat::TileLz4,
+                chroma: ChromaSubsampling::Yuv444,
+                target_fps: 60,
+                target_bitrate_kbps: 8_000,
+                rtt_ms: 1.5,
+                queuing_delay_ms: frame_ms.min(16.0),
+                dirty_tiles,
+                encrypted_bytes: wire_bytes,
+            };
+            let displays = vec![DisplayInfoWire {
+                id: 0,
+                name: "IronRDP Session".to_owned(),
+                x: 0,
+                y: 0,
+                width: rdp.width,
+                height: rdp.height,
+                scale: 1.0,
+                primary: true,
+            }];
+            let messages = state
+                .session_chats
+                .lock()
+                .get(session_id)
+                .cloned()
+                .unwrap_or_default();
+            Ok(NativeFrameResult {
+                pixels,
+                net_rtt_ms: 1.5,
+                frame_ms,
+                telemetry,
+                privacy_active,
+                displays,
+                messages,
+            })
+        }
         ActiveRemoteSession::P2p(live) => {
             let should_probe = live
                 .last_probe_at
@@ -1296,8 +1618,15 @@ async fn poll_session_frame_native(
                     })
                     .await
                     .is_ok()
-                    && let Ok(SessionMessage::FrameTimingAck { .. }) =
-                        live.session.recv_message(Duration::from_secs(3)).await
+                    && live
+                        .recv_matching(
+                            session_id,
+                            &state.session_chats,
+                            Duration::from_secs(3),
+                            |m| matches!(m, SessionMessage::FrameTimingAck { .. }),
+                        )
+                        .await
+                        .is_ok()
                 {
                     live.net_rtt_ms = probe_start.elapsed().as_secs_f64() * 1000.0;
                     live.last_probe_at = Some(Instant::now());
@@ -1314,29 +1643,12 @@ async fn poll_session_frame_native(
             } else {
                 Duration::from_secs(8)
             };
-            // Drain any interleaved Opus AudioFrames while waiting for the next VideoFrame.
-            let mut next_video = None;
-            for _ in 0..32 {
-                match live.session.recv_message(frame_timeout).await? {
-                    SessionMessage::AudioFrame { opus_packet, .. } => {
-                        if !live.audio_muted
-                            && let (Some(dec), Some(player)) =
-                                (live.audio_decoder.as_mut(), live.audio_player.as_ref())
-                            && let Ok(pcm) = dec.decode_f32(&opus_packet)
-                        {
-                            player.push_pcm_f32(&pcm);
-                        }
-                    }
-                    SessionMessage::FrameTimingAck { .. } => {}
-                    msg @ SessionMessage::VideoFrame { .. } => {
-                        next_video = Some(msg);
-                        break;
-                    }
-                    other => {
-                        return Err(format!("unexpected remote frame response: {other:?}"));
-                    }
-                }
-            }
+            let next_video = live
+                .recv_matching(session_id, &state.session_chats, frame_timeout, |m| {
+                    matches!(m, SessionMessage::VideoFrame { .. })
+                })
+                .await
+                .ok();
             match next_video {
                 Some(SessionMessage::VideoFrame {
                     width,
@@ -1719,6 +2031,7 @@ async fn configure_session_media(
             };
             live.session.send_message(&msg).await?;
         }
+        ActiveRemoteSession::Rdp(_) => {}
     }
     Ok(())
 }
@@ -1774,6 +2087,14 @@ async fn send_session_pointer(
     match &mut *guard {
         ActiveRemoteSession::Loopback(pipe) => pipe.send_input(&msg).map(|_| ()),
         ActiveRemoteSession::P2p(live) => live.session.send_message(&msg).await.map(|_| ()),
+        ActiveRemoteSession::Rdp(rdp) => rdp
+            .client
+            .send_pointer_move(
+                u16::try_from(x.max(0)).unwrap_or(u16::MAX),
+                u16::try_from(y.max(0)).unwrap_or(u16::MAX),
+            )
+            .await
+            .map_err(|e| e.to_string()),
     }
 }
 
@@ -1818,6 +2139,19 @@ async fn send_session_button(
     match &mut *guard {
         ActiveRemoteSession::Loopback(pipe) => pipe.send_input(&msg).map(|_| ()),
         ActiveRemoteSession::P2p(live) => live.session.send_message(&msg).await.map(|_| ()),
+        ActiveRemoteSession::Rdp(rdp) => {
+            let web_btn = match button {
+                MouseButtonWire::Left => 0,
+                MouseButtonWire::Middle => 1,
+                MouseButtonWire::Right => 2,
+                MouseButtonWire::Back => 3,
+                MouseButtonWire::Forward => 4,
+            };
+            rdp.client
+                .send_mouse_button(web_btn, pressed)
+                .await
+                .map_err(|e| e.to_string())
+        }
     }
 }
 
@@ -1839,6 +2173,15 @@ async fn send_session_wheel(
     match &mut *guard {
         ActiveRemoteSession::Loopback(pipe) => pipe.send_input(&msg).map(|_| ()),
         ActiveRemoteSession::P2p(live) => live.session.send_message(&msg).await.map(|_| ()),
+        ActiveRemoteSession::Rdp(rdp) => {
+            let vertical = delta_y.abs() >= delta_x.abs();
+            let raw = if vertical { -delta_y } else { delta_x };
+            let units = i16::try_from(raw.clamp(-1200, 1200)).unwrap_or(0);
+            rdp.client
+                .send_wheel(vertical, units)
+                .await
+                .map_err(|e| e.to_string())
+        }
     }
 }
 
@@ -1876,6 +2219,13 @@ async fn send_session_key(
             );
             live.session.send_message(&msg).await.map(|_| ())
         }
+        ActiveRemoteSession::Rdp(rdp) => {
+            let sc = u16::try_from(key.scancode).unwrap_or(0);
+            rdp.client
+                .send_scancode(sc, key.pressed)
+                .await
+                .map_err(|e| e.to_string())
+        }
     }
 }
 
@@ -1898,6 +2248,27 @@ async fn list_remote_directory(
     session_id: String,
     path: Option<String>,
 ) -> Result<RemoteDirListingPayload, String> {
+    if session_id.starts_with("ssh-") {
+        let (canonical, sftp_entries) = state
+            .ssh_manager
+            .sftp_list_dir(&session_id, path.as_deref())
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(RemoteDirListingPayload {
+            current_path: canonical,
+            entries: sftp_entries
+                .into_iter()
+                .map(|e| DirectoryEntryInfo {
+                    name: e.name,
+                    path: e.path,
+                    is_dir: e.is_dir,
+                    size_bytes: e.size_bytes,
+                    modified_ms: e.modified_ms,
+                })
+                .collect(),
+        });
+    }
+
     let handle = state
         .sessions
         .lock()
@@ -1906,15 +2277,26 @@ async fn list_remote_directory(
         .ok_or_else(|| "session not found".to_owned())?;
     let mut guard = handle.lock().await;
     match &mut *guard {
-        ActiveRemoteSession::Loopback(_) => browse_local_directory(path),
+        ActiveRemoteSession::Loopback(_) | ActiveRemoteSession::Rdp(_) => {
+            browse_local_directory(path)
+        }
         ActiveRemoteSession::P2p(live) => {
+            let req_id = now_epoch_ms();
             live.session
                 .send_message(&SessionMessage::DirectoryListRequest {
-                    request_id: 1,
+                    request_id: req_id,
                     path: path.clone(),
                 })
                 .await?;
-            match live.session.recv_message(Duration::from_secs(5)).await? {
+            let resp = live
+                .recv_matching(
+                    &session_id,
+                    &state.session_chats,
+                    Duration::from_secs(6),
+                    |m| matches!(m, SessionMessage::DirectoryListResponse { .. }),
+                )
+                .await?;
+            match resp {
                 SessionMessage::DirectoryListResponse {
                     current_path,
                     entries,
@@ -1944,11 +2326,33 @@ async fn list_remote_directory(
     }
 }
 
+fn pace_bulk_chunk_delay_us(state: &AppState, session_id: &str, chunk_bytes: usize) -> u64 {
+    let hud = state.hud_snapshots.lock().get(session_id).cloned();
+    let (video_kbps, rt_q_ms, in_motion) = match hud.and_then(|h| h.telemetry) {
+        Some(t) => (t.target_bitrate_kbps, t.queuing_delay_ms, t.dirty_tiles > 2),
+        None => (2_500, 2.0, false),
+    };
+    let snap = state.pacer.lock().update(PacerTelemetryInput {
+        estimated_link_kbps: 60_000,
+        video_target_kbps: u64::from(video_kbps),
+        rt_queuing_delay_ms: rt_q_ms,
+        bulk_queuing_delay_ms: rt_q_ms.max(2.5),
+        screen_in_motion: in_motion,
+    });
+    if snap.yielding_to_screen && snap.allowed_bulk_kbps > 0 {
+        let bits = (chunk_bytes as u64).saturating_mul(8);
+        (bits * 1_000) / snap.allowed_bulk_kbps.max(512)
+    } else {
+        0
+    }
+}
+
 #[tauri::command]
 async fn send_file_to_remote(
     state: State<'_, Arc<AppState>>,
     session_id: String,
     local_path: String,
+    remote_dir: Option<String>,
 ) -> Result<String, String> {
     let p = Path::new(&local_path);
     let file_name = p
@@ -1958,6 +2362,54 @@ async fn send_file_to_remote(
         .to_owned();
     let bytes = std::fs::read(p).map_err(|e| format!("failed to read local file: {e}"))?;
     let size = bytes.len() as u64;
+
+    if session_id.starts_with("ssh-") {
+        let base = remote_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(".");
+        let dest_path = if base == "/" {
+            format!("/{file_name}")
+        } else {
+            format!("{}/{file_name}", base.trim_end_matches('/'))
+        };
+        state
+            .ssh_manager
+            .sftp_write_file(&session_id, &dest_path, &bytes)
+            .await
+            .map_err(|e| e.to_string())?;
+        let host_label = state
+            .ssh_manager
+            .host_label(&session_id)
+            .unwrap_or_else(|| "sftp-remote".to_owned());
+        let rec = TransferMonitorEntry {
+            transfer_id: Uuid::new_v4().to_string(),
+            session_id: session_id.clone(),
+            peer_device_id: host_label.clone(),
+            direction: "upload".to_owned(),
+            file_name: file_name.clone(),
+            source_path: local_path,
+            target_path: dest_path.clone(),
+            bytes_total: size,
+            bytes_transferred: size,
+            status: "completed".to_owned(),
+            started_at_ms: now_epoch_ms(),
+        };
+        {
+            let mut list = state.transfer_records.lock();
+            list.insert(0, rec);
+            list.truncate(64);
+        }
+        state.audit.record(
+            now_epoch_ms(),
+            AuditKind::SessionAccepted,
+            &host_label,
+            format!("SFTP upload completed: {file_name} -> {dest_path} ({size} bytes)"),
+        );
+        return Ok(format!("Uploaded via SFTP to {dest_path}"));
+    }
+
     let mtime_unix = std::fs::metadata(p)
         .and_then(|m| m.modified())
         .ok()
@@ -1981,9 +2433,22 @@ async fn send_file_to_remote(
     let mut result_msg = format!("Uploaded {file_name} ({size} bytes)");
 
     if let Some(arc) = session_arc {
-        let mut guard = arc.lock().await;
-        if let ActiveRemoteSession::P2p(live) = &mut *guard {
-            live.session
+        // 1. Prefer decoupled Bulk-UDP-Plane (`DualPlaneTransport`) with zero RT-Plane mutex lock!
+        let bulk_lane = {
+            let guard = arc.lock().await;
+            if let ActiveRemoteSession::P2p(live) = &*guard {
+                live.bulk_lane
+                    .as_ref()
+                    .filter(|l| l.peer_addr().is_some())
+                    .cloned()
+            } else {
+                None
+            }
+        };
+
+        let mut sent_via_bulk_plane = false;
+        if let Some(lane) = bulk_lane {
+            let offer_ok = lane
                 .send_message(&SessionMessage::FileTransferOffer {
                     transfer_id: manifest.transfer_id.clone(),
                     relative_path: manifest.relative_path.clone(),
@@ -1994,60 +2459,127 @@ async fn send_file_to_remote(
                     file_blake3_hex: manifest.file_blake3_hex.clone(),
                     compressed: manifest.compressed,
                 })
-                .await?;
+                .await
+                .is_ok();
 
-            for ch in &chunks {
-                // Consult ScavengerPacer before sending each bulk chunk
-                {
-                    let mut pacer = state.pacer.lock();
-                    let q_delay = (live.net_rtt_ms * 0.25).min(20.0);
-                    let _ = pacer.update(PacerTelemetryInput {
-                        estimated_link_kbps: 20_000,
-                        video_target_kbps: 2_500,
-                        rt_queuing_delay_ms: q_delay,
-                        bulk_queuing_delay_ms: q_delay,
-                        screen_in_motion: false,
-                    });
+            if offer_ok {
+                let mut chunks_ok = true;
+                for ch in &chunks {
+                    let delay_us = pace_bulk_chunk_delay_us(&state, &session_id, ch.payload.len());
+                    if delay_us > 0 {
+                        tokio::time::sleep(Duration::from_micros(delay_us.min(25_000))).await;
+                    }
+                    if lane
+                        .send_message(&SessionMessage::FileTransferChunk {
+                            transfer_id: manifest.transfer_id.clone(),
+                            chunk_index: ch.chunk_index,
+                            uncompressed_len: ch.uncompressed_len,
+                            chunk_blake3: ch.chunk_blake3,
+                            compressed: ch.compressed,
+                            payload: ch.payload.clone(),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        chunks_ok = false;
+                        break;
+                    }
                 }
-                live.session
-                    .send_message(&SessionMessage::FileTransferChunk {
-                        transfer_id: manifest.transfer_id.clone(),
-                        chunk_index: ch.chunk_index,
-                        uncompressed_len: ch.uncompressed_len,
-                        chunk_blake3: ch.chunk_blake3,
-                        compressed: ch.compressed,
-                        payload: ch.payload.clone(),
-                    })
-                    .await?;
-            }
-
-            live.session
-                .send_message(&SessionMessage::FileTransferComplete {
-                    transfer_id: manifest.transfer_id.clone(),
-                    success: true,
-                    message: None,
-                })
-                .await?;
-
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
-                match live.session.recv_message(rem).await {
-                    Ok(SessionMessage::FileTransferComplete {
+                if chunks_ok
+                    && lane
+                        .send_message(&SessionMessage::FileTransferComplete {
+                            transfer_id: manifest.transfer_id.clone(),
+                            success: true,
+                            message: None,
+                        })
+                        .await
+                        .is_ok()
+                    && let Ok(SessionMessage::FileTransferComplete {
                         transfer_id: tid,
                         success,
                         message,
-                    }) if tid == manifest.transfer_id => {
-                        if !success {
-                            final_status = "failed".to_owned();
-                            result_msg = message
-                                .unwrap_or_else(|| "Remote host rejected file transfer".to_owned());
-                        } else if let Some(m) = message {
-                            result_msg = format!("Saved remotely at {m}");
-                        }
-                        break;
+                    }) = lane.recv_message(Duration::from_secs(5)).await
+                    && tid == manifest.transfer_id
+                {
+                    sent_via_bulk_plane = true;
+                    if !success {
+                        final_status = "failed".to_owned();
+                        result_msg = message
+                            .unwrap_or_else(|| "Remote host rejected file transfer".to_owned());
+                    } else if let Some(m) = message {
+                        result_msg = format!("Saved remotely (Bulk-UDP) at {m}");
                     }
-                    Ok(_) => continue,
-                    Err(_) => break,
+                }
+            }
+        }
+
+        // 2. Automatic fallback to primary E2EE session channel if auxiliary UDP port is firewalled
+        if !sent_via_bulk_plane {
+            let mut guard = arc.lock().await;
+            if let ActiveRemoteSession::P2p(live) = &mut *guard {
+                live.session
+                    .send_message(&SessionMessage::FileTransferOffer {
+                        transfer_id: manifest.transfer_id.clone(),
+                        relative_path: manifest.relative_path.clone(),
+                        total_bytes: manifest.total_bytes,
+                        chunk_size: manifest.chunk_size,
+                        total_chunks: manifest.total_chunks,
+                        mtime_unix: manifest.mtime_unix,
+                        file_blake3_hex: manifest.file_blake3_hex.clone(),
+                        compressed: manifest.compressed,
+                    })
+                    .await?;
+
+                for ch in &chunks {
+                    let delay_us = pace_bulk_chunk_delay_us(&state, &session_id, ch.payload.len());
+                    if delay_us > 0 {
+                        tokio::time::sleep(Duration::from_micros(delay_us.min(25_000))).await;
+                    }
+                    live.session
+                        .send_message(&SessionMessage::FileTransferChunk {
+                            transfer_id: manifest.transfer_id.clone(),
+                            chunk_index: ch.chunk_index,
+                            uncompressed_len: ch.uncompressed_len,
+                            chunk_blake3: ch.chunk_blake3,
+                            compressed: ch.compressed,
+                            payload: ch.payload.clone(),
+                        })
+                        .await?;
+                }
+
+                live.session
+                    .send_message(&SessionMessage::FileTransferComplete {
+                        transfer_id: manifest.transfer_id.clone(),
+                        success: true,
+                        message: None,
+                    })
+                    .await?;
+
+                let target_tid = manifest.transfer_id.clone();
+                if let Ok(SessionMessage::FileTransferComplete {
+                    success, message, ..
+                }) = live
+                    .recv_matching(
+                        &session_id,
+                        &state.session_chats,
+                        Duration::from_secs(10),
+                        |m| {
+                            matches!(
+                                m,
+                                SessionMessage::FileTransferComplete { transfer_id, .. }
+                                    if *transfer_id == target_tid
+                            )
+                        },
+                    )
+                    .await
+                {
+                    if !success {
+                        final_status = "failed".to_owned();
+                        result_msg = message
+                            .unwrap_or_else(|| "Remote host rejected file transfer".to_owned());
+                    } else if let Some(m) = message {
+                        result_msg = format!("Saved remotely at {m}");
+                    }
                 }
             }
         }
@@ -2089,22 +2621,68 @@ async fn pull_file_from_remote(
     state: State<'_, Arc<AppState>>,
     session_id: String,
     remote_path: String,
-    local_dir: Option<String>,
+    local_dest_dir: Option<String>,
 ) -> Result<String, String> {
     let file_name = Path::new(&remote_path)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(&remote_path)
         .to_owned();
+    let dest = local_dest_dir
+        .filter(|d| !d.trim().is_empty())
+        .unwrap_or_else(|| desktop_data_dir().join("downloads").display().to_string());
+
+    if session_id.starts_with("ssh-") {
+        let bytes = state
+            .ssh_manager
+            .sftp_read_file(&session_id, &remote_path)
+            .await
+            .map_err(|e| e.to_string())?;
+        let dest_dir_path = Path::new(&dest);
+        std::fs::create_dir_all(dest_dir_path)
+            .map_err(|e| format!("failed creating local directory: {e}"))?;
+        let out_file = dest_dir_path.join(&file_name);
+        std::fs::write(&out_file, &bytes)
+            .map_err(|e| format!("failed saving downloaded SFTP file: {e}"))?;
+        let saved = out_file.display().to_string();
+        let size = bytes.len() as u64;
+        let host_label = state
+            .ssh_manager
+            .host_label(&session_id)
+            .unwrap_or_else(|| "sftp-remote".to_owned());
+        let rec = TransferMonitorEntry {
+            transfer_id: format!("sftp-dl-{}", now_epoch_ms()),
+            session_id: session_id.clone(),
+            peer_device_id: host_label.clone(),
+            direction: "download".to_owned(),
+            file_name: file_name.clone(),
+            source_path: remote_path,
+            target_path: saved.clone(),
+            bytes_total: size,
+            bytes_transferred: size,
+            status: "completed".to_owned(),
+            started_at_ms: now_epoch_ms(),
+        };
+        {
+            let mut list = state.transfer_records.lock();
+            list.insert(0, rec);
+            list.truncate(64);
+        }
+        state.audit.record(
+            now_epoch_ms(),
+            AuditKind::SessionAccepted,
+            &host_label,
+            format!("SFTP download completed: {file_name} -> {saved}"),
+        );
+        return Ok(format!("Downloaded via SFTP to {saved}"));
+    }
+
     let peer_id = state
         .session_meta
         .lock()
         .get(&session_id)
         .map(|m| m.peer_device_id.clone())
         .unwrap_or_else(|| "remote".to_owned());
-    let dest = local_dir
-        .filter(|d| !d.trim().is_empty())
-        .unwrap_or_else(|| desktop_data_dir().join("downloads").display().to_string());
 
     let session_arc = state
         .sessions
@@ -2119,7 +2697,110 @@ async fn pull_file_from_remote(
     let mut final_status = "failed".to_owned();
     let mut saved_path_str = dest.clone();
 
+    let bulk_lane = {
+        let guard = session_arc.lock().await;
+        if let ActiveRemoteSession::P2p(live) = &*guard {
+            live.bulk_lane
+                .as_ref()
+                .filter(|l| l.peer_addr().is_some())
+                .cloned()
+        } else {
+            None
+        }
+    };
+
+    let mut completed_via_bulk = false;
+    if let Some(lane) = bulk_lane
+        && lane
+            .send_message(&SessionMessage::FileDownloadRequest {
+                request_id: req_id,
+                remote_path: remote_path.clone(),
+            })
+            .await
+            .is_ok()
     {
+        let mut receiver: Option<ResumableReceiver> = None;
+        let mut active_tid = format!("dl-{req_id}");
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+            match lane.recv_message(rem).await {
+                Ok(SessionMessage::FileTransferOffer {
+                    transfer_id,
+                    relative_path,
+                    total_bytes,
+                    chunk_size,
+                    total_chunks,
+                    mtime_unix,
+                    file_blake3_hex,
+                    compressed,
+                }) => {
+                    active_tid = transfer_id.clone();
+                    bytes_total = total_bytes;
+                    let manifest = FileTransferManifest {
+                        transfer_id,
+                        relative_path,
+                        total_bytes,
+                        chunk_size,
+                        total_chunks,
+                        mtime_unix,
+                        file_blake3_hex,
+                        compressed,
+                    };
+                    receiver = Some(
+                        ResumableReceiver::open(Path::new(&dest), manifest)
+                            .map_err(|e| format!("failed to open local receiver: {e}"))?,
+                    );
+                }
+                Ok(SessionMessage::FileTransferChunk {
+                    transfer_id,
+                    chunk_index,
+                    uncompressed_len,
+                    chunk_blake3,
+                    compressed,
+                    payload,
+                }) if transfer_id == active_tid => {
+                    if let Some(rx) = receiver.as_mut() {
+                        rx.write_chunk(&TransferChunkWire {
+                            chunk_index,
+                            uncompressed_len,
+                            chunk_blake3,
+                            compressed,
+                            payload,
+                        })
+                        .map_err(|e| format!("chunk verify/write failed: {e}"))?;
+                        bytes_transferred = bytes_transferred
+                            .saturating_add(u64::from(uncompressed_len))
+                            .min(bytes_total);
+                    }
+                }
+                Ok(SessionMessage::FileTransferComplete {
+                    transfer_id,
+                    success,
+                    message,
+                }) if transfer_id == active_tid => {
+                    if !success {
+                        return Err(
+                            message.unwrap_or_else(|| "Remote host download failed".to_owned())
+                        );
+                    }
+                    if let Some(rx) = receiver.take() {
+                        let final_path = rx
+                            .finalize()
+                            .map_err(|e| format!("BLAKE3 verification failed: {e}"))?;
+                        saved_path_str = final_path.display().to_string();
+                        bytes_transferred = bytes_total;
+                        final_status = "completed".to_owned();
+                        completed_via_bulk = true;
+                    }
+                    break;
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+    }
+
+    if !completed_via_bulk {
         let mut guard = session_arc.lock().await;
         if let ActiveRemoteSession::P2p(live) = &mut *guard {
             live.session
@@ -2133,7 +2814,17 @@ async fn pull_file_from_remote(
             let mut active_tid = format!("dl-{req_id}");
             let deadline = Instant::now() + Duration::from_secs(30);
             while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
-                match live.session.recv_message(rem).await {
+                let next_msg = live
+                    .recv_matching(&session_id, &state.session_chats, rem, |m| {
+                        matches!(
+                            m,
+                            SessionMessage::FileTransferOffer { .. }
+                                | SessionMessage::FileTransferChunk { .. }
+                                | SessionMessage::FileTransferComplete { .. }
+                        )
+                    })
+                    .await;
+                match next_msg {
                     Ok(SessionMessage::FileTransferOffer {
                         transfer_id,
                         relative_path,
@@ -2208,7 +2899,7 @@ async fn pull_file_from_remote(
                 }
             }
         } else {
-            return Err("Loopback demo session does not host remote files".to_owned());
+            return Err("Current session mode does not host P2P file transfers".to_owned());
         }
     }
 
@@ -2239,19 +2930,390 @@ async fn pull_file_from_remote(
     Ok(format!("Downloaded to {saved_path_str}"))
 }
 
+fn parse_user_host_port(raw: &str, default_port: u16) -> (Option<String>, String, u16) {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("rdp://")
+        .trim_start_matches("ssh://")
+        .trim_start_matches("sftp://");
+    let (user_opt, host_port) = match trimmed.rsplit_once('@') {
+        Some((u, hp)) if !u.is_empty() => (Some(u.to_owned()), hp),
+        _ => (None, trimmed),
+    };
+    if let Some((h, p_str)) = host_port.rsplit_once(':')
+        && !h.contains(':')
+        && let Ok(p) = p_str.parse::<u16>()
+    {
+        return (user_opt, h.to_owned(), p);
+    }
+    (user_opt, host_port.to_owned(), default_port)
+}
+
+/// Binds a local `127.0.0.1:<port>` TCP listener multiplexed over `PortForwardMux` on an active E2EE P2P session.
+async fn bind_local_p2p_tunnel_listener(
+    state: &Arc<AppState>,
+    p2p_session_id: &str,
+    target_host: String,
+    target_port: u16,
+    local_port: u16,
+) -> Result<u16, String> {
+    let session_arc = state
+        .sessions
+        .lock()
+        .get(p2p_session_id)
+        .cloned()
+        .ok_or_else(|| "P2P session for port forwarding not found".to_owned())?;
+
+    let listener = TcpListener::bind(("127.0.0.1", local_port))
+        .await
+        .map_err(|e| format!("failed binding local tunnel 127.0.0.1:{local_port}: {e}"))?;
+    let bound_port = listener.local_addr().map_err(|e| e.to_string())?.port();
+
+    let state_clone = Arc::clone(state);
+    let sid_owned = p2p_session_id.to_owned();
+    let join = tauri::async_runtime::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let _ = tcp.set_nodelay(true);
+            let arc = Arc::clone(&session_arc);
+            let st = Arc::clone(&state_clone);
+            let sid = sid_owned.clone();
+            let thost = target_host.clone();
+            tauri::async_runtime::spawn(async move {
+                let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+                let (ack_tx, ack_rx) = oneshot::channel::<Result<(), String>>();
+                let channel_id = {
+                    let mut guard = arc.lock().await;
+                    let ActiveRemoteSession::P2p(live) = &mut *guard else {
+                        return;
+                    };
+                    let Ok((cid, _)) = live.mux.open_channel(thost.clone(), target_port) else {
+                        return;
+                    };
+                    live.tunnel_inbound.insert(cid, in_tx);
+                    live.tunnel_open_acks.insert(cid, ack_tx);
+                    if live
+                        .session
+                        .send_message(&SessionMessage::TunnelOpenHost {
+                            channel_id: cid,
+                            target_host: thost,
+                            target_port,
+                            initial_credits: INITIAL_CHANNEL_CREDITS,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        live.mux.close_channel(cid);
+                        live.tunnel_inbound.remove(&cid);
+                        live.tunnel_open_acks.remove(&cid);
+                        return;
+                    }
+                    // Pump until TunnelOpenAck arrives if wgpu render pump isn't actively polling
+                    if !st.wgpu_sessions.lock().contains_key(&sid) {
+                        let _ = live
+                            .recv_matching(&sid, &st.session_chats, Duration::from_secs(6), |m| {
+                                matches!(
+                                    m,
+                                    SessionMessage::TunnelOpenAck { channel_id, .. }
+                                        if *channel_id == cid
+                                )
+                            })
+                            .await;
+                    }
+                    cid
+                };
+
+                match tokio::time::timeout(Duration::from_secs(7), ack_rx).await {
+                    Ok(Ok(Ok(()))) => {}
+                    _ => return,
+                }
+
+                let (mut rd, mut wr) = tcp.into_split();
+                let writer_task = tauri::async_runtime::spawn(async move {
+                    while let Some(chunk) = in_rx.recv().await {
+                        if wr.write_all(&chunk).await.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = wr.shutdown().await;
+                });
+
+                let arc_pump = Arc::clone(&arc);
+                let st_pump = Arc::clone(&st);
+                let sid_pump = sid.clone();
+                let idle_rx_pump = tauri::async_runtime::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(12)).await;
+                        if st_pump.wgpu_sessions.lock().contains_key(&sid_pump) {
+                            continue;
+                        }
+                        let mut guard = arc_pump.lock().await;
+                        let ActiveRemoteSession::P2p(live) = &mut *guard else {
+                            break;
+                        };
+                        if !live.tunnel_inbound.contains_key(&channel_id) {
+                            break;
+                        }
+                        let _ = live
+                            .recv_matching(
+                                &sid_pump,
+                                &st_pump.session_chats,
+                                Duration::from_millis(8),
+                                |_| false,
+                            )
+                            .await;
+                    }
+                });
+
+                let mut buf = vec![0u8; 8192];
+                let mut seq: u32 = 0;
+                loop {
+                    match rd.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            seq = seq.wrapping_add(1);
+                            let mut guard = arc.lock().await;
+                            let ActiveRemoteSession::P2p(live) = &mut *guard else {
+                                break;
+                            };
+                            if let Ok(MuxFrame::Data { payload, .. }) =
+                                live.mux.send_data(channel_id, buf[..n].to_vec())
+                            {
+                                if live
+                                    .session
+                                    .send_message(&SessionMessage::TunnelData {
+                                        channel_id,
+                                        seq,
+                                        payload,
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            } else if live
+                                .session
+                                .send_message(&SessionMessage::TunnelData {
+                                    channel_id,
+                                    seq,
+                                    payload: buf[..n].to_vec(),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                idle_rx_pump.abort();
+                writer_task.abort();
+                let mut guard = arc.lock().await;
+                if let ActiveRemoteSession::P2p(live) = &mut *guard {
+                    live.mux.close_channel(channel_id);
+                    live.tunnel_inbound.remove(&channel_id);
+                    let _ = live
+                        .session
+                        .send_message(&SessionMessage::TunnelClose { channel_id })
+                        .await;
+                }
+            });
+        }
+    });
+
+    state.tunnel_listeners.lock().insert(bound_port, join);
+    Ok(bound_port)
+}
+
 #[tauri::command]
-fn launch_rdp_session(target: String, _username: Option<String>) -> Result<String, String> {
+async fn open_p2p_tcp_tunnel(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    target_host: String,
+    target_port: u16,
+    local_port: Option<u16>,
+) -> Result<u16, String> {
+    let port = bind_local_p2p_tunnel_listener(
+        state.inner(),
+        &session_id,
+        target_host.clone(),
+        target_port,
+        local_port.unwrap_or(0),
+    )
+    .await?;
+    state.audit.record(
+        now_epoch_ms(),
+        AuditKind::SessionAccepted,
+        &session_id,
+        format!("Bound multiplexed P2P TCP tunnel 127.0.0.1:{port} -> {target_host}:{target_port}"),
+    );
+    Ok(port)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn launch_rdp_session(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    target: String,
+    username: Option<String>,
+    password: Option<String>,
+    domain: Option<String>,
+    via_session_id: Option<String>,
+    use_native_client: Option<bool>,
+) -> Result<String, String> {
+    let (parsed_user, host, port) = parse_user_host_port(&target, 3389);
+    let effective_user = username
+        .filter(|s| !s.trim().is_empty())
+        .or(parsed_user)
+        .unwrap_or_else(|| "Administrator".to_owned());
+
+    let clean_digits: String = host.chars().filter(char::is_ascii_digit).collect();
+    let matched_p2p_sid = via_session_id.filter(|s| !s.trim().is_empty()).or_else(|| {
+        if clean_digits.len() == 9 {
+            state
+                .session_meta
+                .lock()
+                .values()
+                .find(|m| m.peer_device_id == clean_digits)
+                .map(|m| m.session_id.clone())
+        } else {
+            None
+        }
+    });
+
+    let (connect_host, connect_port, bound_tunnel_port, transport_mode) = if let Some(p2p_sid) =
+        matched_p2p_sid.as_deref()
+    {
+        let remote_host = if clean_digits.len() == 9 {
+            "127.0.0.1".to_owned()
+        } else {
+            host.clone()
+        };
+        let local_port =
+            bind_local_p2p_tunnel_listener(state.inner(), p2p_sid, remote_host, port, 0).await?;
+        (
+            "127.0.0.1".to_owned(),
+            local_port,
+            Some(local_port),
+            RdpTransportMode::P2pTunnel {
+                peer_device_id: host.clone(),
+                remote_port: port,
+            },
+        )
+    } else {
+        (
+            host.clone(),
+            port,
+            None,
+            RdpTransportMode::DirectLan {
+                host: host.clone(),
+                port,
+            },
+        )
+    };
+
+    let pw_opt = password.filter(|p| !p.is_empty());
+    if let Some(pw) = pw_opt
+        && !use_native_client.unwrap_or(false)
+    {
+        let opts = IronRdpConnectOptions {
+            host: connect_host.clone(),
+            port: connect_port,
+            server_name_override: Some(host.clone()),
+            username: effective_user.clone(),
+            password: pw,
+            domain: domain.clone(),
+            width: 1600,
+            height: 900,
+            enable_credssp: true,
+        };
+        let rdp_client = IronRdpClientSession::connect(opts)
+            .await
+            .map_err(|e| format!("IronRDP connection failed: {e}"))?;
+        let (rw, rh) = rdp_client.dimensions();
+        let rdp_session_id = format!("rdp-{}", Uuid::new_v4());
+        let path_label = match bound_tunnel_port {
+            Some(lp) => format!("IronRDP over E2EE P2P Mux (127.0.0.1:{lp})"),
+            None => format!("IronRDP Direct ({host}:{port})"),
+        };
+
+        state.sessions.lock().insert(
+            rdp_session_id.clone(),
+            Arc::new(tokio::sync::Mutex::new(ActiveRemoteSession::Rdp(Box::new(
+                LiveRdpGuiSession {
+                    client: rdp_client,
+                    width: u32::from(rw),
+                    height: u32::from(rh),
+                    seq: 0,
+                    last_frame_at: Instant::now(),
+                    tunnel_port: bound_tunnel_port,
+                },
+            )))),
+        );
+        state.session_meta.lock().insert(
+            rdp_session_id.clone(),
+            SessionMonitorEntry {
+                session_id: rdp_session_id.clone(),
+                peer_device_id: format!("rdp://{host}:{port}"),
+                transport_path: path_label.clone(),
+                width: u32::from(rw),
+                height: u32::from(rh),
+                rtt_ms: 1.5,
+                connected_at_ms: now_epoch_ms(),
+                privacy_active: false,
+            },
+        );
+        state.audit.record(
+            now_epoch_ms(),
+            AuditKind::SessionAccepted,
+            &host,
+            format!("Opened embedded pure-Rust IronRDP session ({path_label})"),
+        );
+
+        open_session_window(app, state, rdp_session_id.clone(), format!("RDP · {host}")).await?;
+        return Ok(rdp_session_id);
+    }
+
+    let profile = RdpSessionProfile {
+        title: format!("OmniDesk RDP - {host}"),
+        username: effective_user,
+        domain,
+        transport: transport_mode,
+        dynamic_resolution: true,
+        clipboard_redirect: true,
+        audio_redirect: true,
+    };
+    let rdp_content = generate_rdp_launch_config(&profile, bound_tunnel_port);
+    let rdp_dir = desktop_data_dir().join("rdp-profiles");
+    let _ = std::fs::create_dir_all(&rdp_dir);
+    let safe_name: String = host
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let rdp_file = rdp_dir.join(format!("{safe_name}_{connect_port}.rdp"));
+    std::fs::write(&rdp_file, rdp_content)
+        .map_err(|e| format!("failed writing .rdp launch profile: {e}"))?;
+
     #[cfg(target_os = "windows")]
     {
         let _ = std::process::Command::new("mstsc")
-            .arg(format!("/v:{target}"))
+            .arg(&rdp_file)
             .spawn()
             .map_err(|e| format!("failed to launch mstsc: {e}"))?;
-        Ok(format!("Launched mstsc for {target}"))
+        Ok(format!(
+            "Launched mstsc ({}:{})",
+            connect_host, connect_port
+        ))
     }
     #[cfg(not(target_os = "windows"))]
     {
-        Ok(format!("RDP target ready: {target}"))
+        Ok(format!(
+            "RDP profile generated at {} ({}:{})",
+            rdp_file.display(),
+            connect_host,
+            connect_port
+        ))
     }
 }
 
@@ -2272,7 +3334,7 @@ async fn set_session_privacy(
                     .send_message(&SessionMessage::PrivacyModeToggle { enable: enabled })
                     .await?;
             }
-            ActiveRemoteSession::Loopback(_) => {
+            ActiveRemoteSession::Loopback(_) | ActiveRemoteSession::Rdp(_) => {
                 if enabled {
                     state
                         .privacy
@@ -2308,7 +3370,14 @@ fn close_remote_session(state: State<'_, Arc<AppState>>, session_id: String) {
     state.hud_snapshots.lock().remove(&session_id);
     let tag = session_numeric_tag(&session_id);
     let _ = state.privacy.deactivate(tag);
-    state.sessions.lock().remove(&session_id);
+    if let Some(arc) = state.sessions.lock().remove(&session_id)
+        && let Ok(guard) = arc.try_lock()
+        && let ActiveRemoteSession::Rdp(rdp) = &*guard
+        && let Some(tp) = rdp.tunnel_port
+        && let Some(abort) = state.tunnel_listeners.lock().remove(&tp)
+    {
+        abort.abort();
+    }
     state.session_meta.lock().remove(&session_id);
     state.session_chats.lock().remove(&session_id);
     state.audit.record(
@@ -2376,7 +3445,14 @@ async fn send_session_chat(
                 sender,
                 text,
                 sent_at_ms,
-            }) = live.session.recv_message(Duration::from_millis(400)).await
+            }) = live
+                .recv_matching(
+                    &session_id,
+                    &state.session_chats,
+                    Duration::from_millis(450),
+                    |m| matches!(m, SessionMessage::ChatMessage { .. }),
+                )
+                .await
         {
             remote_reply = Some(ChatMessage {
                 sender_id: sender,
@@ -2443,24 +3519,231 @@ fn open_pty_session(
         now_epoch_ms(),
         AuditKind::SessionAccepted,
         &id,
-        format!("Opened SSH/PTY terminal session ({cols}x{rows})"),
+        format!("Opened local persistent PTY session ({cols}x{rows})"),
     );
     Ok(id)
 }
 
+/// Opens a zero-port-22 remote interactive persistent PTY over an authenticated E2EE P2P session.
 #[tauri::command]
-fn write_pty_input(
+async fn open_remote_pty_session(
+    state: State<'_, Arc<AppState>>,
+    p2p_session_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<String, String> {
+    let handle = state
+        .sessions
+        .lock()
+        .get(&p2p_session_id)
+        .cloned()
+        .ok_or_else(|| "P2P session not found for remote terminal".to_owned())?;
+    let peer_label = state
+        .session_meta
+        .lock()
+        .get(&p2p_session_id)
+        .map(|m| m.peer_device_id.clone())
+        .unwrap_or_else(|| p2p_session_id.clone());
+
+    let remote_term_id = format!("term-{p2p_session_id}");
+    let shell_name = {
+        let mut guard = handle.lock().await;
+        let ActiveRemoteSession::P2p(live) = &mut *guard else {
+            return Err("Remote P2P PTY requires an active OmniDesk P2P session".to_owned());
+        };
+        live.pty_buffers
+            .entry(remote_term_id.clone())
+            .or_insert_with(|| (RingScrollback::new(DEFAULT_PTY_RING_BYTES), true));
+        live.session
+            .send_message(&SessionMessage::PtyOpen {
+                terminal_id: remote_term_id.clone(),
+                cols,
+                rows,
+                shell: None,
+            })
+            .await?;
+        let resp = live
+            .recv_matching(
+                &p2p_session_id,
+                &state.session_chats,
+                Duration::from_secs(6),
+                |m| {
+                    matches!(
+                        m,
+                        SessionMessage::PtyOpened { terminal_id, .. } if *terminal_id == remote_term_id
+                    )
+                },
+            )
+            .await?;
+        match resp {
+            SessionMessage::PtyOpened { shell, error, .. } => {
+                if let Some(err) = error {
+                    return Err(err);
+                }
+                shell
+            }
+            _ => "remote-shell".to_owned(),
+        }
+    };
+
+    let local_pty_handle_id = format!("p2p-pty-{}", Uuid::new_v4());
+    state.remote_pty_map.lock().insert(
+        local_pty_handle_id.clone(),
+        (p2p_session_id, remote_term_id),
+    );
+    state.ssh_records.lock().insert(
+        local_pty_handle_id.clone(),
+        SshMonitorEntry {
+            pty_id: local_pty_handle_id.clone(),
+            target: format!("p2p://{peer_label}"),
+            command: shell_name.clone(),
+            cols,
+            rows,
+            active: true,
+            started_at_ms: now_epoch_ms(),
+        },
+    );
+    state.audit.record(
+        now_epoch_ms(),
+        AuditKind::SessionAccepted,
+        &peer_label,
+        format!("Opened zero-port-22 E2EE P2P remote PTY ({shell_name}, {cols}x{rows})"),
+    );
+    Ok(local_pty_handle_id)
+}
+
+/// Connects a pure-Rust `russh` SSHv2 interactive PTY + multiplexed SFTP client (Direct TCP or P2P-tunneled).
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn open_ssh_session(
+    state: State<'_, Arc<AppState>>,
+    host: String,
+    port: u16,
+    username: String,
+    auth_kind: String,
+    secret: String,
+    passphrase: Option<String>,
+    strict_host_key: Option<bool>,
+    via_session_id: Option<String>,
+    cols: u16,
+    rows: u16,
+) -> Result<String, String> {
+    let creds = if auth_kind == "private_key" {
+        SshCredentials::PrivateKeyPem {
+            pem: secret,
+            passphrase: passphrase.filter(|p| !p.is_empty()),
+        }
+    } else {
+        SshCredentials::Password(secret)
+    };
+    let policy = if strict_host_key.unwrap_or(false) {
+        HostKeyPolicy::StrictKnownHosts
+    } else {
+        HostKeyPolicy::TrustOnFirstUse
+    };
+
+    let (connect_host, connect_port, label_override) = if let Some(p2p_sid) =
+        via_session_id.as_deref().filter(|s| !s.trim().is_empty())
+    {
+        let clean_digits: String = host.chars().filter(char::is_ascii_digit).collect();
+        let remote_host = if clean_digits.len() == 9 {
+            "127.0.0.1".to_owned()
+        } else {
+            host.clone()
+        };
+        let local_port =
+            bind_local_p2p_tunnel_listener(state.inner(), p2p_sid, remote_host, port, 0).await?;
+        (
+            "127.0.0.1".to_owned(),
+            local_port,
+            Some(format!("p2p://{host}:{port}")),
+        )
+    } else {
+        (host.clone(), port, None)
+    };
+
+    let ssh_sid = state
+        .ssh_manager
+        .connect_tcp(
+            &connect_host,
+            connect_port,
+            label_override.as_deref(),
+            &username,
+            &creds,
+            policy,
+            cols,
+            rows,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    persist_known_hosts_store(state.ssh_manager.known_hosts());
+
+    let target_desc = label_override.unwrap_or_else(|| format!("{username}@{host}:{port}"));
+    state.ssh_records.lock().insert(
+        ssh_sid.clone(),
+        SshMonitorEntry {
+            pty_id: ssh_sid.clone(),
+            target: target_desc.clone(),
+            command: "russh SSHv2 PTY + SFTP".to_owned(),
+            cols,
+            rows,
+            active: true,
+            started_at_ms: now_epoch_ms(),
+        },
+    );
+    state.audit.record(
+        now_epoch_ms(),
+        AuditKind::SessionAccepted,
+        &target_desc,
+        format!("Connected pure-Rust russh SSHv2 session ({cols}x{rows})"),
+    );
+    Ok(ssh_sid)
+}
+
+#[tauri::command]
+async fn write_pty_input(
     state: State<'_, Arc<AppState>>,
     session_id: String,
     data: String,
 ) -> Result<(), String> {
+    if session_id.starts_with("ssh-") {
+        return state
+            .ssh_manager
+            .write_input(&session_id, data.as_bytes())
+            .map_err(|e| e.to_string());
+    }
+    if session_id.starts_with("p2p-pty-") {
+        let mapping = state.remote_pty_map.lock().get(&session_id).cloned();
+        let Some((p2p_sid, term_id)) = mapping else {
+            return Err("remote P2P PTY session not found".to_owned());
+        };
+        let handle = state
+            .sessions
+            .lock()
+            .get(&p2p_sid)
+            .cloned()
+            .ok_or_else(|| "underlying P2P session closed".to_owned())?;
+        let mut guard = handle.lock().await;
+        if let ActiveRemoteSession::P2p(live) = &mut *guard {
+            live.session
+                .send_message(&SessionMessage::PtyInput {
+                    terminal_id: term_id,
+                    data: data.into_bytes(),
+                })
+                .await?;
+            return Ok(());
+        }
+        return Err("invalid session kind for P2P PTY".to_owned());
+    }
+
     let trimmed = data.trim();
-    if trimmed.starts_with("ssh ") {
-        if let Some(rec) = state.ssh_records.lock().get_mut(&session_id) {
-            rec.command = trimmed.to_owned();
-            if let Some(host_token) = trimmed.split_whitespace().last() {
-                rec.target = host_token.to_owned();
-            }
+    if trimmed.starts_with("ssh ")
+        && let Some(rec) = state.ssh_records.lock().get_mut(&session_id)
+    {
+        rec.command = trimmed.to_owned();
+        if let Some(host_token) = trimmed.split_whitespace().last() {
+            rec.target = host_token.to_owned();
         }
     }
     state
@@ -2470,11 +3753,72 @@ fn write_pty_input(
 }
 
 #[tauri::command]
-fn read_pty_output(
+async fn read_pty_output(
     state: State<'_, Arc<AppState>>,
     session_id: String,
     cursor: u64,
 ) -> Result<PtyChunkPayload, String> {
+    if session_id.starts_with("ssh-") {
+        let (bytes, next_cursor, _active) = state
+            .ssh_manager
+            .read_output(&session_id, cursor)
+            .map_err(|e| e.to_string())?;
+        return Ok(PtyChunkPayload {
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+            next_cursor,
+        });
+    }
+    if session_id.starts_with("p2p-pty-") {
+        let mapping = state.remote_pty_map.lock().get(&session_id).cloned();
+        let Some((p2p_sid, term_id)) = mapping else {
+            return Err("remote P2P PTY session not found".to_owned());
+        };
+        let handle = state
+            .sessions
+            .lock()
+            .get(&p2p_sid)
+            .cloned()
+            .ok_or_else(|| "underlying P2P session closed".to_owned())?;
+        let mut guard = handle.lock().await;
+        if let ActiveRemoteSession::P2p(live) = &mut *guard {
+            let host_cur = live
+                .pty_buffers
+                .get(&term_id)
+                .map_or(0, |(ring, _)| ring.read_since(u64::MAX).1);
+            let _ = live
+                .session
+                .send_message(&SessionMessage::PtyRead {
+                    terminal_id: term_id.clone(),
+                    cursor: host_cur,
+                })
+                .await;
+            let _ = live
+                .recv_matching(
+                    &p2p_sid,
+                    &state.session_chats,
+                    Duration::from_millis(25),
+                    |m| {
+                        matches!(
+                            m,
+                            SessionMessage::PtyOutput { terminal_id, .. } if *terminal_id == term_id
+                        )
+                    },
+                )
+                .await;
+            if let Some((ring, _)) = live.pty_buffers.get(&term_id) {
+                let (bytes, next_cursor) = ring.read_since(cursor);
+                return Ok(PtyChunkPayload {
+                    text: String::from_utf8_lossy(&bytes).into_owned(),
+                    next_cursor,
+                });
+            }
+        }
+        return Ok(PtyChunkPayload {
+            text: String::new(),
+            next_cursor: cursor,
+        });
+    }
+
     let (bytes, next_cursor) = state
         .pty_manager
         .read_output(&session_id, cursor)
@@ -2486,7 +3830,7 @@ fn read_pty_output(
 }
 
 #[tauri::command]
-fn resize_pty_session(
+async fn resize_pty_session(
     state: State<'_, Arc<AppState>>,
     session_id: String,
     cols: u16,
@@ -2496,6 +3840,32 @@ fn resize_pty_session(
         rec.cols = cols;
         rec.rows = rows;
     }
+    if session_id.starts_with("ssh-") {
+        return state
+            .ssh_manager
+            .resize(&session_id, cols, rows)
+            .map_err(|e| e.to_string());
+    }
+    if session_id.starts_with("p2p-pty-") {
+        let mapping = state.remote_pty_map.lock().get(&session_id).cloned();
+        if let Some((p2p_sid, term_id)) = mapping {
+            let handle_opt = state.sessions.lock().get(&p2p_sid).cloned();
+            if let Some(handle) = handle_opt {
+                let mut guard = handle.lock().await;
+                if let ActiveRemoteSession::P2p(live) = &mut *guard {
+                    let _ = live
+                        .session
+                        .send_message(&SessionMessage::PtyResize {
+                            terminal_id: term_id,
+                            cols,
+                            rows,
+                        })
+                        .await;
+                }
+            }
+        }
+        return Ok(());
+    }
     state
         .pty_manager
         .resize_with_redraw(&session_id, cols, rows)
@@ -2503,11 +3873,37 @@ fn resize_pty_session(
 }
 
 #[tauri::command]
-fn close_pty_session(state: State<'_, Arc<AppState>>, session_id: String) -> bool {
+async fn close_pty_session(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+) -> Result<bool, String> {
     if let Some(rec) = state.ssh_records.lock().get_mut(&session_id) {
         rec.active = false;
     }
-    state.pty_manager.close_session(&session_id)
+    if session_id.starts_with("ssh-") {
+        return Ok(state.ssh_manager.close_session(&session_id).await);
+    }
+    if session_id.starts_with("p2p-pty-") {
+        let removed = state.remote_pty_map.lock().remove(&session_id);
+        if let Some((p2p_sid, term_id)) = removed {
+            let handle_opt = state.sessions.lock().get(&p2p_sid).cloned();
+            if let Some(handle) = handle_opt {
+                let mut guard = handle.lock().await;
+                if let ActiveRemoteSession::P2p(live) = &mut *guard {
+                    live.pty_buffers.remove(&term_id);
+                    let _ = live
+                        .session
+                        .send_message(&SessionMessage::PtyClose {
+                            terminal_id: term_id,
+                        })
+                        .await;
+                }
+            }
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    Ok(state.pty_manager.close_session(&session_id))
 }
 
 #[tauri::command]
@@ -2728,6 +4124,8 @@ pub fn run() {
             upsert_vault_entry,
             delete_vault_entry,
             open_pty_session,
+            open_remote_pty_session,
+            open_ssh_session,
             write_pty_input,
             read_pty_output,
             resize_pty_session,
@@ -2737,6 +4135,7 @@ pub fn run() {
             list_remote_directory,
             send_file_to_remote,
             pull_file_from_remote,
+            open_p2p_tcp_tunnel,
             launch_rdp_session,
             evaluate_scavenger_pacer,
         ])

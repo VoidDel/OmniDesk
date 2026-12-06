@@ -73,6 +73,12 @@ export interface PendingAuthPrompt {
   busy?: boolean;
 }
 
+export interface PendingRdpPrompt {
+  target: string;
+  error?: string;
+  busy?: boolean;
+}
+
 export interface AppStore {
   version: string;
   platform: Platform;
@@ -85,8 +91,10 @@ export interface AppStore {
   settingsTab: SettingsTab;
   quickTarget: string;
   pendingSshCommand: string | null;
+  pendingSshTarget: string | null;
   activeSession: ActiveSession | null;
   pendingAuth: PendingAuthPrompt | null;
+  pendingRdp: PendingRdpPrompt | null;
   settings: Settings;
   peers: PeerBookEntry[];
   nodes: SignalNodeMetrics[];
@@ -100,6 +108,7 @@ export interface AppStore {
   setSettingsTab: (tab: SettingsTab) => void;
   setQuickTarget: (text: string) => void;
   consumePendingSshCommand: () => string | null;
+  consumePendingSshTarget: () => string | null;
   setConsoleUrl: (url: string) => void;
   applyAccountSession: (consoleUrl: string, token: string, user: AccountUserProfile) => Promise<void>;
   setAccountUser: (user: AccountUserProfile) => void;
@@ -113,6 +122,14 @@ export interface AppStore {
   connectTo: (input: string, accessCode?: string) => Promise<void>;
   cancelAuthPrompt: () => void;
   submitAuthCode: (code: string) => Promise<void>;
+  cancelRdpPrompt: () => void;
+  submitRdpConnect: (opts: {
+    username: string;
+    password: string;
+    domain?: string;
+    viaSessionId?: string;
+    useNativeClient?: boolean;
+  }) => Promise<void>;
   endRemoteSession: () => Promise<void>;
   saveSettings: (mutator: (draft: Settings) => void) => Promise<void>;
   rotateCode: () => Promise<void>;
@@ -132,8 +149,10 @@ export const useApp = create<AppStore>((set, get) => ({
   settingsTab: 'general',
   quickTarget: '',
   pendingSshCommand: null,
+  pendingSshTarget: null,
   activeSession: null,
   pendingAuth: null,
+  pendingRdp: null,
   settings: {
     schemaVersion: 1,
     language: 'auto',
@@ -183,6 +202,11 @@ export const useApp = create<AppStore>((set, get) => ({
     const cmd = get().pendingSshCommand;
     if (cmd) set({ pendingSshCommand: null });
     return cmd;
+  },
+  consumePendingSshTarget: () => {
+    const tgt = get().pendingSshTarget;
+    if (tgt) set({ pendingSshTarget: null });
+    return tgt;
   },
   setConsoleUrl: (consoleUrl) => set({ consoleUrl }),
 
@@ -297,7 +321,7 @@ export const useApp = create<AppStore>((set, get) => ({
     if (protocol === 'ssh') {
       const sshCmd = buildSafeSshCommand(target);
       try {
-        const opened = await api.openSshWindow(target, sshCmd ?? undefined);
+        const opened = await api.openSshWindow(target);
         if (opened) {
           get().notify(`已弹出独立 SSH 终端窗口 (${target})`, 'success');
           return;
@@ -308,6 +332,7 @@ export const useApp = create<AppStore>((set, get) => ({
       set({
         section: 'terminals',
         activeSession: null,
+        pendingSshTarget: target,
         pendingSshCommand: sshCmd,
       });
       get().notify(i18n.t('connect.toast.ssh', { target }), 'info');
@@ -315,9 +340,9 @@ export const useApp = create<AppStore>((set, get) => ({
     }
     if (protocol === 'sftp') {
       try {
-        const opened = await api.openTransferWindow(undefined, target);
+        const opened = await api.openTransferWindow(undefined, `sftp://${target}`);
         if (opened) {
-          get().notify(`已弹出独立文件传输窗口 (${target})`, 'success');
+          get().notify(`已弹出独立 SFTP 文件传输窗口 (${target})`, 'success');
           return;
         }
       } catch {
@@ -327,12 +352,7 @@ export const useApp = create<AppStore>((set, get) => ({
       return;
     }
     if (protocol === 'rdp') {
-      try {
-        await api.launchRdpSession(target);
-        get().notify(i18n.t('connect.toast.rdp', { target }), 'info');
-      } catch (err) {
-        get().notify(i18n.t('connect.toast.failed', { reason: String(err) }), 'error');
-      }
+      set({ pendingRdp: { target } });
       return;
     }
 
@@ -387,6 +407,22 @@ export const useApp = create<AppStore>((set, get) => ({
         const clean = msg.replace(/^.*?(AUTH_REQUIRED:|AUTH_REJECTED:)/, '').trim();
         set({ pendingAuth: { targetId: cur.targetId, busy: false, error: clean || msg } });
       }
+    }
+  },
+
+  cancelRdpPrompt: () => set({ pendingRdp: null }),
+
+  submitRdpConnect: async (opts) => {
+    const cur = get().pendingRdp;
+    if (!cur) return;
+    set({ pendingRdp: { ...cur, busy: true, error: undefined } });
+    try {
+      const res = await api.launchRdpSession(cur.target, opts);
+      set({ pendingRdp: null });
+      get().notify(`RDP 会话已启动: ${res}`, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      set({ pendingRdp: { target: cur.target, busy: false, error: msg } });
     }
   },
 

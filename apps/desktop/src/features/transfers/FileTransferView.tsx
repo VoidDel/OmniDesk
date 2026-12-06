@@ -4,8 +4,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { FileIcon, Icon } from '../../components/Icon';
-import { EmptyState, Panel, Pill } from '../../components/layout';
-import { Segmented } from '../../components/ui';
+import { EmptyState, Field, Panel, Pill } from '../../components/layout';
+import { PasswordInput, Segmented } from '../../components/ui';
 import {
   api,
   type DirectoryEntryInfo,
@@ -51,11 +51,33 @@ export function FileTransferView({
     sessionId: string;
     targetId: string;
   } | null>(null);
+  const [sftpSession, setSftpSession] = useState<{
+    sessionId: string;
+    targetId: string;
+  } | null>(null);
+  const [sftpHost, setSftpHost] = useState(() =>
+    propTargetId?.startsWith('sftp://')
+      ? propTargetId.replace(/^sftp:\/\//i, '').replace(/^.*@/, '').replace(/:\d+$/, '')
+      : '',
+  );
+  const [sftpPort, setSftpPort] = useState(() => {
+    const m = propTargetId?.match(/:(\d+)$/);
+    return m ? m[1] : '22';
+  });
+  const [sftpUser, setSftpUser] = useState(() => {
+    const cleaned = propTargetId?.replace(/^sftp:\/\//i, '') ?? '';
+    const at = cleaned.lastIndexOf('@');
+    return at > 0 ? cleaned.slice(0, at) : 'root';
+  });
+  const [sftpPassword, setSftpPassword] = useState('');
+  const [sftpConnecting, setSftpConnecting] = useState(false);
 
   const activeSession =
-    propSessionId && propTargetId
+    sftpSession ??
+    (propSessionId && propTargetId
       ? { sessionId: propSessionId, targetId: propTargetId }
-      : storeSession ?? discoveredSession;
+      : storeSession ?? discoveredSession);
+  const isSftpMode = Boolean(activeSession?.sessionId.startsWith('ssh-'));
 
   useEffect(() => {
     if (propSessionId || storeSession) return;
@@ -184,7 +206,11 @@ export function FileTransferView({
     setBusyFile(item.path);
     notify(t('transfers.toast.queued', { name: item.name }), 'info');
     try {
-      await api.sendFileToRemote(activeSession.sessionId, item.path);
+      await api.sendFileToRemote(
+        activeSession.sessionId,
+        item.path,
+        remotePath || undefined,
+      );
       notify(t('transfers.toast.sent', { name: item.name }), 'success');
       await loadRemote(remotePath || undefined);
     } catch (err) {
@@ -228,7 +254,12 @@ export function FileTransferView({
         desc={t(`transfers.speed.desc.${choice}`)}
         actions={
           <div className="pacer-stats">
-            {snapshot && (
+            {activeSession && (
+              <Pill tone="accent" dot={false}>
+                {isSftpMode ? 'russh-sftp 加密子系统' : 'Bulk-UDP 双平面通道'}
+              </Pill>
+            )}
+            {snapshot && !isSftpMode && (
               <>
                 <Pill tone="accent" dot={false}>
                   <span className="num">
@@ -399,21 +430,97 @@ export function FileTransferView({
           list
         >
           {!activeSession ? (
-            <EmptyState
-              icon="monitor"
-              title={t('transfers.remote.emptyTitle')}
-              desc={t('transfers.remote.emptyDesc')}
-              action={
+            <div style={{ padding: '16px', display: 'grid', gap: '12px' }}>
+              <EmptyState
+                icon="monitor"
+                title={t('transfers.remote.emptyTitle')}
+                desc="可建立 P2P 双平面远程连接，或直接使用下方纯 Rust russh-sftp 连接远程主机"
+                action={
+                  <button
+                    type="button"
+                    className="btn outline"
+                    onClick={() => setSection('remote')}
+                  >
+                    <Icon name="play" />
+                    <span>{t('transfers.remote.connect')}</span>
+                  </button>
+                }
+              />
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: '1.3fr 0.5fr 0.8fr 1.2fr auto',
+                  gap: '8px',
+                  alignItems: 'end',
+                }}
+              >
+                <Field label="SFTP 主机">
+                  <input
+                    className="inp mono"
+                    value={sftpHost}
+                    onChange={(e) => setSftpHost(e.target.value)}
+                    placeholder="192.168.1.10"
+                    spellCheck={false}
+                  />
+                </Field>
+                <Field label="端口">
+                  <input
+                    className="inp mono"
+                    value={sftpPort}
+                    onChange={(e) => setSftpPort(e.target.value.replace(/\D/g, ''))}
+                    placeholder="22"
+                  />
+                </Field>
+                <Field label="用户名">
+                  <input
+                    className="inp"
+                    value={sftpUser}
+                    onChange={(e) => setSftpUser(e.target.value)}
+                    placeholder="root"
+                    spellCheck={false}
+                  />
+                </Field>
+                <Field label="密码">
+                  <PasswordInput
+                    value={sftpPassword}
+                    onChange={setSftpPassword}
+                    label="密码"
+                    toggleLabel={t('common.show')}
+                  />
+                </Field>
                 <button
                   type="button"
                   className="btn primary"
-                  onClick={() => setSection('remote')}
+                  disabled={sftpConnecting || !sftpHost.trim() || !sftpPassword}
+                  onClick={async () => {
+                    setSftpConnecting(true);
+                    try {
+                      const sid = await api.openSshSession({
+                        host: sftpHost.trim(),
+                        port: Number(sftpPort) || 22,
+                        username: sftpUser.trim() || 'root',
+                        authKind: 'password',
+                        secret: sftpPassword,
+                        cols: 80,
+                        rows: 24,
+                      });
+                      setSftpSession({
+                        sessionId: sid,
+                        targetId: `${sftpUser.trim() || 'root'}@${sftpHost.trim()}:${Number(sftpPort) || 22}`,
+                      });
+                      notify('已建立 russh-sftp 安全文件传输会话', 'success');
+                    } catch (err) {
+                      notify(String(err), 'error');
+                    } finally {
+                      setSftpConnecting(false);
+                    }
+                  }}
                 >
-                  <Icon name="play" />
-                  <span>{t('transfers.remote.connect')}</span>
+                  <Icon name="lock" />
+                  <span>{sftpConnecting ? '连接中...' : '连接 SFTP'}</span>
                 </button>
-              }
-            />
+              </div>
+            </div>
           ) : (
             <>
               <div className="thead" role="row">

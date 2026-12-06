@@ -379,7 +379,12 @@ impl X11FrameSource {
             let pixels = sw * sh;
             let src_slice = &src[..pixels * 4];
             let dst_slice = &mut self.rgba_scratch[..pixels * 4];
-            for (s, d) in src_slice.chunks_exact(4).zip(dst_slice.chunks_exact_mut(4)) {
+            for (s, d) in src_slice
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_slice.as_chunks_mut::<4>().0)
+            {
                 d[0] = s[2];
                 d[1] = s[1];
                 d[2] = s[0];

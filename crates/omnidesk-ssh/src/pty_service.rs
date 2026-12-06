@@ -5,6 +5,7 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use thiserror::Error;
 use uuid::Uuid;
@@ -68,10 +69,12 @@ impl RingScrollback {
 }
 
 struct PtySessionHandle {
+    shell_name: String,
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Mutex<Box<dyn Write + Send>>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
     scrollback: Arc<Mutex<RingScrollback>>,
+    reader_eof: Arc<AtomicBool>,
 }
 
 /// Manages persistent host shell PTY sessions that survive transient network disconnects.
@@ -91,6 +94,36 @@ impl PersistentPtyManager {
         rows: u16,
         custom_program: Option<(&str, &[&str])>,
     ) -> Result<String, PtyError> {
+        let (session_id, _, _) = self.open_or_attach_shell(None, cols, rows, custom_program)?;
+        Ok(session_id)
+    }
+
+    /// Opens a new PTY shell or re-attaches to an existing live session with `requested_id`,
+    /// returning `(session_id, shell_name, reattached)`.
+    pub fn open_or_attach_shell(
+        &self,
+        requested_id: Option<&str>,
+        cols: u16,
+        rows: u16,
+        custom_program: Option<(&str, &[&str])>,
+    ) -> Result<(String, String, bool), PtyError> {
+        if let Some(req_id) = requested_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let existing = self.sessions.lock().get(req_id).cloned();
+            if let Some(handle) = existing {
+                let alive = handle
+                    .child
+                    .lock()
+                    .try_wait()
+                    .ok()
+                    .is_some_and(|st| st.is_none());
+                if alive {
+                    let _ = self.resize_with_redraw(req_id, cols, rows);
+                    return Ok((req_id.to_owned(), handle.shell_name.clone(), true));
+                }
+                self.sessions.lock().remove(req_id);
+            }
+        }
+
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -101,11 +134,11 @@ impl PersistentPtyManager {
             })
             .map_err(|e| PtyError::Backend(e.to_string()))?;
 
-        let cmd = match custom_program {
+        let (cmd, shell_name) = match custom_program {
             Some((prog, args)) => {
                 let mut c = CommandBuilder::new(prog);
                 c.args(args);
-                c
+                (c, prog.to_owned())
             }
             None => {
                 let default_shell = if cfg!(windows) {
@@ -113,7 +146,7 @@ impl PersistentPtyManager {
                 } else {
                     std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned())
                 };
-                CommandBuilder::new(default_shell)
+                (CommandBuilder::new(&default_shell), default_shell)
             }
         };
 
@@ -133,7 +166,9 @@ impl PersistentPtyManager {
             .map_err(|e| PtyError::Backend(e.to_string()))?;
 
         let scrollback = Arc::new(Mutex::new(RingScrollback::new(DEFAULT_PTY_RING_BYTES)));
+        let reader_eof = Arc::new(AtomicBool::new(false));
         let ring_clone = Arc::clone(&scrollback);
+        let eof_clone = Arc::clone(&reader_eof);
         thread::spawn(move || {
             let mut buf = [0u8; 4096];
             while let Ok(n) = reader.read(&mut buf) {
@@ -142,19 +177,25 @@ impl PersistentPtyManager {
                 }
                 ring_clone.lock().push_bytes(&buf[..n]);
             }
+            eof_clone.store(true, Ordering::Release);
         });
 
-        let session_id = Uuid::new_v4().to_string();
+        let session_id = requested_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| Uuid::new_v4().to_string(), str::to_owned);
         self.sessions.lock().insert(
             session_id.clone(),
             Arc::new(PtySessionHandle {
+                shell_name: shell_name.clone(),
                 master: Mutex::new(pair.master),
                 writer: Mutex::new(writer),
                 child: Mutex::new(child),
                 scrollback,
+                reader_eof,
             }),
         );
-        Ok(session_id)
+        Ok((session_id, shell_name, false))
     }
 
     pub fn write_input(&self, session_id: &str, data: &[u8]) -> Result<(), PtyError> {
@@ -179,6 +220,21 @@ impl PersistentPtyManager {
             .ok_or_else(|| PtyError::SessionNotFound(session_id.to_owned()))?;
         let ring = handle.scrollback.lock();
         Ok(ring.read_since(cursor))
+    }
+
+    pub fn is_active(&self, session_id: &str) -> bool {
+        let handle = self.sessions.lock().get(session_id).cloned();
+        let Some(h) = handle else {
+            return false;
+        };
+        if h.reader_eof.load(Ordering::Acquire) {
+            return false;
+        }
+        h.child
+            .lock()
+            .try_wait()
+            .ok()
+            .is_some_and(|status| status.is_none())
     }
 
     /// Two-phase resize redraw so full-screen TUIs (`htop`, `vim`, `tmux`) repaint cleanly on reattach.

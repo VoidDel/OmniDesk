@@ -8,7 +8,8 @@ pub const DEFAULT_PTY_RING_BYTES: usize = 1024 * 1024;
 
 pub use pty_service::{PersistentPtyManager, PtyError, RingScrollback};
 pub use ssh_client::{
-    HostKeyPolicy, KnownHostsStore, SshAuthMethod, SshClientError, SshConnectionProfile,
+    HostKeyPolicy, KnownHostsStore, SftpDirEntry, SshAuthMethod, SshClientError,
+    SshConnectionProfile, SshCredentials, SshSessionManager, generate_ed25519_private_key_pem,
 };
 
 #[cfg(test)]

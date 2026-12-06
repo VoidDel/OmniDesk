@@ -1,5 +1,6 @@
-//! Dual-mode RDP connector and multiplexed P2P port-forwarding tunnel.
+//! Dual-mode RDP connector (`ironrdp`) and multiplexed P2P port-forwarding tunnel (`PortForwardMux`).
 
+pub mod client;
 pub mod mux;
 
 use serde::{Deserialize, Serialize};
@@ -7,6 +8,11 @@ use serde::{Deserialize, Serialize};
 /// Maximum concurrent multiplexed channels per P2P port-forwarding tunnel.
 pub const MAX_MUX_CHANNELS: usize = 256;
 
+pub use client::{
+    IronRdpClientSession, IronRdpConnectOptions, RdpClientError, RdpDirtyRect, RdpFrameOutcome,
+    build_connector_config, encode_initial_x224_connection_request,
+    extract_subject_public_key_from_der_cert,
+};
 pub use mux::{INITIAL_CHANNEL_CREDITS, MuxError, MuxFrame, PortForwardMux};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

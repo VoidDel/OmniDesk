@@ -753,9 +753,9 @@ export function SessionView({
           <button
             type="button"
             className="iconbtn"
-            onClick={() => void api.openSshWindow(targetId)}
-            title="打开独立 SSH 终端窗口"
-            aria-label="打开独立 SSH 终端窗口"
+            onClick={() => void api.openSshWindow(targetId, undefined, sessionId)}
+            title="打开远端免端口 P2P 持久终端窗口"
+            aria-label="打开远端免端口 P2P 持久终端窗口"
           >
             <Icon name="terminal" />
           </button>
