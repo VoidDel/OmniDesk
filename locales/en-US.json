@@ -1,7 +1,7 @@
 {
   "app": {
     "name": "OmniDesk",
-    "ready": "Ready — this device can accept connections"
+    "ready": "Ready"
   },
   "shell": {
     "nav": {

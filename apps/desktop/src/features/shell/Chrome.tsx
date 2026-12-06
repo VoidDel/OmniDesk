@@ -351,9 +351,6 @@ export function Sidebar({ platform }: { platform: Platform }) {
 
 export function StatusBar() {
   const { t } = useTranslation();
-  const nodes = useApp((s) => s.nodes);
-  const onlineNodes = nodes.filter((n) => n.online !== false);
-  const active = onlineNodes.find((n) => n.selected) ?? onlineNodes[0];
   const version = useApp((s) => s.version);
   const activeSession = useApp((s) => s.activeSession);
 
@@ -367,15 +364,7 @@ export function StatusBar() {
             : t('app.ready')}
         </span>
       </div>
-      <div className="mid">
-        {active
-          ? t('status.node', {
-              region: active.region,
-              rtt: active.rttMs,
-              loss: (active.lossRatio * 100).toFixed(0),
-            })
-          : ''}
-      </div>
+      <div className="mid" />
       <div className="rgt">
         <span>
           <Icon name="lock" />

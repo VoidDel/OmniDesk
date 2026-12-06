@@ -1,7 +1,7 @@
 {
   "app": {
     "name": "OmniDesk",
-    "ready": "已就緒，本機可被連線"
+    "ready": "已就緒"
   },
   "shell": {
     "nav": {

@@ -1,7 +1,7 @@
 {
   "app": {
     "name": "OmniDesk",
-    "ready": "準備完了 — このデバイスに接続できます"
+    "ready": "準備完了"
   },
   "shell": {
     "nav": {
