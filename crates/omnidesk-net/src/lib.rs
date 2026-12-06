@@ -13,9 +13,10 @@ use omnidesk_proto::ConnectionMode;
 
 pub use daemon_ipc::{
     DEFAULT_UNIX_IPC_SOCKET, DEFAULT_WINDOWS_IPC_ADDR, DaemonControllerInfo, DaemonIpcEnvelope,
-    DaemonIpcRequest, DaemonIpcResponse, DaemonStatusSnapshot, DaemonTransferInfo,
-    FALLBACK_UNIX_IPC_SOCKET, candidate_unix_socket_paths, default_ipc_token_path,
-    load_or_generate_ipc_token, read_ipc_token, send_daemon_ipc_request, verify_ipc_token,
+    DaemonIpcRequest, DaemonIpcResponse, DaemonPendingConsent, DaemonStatusSnapshot,
+    DaemonTransferInfo, FALLBACK_UNIX_IPC_SOCKET, candidate_unix_socket_paths,
+    default_ipc_token_path, load_or_generate_ipc_token, read_ipc_token, send_daemon_ipc_request,
+    verify_ipc_token,
 };
 pub use dual_plane::{
     BULK_UDP_MAGIC, BulkUdpLane, BulkUdpRouteKind, DualPlaneRoutes, RtRouteKind,

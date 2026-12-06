@@ -1541,8 +1541,14 @@ pub struct HostAuthPolicy<'a> {
     pub allow_same_account_direct: bool,
     /// Account isolation hash from Console login (`None` if host is not signed into an account).
     pub host_group_hash: Option<[u8; 32]>,
-    /// Allowed verification codes / unattended access passwords.
+    /// Allowed temporary verification codes.
     pub expected_codes: &'a [&'a str],
+    /// Independent permanent unattended password (allows privacy curtain & unattended login).
+    pub permanent_password: Option<&'a str>,
+    /// Whether incoming non-same-account sessions must also pass RFC 6238 TOTP 2FA verification.
+    pub require_2fa: bool,
+    /// Raw TOTP shared secret bytes when `require_2fa` is enabled.
+    pub totp_secret: Option<&'a [u8]>,
 }
 
 /// Host-side zero-cleartext Argon2id + BLAKE3 challenge-response verification over an active E2EE session.
@@ -1575,11 +1581,12 @@ pub async fn authenticate_host_session(
     OsRng.fill_bytes(&mut salt);
     OsRng.fill_bytes(&mut challenge);
 
+    let enforce_2fa = policy.require_2fa && policy.totp_secret.is_some();
     session
         .send_message(&SessionMessage::AuthChallenge {
             salt,
             challenge,
-            require_2fa: false,
+            require_2fa: enforce_2fa,
         })
         .await?;
 
@@ -1588,12 +1595,13 @@ pub async fn authenticate_host_session(
         .await
         .map_err(|e| format!("waiting for AuthResponse failed: {e}"))?;
 
-    let (proof, trusted_device_token) = match resp {
+    let (proof, totp_code, trusted_device_token) = match resp {
         SessionMessage::AuthResponse {
             proof,
+            totp_code,
             trusted_device_token,
             ..
-        } => (proof, trusted_device_token),
+        } => (proof, totp_code, trusted_device_token),
         other => {
             let _ = session
                 .send_message(&SessionMessage::AuthResult {
@@ -1651,24 +1659,61 @@ pub async fn authenticate_host_session(
         return Err("authentication required: access code missing".to_owned());
     }
 
-    // 3. Verify Argon2id + BLAKE3 password proof
-    let mut matched = false;
-    for candidate in policy.expected_codes {
-        let code = candidate.trim();
-        if code.is_empty() {
-            continue;
+    // 3. Verify Argon2id + BLAKE3 password proof (permanent unattended password vs temporary code)
+    let mut matched_method: Option<&'static str> = None;
+    if let Some(perm) = policy
+        .permanent_password
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Ok(verifier) = derive_password_verifier(perm, &salt)
+    {
+        let expected_proof = compute_auth_proof(&verifier, &challenge, &session.transcript_hash);
+        if constant_time_eq_32(&proof, &expected_proof) {
+            matched_method = Some("permanent_password");
         }
-        if let Ok(verifier) = derive_password_verifier(code, &salt) {
-            let expected_proof =
-                compute_auth_proof(&verifier, &challenge, &session.transcript_hash);
-            if constant_time_eq_32(&proof, &expected_proof) {
-                matched = true;
-                break;
+    }
+
+    if matched_method.is_none() {
+        for candidate in policy.expected_codes {
+            let code = candidate.trim();
+            if code.is_empty() {
+                continue;
+            }
+            if let Ok(verifier) = derive_password_verifier(code, &salt) {
+                let expected_proof =
+                    compute_auth_proof(&verifier, &challenge, &session.transcript_hash);
+                if constant_time_eq_32(&proof, &expected_proof) {
+                    matched_method = Some("access_code");
+                    break;
+                }
             }
         }
     }
 
-    if matched {
+    if let Some(method) = matched_method {
+        if enforce_2fa {
+            let secret = policy.totp_secret.unwrap_or(&[]);
+            let now_u64 = u64::try_from(now_unix()).unwrap_or(0);
+            let totp_ok = totp_code
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|code| omnidesk_crypto::verify_totp(secret, code, now_u64));
+            if !totp_ok {
+                let _ = session
+                    .send_message(&SessionMessage::AuthResult {
+                        accepted: false,
+                        reason: Some(
+                            "AUTH_2FA_REQUIRED:对方设备已启用 TOTP 两步验证，请输入 6 位动态码"
+                                .to_owned(),
+                        ),
+                        displays: vec![],
+                        negotiated_codec: CodecFormat::TileLz4,
+                        new_trusted_device_token: None,
+                    })
+                    .await;
+                return Err("authentication rejected: invalid or missing TOTP 2FA code".to_owned());
+            }
+        }
         session
             .send_message(&SessionMessage::AuthResult {
                 accepted: true,
@@ -1678,7 +1723,7 @@ pub async fn authenticate_host_session(
                 new_trusted_device_token: None,
             })
             .await?;
-        Ok("access_code")
+        Ok(method)
     } else {
         let _ = session
             .send_message(&SessionMessage::AuthResult {
@@ -1712,10 +1757,12 @@ pub async fn authenticate_client_session(
         .await
         .map_err(|e| format!("等待被控端安全验证挑战超时: {e}"))?;
 
-    let (salt, challenge) = match challenge_msg {
+    let (salt, challenge, require_2fa) = match challenge_msg {
         SessionMessage::AuthChallenge {
-            salt, challenge, ..
-        } => (salt, challenge),
+            salt,
+            challenge,
+            require_2fa,
+        } => (salt, challenge, require_2fa),
         SessionMessage::AuthResult {
             accepted: false,
             reason,
@@ -1731,7 +1778,18 @@ pub async fn authenticate_client_session(
         }
     };
 
-    let proof = match trimmed_code {
+    let (effective_code, parsed_totp) = match trimmed_code {
+        Some(raw) if require_2fa => {
+            if let Some((pw, otp)) = raw.rsplit_once("::") {
+                (Some(pw.trim()), Some(otp.trim().to_owned()))
+            } else {
+                (Some(raw), None)
+            }
+        }
+        other => (other, None),
+    };
+
+    let proof = match effective_code.filter(|s| !s.is_empty()) {
         Some(code) => {
             let verifier = derive_password_verifier(code, &salt)
                 .map_err(|e| format!("密码密钥派生失败: {e}"))?;
@@ -1747,7 +1805,7 @@ pub async fn authenticate_client_session(
         .send_message(&SessionMessage::AuthResponse {
             proof,
             use_permanent_password: false,
-            totp_code: None,
+            totp_code: parsed_totp,
             trusted_device_token,
         })
         .await?;

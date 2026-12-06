@@ -1,0 +1,15 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "monitor",
+  "description": "Minimal capability for controlled-side anti-silent banner (cm-banner), incoming consent popup (cm-consent), and monitor dashboard (cm-monitor).",
+  "windows": [
+    "cm-*"
+  ],
+  "permissions": [
+    "core:default",
+    "core:window:allow-close",
+    "core:window:allow-start-dragging",
+    "core:window:allow-show",
+    "core:window:allow-set-focus"
+  ]
+}

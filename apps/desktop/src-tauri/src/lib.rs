@@ -124,6 +124,11 @@ pub struct LiveP2pGuiSession {
     pub cursor_state: Option<RemoteCursorSnapshot>,
     pub remote_privacy_active: Option<bool>,
     pub last_target_bitrate_kbps: u32,
+    pub recorder: Option<(
+        omnidesk_core::SessionRecorder<std::fs::File>,
+        Instant,
+        std::path::PathBuf,
+    )>,
 }
 
 impl LiveP2pGuiSession {
@@ -283,6 +288,9 @@ impl LiveP2pGuiSession {
                 SessionMessage::PrivacyModeStatus { enabled, .. } => {
                     self.remote_privacy_active = Some(*enabled);
                 }
+                SessionMessage::ClipboardText { text } => {
+                    let _ = omnidesk_fs::set_system_clipboard_text(text);
+                }
                 SessionMessage::ChatMessage {
                     sender,
                     text,
@@ -380,6 +388,9 @@ pub struct ControlledMonitorSnapshot {
     pub transfers: Vec<TransferMonitorEntry>,
     pub ssh_sessions: Vec<SshMonitorEntry>,
     pub recent_events: Vec<AuditEvent>,
+    pub pending_consent: Option<omnidesk_net::DaemonPendingConsent>,
+    pub has_permanent_password: bool,
+    pub require_2fa: bool,
 }
 
 pub struct WgpuSessionController {
@@ -543,6 +554,8 @@ impl AppState {
                         target: "310482915".to_owned(),
                         port: 36588,
                         username: "designer".to_owned(),
+                        password: String::new(),
+                        private_key: String::new(),
                         tags: vec!["lan".to_owned(), "gpu".to_owned()],
                         favorite: true,
                     },
@@ -553,6 +566,8 @@ impl AppState {
                         target: "10.20.4.18".to_owned(),
                         port: 3389,
                         username: "Administrator".to_owned(),
+                        password: String::new(),
+                        private_key: String::new(),
                         tags: vec!["rdp".to_owned(), "ci".to_owned()],
                         favorite: true,
                     },
@@ -563,6 +578,8 @@ impl AppState {
                         target: "192.168.1.10".to_owned(),
                         port: 22,
                         username: "devops".to_owned(),
+                        password: String::new(),
+                        private_key: String::new(),
                         tags: vec!["ssh".to_owned(), "infra".to_owned()],
                         favorite: false,
                     },
@@ -903,6 +920,7 @@ async fn save_settings(
         require_2fa: Some(settings.security.require_2fa),
         peer_relay_assist: Some(settings.network.peer_relay_assist),
         max_peer_relay_mbps: Some(settings.network.max_peer_relay_mbps),
+        require_manual_consent: None,
     })
     .await;
     material::apply(&app, &settings);
@@ -1146,6 +1164,7 @@ async fn open_remote_session(
                 remote_privacy_active: None,
                 last_target_bitrate_kbps: VideoQosController::new(init_w, init_h, 60)
                     .base_bitrate_kbps(),
+                recorder: None,
             },
         )))),
     );
@@ -1378,11 +1397,17 @@ async fn get_controlled_monitor_snapshot(
 
     let mut controllers: Vec<SessionMonitorEntry> = Vec::new();
     let mut transfers: Vec<TransferMonitorEntry> = Vec::new();
+    let mut pending_consent = None;
+    let mut has_permanent_password = false;
+    let mut require_2fa = settings.security.require_2fa;
 
     if let Ok(DaemonIpcResponse::Status { snapshot }) =
         send_daemon_ipc_request(&DaemonIpcRequest::GetStatus).await
     {
         daemon_connected = true;
+        pending_consent = snapshot.pending_consent;
+        has_permanent_password = snapshot.has_permanent_password;
+        require_2fa = snapshot.require_2fa;
         device_id = snapshot.device_id;
         one_time_code = snapshot.access_code.clone();
         *state.one_time_code.write() = snapshot.access_code;
@@ -1460,7 +1485,140 @@ async fn get_controlled_monitor_snapshot(
         transfers,
         ssh_sessions,
         recent_events: state.audit.list_recent(),
+        pending_consent,
+        has_permanent_password,
+        require_2fa,
     })
+}
+
+#[tauri::command]
+async fn respond_incoming_consent(
+    request_id: String,
+    accepted: bool,
+    allow_input: bool,
+    allow_clipboard: bool,
+    allow_file_transfer: bool,
+) -> Result<bool, String> {
+    send_daemon_ipc_request(&DaemonIpcRequest::RespondConsent {
+        request_id,
+        accepted,
+        allow_input,
+        allow_clipboard,
+        allow_file_transfer,
+    })
+    .await
+    .map(|_| true)
+}
+
+#[tauri::command]
+async fn set_host_permanent_password(password: Option<String>) -> Result<bool, String> {
+    send_daemon_ipc_request(&DaemonIpcRequest::SetPermanentPassword { password })
+        .await
+        .map(|_| true)
+}
+
+#[tauri::command]
+async fn configure_host_totp(secret_b32: Option<String>, enabled: bool) -> Result<bool, String> {
+    send_daemon_ipc_request(&DaemonIpcRequest::ConfigureTotp {
+        secret_b32,
+        enabled,
+    })
+    .await
+    .map(|_| true)
+}
+
+#[tauri::command]
+async fn send_session_whiteboard_stroke(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    stroke_id: u64,
+    color_rgba: u32,
+    width_px: f32,
+    points: Vec<(f32, f32)>,
+    clear_all: bool,
+) -> Result<(), String> {
+    let _ = width_px;
+    let session_arc = state.sessions.lock().get(&session_id).cloned();
+    if let Some(arc) = session_arc {
+        let mut guard = arc.lock().await;
+        if let ActiveRemoteSession::P2p(live) = &mut *guard {
+            live.session
+                .send_message(&SessionMessage::WhiteboardStroke {
+                    stroke_id,
+                    color_rgba,
+                    points_norm: points,
+                    clear_all,
+                })
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn start_session_recording(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+) -> Result<String, String> {
+    let target_id = state
+        .session_meta
+        .lock()
+        .get(&session_id)
+        .map(|m| m.peer_device_id.clone())
+        .unwrap_or_else(|| "remote".to_owned());
+    let rec_dir = directories::UserDirs::new()
+        .and_then(|u| {
+            u.video_dir()
+                .or_else(|| u.download_dir())
+                .map(Path::to_path_buf)
+        })
+        .unwrap_or_else(|| desktop_data_dir().join("recordings"));
+    let _ = std::fs::create_dir_all(&rec_dir);
+    let ts = now_epoch_ms();
+    let out_path = rec_dir.join(format!("omnidesk-{target_id}-{ts}.omrec"));
+
+    let session_arc = state
+        .sessions
+        .lock()
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "session not found".to_owned())?;
+    let mut guard = session_arc.lock().await;
+    if let ActiveRemoteSession::P2p(live) = &mut *guard {
+        let file = std::fs::File::create(&out_path)
+            .map_err(|e| format!("failed to create recording file: {e}"))?;
+        let meta = omnidesk_core::RecordingMetadata {
+            session_id: session_id.clone(),
+            target_id,
+            width: live.width.min(u32::from(u16::MAX)) as u16,
+            height: live.height.min(u32::from(u16::MAX)) as u16,
+            started_at_ms: ts,
+        };
+        let rec = omnidesk_core::SessionRecorder::start(file, &meta)
+            .map_err(|e| format!("failed to start .omrec recorder: {e}"))?;
+        live.recorder = Some((rec, Instant::now(), out_path.clone()));
+        return Ok(out_path.display().to_string());
+    }
+    Err("recording is supported for P2P remote desktop sessions".into())
+}
+
+#[tauri::command]
+async fn stop_session_recording(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+) -> Result<Option<String>, String> {
+    let session_arc = state.sessions.lock().get(&session_id).cloned();
+    if let Some(arc) = session_arc {
+        let mut guard = arc.lock().await;
+        if let ActiveRemoteSession::P2p(live) = &mut *guard
+            && let Some((rec, _started, path)) = live.recorder.take()
+        {
+            let chunks = rec.chunks_written();
+            let _ = rec.into_inner();
+            return Ok(Some(format!("{} ({chunks} frames)", path.display())));
+        }
+    }
+    Ok(None)
 }
 
 #[tauri::command]
@@ -1825,6 +1983,11 @@ async fn poll_session_frame_native(
 
                     let (pixels, dirty_tiles, wire_bytes) =
                         if !bitstream.is_empty() && codec != CodecFormat::TileLz4 {
+                            if let Some((rec, started, _)) = live.recorder.as_mut() {
+                                let offset_ms =
+                                    started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+                                let _ = rec.write_chunk(offset_ms, &bitstream);
+                            }
                             // Zero-CPU-conversion planar I420 for H.264/VP9, RGBA for HEVC/AV1!
                             let decoded = live
                                 .video_decoder
@@ -4181,6 +4344,63 @@ fn create_main_window(app: &AppHandle, settings: &Settings) -> tauri::Result<()>
     Ok(())
 }
 
+/// Watches the local `omnidesk-service` daemon via IPC and enforces anti-silent control
+/// compliance (`doc/07 §3.2`): automatically displays an always-on-top `.mini` consent window
+/// when manual approval is pending and an always-on-top floating status banner whenever a
+/// remote controller is actively connected.
+fn spawn_controlled_guard_watcher(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(1500));
+        loop {
+            tick.tick().await;
+            let Ok(DaemonIpcResponse::Status { snapshot }) =
+                send_daemon_ipc_request(&DaemonIpcRequest::GetStatus).await
+            else {
+                continue;
+            };
+
+            if snapshot.pending_consent.is_some() {
+                if app.get_webview_window("cm-consent").is_none() {
+                    let _ = WebviewWindowBuilder::new(
+                        &app,
+                        "cm-consent",
+                        WebviewUrl::App("index.html?windowMode=consent".into()),
+                    )
+                    .title("OmniDesk — 远程连接请求")
+                    .inner_size(420.0, 280.0)
+                    .resizable(false)
+                    .always_on_top(true)
+                    .decorations(true)
+                    .visible(true)
+                    .build();
+                }
+            } else if let Some(win) = app.get_webview_window("cm-consent") {
+                let _ = win.close();
+            }
+
+            if !snapshot.controllers.is_empty() {
+                if app.get_webview_window("cm-banner").is_none() {
+                    let _ = WebviewWindowBuilder::new(
+                        &app,
+                        "cm-banner",
+                        WebviewUrl::App("index.html?windowMode=banner".into()),
+                    )
+                    .title("OmniDesk 远控状态")
+                    .inner_size(390.0, 52.0)
+                    .resizable(false)
+                    .always_on_top(true)
+                    .decorations(false)
+                    .skip_taskbar(true)
+                    .visible(true)
+                    .build();
+                }
+            } else if let Some(win) = app.get_webview_window("cm-banner") {
+                let _ = win.close();
+            }
+        }
+    });
+}
+
 fn spawn_lan_discovery_worker(state: Arc<AppState>) {
     tauri::async_runtime::spawn(async move {
         let hostname = std::env::var("COMPUTERNAME")
@@ -4315,6 +4535,7 @@ pub fn run() {
             create_main_window(app.handle(), &initial_settings)?;
             let _ = setup_tray_icon(app.handle());
             spawn_lan_discovery_worker(setup_state);
+            spawn_controlled_guard_watcher(app.handle().clone());
             {
                 use tauri::Emitter as _;
                 use tauri_plugin_deep_link::DeepLinkExt as _;
@@ -4347,6 +4568,12 @@ pub fn run() {
             open_ssh_window,
             open_connection_manager_window,
             get_controlled_monitor_snapshot,
+            respond_incoming_consent,
+            set_host_permanent_password,
+            configure_host_totp,
+            send_session_whiteboard_stroke,
+            start_session_recording,
+            stop_session_recording,
             disconnect_controlled_peer,
             disconnect_all_controlled_peers,
             set_session_resolution,

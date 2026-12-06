@@ -48,6 +48,15 @@ pub struct DaemonTransferInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DaemonPendingConsent {
+    pub request_id: String,
+    pub peer_device_id: String,
+    pub auth_method: String,
+    pub requested_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DaemonStatusSnapshot {
     pub device_id: String,
     pub access_code: String,
@@ -61,6 +70,12 @@ pub struct DaemonStatusSnapshot {
     pub controllers: Vec<DaemonControllerInfo>,
     pub transfers: Vec<DaemonTransferInfo>,
     pub uptime_secs: u64,
+    #[serde(default)]
+    pub pending_consent: Option<DaemonPendingConsent>,
+    #[serde(default)]
+    pub has_permanent_password: bool,
+    #[serde(default)]
+    pub require_2fa: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,11 +97,34 @@ pub enum DaemonIpcRequest {
         peer_relay_assist: Option<bool>,
         #[serde(default)]
         max_peer_relay_mbps: Option<u32>,
+        #[serde(default)]
+        require_manual_consent: Option<bool>,
+    },
+    RespondConsent {
+        request_id: String,
+        accepted: bool,
+        #[serde(default = "default_true_ipc")]
+        allow_input: bool,
+        #[serde(default = "default_true_ipc")]
+        allow_clipboard: bool,
+        #[serde(default = "default_true_ipc")]
+        allow_file_transfer: bool,
+    },
+    SetPermanentPassword {
+        password: Option<String>,
+    },
+    ConfigureTotp {
+        secret_b32: Option<String>,
+        enabled: bool,
     },
     DisconnectSession {
         session_id: String,
     },
     DisconnectAll,
+}
+
+fn default_true_ipc() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,6 +352,7 @@ mod tests {
             require_2fa: None,
             peer_relay_assist: Some(true),
             max_peer_relay_mbps: Some(8),
+            require_manual_consent: Some(true),
         };
         let raw = serde_json::to_string(&req).expect("serialize");
         let parsed: DaemonIpcRequest = serde_json::from_str(&raw).expect("deserialize");

@@ -145,6 +145,13 @@ export function SessionView({
   const [hudHover, setHudHover] = useState(false);
   const hudHideTimerRef = useRef<number | null>(null);
   const [privacyOn, setPrivacyOn] = useState(false);
+  const [viewOnly, setViewOnly] = useState(false);
+  const [whiteboardOn, setWhiteboardOn] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const wbCanvasRef = useRef<HTMLCanvasElement>(null);
+  const wbStrokePtsRef = useRef<[number, number][]>([]);
+  const wbDrawingRef = useRef(false);
+  const wbStrokeIdRef = useRef(1);
   const [chatOpen, setChatOpen] = useState(false);
   const [chatInput, setChatInput] = useState('');
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -742,6 +749,74 @@ export function SessionView({
           </button>
           <button
             type="button"
+            className={viewOnly ? 'btn primary sm' : 'btn sm'}
+            aria-pressed={viewOnly}
+            onClick={() => {
+              setViewOnly((v) => !v);
+              setHudNotice(!viewOnly ? '已切换为只读观看模式（禁止发送键鼠输入）' : '已恢复远程键鼠控制');
+            }}
+            title="只读观看模式（防止误操作远端桌面）"
+          >
+            <span>{viewOnly ? '只读中' : '只读'}</span>
+          </button>
+          <button
+            type="button"
+            className={whiteboardOn ? 'btn primary sm' : 'btn sm'}
+            aria-pressed={whiteboardOn}
+            onClick={() => {
+              const next = !whiteboardOn;
+              setWhiteboardOn(next);
+              if (!next) {
+                const ctx = wbCanvasRef.current?.getContext('2d');
+                if (ctx && wbCanvasRef.current) {
+                  ctx.clearRect(0, 0, wbCanvasRef.current.width, wbCanvasRef.current.height);
+                }
+                void api.sendSessionWhiteboardStroke({
+                  sessionId,
+                  strokeId: wbStrokeIdRef.current++,
+                  colorRgba: 0xef4444ff,
+                  widthPx: 3,
+                  points: [],
+                  clearAll: true,
+                });
+              }
+            }}
+            title="屏幕白板批注（关闭时自动清空）"
+          >
+            <span>{whiteboardOn ? '白板: 开' : '白板'}</span>
+          </button>
+          <button
+            type="button"
+            className={recording ? 'btn danger sm' : 'btn sm'}
+            aria-pressed={recording}
+            onClick={() => {
+              if (!recording) {
+                void api
+                  .startSessionRecording(sessionId)
+                  .then((path) => {
+                    setRecording(true);
+                    setHudNotice(`开始无重编码录屏: ${path}`);
+                  })
+                  .catch((err) => setHudNotice(String(err)));
+              } else {
+                void api
+                  .stopSessionRecording(sessionId)
+                  .then((saved) => {
+                    setRecording(false);
+                    setHudNotice(saved ? `录屏已保存: ${saved}` : '录屏已停止');
+                  })
+                  .catch((err) => {
+                    setRecording(false);
+                    setHudNotice(String(err));
+                  });
+              }
+            }}
+            title="本地零重编码会话录屏 (.omrec)"
+          >
+            <span>{recording ? '● 停止录屏' : '录屏'}</span>
+          </button>
+          <button
+            type="button"
             className="btn sm"
             aria-pressed={!audioMuted}
             onClick={() => void toggleAudioMute()}
@@ -848,6 +923,28 @@ export function SessionView({
             aria-label={t('session.screen', { id: formatDeviceId(targetId) })}
             onContextMenu={(e) => e.preventDefault()}
             onPointerMove={(e) => {
+              if (whiteboardOn) {
+                if (!wbDrawingRef.current) return;
+                const rect = e.currentTarget.getBoundingClientRect();
+                const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+                const pts = wbStrokePtsRef.current;
+                pts.push([nx, ny]);
+                const c = wbCanvasRef.current;
+                const ctx = c?.getContext('2d');
+                if (c && ctx && pts.length >= 2) {
+                  const prev = pts[pts.length - 2]!;
+                  ctx.strokeStyle = '#ef4444';
+                  ctx.lineWidth = 3;
+                  ctx.lineCap = 'round';
+                  ctx.beginPath();
+                  ctx.moveTo(prev[0] * c.width, prev[1] * c.height);
+                  ctx.lineTo(nx * c.width, ny * c.height);
+                  ctx.stroke();
+                }
+                return;
+              }
+              if (viewOnly) return;
               const now = performance.now();
               if (now - lastMoveSentRef.current < 16) return;
               lastMoveSentRef.current = now;
@@ -860,27 +957,75 @@ export function SessionView({
             }}
             onPointerDown={(e) => {
               e.currentTarget.focus();
+              if (whiteboardOn) {
+                const rect = e.currentTarget.getBoundingClientRect();
+                const c = wbCanvasRef.current;
+                if (c && (c.width !== Math.round(rect.width) || c.height !== Math.round(rect.height))) {
+                  c.width = Math.max(1, Math.round(rect.width));
+                  c.height = Math.max(1, Math.round(rect.height));
+                }
+                const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+                wbDrawingRef.current = true;
+                wbStrokePtsRef.current = [[nx, ny]];
+                return;
+              }
+              if (viewOnly) return;
               const btn = mapDomButton(e.button);
               if (btn) void api.sendSessionButton(sessionId, btn, true);
             }}
             onPointerUp={(e) => {
+              if (whiteboardOn) {
+                if (wbDrawingRef.current && wbStrokePtsRef.current.length > 0) {
+                  void api.sendSessionWhiteboardStroke({
+                    sessionId,
+                    strokeId: wbStrokeIdRef.current++,
+                    colorRgba: 0xef4444ff,
+                    widthPx: 3,
+                    points: wbStrokePtsRef.current,
+                    clearAll: false,
+                  });
+                }
+                wbDrawingRef.current = false;
+                wbStrokePtsRef.current = [];
+                return;
+              }
+              if (viewOnly) return;
               const btn = mapDomButton(e.button);
               if (btn) void api.sendSessionButton(sessionId, btn, false);
             }}
             onWheel={(e) => {
+              if (viewOnly || whiteboardOn) return;
               const dx = e.deltaX === 0 ? 0 : Math.sign(e.deltaX);
               const dy = e.deltaY === 0 ? 0 : Math.sign(e.deltaY);
               if (dx !== 0 || dy !== 0) {
                 void api.sendSessionWheel(sessionId, dx, dy);
               }
             }}
-            onKeyDown={(e) => forwardKey(e, true)}
-            onKeyUp={(e) => forwardKey(e, false)}
+            onKeyDown={(e) => {
+              if (!viewOnly) forwardKey(e, true);
+            }}
+            onKeyUp={(e) => {
+              if (!viewOnly) forwardKey(e, false);
+            }}
           >
             {!wgpuBackend && (
               <canvas
                 ref={canvasRef}
                 style={{ width: '100%', height: '100%', display: 'block' }}
+              />
+            )}
+            {whiteboardOn && (
+              <canvas
+                ref={wbCanvasRef}
+                style={{
+                  position: 'absolute',
+                  inset: 0,
+                  width: '100%',
+                  height: '100%',
+                  pointerEvents: 'none',
+                  zIndex: 5,
+                }}
               />
             )}
           </div>

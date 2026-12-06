@@ -7,6 +7,7 @@ import './styles/app.css';
 
 import { App } from './App';
 import { Toasts } from './components/ui';
+import { ControlledBannerView, IncomingConsentView } from './features/monitor/ControlledBannerView';
 import { ControlledMonitorView } from './features/monitor/ControlledMonitorView';
 import { SessionView } from './features/session/SessionView';
 import { TerminalView } from './features/terminals/TerminalView';
@@ -124,6 +125,24 @@ async function init() {
           />
           <StandaloneToastHost />
         </div>
+      </StrictMode>,
+    );
+    return;
+  }
+
+  if (windowMode === 'banner') {
+    createRoot(document.getElementById('root')!).render(
+      <StrictMode>
+        <ControlledBannerView />
+      </StrictMode>,
+    );
+    return;
+  }
+
+  if (windowMode === 'consent') {
+    createRoot(document.getElementById('root')!).render(
+      <StrictMode>
+        <IncomingConsentView />
       </StrictMode>,
     );
     return;

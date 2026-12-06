@@ -18,9 +18,17 @@ interface Draft {
   target: string;
   port: string;
   username: string;
+  password: string;
 }
 
-const EMPTY_DRAFT: Draft = { alias: '', protocol: 'desk', target: '', port: '', username: '' };
+const EMPTY_DRAFT: Draft = {
+  alias: '',
+  protocol: 'desk',
+  target: '',
+  port: '',
+  username: '',
+  password: '',
+};
 
 export function DevicesView() {
   const { t } = useTranslation();
@@ -69,7 +77,7 @@ export function DevicesView() {
         : e.protocol === 'rdp'
           ? `rdp://${userPrefix}${e.target}:${e.port}`
           : e.target;
-    void connectTo(addr);
+    void connectTo(addr, e.password?.trim() || undefined);
   };
 
   const toggleFavorite = async (e: VaultEntry) => {
@@ -91,6 +99,8 @@ export function DevicesView() {
       target: draft.target.trim(),
       port,
       username: draft.username.trim(),
+      password: draft.password.trim(),
+      privateKey: '',
       tags: [draft.protocol],
       favorite: false,
     });
@@ -416,6 +426,16 @@ export function DevicesView() {
               />
             </Field>
           )}
+          <Field label="加密保存访问密码 / 口令（可选，Argon2id + AES-256-GCM）" htmlFor="dev-pass">
+            <input
+              id="dev-pass"
+              type="password"
+              className="inp"
+              value={draft.password}
+              onChange={(e) => setDraft({ ...draft, password: e.target.value })}
+              placeholder="留空则连接时手动输入"
+            />
+          </Field>
           <p className="hint">
             <Icon name="lock" /> {t('devices.addDialog.vaultHint')}
           </p>

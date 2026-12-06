@@ -4,7 +4,7 @@ use clap::Parser;
 use omnidesk_crypto::generate_one_time_code;
 use omnidesk_fs::{
     FileTransferManifest, ResumableReceiver, TransferChunkWire, build_chunks_for_bytes,
-    list_local_directory, set_system_clipboard_text,
+    get_system_clipboard_text, list_local_directory, set_system_clipboard_text,
 };
 use omnidesk_input::{InputSink, RecordedInputSink};
 use omnidesk_media::{
@@ -15,12 +15,12 @@ use omnidesk_media::{
 use omnidesk_net::DEFAULT_WINDOWS_IPC_ADDR;
 use omnidesk_net::{
     BlindPeerRelayNode, BulkUdpLane, ConsoleNetClient, DEFAULT_CONSOLE_URL, DaemonControllerInfo,
-    DaemonIpcEnvelope, DaemonIpcRequest, DaemonIpcResponse, DaemonStatusSnapshot,
-    DaemonTransferInfo, EncryptedUdpPeerSession, HostAuthPolicy, NodeScheduler, P2pTransportPath,
-    accept_incoming_p2p_session_with_relay, authenticate_client_session, authenticate_host_session,
-    connect_to_remote_host, load_or_generate_access_code, load_or_generate_device_identity,
-    load_or_generate_ipc_token, probe_nat_profile, register_with_signal_server_with_options,
-    verify_ipc_token,
+    DaemonIpcEnvelope, DaemonIpcRequest, DaemonIpcResponse, DaemonPendingConsent,
+    DaemonStatusSnapshot, DaemonTransferInfo, EncryptedUdpPeerSession, HostAuthPolicy,
+    NodeScheduler, P2pTransportPath, accept_incoming_p2p_session_with_relay,
+    authenticate_client_session, authenticate_host_session, connect_to_remote_host,
+    load_or_generate_access_code, load_or_generate_device_identity, load_or_generate_ipc_token,
+    probe_nat_profile, register_with_signal_server_with_options, verify_ipc_token,
 };
 #[cfg(unix)]
 use omnidesk_net::{DEFAULT_UNIX_IPC_SOCKET, FALLBACK_UNIX_IPC_SOCKET};
@@ -781,6 +781,8 @@ struct HostRuntimePolicy {
     auto_lock_on_disconnect: bool,
     #[serde(default)]
     require_2fa: bool,
+    #[serde(default)]
+    require_manual_consent: bool,
     #[serde(default = "default_true")]
     peer_relay_assist: bool,
     #[serde(default = "default_max_peer_relay_mbps")]
@@ -814,6 +816,7 @@ impl HostRuntimePolicy {
             allow_file_transfer: true,
             auto_lock_on_disconnect: cli.auto_lock_on_disconnect,
             require_2fa: false,
+            require_manual_consent: false,
             peer_relay_assist: true,
             max_peer_relay_mbps: 4,
         }
@@ -827,6 +830,36 @@ impl HostRuntimePolicy {
     }
 }
 
+struct ConsentDecision {
+    accepted: bool,
+    allow_input: bool,
+    allow_clipboard: bool,
+    allow_file_transfer: bool,
+}
+
+fn decode_base32_rfc4648(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for ch in input.trim().chars() {
+        if ch == '=' || ch.is_whitespace() || ch == '-' {
+            continue;
+        }
+        let val = match ch.to_ascii_uppercase() {
+            'A'..='Z' => (ch.to_ascii_uppercase() as u8) - b'A',
+            '2'..='7' => (ch as u8) - b'2' + 26,
+            _ => return None,
+        };
+        buf = (buf << 5) | u32::from(val);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 struct HostRuntimeState {
     device_id: String,
     data_dir: PathBuf,
@@ -835,9 +868,13 @@ struct HostRuntimeState {
     signal_server: String,
     observed_public_addr: RwLock<Option<String>>,
     access_code: RwLock<String>,
+    permanent_password: RwLock<Option<String>>,
+    totp_secret: RwLock<Option<Vec<u8>>>,
     policy: RwLock<HostRuntimePolicy>,
     controllers: RwLock<Vec<DaemonControllerInfo>>,
     transfers: RwLock<Vec<DaemonTransferInfo>>,
+    pending_consent: RwLock<Option<DaemonPendingConsent>>,
+    consent_responder: RwLock<Option<(String, tokio::sync::oneshot::Sender<ConsentDecision>)>>,
     pty_manager: PersistentPtyManager,
     disconnect_tx: watch::Sender<u64>,
 }
@@ -858,6 +895,13 @@ impl HostRuntimeState {
             controllers: self.controllers.read().clone(),
             transfers: self.transfers.read().clone(),
             uptime_secs: self.started_at.elapsed().as_secs(),
+            pending_consent: self.pending_consent.read().clone(),
+            has_permanent_password: self
+                .permanent_password
+                .read()
+                .as_deref()
+                .is_some_and(|s| !s.is_empty()),
+            require_2fa: policy.require_2fa && self.totp_secret.read().is_some(),
         }
     }
 
@@ -893,6 +937,7 @@ impl HostRuntimeState {
                 require_2fa,
                 peer_relay_assist,
                 max_peer_relay_mbps,
+                require_manual_consent,
             } => {
                 let mut kick_all = false;
                 {
@@ -921,6 +966,9 @@ impl HostRuntimeState {
                     if let Some(v) = require_2fa {
                         p.require_2fa = v;
                     }
+                    if let Some(v) = require_manual_consent {
+                        p.require_manual_consent = v;
+                    }
                     if let Some(v) = peer_relay_assist {
                         p.peer_relay_assist = v;
                     }
@@ -934,6 +982,74 @@ impl HostRuntimeState {
                     let _ = self.disconnect_tx.send(next_gen);
                 }
                 tracing::info!(device_id = %self.device_id, "Updated host security policy via local IPC");
+                DaemonIpcResponse::PolicyUpdated {
+                    snapshot: self.snapshot(),
+                }
+            }
+            DaemonIpcRequest::RespondConsent {
+                request_id,
+                accepted,
+                allow_input,
+                allow_clipboard,
+                allow_file_transfer,
+            } => {
+                *self.pending_consent.write() = None;
+                if let Some((pending_id, tx)) = self.consent_responder.write().take()
+                    && pending_id == request_id
+                {
+                    let _ = tx.send(ConsentDecision {
+                        accepted,
+                        allow_input,
+                        allow_clipboard,
+                        allow_file_transfer,
+                    });
+                }
+                DaemonIpcResponse::PolicyUpdated {
+                    snapshot: self.snapshot(),
+                }
+            }
+            DaemonIpcRequest::SetPermanentPassword { password } => {
+                let cleaned = password
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let path = self.data_dir.join("unattended_password");
+                let _ = std::fs::create_dir_all(&self.data_dir);
+                if let Some(pw) = &cleaned {
+                    let _ = std::fs::write(&path, format!("{pw}\n"));
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ =
+                            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                    }
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                }
+                *self.permanent_password.write() = cleaned;
+                DaemonIpcResponse::PolicyUpdated {
+                    snapshot: self.snapshot(),
+                }
+            }
+            DaemonIpcRequest::ConfigureTotp {
+                secret_b32,
+                enabled,
+            } => {
+                let path = self.data_dir.join("totp_secret.b32");
+                if let Some(b32) = secret_b32.filter(|s| !s.trim().is_empty()) {
+                    if let Some(raw) = decode_base32_rfc4648(&b32) {
+                        let _ = std::fs::create_dir_all(&self.data_dir);
+                        let _ = std::fs::write(&path, format!("{}\n", b32.trim()));
+                        *self.totp_secret.write() = Some(raw);
+                    }
+                } else if !enabled {
+                    let _ = std::fs::remove_file(&path);
+                    *self.totp_secret.write() = None;
+                }
+                {
+                    let mut p = self.policy.write();
+                    p.require_2fa = enabled;
+                    p.save(&self.data_dir);
+                }
                 DaemonIpcResponse::PolicyUpdated {
                     snapshot: self.snapshot(),
                 }
@@ -1086,6 +1202,13 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
     let ipc_token = load_or_generate_ipc_token()?;
     let initial_policy = HostRuntimePolicy::load_or_default(&cli.data_dir, cli);
     let (disconnect_tx, mut disconnect_rx) = watch::channel(0u64);
+    let persisted_perm_pw = std::fs::read_to_string(cli.data_dir.join("unattended_password"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let persisted_totp = std::fs::read_to_string(cli.data_dir.join("totp_secret.b32"))
+        .ok()
+        .and_then(|s| decode_base32_rfc4648(&s));
     let runtime = Arc::new(HostRuntimeState {
         device_id: device_id.clone(),
         data_dir: cli.data_dir.clone(),
@@ -1094,9 +1217,13 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
         signal_server: node.addr.to_string(),
         observed_public_addr: RwLock::new(None),
         access_code: RwLock::new(access_password),
+        permanent_password: RwLock::new(persisted_perm_pw),
+        totp_secret: RwLock::new(persisted_totp),
         policy: RwLock::new(initial_policy),
         controllers: RwLock::new(Vec::new()),
         transfers: RwLock::new(Vec::new()),
+        pending_consent: RwLock::new(None),
+        consent_responder: RwLock::new(None),
         pty_manager: PersistentPtyManager::new(),
         disconnect_tx,
     });
@@ -1231,11 +1358,16 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
 
                 let live_policy = runtime.policy.read().clone();
                 let live_code = runtime.access_code.read().clone();
+                let live_perm = runtime.permanent_password.read().clone();
+                let live_totp = runtime.totp_secret.read().clone();
                 let auth_policy = HostAuthPolicy {
                     allow_incoming_control: live_policy.allow_incoming_control,
                     allow_same_account_direct: live_policy.allow_same_account_direct,
                     host_group_hash: group_hash,
                     expected_codes: &[live_code.as_str()],
+                    permanent_password: live_perm.as_deref(),
+                    require_2fa: live_policy.require_2fa,
+                    totp_secret: live_totp.as_deref(),
                 };
 
                 let auth_method =
@@ -1262,6 +1394,41 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                     };
                 failed_auth.remove(&session.peer_device_id);
 
+                // Manual incoming consent gate (`.mini` popup on desktop, 30s auto-reject timeout)
+                if live_policy.require_manual_consent && auth_method != "same_account" {
+                    let req_id = session.session_id.to_string();
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    *runtime.pending_consent.write() = Some(DaemonPendingConsent {
+                        request_id: req_id.clone(),
+                        peer_device_id: session.peer_device_id.clone(),
+                        auth_method: auth_method.to_owned(),
+                        requested_at_ms: now_epoch_ms(),
+                    });
+                    *runtime.consent_responder.write() = Some((req_id, tx));
+                    let decision = tokio::time::timeout(Duration::from_secs(30), rx)
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok());
+                    *runtime.pending_consent.write() = None;
+                    *runtime.consent_responder.write() = None;
+                    match decision {
+                        Some(d) if d.accepted => {
+                            let mut p = runtime.policy.write();
+                            p.allow_remote_input = d.allow_input;
+                            p.allow_clipboard_sync = d.allow_clipboard;
+                            p.allow_file_transfer = d.allow_file_transfer;
+                        }
+                        _ => {
+                            let _ = session.send_message(&SessionMessage::SessionClose).await;
+                            tracing::info!(
+                                peer = %session.peer_device_id,
+                                "Incoming session rejected or timed out waiting for manual consent"
+                            );
+                            continue;
+                        }
+                    }
+                }
+
                 let mut active_display_id: u32 = 0;
                 let mut enc_w = cap_w;
                 let mut enc_h = cap_h;
@@ -1285,6 +1452,8 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                 let mut resolution_modified = false;
                 let mut sas_ctrl_down = false;
                 let mut sas_alt_down = false;
+                let mut last_host_clipboard: Option<String> = get_system_clipboard_text().ok();
+                let mut last_clipboard_poll = Instant::now();
 
                 if let Some(tok_arc) = &shared_console_token
                     && let Ok(c) = ConsoleNetClient::new(&cli.console_url)
@@ -1476,6 +1645,24 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                             }
                         }
                         Ok(SessionMessage::RequestFrame { keyframe }) => {
+                            // Bidirectional clipboard sync: push host clipboard updates to controller (~1s interval)
+                            if runtime.policy.read().allow_clipboard_sync
+                                && last_clipboard_poll.elapsed() >= Duration::from_millis(1000)
+                            {
+                                last_clipboard_poll = Instant::now();
+                                if let Ok(cur_cb) = get_system_clipboard_text()
+                                    && !cur_cb.is_empty()
+                                    && cur_cb.len() <= 64 * 1024
+                                    && last_host_clipboard.as_deref() != Some(cur_cb.as_str())
+                                {
+                                    last_host_clipboard = Some(cur_cb.clone());
+                                    let _ = session
+                                        .send_message(&SessionMessage::ClipboardText {
+                                            text: cur_cb,
+                                        })
+                                        .await;
+                                }
+                            }
                             if let Some(cap) = &audio_capture {
                                 for pkt in cap.drain_packets(8) {
                                     let audio_msg = SessionMessage::AudioFrame {
@@ -1945,6 +2132,7 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                         }
                         Ok(SessionMessage::ClipboardText { text }) => {
                             if runtime.policy.read().allow_clipboard_sync {
+                                last_host_clipboard = Some(text.clone());
                                 if let Err(err) = set_system_clipboard_text(&text) {
                                     #[cfg(target_os = "linux")]
                                     {
@@ -1975,6 +2163,21 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                             }
                         }
                         Ok(SessionMessage::PrivacyModeToggle { enable }) => {
+                            // Anti-silent control compliance guard (doc/07 §3.2.1):
+                            // temporary one-time verification code sessions cannot black out host screen.
+                            if enable && auth_method == "access_code" {
+                                let _ = session
+                                    .send_message(&SessionMessage::PrivacyModeStatus {
+                                        enabled: false,
+                                        backend: privacy.backend_name().to_owned(),
+                                        detail: Some(
+                                            "Anti-silent control policy: privacy curtain requires same-account trust or unattended permanent password"
+                                                .to_owned(),
+                                        ),
+                                    })
+                                    .await;
+                                continue;
+                            }
                             let now_ms = now_epoch_ms();
                             let res = if enable {
                                 privacy.activate(privacy_session_tag, now_ms)

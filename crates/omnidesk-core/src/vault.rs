@@ -26,6 +26,10 @@ pub struct VaultEntry {
     #[serde(default)]
     pub username: String,
     #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub private_key: String,
+    #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
     pub favorite: bool,
@@ -88,6 +92,8 @@ mod tests {
             target: "10.0.10.12".to_owned(),
             port: 22,
             username: "devops".to_owned(),
+            password: String::new(),
+            private_key: String::new(),
             tags: vec!["prod".to_owned()],
             favorite: true,
         }]);

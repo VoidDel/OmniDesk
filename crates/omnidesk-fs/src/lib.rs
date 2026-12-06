@@ -61,6 +61,12 @@ pub fn set_system_clipboard_text(text: &str) -> Result<(), String> {
     cb.set_text(text.to_owned()).map_err(|e| e.to_string())
 }
 
+/// Reads UTF-8 text from the host OS clipboard (Windows/macOS/Linux) via `arboard`.
+pub fn get_system_clipboard_text() -> Result<String, String> {
+    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    cb.get_text().map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -109,6 +109,8 @@ export interface VaultEntry {
   target: string;
   port: number;
   username: string;
+  password?: string;
+  privateKey?: string;
   tags: string[];
   favorite: boolean;
 }
@@ -193,6 +195,13 @@ export interface SshMonitorEntry {
   startedAtMs: number;
 }
 
+export interface DaemonPendingConsent {
+  requestId: string;
+  peerDeviceId: string;
+  authMethod: string;
+  requestedAtMs: number;
+}
+
 export interface ControlledMonitorSnapshot {
   daemonConnected: boolean;
   deviceId: string;
@@ -206,6 +215,9 @@ export interface ControlledMonitorSnapshot {
   transfers: TransferMonitorEntry[];
   sshSessions: SshMonitorEntry[];
   recentEvents: AuditEvent[];
+  pendingConsent?: DaemonPendingConsent | null;
+  hasPermanentPassword?: boolean;
+  require2fa?: boolean;
 }
 
 export interface BootstrapPayload {
@@ -457,6 +469,49 @@ export const api = {
   async sendSessionClipboard(sessionId: string, text: string): Promise<void> {
     if (!isTauri()) return;
     return invoke<void>('send_session_clipboard', { sessionId, text });
+  },
+
+  async respondIncomingConsent(params: {
+    requestId: string;
+    accepted: boolean;
+    allowInput: boolean;
+    allowClipboard: boolean;
+    allowFileTransfer: boolean;
+  }): Promise<boolean> {
+    if (!isTauri()) return false;
+    return invoke<boolean>('respond_incoming_consent', params);
+  },
+
+  async setHostPermanentPassword(password: string | null): Promise<boolean> {
+    if (!isTauri()) return false;
+    return invoke<boolean>('set_host_permanent_password', { password });
+  },
+
+  async configureHostTotp(secretB32: string | null, enabled: boolean): Promise<boolean> {
+    if (!isTauri()) return false;
+    return invoke<boolean>('configure_host_totp', { secretB32, enabled });
+  },
+
+  async sendSessionWhiteboardStroke(params: {
+    sessionId: string;
+    strokeId: number;
+    colorRgba: number;
+    widthPx: number;
+    points: [number, number][];
+    clearAll: boolean;
+  }): Promise<void> {
+    if (!isTauri()) return;
+    return invoke<void>('send_session_whiteboard_stroke', params);
+  },
+
+  async startSessionRecording(sessionId: string): Promise<string> {
+    if (!isTauri()) return 'preview.omrec';
+    return invoke<string>('start_session_recording', { sessionId });
+  },
+
+  async stopSessionRecording(sessionId: string): Promise<string | null> {
+    if (!isTauri()) return null;
+    return invoke<string | null>('stop_session_recording', { sessionId });
   },
 
   async attachSessionWgpu(sessionId: string, viewport: ViewportRect): Promise<WgpuAttachInfo> {

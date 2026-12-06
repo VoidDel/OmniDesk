@@ -1,13 +1,9 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Permissions for OmniDesk main window, remote session windows (session-*), and connection manager mini-prompts (cm-*).",
+  "description": "Main window capability for OmniDesk desktop shell.",
   "windows": [
-    "main",
-    "session-*",
-    "transfer-*",
-    "ssh-*",
-    "cm-*"
+    "main"
   ],
   "permissions": [
     "core:default",
