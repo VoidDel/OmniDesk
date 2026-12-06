@@ -203,6 +203,8 @@ export const useApp = create<AppStore>((set, get) => ({
       allowRemoteInput: true,
       allowClipboardSync: true,
       allowFileTransfer: true,
+      accessCodeMode: 'temp_only',
+      tempCodeRotation: 'after_session',
     },
   },
   peers: [],

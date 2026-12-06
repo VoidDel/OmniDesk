@@ -856,6 +856,8 @@ async fn save_settings(
         peer_relay_assist: Some(settings.network.peer_relay_assist),
         max_peer_relay_mbps: Some(settings.network.max_peer_relay_mbps),
         require_manual_consent: None,
+        access_code_mode: Some(settings.security.access_code_mode.clone()),
+        temp_code_rotation: Some(settings.security.temp_code_rotation.clone()),
     })
     .await;
     material::apply(&app, &settings);

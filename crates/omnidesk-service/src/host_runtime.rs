@@ -683,6 +683,10 @@ struct HostRuntimePolicy {
     peer_relay_assist: bool,
     #[serde(default = "default_max_peer_relay_mbps")]
     max_peer_relay_mbps: u32,
+    #[serde(default = "default_access_code_mode")]
+    access_code_mode: String,
+    #[serde(default = "default_temp_code_rotation")]
+    temp_code_rotation: String,
 }
 
 fn default_true() -> bool {
@@ -691,6 +695,14 @@ fn default_true() -> bool {
 
 fn default_max_peer_relay_mbps() -> u32 {
     4
+}
+
+fn default_access_code_mode() -> String {
+    "temp_only".to_owned()
+}
+
+fn default_temp_code_rotation() -> String {
+    "after_session".to_owned()
 }
 
 impl HostRuntimePolicy {
@@ -715,6 +727,8 @@ impl HostRuntimePolicy {
             require_manual_consent: false,
             peer_relay_assist: true,
             max_peer_relay_mbps: 4,
+            access_code_mode: default_access_code_mode(),
+            temp_code_rotation: default_temp_code_rotation(),
         }
     }
 
@@ -764,6 +778,7 @@ struct HostRuntimeState {
     signal_server: RwLock<String>,
     observed_public_addr: RwLock<Option<String>>,
     access_code: RwLock<String>,
+    code_rotated_at: RwLock<Instant>,
     permanent_password: RwLock<Option<String>>,
     totp_secret: RwLock<Option<Vec<u8>>>,
     policy: RwLock<HostRuntimePolicy>,
@@ -801,26 +816,29 @@ impl HostRuntimeState {
         }
     }
 
+    fn rotate_access_code_now(&self, reason: &str) -> String {
+        let next = generate_one_time_code();
+        *self.access_code.write() = next.clone();
+        *self.code_rotated_at.write() = Instant::now();
+        let code_path = self.data_dir.join("access_code");
+        let _ = std::fs::create_dir_all(&self.data_dir);
+        let _ = std::fs::write(&code_path, format!("{next}\n"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&code_path, std::fs::Permissions::from_mode(0o600));
+        }
+        tracing::info!(device_id = %self.device_id, reason = %reason, "Rotated host temporary access code");
+        next
+    }
+
     fn handle_ipc(&self, req: DaemonIpcRequest) -> DaemonIpcResponse {
         match req {
             DaemonIpcRequest::GetStatus => DaemonIpcResponse::Status {
                 snapshot: self.snapshot(),
             },
             DaemonIpcRequest::RotateAccessCode => {
-                let next = generate_one_time_code();
-                *self.access_code.write() = next.clone();
-                let code_path = self.data_dir.join("access_code");
-                let _ = std::fs::create_dir_all(&self.data_dir);
-                let _ = std::fs::write(&code_path, format!("{next}\n"));
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(
-                        &code_path,
-                        std::fs::Permissions::from_mode(0o600),
-                    );
-                }
-                tracing::info!(device_id = %self.device_id, "Rotated host access code via local IPC");
+                let next = self.rotate_access_code_now("ipc_manual");
                 DaemonIpcResponse::AccessCode { code: next }
             }
             DaemonIpcRequest::UpdatePolicy {
@@ -834,6 +852,8 @@ impl HostRuntimeState {
                 peer_relay_assist,
                 max_peer_relay_mbps,
                 require_manual_consent,
+                access_code_mode,
+                temp_code_rotation,
             } => {
                 let mut kick_all = false;
                 {
@@ -870,6 +890,16 @@ impl HostRuntimeState {
                     }
                     if let Some(v) = max_peer_relay_mbps {
                         p.max_peer_relay_mbps = v.clamp(1, 1000);
+                    }
+                    if let Some(v) = access_code_mode
+                        && matches!(v.as_str(), "temp_only" | "temp_and_fixed" | "fixed_only")
+                    {
+                        p.access_code_mode = v;
+                    }
+                    if let Some(v) = temp_code_rotation
+                        && matches!(v.as_str(), "after_session" | "hourly" | "daily" | "manual")
+                    {
+                        p.temp_code_rotation = v;
                     }
                     p.save(&self.data_dir);
                 }
@@ -1109,6 +1139,7 @@ pub async fn run_host_daemon(cfg: &HostDaemonConfig) -> Result<(), String> {
         signal_server: RwLock::new("resolving".to_owned()),
         observed_public_addr: RwLock::new(None),
         access_code: RwLock::new(access_password),
+        code_rotated_at: RwLock::new(Instant::now()),
         permanent_password: RwLock::new(persisted_perm_pw),
         totp_secret: RwLock::new(persisted_totp),
         policy: RwLock::new(initial_policy),
@@ -1121,6 +1152,30 @@ pub async fn run_host_daemon(cfg: &HostDaemonConfig) -> Result<(), String> {
     });
     // Start local daemon IPC immediately so GUI controls work even before network comes online.
     spawn_daemon_ipc_server(Arc::clone(&runtime));
+    {
+        let rt_rot = Arc::clone(&runtime);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(60));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let rot = rt_rot.policy.read().temp_code_rotation.clone();
+                let mode = rt_rot.policy.read().access_code_mode.clone();
+                if mode == "fixed_only" {
+                    continue;
+                }
+                let elapsed = rt_rot.code_rotated_at.read().elapsed();
+                let should_rotate = match rot.as_str() {
+                    "hourly" => elapsed >= Duration::from_secs(3600),
+                    "daily" => elapsed >= Duration::from_secs(86_400),
+                    _ => false,
+                };
+                if should_rotate {
+                    let _ = rt_rot.rotate_access_code_now(&format!("scheduled_{rot}"));
+                }
+            }
+        });
+    }
 
     let resolved = loop {
         match resolve_console_node(cfg, &format!("omnidesk-host-{device_id}")).await {
@@ -1354,14 +1409,25 @@ pub async fn run_host_daemon(cfg: &HostDaemonConfig) -> Result<(), String> {
 
                 let live_policy = runtime.policy.read().clone();
                 let live_code = runtime.access_code.read().clone();
+                let live_code_str = live_code.as_str();
                 let live_perm = runtime.permanent_password.read().clone();
                 let live_totp = runtime.totp_secret.read().clone();
+                let expected_slice: &[&str] = if live_policy.access_code_mode == "fixed_only" {
+                    &[]
+                } else {
+                    std::slice::from_ref(&live_code_str)
+                };
+                let effective_perm = if live_policy.access_code_mode == "temp_only" {
+                    None
+                } else {
+                    live_perm.as_deref()
+                };
                 let auth_policy = HostAuthPolicy {
                     allow_incoming_control: live_policy.allow_incoming_control,
                     allow_same_account_direct: live_policy.allow_same_account_direct,
                     host_group_hash: group_hash,
-                    expected_codes: &[live_code.as_str()],
-                    permanent_password: live_perm.as_deref(),
+                    expected_codes: expected_slice,
+                    permanent_password: effective_perm,
                     require_2fa: live_policy.require_2fa,
                     totp_secret: live_totp.as_deref(),
                 };
@@ -2486,6 +2552,12 @@ pub async fn run_host_daemon(cfg: &HostDaemonConfig) -> Result<(), String> {
                     && let Err(e) = omnidesk_privacy::lock_local_workstation()
                 {
                     tracing::warn!(error = %e, "Auto-lock on disconnect failed");
+                }
+                {
+                    let pol = runtime.policy.read().clone();
+                    if pol.access_code_mode != "fixed_only" && pol.temp_code_rotation == "after_session" {
+                        let _ = runtime.rotate_access_code_now("after_session");
+                    }
                 }
                 runtime
                     .controllers

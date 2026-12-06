@@ -1,10 +1,15 @@
-import { formatDeviceId, type ConnectionMode } from '@omnidesk/ui-shared';
+import {
+  formatDeviceId,
+  type AccessCodeMode,
+  type ConnectionMode,
+  type TempCodeRotation,
+} from '@omnidesk/ui-shared';
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { Icon } from '../../components/Icon';
 import { EmptyState, Field, Panel, Pill } from '../../components/layout';
-import { Modal, Select } from '../../components/ui';
+import { Modal, PasswordInput, Select } from '../../components/ui';
 import { api, type VaultEntry, type VaultProtocol } from '../../lib/api';
 import { useApp } from '../../store/app';
 import { PROTOCOL_ICON } from '../devices/protocol';
@@ -46,18 +51,93 @@ export function HomeView() {
   const [favorites, setFavorites] = useState<VaultEntry[]>([]);
   const [renaming, setRenaming] = useState<VaultEntry | null>(null);
   const [renameAlias, setRenameAlias] = useState('');
+  const [hasFixedCode, setHasFixedCode] = useState(false);
+  const [fixedModalMode, setFixedModalMode] = useState<AccessCodeMode | null>(null);
+  const [fixedInput, setFixedInput] = useState('');
+  const [fixedConfirm, setFixedConfirm] = useState('');
+  const [fixedSaving, setFixedSaving] = useState(false);
+
+  const codeMode: AccessCodeMode = security.accessCodeMode ?? 'temp_only';
+  const tempRotation: TempCodeRotation = security.tempCodeRotation ?? 'after_session';
 
   const applyFavorites = (list: VaultEntry[]) => {
-    setFavorites(list.filter((e) => e.favorite).slice(0, 12));
+    setFavorites(list.filter((e) => e.favorite));
   };
 
   useEffect(() => {
     void api.listVaultEntries().then(applyFavorites);
+    const syncDaemonCodeState = () => {
+      void api
+        .getControlledMonitorSnapshot()
+        .then((snap) => {
+          setHasFixedCode(Boolean(snap.hasPermanentPassword));
+          if (snap.oneTimeCode && snap.oneTimeCode !== useApp.getState().oneTimeCode) {
+            useApp.setState({ oneTimeCode: snap.oneTimeCode });
+          }
+        })
+        .catch(() => {});
+    };
+    syncDaemonCodeState();
+    const timer = window.setInterval(syncDaemonCodeState, 5000);
+    return () => window.clearInterval(timer);
   }, []);
 
-  const copy = (text: string) => {
+  const copy = (text: string, msg?: string) => {
     void navigator.clipboard?.writeText(text);
-    notify(t('common.copied'), 'success');
+    notify(msg ?? t('common.copied'), 'success');
+  };
+
+  const handleCodeModeChange = (next: AccessCodeMode) => {
+    if ((next === 'temp_and_fixed' || next === 'fixed_only') && !hasFixedCode) {
+      setFixedInput('');
+      setFixedConfirm('');
+      setFixedModalMode(next);
+      return;
+    }
+    void saveSettings((s) => {
+      s.security.accessCodeMode = next;
+    });
+  };
+
+  const handleTempRotationChange = (next: TempCodeRotation) => {
+    void saveSettings((s) => {
+      s.security.tempCodeRotation = next;
+    });
+  };
+
+  const openEditFixedCodeModal = () => {
+    setFixedInput('');
+    setFixedConfirm('');
+    setFixedModalMode(codeMode === 'temp_only' ? 'temp_and_fixed' : codeMode);
+  };
+
+  const saveFixedCode = async () => {
+    const pw = fixedInput.trim();
+    if (pw.length < 6) {
+      notify('固定验证码至少需要 6 位字符', 'warn');
+      return;
+    }
+    if (pw !== fixedConfirm.trim()) {
+      notify('两次输入的固定验证码不一致', 'warn');
+      return;
+    }
+    setFixedSaving(true);
+    try {
+      await api.setHostPermanentPassword(pw);
+      setHasFixedCode(true);
+      const nextMode = fixedModalMode ?? 'temp_and_fixed';
+      await saveSettings((s) => {
+        s.security.accessCodeMode = nextMode;
+      });
+      setFixedModalMode(null);
+      setFixedInput('');
+      setFixedConfirm('');
+      notify('固定验证码已设置并生效', 'success');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setFixedSaving(false);
+    }
   };
 
   const connectByProtocol = (proto: VaultProtocol) => {
@@ -106,7 +186,7 @@ export function HomeView() {
   };
 
   return (
-    <div className="pg">
+    <div className="pg fill home-pg">
       <div className="hero">
         <Panel
           className="hero-local"
@@ -121,27 +201,6 @@ export function HomeView() {
             ) : (
               <Pill tone="warn">允许被控 · 需验证码</Pill>
             )
-          }
-          footer={
-            <>
-              <button
-                type="button"
-                className="btn outline"
-                onClick={() =>
-                  copy(
-                    t('home.local.inviteText', {
-                      id: formatDeviceId(deviceId),
-                      code: oneTimeCode,
-                    }),
-                  )
-                }
-              >
-                <Icon name="copy" />
-                <span>{t('home.local.copyInvite')}</span>
-              </button>
-              <span className="spacer" />
-              <span className="hint">{t('home.local.codeHint')}</span>
-            </>
           }
         >
           <div className="id-pair">
@@ -158,31 +217,101 @@ export function HomeView() {
                 >
                   <Icon name="copy" />
                 </button>
+                <button
+                  type="button"
+                  className="iconbtn"
+                  title={t('home.local.copyInvite')}
+                  aria-label={t('home.local.copyInvite')}
+                  onClick={() =>
+                    copy(
+                      t('home.local.inviteText', {
+                        id: formatDeviceId(deviceId),
+                        code: codeMode === 'fixed_only' ? '（请使用固定验证码）' : oneTimeCode,
+                      }),
+                      '已复制邀请信息',
+                    )
+                  }
+                >
+                  <Icon name="share" />
+                </button>
               </div>
             </div>
-            <div className="id-block">
-              <span className="lbl-sm">{t('home.local.oneTimeCode')}</span>
+
+            <div className="id-block code-block">
+              <div className="code-controls">
+                <Select<AccessCodeMode>
+                  label="验证码模式"
+                  value={codeMode}
+                  onChange={handleCodeModeChange}
+                  options={[
+                    ['temp_only', '临时验证码'],
+                    ['temp_and_fixed', '临时 + 固定验证码'],
+                    ['fixed_only', '仅固定验证码'],
+                  ]}
+                />
+                {codeMode !== 'fixed_only' && (
+                  <Select<TempCodeRotation>
+                    label="临时验证码轮换周期"
+                    value={tempRotation}
+                    onChange={handleTempRotationChange}
+                    options={[
+                      ['after_session', '每次远程后'],
+                      ['hourly', '每小时'],
+                      ['daily', '每天'],
+                      ['manual', '关闭轮换'],
+                    ]}
+                  />
+                )}
+              </div>
               <div className="id-row">
-                <span className="code-value">{revealCode ? oneTimeCode : '••••••'}</span>
-                <button
-                  type="button"
-                  className="iconbtn"
-                  aria-pressed={revealCode}
-                  title={revealCode ? t('common.hide') : t('common.show')}
-                  aria-label={revealCode ? t('common.hide') : t('common.show')}
-                  onClick={() => setRevealCode((v) => !v)}
-                >
-                  <Icon name={revealCode ? 'eyeOff' : 'eye'} />
-                </button>
-                <button
-                  type="button"
-                  className="iconbtn"
-                  title={t('home.local.rotateCode')}
-                  aria-label={t('home.local.rotateCode')}
-                  onClick={() => void rotateCode()}
-                >
-                  <Icon name="refresh" />
-                </button>
+                {codeMode === 'fixed_only' ? (
+                  <>
+                    <span className="code-value fixed-mask">••••••••</span>
+                    <button
+                      type="button"
+                      className="iconbtn"
+                      title="修改固定验证码"
+                      aria-label="修改固定验证码"
+                      onClick={openEditFixedCodeModal}
+                    >
+                      <Icon name="pencil" />
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <span className="code-value">{revealCode ? oneTimeCode : '••••••'}</span>
+                    <button
+                      type="button"
+                      className="iconbtn"
+                      aria-pressed={revealCode}
+                      title={revealCode ? t('common.hide') : t('common.show')}
+                      aria-label={revealCode ? t('common.hide') : t('common.show')}
+                      onClick={() => setRevealCode((v) => !v)}
+                    >
+                      <Icon name={revealCode ? 'eyeOff' : 'eye'} />
+                    </button>
+                    <button
+                      type="button"
+                      className="iconbtn"
+                      title={t('home.local.rotateCode')}
+                      aria-label={t('home.local.rotateCode')}
+                      onClick={() => void rotateCode()}
+                    >
+                      <Icon name="refresh" />
+                    </button>
+                    {codeMode === 'temp_and_fixed' && (
+                      <button
+                        type="button"
+                        className="iconbtn"
+                        title="修改固定验证码"
+                        aria-label="修改固定验证码"
+                        onClick={openEditFixedCodeModal}
+                      >
+                        <Icon name="pencil" />
+                      </button>
+                    )}
+                  </>
+                )}
               </div>
             </div>
           </div>
@@ -262,12 +391,12 @@ export function HomeView() {
                 ]}
               />
             </div>
-            <p className="hint">{t('home.remote.hint')}</p>
           </form>
         </Panel>
       </div>
 
       <Panel
+        className="grow home-favorites"
         icon="star"
         title={t('home.favorites.title')}
         desc={t('home.favorites.desc')}
@@ -279,122 +408,185 @@ export function HomeView() {
         }
       >
         {favorites.length === 0 ? (
-          <EmptyState
-            icon="star"
-            title={t('home.favorites.emptyTitle')}
-            desc={t('home.favorites.emptyDesc')}
-          />
+          <div className="fav-empty-center">
+            <EmptyState
+              icon="star"
+              title={t('home.favorites.emptyTitle')}
+              desc={t('home.favorites.emptyDesc')}
+            />
+          </div>
         ) : (
-          <div className="cards tight">
-            {favorites.map((e) => (
-              <div
-                key={e.id}
-                role="button"
-                tabIndex={0}
-                className="card fav-card"
-                title={t('home.favorites.connectTo', { name: e.alias })}
-                onClick={() => connectEntry(e)}
-                onKeyDown={(ev) => {
-                  if (ev.key === 'Enter' || ev.key === ' ') {
-                    ev.preventDefault();
-                    connectEntry(e);
-                  }
-                }}
-              >
-                <span className="ico" aria-hidden="true">
-                  <Icon name={PROTOCOL_ICON[e.protocol]} />
-                </span>
-                <span className="meta">
-                  <b>{e.alias}</b>
-                  <span className="mono">
-                    {e.protocol === 'desk'
-                      ? formatDeviceId(e.target)
-                      : `${e.username ? `${e.username}@` : ''}${e.target}:${e.port}`}
+          <div className="fav-scroll">
+            <div className="cards tight">
+              {favorites.map((e) => (
+                <div
+                  key={e.id}
+                  role="button"
+                  tabIndex={0}
+                  className="card fav-card"
+                  title={t('home.favorites.connectTo', { name: e.alias })}
+                  onClick={() => connectEntry(e)}
+                  onKeyDown={(ev) => {
+                    if (ev.key === 'Enter' || ev.key === ' ') {
+                      ev.preventDefault();
+                      connectEntry(e);
+                    }
+                  }}
+                >
+                  <span className="ico" aria-hidden="true">
+                    <Icon name={PROTOCOL_ICON[e.protocol]} />
                   </span>
-                </span>
+                  <span className="meta">
+                    <b>{e.alias}</b>
+                    <span className="mono">
+                      {e.protocol === 'desk'
+                        ? formatDeviceId(e.target)
+                        : `${e.username ? `${e.username}@` : ''}${e.target}:${e.port}`}
+                    </span>
+                  </span>
 
-                <div className="fav-corner fav-top-right">
-                  <button
-                    type="button"
-                    className={`iconbtn sm${e.favorite ? ' on' : ''}`}
-                    title={e.favorite ? t('devices.unfavorite') : t('devices.favorite')}
-                    aria-label={e.favorite ? t('devices.unfavorite') : t('devices.favorite')}
-                    onClick={(ev) => {
-                      ev.stopPropagation();
-                      void toggleFavorite(e);
-                    }}
-                  >
-                    <Icon name="star" />
-                  </button>
-                  <button
-                    type="button"
-                    className="iconbtn sm"
-                    title="重命名"
-                    aria-label={`重命名 ${e.alias}`}
-                    onClick={(ev) => {
-                      ev.stopPropagation();
-                      startRename(e);
-                    }}
-                  >
-                    <Icon name="pencil" />
-                  </button>
-                  <button
-                    type="button"
-                    className="iconbtn sm danger"
-                    title={t('common.remove')}
-                    aria-label={t('devices.removeNamed', { name: e.alias })}
-                    onClick={(ev) => {
-                      ev.stopPropagation();
-                      void removeEntry(e);
-                    }}
-                  >
-                    <Icon name="trash" />
-                  </button>
-                </div>
+                  <div className="fav-corner fav-top-right">
+                    <button
+                      type="button"
+                      className={`iconbtn sm${e.favorite ? ' on' : ''}`}
+                      title={e.favorite ? t('devices.unfavorite') : t('devices.favorite')}
+                      aria-label={e.favorite ? t('devices.unfavorite') : t('devices.favorite')}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        void toggleFavorite(e);
+                      }}
+                    >
+                      <Icon name="star" />
+                    </button>
+                    <button
+                      type="button"
+                      className="iconbtn sm"
+                      title="重命名"
+                      aria-label={`重命名 ${e.alias}`}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        startRename(e);
+                      }}
+                    >
+                      <Icon name="pencil" />
+                    </button>
+                    <button
+                      type="button"
+                      className="iconbtn sm danger"
+                      title={t('common.remove')}
+                      aria-label={t('devices.removeNamed', { name: e.alias })}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        void removeEntry(e);
+                      }}
+                    >
+                      <Icon name="trash" />
+                    </button>
+                  </div>
 
-                <div className="fav-corner fav-bottom-right">
-                  <button
-                    type="button"
-                    className="iconbtn sm fav-proto-primary"
-                    title="OmniDesk 远程控制"
-                    aria-label={`OmniDesk 连接 ${e.alias}`}
-                    onClick={(ev) => {
-                      ev.stopPropagation();
-                      connectEntry(e, 'desk');
-                    }}
-                  >
-                    <Icon name={PROTOCOL_ICON.desk} />
-                  </button>
-                  <button
-                    type="button"
-                    className="iconbtn sm"
-                    title="RDP 远程桌面"
-                    aria-label={`RDP 连接 ${e.alias}`}
-                    onClick={(ev) => {
-                      ev.stopPropagation();
-                      connectEntry(e, 'rdp');
-                    }}
-                  >
-                    <Icon name={PROTOCOL_ICON.rdp} />
-                  </button>
-                  <button
-                    type="button"
-                    className="iconbtn sm"
-                    title="SSH 终端"
-                    aria-label={`SSH 连接 ${e.alias}`}
-                    onClick={(ev) => {
-                      ev.stopPropagation();
-                      connectEntry(e, 'ssh');
-                    }}
-                  >
-                    <Icon name={PROTOCOL_ICON.ssh} />
-                  </button>
+                  <div className="fav-corner fav-bottom-right">
+                    <button
+                      type="button"
+                      className="iconbtn sm fav-proto-primary"
+                      title="OmniDesk 远程控制"
+                      aria-label={`OmniDesk 连接 ${e.alias}`}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        connectEntry(e, 'desk');
+                      }}
+                    >
+                      <Icon name={PROTOCOL_ICON.desk} />
+                    </button>
+                    <button
+                      type="button"
+                      className="iconbtn sm"
+                      title="RDP 远程桌面"
+                      aria-label={`RDP 连接 ${e.alias}`}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        connectEntry(e, 'rdp');
+                      }}
+                    >
+                      <Icon name={PROTOCOL_ICON.rdp} />
+                    </button>
+                    <button
+                      type="button"
+                      className="iconbtn sm"
+                      title="SSH 终端"
+                      aria-label={`SSH 连接 ${e.alias}`}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        connectEntry(e, 'ssh');
+                      }}
+                    >
+                      <Icon name={PROTOCOL_ICON.ssh} />
+                    </button>
+                  </div>
                 </div>
-              </div>
-            ))}
+              ))}
+            </div>
           </div>
         )}
       </Panel>
+
+      {fixedModalMode && (
+        <Modal
+          title={hasFixedCode ? '修改固定验证码' : '设置固定验证码'}
+          onClose={() => setFixedModalMode(null)}
+          closeLabel={t('common.close')}
+          width={400}
+          footer={
+            <>
+              <button
+                type="button"
+                className="btn"
+                disabled={fixedSaving}
+                onClick={() => setFixedModalMode(null)}
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={fixedSaving || fixedInput.trim().length < 6 || fixedInput !== fixedConfirm}
+                onClick={() => void saveFixedCode()}
+              >
+                {fixedSaving ? '保存中…' : t('common.save')}
+              </button>
+            </>
+          }
+        >
+          <form
+            className="form-stack"
+            onSubmit={(ev) => {
+              ev.preventDefault();
+              void saveFixedCode();
+            }}
+          >
+            <p className="hint">
+              启用固定验证码后，可随时使用该密码无人值守连接本机（至少 6 位字符）。
+            </p>
+            <Field label="固定验证码">
+              <PasswordInput
+                value={fixedInput}
+                onChange={setFixedInput}
+                label="固定验证码"
+                toggleLabel={t('common.show')}
+                autoFocus
+              />
+            </Field>
+            <Field label="确认固定验证码">
+              <PasswordInput
+                value={fixedConfirm}
+                onChange={setFixedConfirm}
+                label="确认固定验证码"
+                toggleLabel={t('common.show')}
+                onEnter={() => void saveFixedCode()}
+              />
+            </Field>
+          </form>
+        </Modal>
+      )}
 
       {renaming && (
         <Modal

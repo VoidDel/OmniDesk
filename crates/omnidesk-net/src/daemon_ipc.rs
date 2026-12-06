@@ -99,6 +99,10 @@ pub enum DaemonIpcRequest {
         max_peer_relay_mbps: Option<u32>,
         #[serde(default)]
         require_manual_consent: Option<bool>,
+        #[serde(default)]
+        access_code_mode: Option<String>,
+        #[serde(default)]
+        temp_code_rotation: Option<String>,
     },
     RespondConsent {
         request_id: String,
@@ -353,6 +357,8 @@ mod tests {
             peer_relay_assist: Some(true),
             max_peer_relay_mbps: Some(8),
             require_manual_consent: Some(true),
+            access_code_mode: Some("temp_and_fixed".to_owned()),
+            temp_code_rotation: Some("hourly".to_owned()),
         };
         let raw = serde_json::to_string(&req).expect("serialize");
         let parsed: DaemonIpcRequest = serde_json::from_str(&raw).expect("deserialize");

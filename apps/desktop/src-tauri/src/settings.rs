@@ -64,6 +64,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_access_code_mode() -> String {
+    "temp_only".to_owned()
+}
+
+fn default_temp_code_rotation() -> String {
+    "after_session".to_owned()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecuritySettings {
@@ -83,6 +91,12 @@ pub struct SecuritySettings {
     pub allow_clipboard_sync: bool,
     #[serde(default = "default_true")]
     pub allow_file_transfer: bool,
+    /// Verification code mode: `"temp_only"`, `"temp_and_fixed"`, or `"fixed_only"`.
+    #[serde(default = "default_access_code_mode")]
+    pub access_code_mode: String,
+    /// Temporary code auto-rotation policy: `"after_session"`, `"hourly"`, `"daily"`, or `"manual"`.
+    #[serde(default = "default_temp_code_rotation")]
+    pub temp_code_rotation: String,
 }
 
 impl Default for SecuritySettings {
@@ -97,6 +111,8 @@ impl Default for SecuritySettings {
             allow_remote_input: true,
             allow_clipboard_sync: true,
             allow_file_transfer: true,
+            access_code_mode: default_access_code_mode(),
+            temp_code_rotation: default_temp_code_rotation(),
         }
     }
 }

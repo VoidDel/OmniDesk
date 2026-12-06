@@ -140,7 +140,7 @@ export function App({ platform }: { platform: Platform }) {
       <Sidebar platform={platform} />
       <div className="maincol">
         <TitleBar platform={platform} />
-        <main className="content">
+        <main className={`content${!activeSession && section === 'remote' ? ' content-fixed' : ''}`}>
           {activeSession && section === 'remote' ? (
             <SessionView
               sessionId={activeSession.sessionId}

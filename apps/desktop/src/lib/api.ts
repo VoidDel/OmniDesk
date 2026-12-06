@@ -262,6 +262,8 @@ const FALLBACK_SETTINGS: Settings = {
     allowRemoteInput: true,
     allowClipboardSync: true,
     allowFileTransfer: true,
+    accessCodeMode: 'temp_only',
+    tempCodeRotation: 'after_session',
   },
 };
 
