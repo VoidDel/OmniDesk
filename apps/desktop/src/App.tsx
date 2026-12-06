@@ -39,6 +39,7 @@ export function App({ platform }: { platform: Platform }) {
   const pendingRdp = useApp((s) => s.pendingRdp);
   const cancelRdpPrompt = useApp((s) => s.cancelRdpPrompt);
   const submitRdpConnect = useApp((s) => s.submitRdpConnect);
+  const connectTo = useApp((s) => s.connectTo);
   const [authCodeInput, setAuthCodeInput] = useState('');
   const [rdpUser, setRdpUser] = useState('Administrator');
   const [rdpPassword, setRdpPassword] = useState('');
@@ -64,6 +65,29 @@ export function App({ platform }: { platform: Platform }) {
     const timer = window.setInterval(() => void refreshNetworkStatus(), 10_000);
     return () => window.clearInterval(timer);
   }, [refreshNetworkStatus]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    void import('@tauri-apps/api/event')
+      .then(({ listen }) =>
+        listen<string>('omnidesk-deep-link', (ev) => {
+          const raw = String(ev.payload ?? '').trim();
+          const m = raw.match(/^omnidesk:\/\/connect\/([^/?#]+)/i);
+          if (m?.[1]) {
+            void connectTo(decodeURIComponent(m[1]));
+          }
+        }),
+      )
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {
+        // Non-Tauri browser preview
+      });
+    return () => {
+      unlisten?.();
+    };
+  }, [connectTo]);
 
   useEffect(() => {
     if (!accountToken) return;

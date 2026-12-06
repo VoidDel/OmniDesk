@@ -123,6 +123,7 @@ pub struct LiveP2pGuiSession {
     pub cursor_shapes: HashMap<u64, (u16, u16, u16, u16, String)>,
     pub cursor_state: Option<RemoteCursorSnapshot>,
     pub remote_privacy_active: Option<bool>,
+    pub last_target_bitrate_kbps: u32,
 }
 
 impl LiveP2pGuiSession {
@@ -726,63 +727,76 @@ async fn get_network_status(
     let mut nodes = Vec::new();
     let mut observed_addr = None;
     let mut nat_kind = "unknown".to_owned();
-    let cache_path = desktop_data_dir().join("netmap.cache.bin");
+    let data_dir = desktop_data_dir();
+    let cache_path = data_dir.join("netmap.cache.bin");
 
-    if let Ok(client) = ConsoleNetClient::new(&console_url)
-        && let Ok(netmap) = client.fetch_public_netmap().await
-    {
-        let mut sched = NodeScheduler::default();
-        let selected_and_probes =
-            ConsoleNetClient::probe_and_select_nodes(&netmap, None, Some(&cache_path), &mut sched)
-                .await
-                .ok();
-        let selected_id = selected_and_probes
-            .as_ref()
-            .map(|(home, _, _)| home.node_id.clone());
+    if let Ok(client) = ConsoleNetClient::new(&console_url) {
+        let root_vk = client.fetch_or_pin_root_vk(&data_dir).await;
+        let netmap_opt = match client.fetch_public_netmap().await {
+            Ok(nm) => Some(nm),
+            Err(_) => ConsoleNetClient::load_cached_netmap(&cache_path, root_vk.as_ref()),
+        };
+        if let Some(netmap) = netmap_opt {
+            let mut sched = state.scheduler.lock().clone();
+            let selected_and_probes = ConsoleNetClient::probe_and_select_nodes(
+                &netmap,
+                root_vk.as_ref(),
+                Some(&cache_path),
+                &mut sched,
+            )
+            .await
+            .ok();
+            *state.scheduler.lock() = sched;
+            let selected_id = selected_and_probes
+                .as_ref()
+                .map(|(home, _, _)| home.node_id.clone());
 
-        if let Some((home, _, _)) = &selected_and_probes
-            && let Ok(sock) = tokio::net::UdpSocket::bind("0.0.0.0:0").await
-        {
-            let local_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
-            let (profile, _) =
-                probe_nat_profile(&sock, home.addr, home.stun_alt_addr(), local_port).await;
-            nat_kind = format!("{:?}", profile.mapping).to_lowercase();
-            observed_addr = profile
-                .public_v4
-                .or(profile.public_v6)
-                .map(|a| a.to_string());
-        }
+            if let Some((home, backup, _)) = &selected_and_probes
+                && let Ok(sock) = tokio::net::UdpSocket::bind("0.0.0.0:0").await
+            {
+                let local_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
+                let alt_addr = home
+                    .stun_alt_addr()
+                    .or_else(|| backup.as_ref().map(|b| b.addr));
+                let (profile, _) = probe_nat_profile(&sock, home.addr, alt_addr, local_port).await;
+                nat_kind = format!("{:?}", profile.mapping).to_lowercase();
+                observed_addr = profile
+                    .public_v4
+                    .or(profile.public_v6)
+                    .map(|a| a.to_string());
+            }
 
-        let probes = selected_and_probes.map(|(_, _, p)| p).unwrap_or_default();
-        for (idx, n) in netmap
-            .payload
-            .signal_nodes
-            .into_iter()
-            .filter(|n| n.status != omnidesk_proto::NodeLifecycle::Offline)
-            .enumerate()
-        {
-            let sample = probes.get(&n.node_id).copied().unwrap_or_default();
-            let max_bps = if n.telemetry.max_bandwidth_bps > 0 {
-                n.telemetry.max_bandwidth_bps
-            } else {
-                200_000_000
-            };
-            let avail_mbps =
-                ((max_bps.saturating_sub(n.telemetry.used_bandwidth_bps)) / 1_000_000).max(1);
-            let is_selected = selected_id
-                .as_deref()
-                .map_or(idx == 0, |id| id == n.node_id);
-            nodes.push(serde_json::json!({
-                "nodeId": n.node_id,
-                "region": format!("{} ({})", n.region_id, n.host_domain),
-                "rttMs": (sample.rtt_ewma_ms * 10.0).round() / 10.0,
-                "jitterMs": (sample.jitter_ewma_ms * 10.0).round() / 10.0,
-                "lossRatio": sample.loss_ratio.max(f64::from(n.telemetry.server_egress_loss)),
-                "availableMbps": avail_mbps,
-                "activeUsers": n.telemetry.active_users,
-                "maxUsers": if n.telemetry.max_users > 0 { n.telemetry.max_users } else { 10_000 },
-                "selected": is_selected,
-            }));
+            let probes = selected_and_probes.map(|(_, _, p)| p).unwrap_or_default();
+            for (idx, n) in netmap
+                .payload
+                .signal_nodes
+                .into_iter()
+                .filter(|n| n.status != omnidesk_proto::NodeLifecycle::Offline)
+                .enumerate()
+            {
+                let sample = probes.get(&n.node_id).copied().unwrap_or_default();
+                let max_bps = if n.telemetry.max_bandwidth_bps > 0 {
+                    n.telemetry.max_bandwidth_bps
+                } else {
+                    200_000_000
+                };
+                let avail_mbps =
+                    ((max_bps.saturating_sub(n.telemetry.used_bandwidth_bps)) / 1_000_000).max(1);
+                let is_selected = selected_id
+                    .as_deref()
+                    .map_or(idx == 0, |id| id == n.node_id);
+                nodes.push(serde_json::json!({
+                    "nodeId": n.node_id,
+                    "region": format!("{} ({})", n.region_id, n.host_domain),
+                    "rttMs": (sample.rtt_ewma_ms * 10.0).round() / 10.0,
+                    "jitterMs": (sample.jitter_ewma_ms * 10.0).round() / 10.0,
+                    "lossRatio": sample.loss_ratio.max(f64::from(n.telemetry.server_egress_loss)),
+                    "availableMbps": avail_mbps,
+                    "activeUsers": n.telemetry.active_users,
+                    "maxUsers": if n.telemetry.max_users > 0 { n.telemetry.max_users } else { 10_000 },
+                    "selected": is_selected,
+                }));
+            }
         }
     }
 
@@ -885,6 +899,10 @@ async fn save_settings(
         allow_remote_input: Some(settings.security.allow_remote_input),
         allow_clipboard_sync: Some(settings.security.allow_clipboard_sync),
         allow_file_transfer: Some(settings.security.allow_file_transfer),
+        auto_lock_on_disconnect: Some(settings.security.auto_lock_on_disconnect),
+        require_2fa: Some(settings.security.require_2fa),
+        peer_relay_assist: Some(settings.network.peer_relay_assist),
+        max_peer_relay_mbps: Some(settings.network.max_peer_relay_mbps),
     })
     .await;
     material::apply(&app, &settings);
@@ -960,11 +978,18 @@ async fn open_remote_session(
         .unwrap_or_else(|| std::env::temp_dir().join("omnidesk-desktop"));
     let (sk, _, _) = load_or_generate_device_identity(&data_dir)?;
     let client = ConsoleNetClient::new(&effective_console)?;
+    let root_vk = client.fetch_or_pin_root_vk(&data_dir).await;
+    let cache_path = data_dir.join("netmap.cache.bin");
+    let audit_token = access_token.clone().filter(|t| !t.trim().is_empty());
 
     let (netmap, group_hash) = if let Some(tok) = access_token.filter(|t| !t.trim().is_empty()) {
         let nm = match client.fetch_account_netmap(&tok).await {
             Ok(nm) => nm,
-            Err(_) => client.fetch_public_netmap().await?,
+            Err(_) => match client.fetch_public_netmap().await {
+                Ok(nm) => nm,
+                Err(err) => ConsoleNetClient::load_cached_netmap(&cache_path, root_vk.as_ref())
+                    .ok_or(err)?,
+            },
         };
         let gh = group_hash_hex.as_deref().and_then(|h| {
             let h = h.trim();
@@ -986,7 +1011,12 @@ async fn open_remote_session(
         let nm = client.fetch_account_netmap(&auth.access_token).await?;
         (nm, auth.group_hash)
     } else {
-        let nm = client.fetch_public_netmap().await?;
+        let nm = match client.fetch_public_netmap().await {
+            Ok(nm) => nm,
+            Err(err) => {
+                ConsoleNetClient::load_cached_netmap(&cache_path, root_vk.as_ref()).ok_or(err)?
+            }
+        };
         (nm, None)
     };
 
@@ -995,16 +1025,35 @@ async fn open_remote_session(
         return Err("AUTH_REQUIRED:请输入对方设备的验证码或访问密码".to_owned());
     }
 
-    let cache_path = data_dir.join("netmap.cache.bin");
-    let mut temp_sched = NodeScheduler::default();
-    let (node, _, _) =
-        ConsoleNetClient::probe_and_select_nodes(&netmap, None, Some(&cache_path), &mut temp_sched)
-            .await?;
+    let mut sched = state.scheduler.lock().clone();
+    let (node, _, _) = ConsoleNetClient::probe_and_select_nodes(
+        &netmap,
+        root_vk.as_ref(),
+        Some(&cache_path),
+        &mut sched,
+    )
+    .await?;
+    *state.scheduler.lock() = sched;
     let preferred_mode = state.settings.read().network.connection_mode;
     let mut p2p =
         connect_to_remote_host_with_mode(&node, &sk, &clean_target, group_hash, preferred_mode)
             .await?;
     let displays = authenticate_client_session(&mut p2p, code_opt.as_deref(), group_hash).await?;
+    if let Some(tok) = audit_token {
+        let transport_str = match &p2p.path {
+            P2pTransportPath::DirectUdp(_) => "direct_udp",
+            P2pTransportPath::BlindRelay { .. } => "blind_relay",
+        };
+        let _ = client
+            .report_session_event(
+                &tok,
+                &clean_target,
+                "session.connected",
+                Some(transport_str),
+                &format!("Desktop controller connected via {}", node.node_id),
+            )
+            .await;
+    }
     let (init_w, init_h) = displays
         .first()
         .map_or((1280, 720), |d| (d.width.max(320), d.height.max(200)));
@@ -1095,6 +1144,8 @@ async fn open_remote_session(
                 cursor_shapes: HashMap::new(),
                 cursor_state: None,
                 remote_privacy_active: None,
+                last_target_bitrate_kbps: VideoQosController::new(init_w, init_h, 60)
+                    .base_bitrate_kbps(),
             },
         )))),
     );
@@ -1718,7 +1769,7 @@ async fn poll_session_frame_native(
                     .send_message(&SessionMessage::FrameTimingProbe {
                         probe_id: live.seq,
                         sent_at_us: 0,
-                        target_bitrate_kbps: live.qos.base_bitrate_kbps(),
+                        target_bitrate_kbps: live.last_target_bitrate_kbps,
                     })
                     .await
                     .is_ok()
@@ -1795,6 +1846,7 @@ async fn poll_session_frame_native(
                         dirty_tiles > 0,
                         elapsed_ms.max(1),
                     );
+                    live.last_target_bitrate_kbps = qos_snap.target_bitrate_kbps;
                     if qos_snap.needs_quality_refresh {
                         live.force_keyframe = true;
                     }
@@ -2449,9 +2501,10 @@ fn pace_bulk_chunk_delay_us(state: &AppState, session_id: &str, chunk_bytes: usi
         bulk_queuing_delay_ms: rt_q_ms.max(2.5),
         screen_in_motion: in_motion,
     });
-    if snap.yielding_to_screen && snap.allowed_bulk_kbps > 0 {
+    let should_pace = snap.yielding_to_screen || matches!(snap.mode, PacerMode::FixedCapKbps(_));
+    if should_pace && snap.allowed_bulk_kbps > 0 {
         let bits = (chunk_bytes as u64).saturating_mul(8);
-        (bits * 1_000) / snap.allowed_bulk_kbps.max(512)
+        (bits * 1_000) / snap.allowed_bulk_kbps.max(256)
     } else {
         0
     }
@@ -2534,9 +2587,29 @@ async fn send_file_to_remote(
         .map(|m| m.peer_device_id.clone())
         .unwrap_or_else(|| "remote".to_owned());
 
-    let (manifest, chunks) =
-        build_chunks_for_bytes(&transfer_id, &file_name, &bytes, mtime_unix, 24 * 1024)
-            .map_err(|e| format!("failed to chunk file: {e}"))?;
+    let relative_target = match remote_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != ".")
+    {
+        Some(dir) => {
+            let clean_dir = dir.trim_matches(['/', '\\']).replace('\\', "/");
+            if clean_dir.is_empty() || clean_dir.contains(':') || clean_dir.contains("..") {
+                file_name.clone()
+            } else {
+                format!("{clean_dir}/{file_name}")
+            }
+        }
+        None => file_name.clone(),
+    };
+    let (manifest, chunks) = build_chunks_for_bytes(
+        &transfer_id,
+        &relative_target,
+        &bytes,
+        mtime_unix,
+        24 * 1024,
+    )
+    .map_err(|e| format!("failed to chunk file: {e}"))?;
 
     let session_arc = state.sessions.lock().get(&session_id).cloned();
     let mut final_status = "completed".to_owned();
@@ -4242,6 +4315,22 @@ pub fn run() {
             create_main_window(app.handle(), &initial_settings)?;
             let _ = setup_tray_icon(app.handle());
             spawn_lan_discovery_worker(setup_state);
+            {
+                use tauri::Emitter as _;
+                use tauri_plugin_deep_link::DeepLinkExt as _;
+                let dl_handle = app.handle().clone();
+                app.deep_link().on_open_url(move |event| {
+                    for url in event.urls() {
+                        let raw = url.as_str().to_owned();
+                        if let Some(win) = dl_handle.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.unminimize();
+                            let _ = win.set_focus();
+                        }
+                        let _ = dl_handle.emit("omnidesk-deep-link", raw);
+                    }
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

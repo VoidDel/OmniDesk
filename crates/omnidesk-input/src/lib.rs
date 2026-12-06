@@ -84,6 +84,12 @@ pub trait InputSink: Send + Sync {
     fn dispatch(&self, event: &SessionMessage) -> Result<(), String>;
     /// Updates capture coordinate space when stream or display resolution changes.
     fn set_capture_dimensions(&self, _capture_w: u32, _capture_h: u32) {}
+    /// Updates virtual desktop top-left origin when switching to a secondary monitor.
+    fn set_monitor_origin(&self, _origin_x: i32, _origin_y: i32) {}
+    /// Triggers OS Secure Attention Sequence (`Ctrl+Alt+Del`) where supported.
+    fn send_sas(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// In-memory event sink used for loopback sessions and automated tests.
@@ -242,15 +248,19 @@ impl InputSink for X11InputSink {
             }
             SessionMessage::KeyEvent {
                 scancode, pressed, ..
-            } if *scancode > 0 && *scancode <= 255 => {
-                let ev_type = if *pressed {
-                    KEY_PRESS_EVENT
-                } else {
-                    KEY_RELEASE_EVENT
-                };
-                conn.xtest_fake_input(ev_type, *scancode as u8, 0, self.root, 0, 0, 0)
-                    .map_err(|e| e.to_string())?;
-                conn.flush().map_err(|e| e.to_string())?;
+            } if *scancode > 0 => {
+                let evdev = xt_scancode_to_linux_evdev(*scancode);
+                if evdev > 0 {
+                    let x11_keycode = evdev.saturating_add(8).min(255) as u8;
+                    let ev_type = if *pressed {
+                        KEY_PRESS_EVENT
+                    } else {
+                        KEY_RELEASE_EVENT
+                    };
+                    conn.xtest_fake_input(ev_type, x11_keycode, 0, self.root, 0, 0, 0)
+                        .map_err(|e| e.to_string())?;
+                    conn.flush().map_err(|e| e.to_string())?;
+                }
             }
             _ => {}
         }

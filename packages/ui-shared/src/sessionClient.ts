@@ -92,6 +92,7 @@ interface RawSignalNodeJson {
 export async function resolveNodeWsSessionUrl(
   endpointUrl: string,
   accessToken?: string | null,
+  preferredNodeId?: string | null,
 ): Promise<{
   primary: DiscoveredWebNode;
   nodes: DiscoveredWebNode[];
@@ -168,7 +169,13 @@ export async function resolveNodeWsSessionUrl(
   if (candidates.length === 0) {
     throw new Error('No active signal nodes found in SignedNetMap');
   }
-  candidates.sort((a, b) => b.weight - a.weight);
+  candidates.sort((a, b) => {
+    if (preferredNodeId) {
+      if (a.nodeId === preferredNodeId && b.nodeId !== preferredNodeId) return -1;
+      if (b.nodeId === preferredNodeId && a.nodeId !== preferredNodeId) return 1;
+    }
+    return b.weight - a.weight;
+  });
   return { primary: candidates[0]!, nodes: mapped };
 }
 
@@ -879,29 +886,34 @@ export class BrowserRemoteSessionClient {
         compressed: false,
       });
 
-      for (let idx = 0; idx < totalChunks; idx++) {
-        const part = bytes.subarray(
-          idx * chunkSize,
-          Math.min(bytes.length, (idx + 1) * chunkSize),
-        );
-        const chunkBlake3 = blake3(part);
-        this.sendSessionMessage({
-          type: 'FileTransferChunk',
-          transferId,
-          chunkIndex: idx,
-          uncompressedLen: part.length,
-          chunkBlake3,
-          compressed: false,
-          payload: part,
-        });
-      }
+      void (async () => {
+        for (let idx = 0; idx < totalChunks; idx++) {
+          const part = bytes.subarray(
+            idx * chunkSize,
+            Math.min(bytes.length, (idx + 1) * chunkSize),
+          );
+          const chunkBlake3 = blake3(part);
+          this.sendSessionMessage({
+            type: 'FileTransferChunk',
+            transferId,
+            chunkIndex: idx,
+            uncompressedLen: part.length,
+            chunkBlake3,
+            compressed: false,
+            payload: part,
+          });
+          if (idx % 4 === 3) {
+            await new Promise((r) => setTimeout(r, 4));
+          }
+        }
 
-      this.sendSessionMessage({
-        type: 'FileTransferComplete',
-        transferId,
-        success: true,
-        message: null,
-      });
+        this.sendSessionMessage({
+          type: 'FileTransferComplete',
+          transferId,
+          success: true,
+          message: null,
+        });
+      })();
     });
   }
 

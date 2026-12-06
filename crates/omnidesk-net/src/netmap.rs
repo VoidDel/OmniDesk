@@ -75,6 +75,10 @@ impl NetMapStore {
             .map_or(0, |m| m.payload.revision)
     }
 
+    pub fn current(&self) -> Option<SignedNetMap> {
+        self.current.read().clone()
+    }
+
     /// Applies an incoming `SignedNetMap` push or poll response if valid and newer.
     /// Returns `true` if the topology updated.
     pub fn apply_update(&self, incoming: SignedNetMap, now_unix: i64) -> Result<bool, NetMapError> {

@@ -74,6 +74,14 @@ pub enum DaemonIpcRequest {
         allow_remote_input: Option<bool>,
         allow_clipboard_sync: Option<bool>,
         allow_file_transfer: Option<bool>,
+        #[serde(default)]
+        auto_lock_on_disconnect: Option<bool>,
+        #[serde(default)]
+        require_2fa: Option<bool>,
+        #[serde(default)]
+        peer_relay_assist: Option<bool>,
+        #[serde(default)]
+        max_peer_relay_mbps: Option<u32>,
     },
     DisconnectSession {
         session_id: String,
@@ -302,6 +310,10 @@ mod tests {
             allow_remote_input: None,
             allow_clipboard_sync: None,
             allow_file_transfer: None,
+            auto_lock_on_disconnect: Some(true),
+            require_2fa: None,
+            peer_relay_assist: Some(true),
+            max_peer_relay_mbps: Some(8),
         };
         let raw = serde_json::to_string(&req).expect("serialize");
         let parsed: DaemonIpcRequest = serde_json::from_str(&raw).expect("deserialize");

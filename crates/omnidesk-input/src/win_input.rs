@@ -111,6 +111,14 @@ impl InputSink for WindowsInputSink {
         r.capture_h = capture_h.max(1);
     }
 
+    fn set_monitor_origin(&self, origin_x: i32, origin_y: i32) {
+        WindowsInputSink::set_monitor_origin(self, origin_x, origin_y);
+    }
+
+    fn send_sas(&self) -> Result<(), String> {
+        send_sas_ctrl_alt_del()
+    }
+
     fn dispatch(&self, event: &SessionMessage) -> Result<(), String> {
         match event {
             SessionMessage::PointerMove { x, y, relative } => {

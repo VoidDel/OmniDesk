@@ -5173,8 +5173,11 @@ dependencies = [
 name = "omnidesk-service"
 version = "0.1.0"
 dependencies = [
+ "bincode",
  "clap",
+ "ed25519-dalek 2.2.0",
  "futures-util",
+ "hex",
  "omnidesk-core",
  "omnidesk-crypto",
  "omnidesk-fs",

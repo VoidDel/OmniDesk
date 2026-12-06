@@ -140,12 +140,14 @@ pub struct ConsoleUserInfo {
 struct LoginResponseBody {
     pub status: String,
     pub access_token: Option<String>,
+    pub refresh_token: Option<String>,
     pub user: Option<ConsoleUserInfo>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ConsoleAuthSession {
     pub access_token: String,
+    pub refresh_token: Option<String>,
     pub user: ConsoleUserInfo,
     pub group_hash: Option<[u8; 32]>,
 }
@@ -328,9 +330,228 @@ impl ConsoleNetClient {
             .and_then(|b| <[u8; 32]>::try_from(b).ok());
         Ok(ConsoleAuthSession {
             access_token,
+            refresh_token: body.refresh_token,
             user,
             group_hash,
         })
+    }
+
+    pub async fn refresh_session(&self, refresh_token: &str) -> Result<ConsoleAuthSession, String> {
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/auth/refresh", self.base_url))
+            .json(&serde_json::json!({ "refreshToken": refresh_token }))
+            .send()
+            .await
+            .map_err(|e| format!("console refresh request failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("console refresh HTTP {}", resp.status()));
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RefreshBody {
+            access_token: String,
+            refresh_token: Option<String>,
+            user: ConsoleUserInfo,
+        }
+        let body: RefreshBody = resp
+            .json()
+            .await
+            .map_err(|e| format!("invalid refresh response: {e}"))?;
+        let group_hash = hex_decode(&body.user.group_hash_hex)
+            .ok()
+            .and_then(|b| <[u8; 32]>::try_from(b).ok());
+        Ok(ConsoleAuthSession {
+            access_token: body.access_token,
+            refresh_token: body.refresh_token,
+            user: body.user,
+            group_hash,
+        })
+    }
+
+    /// Fetches Console's Ed25519 root public key on first connect and TOFU-pins it to
+    /// `<data_dir>/console_root_vk.bin` so every `SignedNetMap` is cryptographically verified.
+    pub async fn fetch_or_pin_root_vk(&self, data_dir: &Path) -> Option<VerifyingKey> {
+        let pin_path = data_dir.join("console_root_vk.bin");
+        if let Ok(raw) = fs::read(&pin_path)
+            && let Ok(arr) = <[u8; 32]>::try_from(raw.as_slice())
+            && let Ok(vk) = VerifyingKey::from_bytes(&arr)
+        {
+            return Some(vk);
+        }
+        let resp = self
+            .http
+            .get(format!("{}/api/v1/auth/bootstrap-status", self.base_url))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let val: serde_json::Value = resp.json().await.ok()?;
+        let hex_str = val.get("rootPubkeyHex").and_then(|v| v.as_str())?;
+        let bytes = hex_decode(hex_str).ok()?;
+        let arr: [u8; 32] = bytes.try_into().ok()?;
+        let vk = VerifyingKey::from_bytes(&arr).ok()?;
+        if let Some(parent) = pin_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(&pin_path, arr);
+        Some(vk)
+    }
+
+    /// Loads an L3 offline cached `SignedNetMap` from `netmap.cache.bin` (verifying Ed25519
+    /// signature when `root_vk` is supplied).
+    pub fn load_cached_netmap(
+        cache_path: &Path,
+        root_vk: Option<&VerifyingKey>,
+    ) -> Option<SignedNetMap> {
+        let now = now_unix();
+        if let Some(vk) = root_vk {
+            let store = NetMapStore::new(*vk);
+            if store.load_cache(cache_path, now).is_ok() {
+                return store.current();
+            }
+            return None;
+        }
+        let raw = fs::read(cache_path).ok()?;
+        let signed: SignedNetMap = bincode::deserialize(&raw).ok()?;
+        if signed.payload.expires_at_unix > 0 && now > signed.payload.expires_at_unix {
+            return None;
+        }
+        Some(signed)
+    }
+
+    pub async fn register_device(
+        &self,
+        access_token: &str,
+        payload: &serde_json::Value,
+    ) -> Result<(), String> {
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/devices/register", self.base_url))
+            .bearer_auth(access_token)
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| format!("register device failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("register device HTTP {status}: {text}"));
+        }
+        Ok(())
+    }
+
+    /// Sends a 30s device telemetry heartbeat and returns Console's `sameAccountOnly` directive.
+    pub async fn send_device_heartbeat(
+        &self,
+        access_token: &str,
+        payload: &serde_json::Value,
+    ) -> Result<Option<bool>, String> {
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/devices/heartbeat", self.base_url))
+            .bearer_auth(access_token)
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| format!("device heartbeat failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("device heartbeat HTTP {}", resp.status()));
+        }
+        let val: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+        Ok(val.get("sameAccountOnly").and_then(|v| v.as_bool()))
+    }
+
+    pub async fn report_session_event(
+        &self,
+        access_token: &str,
+        target_device_id: &str,
+        event_kind: &str,
+        transport_mode: Option<&str>,
+        summary: &str,
+    ) -> Result<(), String> {
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/sessions/report", self.base_url))
+            .bearer_auth(access_token)
+            .json(&serde_json::json!({
+                "targetDeviceId": target_device_id,
+                "eventKind": event_kind,
+                "transportMode": transport_mode,
+                "summary": summary,
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("session audit report failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("session audit report HTTP {}", resp.status()));
+        }
+        Ok(())
+    }
+
+    pub async fn request_device_pair(
+        &self,
+        device_id: &str,
+        identity_pubkey_hex: &str,
+        hostname: &str,
+        platform: &str,
+        arch: &str,
+    ) -> Result<String, String> {
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/devices/pair/request", self.base_url))
+            .json(&serde_json::json!({
+                "deviceId": device_id,
+                "identityPubkeyHex": identity_pubkey_hex,
+                "hostname": hostname,
+                "platform": platform,
+                "arch": arch,
+                "clientVersion": env!("CARGO_PKG_VERSION"),
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("pair request failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("pair request HTTP {status}: {text}"));
+        }
+        let val: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("invalid pair response: {e}"))?;
+        val.get("pairCode")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| "missing pairCode in pair response".to_owned())
+    }
+
+    pub async fn poll_device_pair(&self, pair_code: &str) -> Result<Option<String>, String> {
+        let resp = self
+            .http
+            .get(format!(
+                "{}/api/v1/devices/pair/poll/{}",
+                self.base_url, pair_code
+            ))
+            .send()
+            .await
+            .map_err(|e| format!("pair poll failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("pair poll HTTP {}", resp.status()));
+        }
+        let val: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("invalid pair poll json: {e}"))?;
+        if val.get("status").and_then(|v| v.as_str()) == Some("approved") {
+            return Ok(val
+                .get("groupHashHex")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned));
+        }
+        Ok(None)
     }
 
     pub async fn fetch_account_netmap(&self, access_token: &str) -> Result<SignedNetMap, String> {

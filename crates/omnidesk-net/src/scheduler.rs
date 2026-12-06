@@ -89,7 +89,7 @@ pub struct NodeSelection {
 }
 
 /// Stateful node scheduler enforcing 18% anti-flap hysteresis (`0.82x` cost threshold across 2 rounds).
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 pub struct NodeScheduler {
     current_home: Option<String>,
     pending_better: Option<(String, u8)>,

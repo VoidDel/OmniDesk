@@ -67,6 +67,10 @@ struct Cli {
     #[arg(long)]
     host: bool,
 
+    /// Request an 8-character pairing code from OmniDesk-Console and bind this host to your account.
+    #[arg(long)]
+    pair: bool,
+
     /// Connect as a P2P Controller to a remote 9-digit Device ID and test E2EE GUI screen + input + dir.
     #[arg(long)]
     connect: Option<String>,
@@ -132,52 +136,92 @@ struct Cli {
     auto_lock_on_disconnect: bool,
 }
 
+struct ResolvedConsoleContext {
+    node: omnidesk_net::DiscoveredSignalNode,
+    backup_node: Option<omnidesk_net::DiscoveredSignalNode>,
+    group_hash: Option<[u8; 32]>,
+    auth_session: Option<omnidesk_net::ConsoleAuthSession>,
+    root_vk: Option<ed25519_dalek::VerifyingKey>,
+}
+
 async fn resolve_console_node(
     cli: &Cli,
     device_name: &str,
-) -> Result<
-    (
-        omnidesk_net::DiscoveredSignalNode,
-        Option<[u8; 32]>,
-        Option<String>,
-    ),
-    String,
-> {
+) -> Result<ResolvedConsoleContext, String> {
     let client = ConsoleNetClient::new(&cli.console_url)?;
     let mut scheduler = NodeScheduler::default();
     let cache_path = cli.data_dir.join("netmap.cache.bin");
-    if let (Some(user), Some(pass)) = (&cli.username, &cli.password) {
-        let auth = client.login(user, pass, device_name).await?;
-        let netmap = client.fetch_account_netmap(&auth.access_token).await?;
-        let (node, _, _) = ConsoleNetClient::probe_and_select_nodes(
-            &netmap,
-            None,
-            Some(&cache_path),
-            &mut scheduler,
-        )
-        .await?;
-        Ok((node, auth.group_hash, Some(auth.access_token)))
+    let root_vk = client.fetch_or_pin_root_vk(&cli.data_dir).await;
+
+    let (auth_session, mut group_hash) = if let (Some(user), Some(pass)) =
+        (&cli.username, &cli.password)
+    {
+        match client.login(user, pass, device_name).await {
+            Ok(auth) => {
+                let gh = auth.group_hash;
+                (Some(auth), gh)
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Console login failed; attempting L3 offline netmap cache");
+                (None, None)
+            }
+        }
     } else {
-        let netmap = client.fetch_public_netmap().await?;
-        let (node, _, _) = ConsoleNetClient::probe_and_select_nodes(
-            &netmap,
-            None,
-            Some(&cache_path),
-            &mut scheduler,
-        )
-        .await?;
-        Ok((node, None, None))
+        (None, None)
+    };
+
+    // Load persisted group hash from `--pair` if no account login was provided.
+    if group_hash.is_none()
+        && let Ok(hex_str) = std::fs::read_to_string(cli.data_dir.join("account_group_hash.txt"))
+        && let Ok(raw) = hex::decode(hex_str.trim())
+        && let Ok(arr) = <[u8; 32]>::try_from(raw.as_slice())
+    {
+        group_hash = Some(arr);
     }
+
+    let netmap = if let Some(auth) = &auth_session {
+        match client.fetch_account_netmap(&auth.access_token).await {
+            Ok(nm) => nm,
+            Err(err) => {
+                tracing::warn!(error = %err, "Account SignedNetMap fetch failed; falling back to L3 cache");
+                ConsoleNetClient::load_cached_netmap(&cache_path, root_vk.as_ref()).ok_or(err)?
+            }
+        }
+    } else {
+        match client.fetch_public_netmap().await {
+            Ok(nm) => nm,
+            Err(err) => {
+                tracing::warn!(error = %err, "Public SignedNetMap fetch failed; falling back to L3 cache");
+                ConsoleNetClient::load_cached_netmap(&cache_path, root_vk.as_ref()).ok_or(err)?
+            }
+        }
+    };
+
+    let (node, backup_node, _) = ConsoleNetClient::probe_and_select_nodes(
+        &netmap,
+        root_vk.as_ref(),
+        Some(&cache_path),
+        &mut scheduler,
+    )
+    .await?;
+    Ok(ResolvedConsoleContext {
+        node,
+        backup_node,
+        group_hash,
+        auth_session,
+        root_vk,
+    })
 }
 
-/// Subscribes `omnidesk-service` to Console's real-time `/api/v1/ws` channel so this host
+/// Subscribes `omnidesk-service` to Console's real-time `/api/v1/console/ws` channel so this host
 /// acts as a LAN Proxy Wake-on-LAN forwarder (`wake_on_lan_dispatched`) and receives L1
 /// `account_netmap_updated` signed topology pushes without restarts.
 fn spawn_console_ws_agent(
     console_url: String,
-    access_token: String,
+    access_token: Arc<RwLock<String>>,
     local_device_id: String,
     data_dir: PathBuf,
+    root_vk: Option<ed25519_dalek::VerifyingKey>,
 ) {
     tokio::spawn(async move {
         use futures_util::StreamExt as _;
@@ -189,9 +233,10 @@ fn spawn_console_ws_agent(
         } else {
             format!("wss://{base}")
         };
-        let ws_url = format!("{ws_base}/api/v1/console/ws?token={access_token}");
 
         loop {
+            let current_tok = access_token.read().clone();
+            let ws_url = format!("{ws_base}/api/v1/console/ws?token={current_tok}");
             if let Ok((mut ws_stream, _)) = tokio_tungstenite::connect_async(&ws_url).await {
                 tracing::info!(device_id = %local_device_id, "Connected host Console WS agent (Proxy WoL + L1 NetMap)");
                 while let Some(Ok(msg)) = ws_stream.next().await {
@@ -247,14 +292,26 @@ fn spawn_console_ws_agent(
                                 && let Ok(signed) = serde_json::from_value::<
                                     omnidesk_proto::SignedNetMap,
                                 >(nm_val.clone())
-                                && let Ok(framed) = omnidesk_proto::encode_frame(&signed)
                             {
-                                let _ = std::fs::create_dir_all(&data_dir);
-                                let _ = std::fs::write(data_dir.join("netmap.cache.bin"), &framed);
-                                tracing::debug!(
-                                    revision = signed.payload.revision,
-                                    "Updated local netmap.cache.bin from L1 Console WS push"
-                                );
+                                let cache_path = data_dir.join("netmap.cache.bin");
+                                if let Some(vk) = root_vk {
+                                    let store = omnidesk_net::NetMapStore::new(vk);
+                                    let now = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map_or(0, |d| d.as_secs() as i64);
+                                    if store.apply_update(signed.clone(), now).is_ok() {
+                                        let _ = store.save_cache(&cache_path);
+                                        tracing::debug!(
+                                            revision = signed.payload.revision,
+                                            "Verified and saved L1 SignedNetMap cache"
+                                        );
+                                    } else {
+                                        tracing::warn!("Rejected unverified L1 SignedNetMap push");
+                                    }
+                                } else if let Ok(raw) = bincode::serialize(&signed) {
+                                    let _ = std::fs::create_dir_all(&data_dir);
+                                    let _ = std::fs::write(&cache_path, raw);
+                                }
                             }
                         }
                         _ => {}
@@ -264,6 +321,142 @@ fn spawn_console_ws_agent(
             tokio::time::sleep(Duration::from_secs(10)).await;
         }
     });
+}
+
+/// Registers this host in Console Fleet, sends 30s hardware/presence heartbeats, applies
+/// `sameAccountOnly` policy directives, and rotates the Console access token every 10 minutes.
+#[allow(clippy::too_many_arguments)]
+fn spawn_console_device_agent(
+    console_url: String,
+    access_token: Arc<RwLock<String>>,
+    initial_refresh_token: Option<String>,
+    runtime: Arc<HostRuntimeState>,
+    identity_pubkey_hex: String,
+    node_id: String,
+    nat_kind_shared: Arc<RwLock<String>>,
+) {
+    tokio::spawn(async move {
+        let Ok(client) = ConsoleNetClient::new(&console_url) else {
+            return;
+        };
+        let mut refresh_tok = initial_refresh_token;
+        let hostname = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| format!("omnidesk-{}", runtime.device_id));
+        let platform = std::env::consts::OS.to_owned();
+        let arch = std::env::consts::ARCH.to_owned();
+        let lan_ip = omnidesk_net::gather_lan_candidates(36588)
+            .into_iter()
+            .next()
+            .map(|a| a.ip().to_string());
+        let lan_subnet_hint = lan_ip.as_deref().and_then(|ip| {
+            let parts: Vec<&str> = ip.split('.').collect();
+            (parts.len() == 4).then(|| format!("{}.{}.{}.0/24", parts[0], parts[1], parts[2]))
+        });
+
+        let reg_payload = serde_json::json!({
+            "deviceId": runtime.device_id,
+            "identityPubkeyHex": identity_pubkey_hex,
+            "alias": hostname,
+            "hostname": hostname,
+            "platform": platform,
+            "osVersion": format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+            "arch": arch,
+            "clientVersion": env!("CARGO_PKG_VERSION"),
+            "lanIp": lan_ip,
+            "lanSubnetHint": lan_subnet_hint,
+        });
+        let tok0 = access_token.read().clone();
+        if let Err(e) = client.register_device(&tok0, &reg_payload).await {
+            tracing::debug!(error = %e, "Console device register skipped or already registered");
+        }
+
+        let mut last_refresh = Instant::now();
+        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            tick.tick().await;
+            if let Some(rt) = refresh_tok.clone()
+                && last_refresh.elapsed() >= Duration::from_secs(10 * 60)
+                && let Ok(refreshed) = client.refresh_session(&rt).await
+            {
+                *access_token.write() = refreshed.access_token;
+                if let Some(next_rt) = refreshed.refresh_token {
+                    refresh_tok = Some(next_rt);
+                }
+                last_refresh = Instant::now();
+            }
+
+            let active_sessions = runtime.controllers.read().len() as u32;
+            let public_ip = runtime
+                .observed_public_addr
+                .read()
+                .as_deref()
+                .and_then(|s| s.split(':').next())
+                .map(ToOwned::to_owned);
+            let nat_kind = nat_kind_shared.read().clone();
+            let hb = serde_json::json!({
+                "deviceId": runtime.device_id,
+                "hostname": hostname,
+                "platform": platform,
+                "arch": arch,
+                "clientVersion": env!("CARGO_PKG_VERSION"),
+                "lanIp": lan_ip,
+                "lanSubnetHint": lan_subnet_hint,
+                "publicIp": public_ip,
+                "connectedNodeId": node_id,
+                "natKind": nat_kind,
+                "activeSessions": active_sessions,
+                "unattendedActive": true,
+                "peerRelayAssist": runtime.policy.read().peer_relay_assist,
+            });
+            let tok = access_token.read().clone();
+            match client.send_device_heartbeat(&tok, &hb).await {
+                Ok(Some(same_acct_only)) => {
+                    runtime.policy.write().allow_same_account_direct = same_acct_only;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::debug!(error = %e, "Console device heartbeat failed");
+                }
+            }
+        }
+    });
+}
+
+async fn run_pair(cli: &Cli) -> Result<(), String> {
+    let (_sk, vk, device_id) = load_or_generate_device_identity(&cli.data_dir)?;
+    let pubkey_hex = hex::encode(vk.as_bytes());
+    let hostname = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| format!("omnidesk-{device_id}"));
+    let client = ConsoleNetClient::new(&cli.console_url)?;
+    let code = client
+        .request_device_pair(
+            &device_id,
+            &pubkey_hex,
+            &hostname,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        )
+        .await?;
+    println!("============================================================");
+    println!("OmniDesk Device Pairing");
+    println!("  Device ID : {device_id}");
+    println!("  Pair Code : {code}");
+    println!("  Console   : {}", cli.console_url);
+    println!("Enter this 8-character code in OmniDesk Console -> Overview.");
+    println!("Waiting up to 180 seconds for approval...");
+    println!("============================================================");
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        if let Ok(Some(group_hash_hex)) = client.poll_device_pair(&code).await {
+            let _ = std::fs::create_dir_all(&cli.data_dir);
+            let _ = std::fs::write(cli.data_dir.join("account_group_hash.txt"), &group_hash_hex);
+            println!("Device {device_id} paired successfully! Group hash persisted.");
+            return Ok(());
+        }
+    }
+    Err("Pairing timed out after 180 seconds".into())
 }
 
 fn open_host_capture_and_input() -> (Box<dyn FrameSource>, Box<dyn InputSink>, u32, u32, bool) {
@@ -586,6 +779,20 @@ struct HostRuntimePolicy {
     allow_file_transfer: bool,
     #[serde(default)]
     auto_lock_on_disconnect: bool,
+    #[serde(default)]
+    require_2fa: bool,
+    #[serde(default = "default_true")]
+    peer_relay_assist: bool,
+    #[serde(default = "default_max_peer_relay_mbps")]
+    max_peer_relay_mbps: u32,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_peer_relay_mbps() -> u32 {
+    4
 }
 
 impl HostRuntimePolicy {
@@ -606,6 +813,9 @@ impl HostRuntimePolicy {
             allow_clipboard_sync: true,
             allow_file_transfer: true,
             auto_lock_on_disconnect: cli.auto_lock_on_disconnect,
+            require_2fa: false,
+            peer_relay_assist: true,
+            max_peer_relay_mbps: 4,
         }
     }
 
@@ -679,6 +889,10 @@ impl HostRuntimeState {
                 allow_remote_input,
                 allow_clipboard_sync,
                 allow_file_transfer,
+                auto_lock_on_disconnect,
+                require_2fa,
+                peer_relay_assist,
+                max_peer_relay_mbps,
             } => {
                 let mut kick_all = false;
                 {
@@ -700,6 +914,18 @@ impl HostRuntimeState {
                     }
                     if let Some(v) = allow_file_transfer {
                         p.allow_file_transfer = v;
+                    }
+                    if let Some(v) = auto_lock_on_disconnect {
+                        p.auto_lock_on_disconnect = v;
+                    }
+                    if let Some(v) = require_2fa {
+                        p.require_2fa = v;
+                    }
+                    if let Some(v) = peer_relay_assist {
+                        p.peer_relay_assist = v;
+                    }
+                    if let Some(v) = max_peer_relay_mbps {
+                        p.max_peer_relay_mbps = v.clamp(1, 1000);
                     }
                     p.save(&self.data_dir);
                 }
@@ -853,16 +1079,10 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
             (generated, format!("file:{code_file}"))
         }
     };
-    let (node, group_hash, console_token) =
-        resolve_console_node(cli, &format!("omnidesk-host-{device_id}")).await?;
-    if let Some(tok) = console_token {
-        spawn_console_ws_agent(
-            cli.console_url.clone(),
-            tok,
-            device_id.clone(),
-            cli.data_dir.clone(),
-        );
-    }
+    let resolved = resolve_console_node(cli, &format!("omnidesk-host-{device_id}")).await?;
+    let node = resolved.node;
+    let backup_node = resolved.backup_node;
+    let group_hash = resolved.group_hash;
     let ipc_token = load_or_generate_ipc_token()?;
     let initial_policy = HostRuntimePolicy::load_or_default(&cli.data_dir, cli);
     let (disconnect_tx, mut disconnect_rx) = watch::channel(0u64);
@@ -880,6 +1100,29 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
         pty_manager: PersistentPtyManager::new(),
         disconnect_tx,
     });
+    let nat_kind_shared = Arc::new(RwLock::new("unknown".to_owned()));
+    let shared_console_token = resolved
+        .auth_session
+        .as_ref()
+        .map(|a| Arc::new(RwLock::new(a.access_token.clone())));
+    if let (Some(auth), Some(tok_arc)) = (&resolved.auth_session, &shared_console_token) {
+        spawn_console_ws_agent(
+            cli.console_url.clone(),
+            Arc::clone(tok_arc),
+            device_id.clone(),
+            cli.data_dir.clone(),
+            resolved.root_vk,
+        );
+        spawn_console_device_agent(
+            cli.console_url.clone(),
+            Arc::clone(tok_arc),
+            auth.refresh_token.clone(),
+            Arc::clone(&runtime),
+            hex::encode(_vk.as_bytes()),
+            node.node_id.clone(),
+            Arc::clone(&nat_kind_shared),
+        );
+    }
     spawn_daemon_ipc_server(Arc::clone(&runtime));
     let peer_relay = BlindPeerRelayNode::from_pubkey_bytes(&node.node_pubkey, 8)
         .ok()
@@ -906,8 +1149,11 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                 .map_err(|e| e.to_string())?,
         );
         let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
-        let (nat_profile, _) =
-            probe_nat_profile(&socket, node.addr, node.stun_alt_addr(), local_port).await;
+        let stun_alt = node
+            .stun_alt_addr()
+            .or_else(|| backup_node.as_ref().map(|b| b.addr));
+        let (nat_profile, _) = probe_nat_profile(&socket, node.addr, stun_alt, local_port).await;
+        *nat_kind_shared.write() = format!("{:?}", nat_profile.mapping);
         let (obs_addr, host_cert) = register_with_signal_server_with_options(
             &socket,
             node.addr,
@@ -1037,6 +1283,28 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                 let mut cursor_cache = CursorShapeCache::default();
                 let mut last_cursor_state: Option<(u64, i32, i32, bool)> = None;
                 let mut resolution_modified = false;
+                let mut sas_ctrl_down = false;
+                let mut sas_alt_down = false;
+
+                if let Some(tok_arc) = &shared_console_token
+                    && let Ok(c) = ConsoleNetClient::new(&cli.console_url)
+                {
+                    let tok = tok_arc.read().clone();
+                    let peer_id = session.peer_device_id.clone();
+                    let transport_str = match &session.path {
+                        P2pTransportPath::DirectUdp(_) => "direct_udp",
+                        P2pTransportPath::BlindRelay { .. } => "blind_relay",
+                    };
+                    let _ = c
+                        .report_session_event(
+                            &tok,
+                            &device_id,
+                            "session.started",
+                            Some(transport_str),
+                            &format!("Controller {peer_id} authenticated ({auth_method})"),
+                        )
+                        .await;
+                }
 
                 let session_id_str = session.session_id.to_string();
                 let path_desc = format!("{:?}", session.path);
@@ -1165,11 +1433,14 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                                 enc_w = d.width;
                                 enc_h = d.height;
                                 input_sink.set_capture_dimensions(enc_w, enc_h);
+                                input_sink.set_monitor_origin(d.x, d.y);
                                 encoder = TileDeltaEncoder::new(enc_w, enc_h);
                                 frame_seq = 0;
                                 tracing::info!(
                                     session_id = %session.session_id,
                                     display_id,
+                                    origin_x = d.x,
+                                    origin_y = d.y,
                                     width = enc_w,
                                     height = enc_h,
                                     "Switched active host display"
@@ -1366,10 +1637,28 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                             | SessionMessage::PointerWheel { .. }
                             | SessionMessage::KeyEvent { .. }),
                         ) => {
-                            if runtime.policy.read().allow_remote_input
-                                && let Err(e) = input_sink.dispatch(&ev)
-                            {
-                                tracing::warn!(error = %e, "Input dispatch failed");
+                            if runtime.policy.read().allow_remote_input {
+                                if let SessionMessage::KeyEvent {
+                                    scancode, pressed, ..
+                                } = &ev
+                                {
+                                    match *scancode {
+                                        0x1D | 0xE01D => sas_ctrl_down = *pressed,
+                                        0x38 | 0xE038 => sas_alt_down = *pressed,
+                                        0x53 | 0xE053
+                                            if *pressed && sas_ctrl_down && sas_alt_down =>
+                                        {
+                                            if let Err(e) = input_sink.send_sas() {
+                                                tracing::warn!(error = %e, "SendSAS Ctrl+Alt+Del failed");
+                                            }
+                                            continue;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if let Err(e) = input_sink.dispatch(&ev) {
+                                    tracing::warn!(error = %e, "Input dispatch failed");
+                                }
                             }
                         }
                         Ok(SessionMessage::TunnelOpen {
@@ -1911,7 +2200,7 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                                                 },
                                             )
                                             .await;
-                                            for ch in chunks {
+                                            for (idx, ch) in chunks.into_iter().enumerate() {
                                                 send_file_plane_message(
                                                     &mut session,
                                                     bulk_lane.as_ref(),
@@ -1925,6 +2214,14 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                                                     },
                                                 )
                                                 .await;
+                                                if idx % 4 == 3 {
+                                                    let delay_ms =
+                                                        if bulk_lane.is_some() { 2 } else { 4 };
+                                                    tokio::time::sleep(Duration::from_millis(
+                                                        delay_ms,
+                                                    ))
+                                                    .await;
+                                                }
                                             }
                                             send_file_plane_message(
                                                 &mut session,
@@ -1995,6 +2292,25 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                     .controllers
                     .write()
                     .retain(|c| c.session_id != session_id_str);
+                if let Some(tok_arc) = &shared_console_token
+                    && let Ok(c) = ConsoleNetClient::new(&cli.console_url)
+                {
+                    let tok = tok_arc.read().clone();
+                    let peer_id = session.peer_device_id.clone();
+                    let transport_str = match &session.path {
+                        P2pTransportPath::DirectUdp(_) => "direct_udp",
+                        P2pTransportPath::BlindRelay { .. } => "blind_relay",
+                    };
+                    let _ = c
+                        .report_session_event(
+                            &tok,
+                            &device_id,
+                            "session.ended",
+                            Some(transport_str),
+                            &format!("Controller {peer_id} disconnected from host {device_id}"),
+                        )
+                        .await;
+                }
             }
             Err(e) => {
                 tracing::warn!(error = %e, "Incoming session attempt failed; re-registering");
@@ -2005,8 +2321,9 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
 
 async fn run_connect(cli: &Cli, target_device_id: &str) -> Result<(), String> {
     let (sk, _vk, my_id) = load_or_generate_device_identity(&cli.data_dir)?;
-    let (node, group_hash, _) =
-        resolve_console_node(cli, &format!("omnidesk-ctrl-{my_id}")).await?;
+    let resolved = resolve_console_node(cli, &format!("omnidesk-ctrl-{my_id}")).await?;
+    let node = resolved.node;
+    let group_hash = resolved.group_hash;
     println!(
         "[CTRL] Console {} -> SignedNetMap node {} ({})",
         cli.console_url, node.node_id, node.addr
@@ -2143,7 +2460,9 @@ async fn run_connect(cli: &Cli, target_device_id: &str) -> Result<(), String> {
 
 async fn run_rdp_tunnel(cli: &Cli, target_device_id: &str) -> Result<(), String> {
     let (sk, _vk, my_id) = load_or_generate_device_identity(&cli.data_dir)?;
-    let (node, group_hash, _) = resolve_console_node(cli, &format!("omnidesk-rdp-{my_id}")).await?;
+    let resolved = resolve_console_node(cli, &format!("omnidesk-rdp-{my_id}")).await?;
+    let node = resolved.node;
+    let group_hash = resolved.group_hash;
     let listener = TcpListener::bind(("127.0.0.1", cli.local_port))
         .await
         .map_err(|e| format!("bind 127.0.0.1:{} failed: {e}", cli.local_port))?;
@@ -2214,6 +2533,14 @@ async fn main() {
     if cli.status {
         let json = serde_json::to_string(&supervisor.snapshot()).unwrap_or_default();
         println!("{json}");
+        return;
+    }
+
+    if cli.pair {
+        if let Err(e) = run_pair(&cli).await {
+            eprintln!("Device pairing failed: {e}");
+            std::process::exit(1);
+        }
         return;
     }
 

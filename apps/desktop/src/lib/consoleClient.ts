@@ -191,6 +191,32 @@ export const accountServerApi = {
       }),
     }),
 
+  refresh: (baseUrl: string, refreshToken: string) =>
+    fetchAccountJson<AccountAuthTokens>(baseUrl, '/api/v1/auth/refresh', {
+      method: 'POST',
+      body: JSON.stringify({ refreshToken }),
+    }),
+
+  reportSessionEvent: (
+    baseUrl: string,
+    token: string,
+    payload: {
+      targetDeviceId: string;
+      eventKind: string;
+      transportMode?: string;
+      summary: string;
+    },
+  ) =>
+    fetchAccountJson<unknown>(
+      baseUrl,
+      '/api/v1/sessions/report',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      token,
+    ),
+
   getProfile: (baseUrl: string, token: string) =>
     fetchAccountJson<AccountUserProfile>(baseUrl, '/api/v1/account/profile', {}, token),
 
