@@ -296,13 +296,16 @@ impl X11FrameSource {
 
     fn refresh_native_geometry(&mut self) {
         use x11rb::protocol::xproto::ConnectionExt as _;
-        if let Ok(cookie) = self.conn.get_geometry(self.root)
-            && let Ok(geom) = cookie.reply()
-            && geom.width >= 320
-            && geom.height >= 200
-        {
-            self.native_w = geom.width;
-            self.native_h = geom.height;
+        let dims = self
+            .conn
+            .get_geometry(self.root)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .filter(|g| g.width >= 320 && g.height >= 200)
+            .map(|g| (g.width, g.height));
+        if let Some((w, h)) = dims {
+            self.native_w = w;
+            self.native_h = h;
             self.ensure_shm_matches_native();
         }
     }
