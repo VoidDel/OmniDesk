@@ -11,6 +11,7 @@ import i18n, { systemLang } from '../i18n';
 import { api, type VaultEntry, type VaultProtocol } from '../lib/api';
 import {
   accountServerApi,
+  ConsoleApiError,
   mapNetMapToMetrics,
   type AccountUserProfile,
   type AccountWsEvent,
@@ -25,6 +26,29 @@ export type SettingsTab = 'general' | 'appearance' | 'network' | 'security' | 'a
 let nextToastId = 1;
 export const LEGACY_ACCOUNT_STORAGE_KEY = 'omnidesk.desktop.account.v1';
 const RECENT_CONNECTIONS_STORAGE_KEY = 'omnidesk.desktop.recent-connections.v1';
+const LAST_ACTIVITY_STORAGE_KEY = 'omnidesk.desktop.last-activity.v1';
+export const SESSION_INACTIVITY_LIMIT_MS = 7 * 24 * 60 * 60 * 1000;
+
+let inFlightAccountRefresh: Promise<string | null> | null = null;
+
+function loadLastActivityAt(): number {
+  try {
+    const raw = globalThis.localStorage?.getItem(LAST_ACTIVITY_STORAGE_KEY);
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  } catch {
+    // Ignore storage unavailability
+  }
+  return Date.now();
+}
+
+function saveLastActivityAt(ts: number) {
+  try {
+    globalThis.localStorage?.setItem(LAST_ACTIVITY_STORAGE_KEY, String(ts));
+  } catch {
+    // Ignore storage unavailability
+  }
+}
 
 export interface RecentConnectionRecord {
   id: string;
@@ -165,6 +189,8 @@ export interface AppStore {
   accountWsConnected: boolean;
   pendingBrowserAuthStates: string[];
   browserAuthWaiting: boolean;
+  lastAccountRefreshAt: number;
+  lastActivityAt: number;
   toasts: ToastItem[];
   recordRecentConnection: (entry: Omit<RecentConnectionRecord, 'id' | 'lastConnectedAt'>) => void;
   renameRecentConnection: (id: string, alias: string) => void;
@@ -183,7 +209,8 @@ export interface AppStore {
     user: AccountUserProfile,
     refreshToken?: string | null,
   ) => Promise<void>;
-  refreshAccountToken: () => Promise<string | null>;
+  refreshAccountToken: (opts?: { silent?: boolean }) => Promise<string | null>;
+  markUserActivity: () => void;
   withValidAccountToken: <T>(fn: (token: string) => Promise<T>) => Promise<T>;
   syncCloudVault: (opts?: { silent?: boolean; pushLocal?: boolean }) => Promise<VaultEntry[] | null>;
   setAccountUser: (user: AccountUserProfile) => void;
@@ -274,6 +301,8 @@ export const useApp = create<AppStore>((set, get) => ({
   accountWsConnected: false,
   pendingBrowserAuthStates: [],
   browserAuthWaiting: false,
+  lastAccountRefreshAt: 0,
+  lastActivityAt: loadLastActivityAt(),
   toasts: [],
 
   recordRecentConnection: (entry) => {
@@ -383,6 +412,8 @@ export const useApp = create<AppStore>((set, get) => ({
 
   applyAccountSession: async (consoleUrl, accountToken, accountUser, refreshToken) => {
     const nextRefresh = refreshToken !== undefined ? refreshToken : get().accountRefreshToken;
+    const now = Date.now();
+    saveLastActivityAt(now);
     await api.saveAccountSession<PersistedAccountSession>({
       consoleUrl,
       accountToken,
@@ -394,31 +425,65 @@ export const useApp = create<AppStore>((set, get) => ({
       accountToken,
       accountRefreshToken: nextRefresh ?? null,
       accountUser,
+      lastAccountRefreshAt: now,
+      lastActivityAt: now,
     });
     await get().syncAccountNodes();
     void get().syncCloudVault({ silent: true });
   },
 
-  refreshAccountToken: async () => {
-    const { consoleUrl, accountRefreshToken } = get();
+  markUserActivity: () => {
+    const now = Date.now();
+    if (now - get().lastActivityAt < 30_000) return;
+    saveLastActivityAt(now);
+    set({ lastActivityAt: now });
+  },
+
+  refreshAccountToken: async (opts) => {
+    if (inFlightAccountRefresh) {
+      return inFlightAccountRefresh;
+    }
+    const { consoleUrl, accountRefreshToken, activeSession, lastActivityAt } = get();
     if (!accountRefreshToken) return null;
-    try {
-      const refreshed = await accountServerApi.refresh(consoleUrl, accountRefreshToken);
-      await api.saveAccountSession<PersistedAccountSession>({
-        consoleUrl,
-        accountToken: refreshed.accessToken,
-        refreshToken: refreshed.refreshToken,
-        accountUser: refreshed.user,
-      });
-      set({
-        accountToken: refreshed.accessToken,
-        accountRefreshToken: refreshed.refreshToken,
-        accountUser: refreshed.user,
-      });
-      return refreshed.accessToken;
-    } catch {
+
+    if (!activeSession && Date.now() - lastActivityAt >= SESSION_INACTIVITY_LIMIT_MS) {
+      get().signOutAccount();
+      get().notify('已连续 7 天未使用，账号已自动退出登录', 'warn');
       return null;
     }
+
+    const task = (async () => {
+      try {
+        const refreshed = await accountServerApi.refresh(consoleUrl, accountRefreshToken);
+        const now = Date.now();
+        await api.saveAccountSession<PersistedAccountSession>({
+          consoleUrl,
+          accountToken: refreshed.accessToken,
+          refreshToken: refreshed.refreshToken,
+          accountUser: refreshed.user,
+        });
+        set({
+          accountToken: refreshed.accessToken,
+          accountRefreshToken: refreshed.refreshToken,
+          accountUser: refreshed.user,
+          lastAccountRefreshAt: now,
+        });
+        return refreshed.accessToken;
+      } catch (err) {
+        if (err instanceof ConsoleApiError && (err.status === 401 || err.status === 403)) {
+          get().signOutAccount();
+          if (!opts?.silent || err.status === 401 || err.status === 403) {
+            get().notify('连续 7 天未使用或登录会话已失效，已自动退出登录，请重新登录', 'warn');
+          }
+        }
+        return null;
+      } finally {
+        inFlightAccountRefresh = null;
+      }
+    })();
+
+    inFlightAccountRefresh = task;
+    return task;
   },
 
   withValidAccountToken: async (fn) => {
@@ -430,12 +495,15 @@ export const useApp = create<AppStore>((set, get) => ({
       return await fn(token);
     } catch (err) {
       if (!isTokenExpiredError(err)) throw err;
-      const renewed = await get().refreshAccountToken();
+      const hadRefreshToken = Boolean(get().accountRefreshToken);
+      const renewed = await get().refreshAccountToken({ silent: true });
       if (renewed) {
         return await fn(renewed);
       }
-      get().signOutAccount();
-      get().notify('账号登录已过期，请在「我的设备」重新登录', 'warn');
+      if (!hadRefreshToken && get().accountToken) {
+        get().signOutAccount();
+        get().notify('账号登录已过期，请在「我的设备」重新登录', 'warn');
+      }
       throw err;
     }
   },
@@ -574,6 +642,7 @@ export const useApp = create<AppStore>((set, get) => ({
   },
 
   startRemoteSession: async (targetId, accessCode) => {
+    get().markUserActivity();
     const { consoleUrl, accountToken, accountUser, notify } = get();
     const sessionId = await api.openRemoteSession(targetId, accessCode, {
       consoleUrl,

@@ -129,6 +129,7 @@ impl Cli {
             username: self.username.clone(),
             password: self.password.clone(),
             access_token: None,
+            shared_access_token: None,
             group_hash: None,
             access_password: self.access_password.clone(),
             allow_control: self.allow_control,

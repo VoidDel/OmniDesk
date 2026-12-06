@@ -421,6 +421,8 @@ pub struct AppState {
     pub tunnel_listeners: Mutex<HashMap<u16, tauri::async_runtime::JoinHandle<()>>>,
     pub pacer: Mutex<ScavengerPacer>,
     pub host_reload_tx: tokio::sync::watch::Sender<u64>,
+    pub active_account_identity: RwLock<Option<(String, String)>>,
+    pub live_console_token: Arc<RwLock<String>>,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -554,6 +556,8 @@ impl AppState {
                 120_000,
             )),
             host_reload_tx: tokio::sync::watch::channel(0u64).0,
+            active_account_identity: RwLock::new(None),
+            live_console_token: Arc::new(RwLock::new(String::new())),
         }
     }
 }
@@ -675,10 +679,11 @@ fn legacy_account_session_path() -> std::path::PathBuf {
 
 fn read_persisted_account_session(
     state: &AppState,
-) -> (String, Option<String>, Option<[u8; 32]>) {
+) -> (String, Option<String>, Option<[u8; 32]>, Option<String>) {
     let mut console_url = state.settings.read().network.console_url.clone();
     let mut access_token: Option<String> = None;
     let mut group_hash: Option<[u8; 32]> = None;
+    let mut user_id: Option<String> = None;
 
     if let Ok(blob) = std::fs::read(account_session_path())
         && let Ok(plain) = open_vault_blob(&state.vault_key_phrase, &blob)
@@ -697,6 +702,14 @@ fn read_persisted_account_session(
             .filter(|s| !s.trim().is_empty())
         {
             access_token = Some(t.trim().to_owned());
+        }
+        if let Some(uid) = val
+            .get("accountUser")
+            .and_then(|u| u.get("id"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            user_id = Some(uid.trim().to_owned());
         }
         if let Some(gh_hex) = val
             .get("accountUser")
@@ -721,14 +734,14 @@ fn read_persisted_account_session(
             }
         }
     }
-    (console_url, access_token, group_hash)
+    (console_url, access_token, group_hash, user_id)
 }
 
 #[tauri::command]
 async fn get_network_status(
     state: State<'_, Arc<AppState>>,
 ) -> Result<NetworkStatusPayload, String> {
-    let (console_url, access_token_opt, _) = read_persisted_account_session(&state);
+    let (console_url, access_token_opt, _, _) = read_persisted_account_session(&state);
     let mut nodes = Vec::new();
     let mut observed_addr = None;
     let mut nat_kind = "unknown".to_owned();
@@ -870,6 +883,28 @@ fn save_account_session(
     let _ = std::fs::remove_file(legacy_account_session_path());
     match session {
         Some(val) => {
+            let new_console = val
+                .get("consoleUrl")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| state.settings.read().network.console_url.clone());
+            let new_uid = val
+                .get("accountUser")
+                .and_then(|u| u.get("id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let new_tok = val
+                .get("accountToken")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned();
+            let new_identity = new_uid.map(|uid| (new_console, uid));
+
             let plain = serde_json::to_vec(&val).map_err(|e| e.to_string())?;
             let blob = seal_vault_blob(&state.vault_key_phrase, &plain)
                 .map_err(|e| format!("failed to encrypt account session: {e}"))?;
@@ -879,7 +914,19 @@ fn save_account_session(
                 use std::os::unix::fs::PermissionsExt;
                 let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
             }
-            state.host_reload_tx.send_modify(|g| *g = g.wrapping_add(1));
+
+            // Always update the in-memory live token immediately so background WS/heartbeat
+            // picks up silent refreshes without restarting the embedded host runtime.
+            *state.live_console_token.write() = new_tok;
+            let identity_changed = {
+                let mut guard = state.active_account_identity.write();
+                let changed = *guard != new_identity;
+                *guard = new_identity;
+                changed
+            };
+            if identity_changed {
+                state.host_reload_tx.send_modify(|g| *g = g.wrapping_add(1));
+            }
             Ok(())
         }
         None => {
@@ -891,7 +938,16 @@ fn save_account_session(
             let data_dir = desktop_data_dir();
             let _ = std::fs::remove_file(data_dir.join("netmap.cache.bin"));
             let _ = std::fs::remove_file(data_dir.join("account_group_hash.txt"));
-            state.host_reload_tx.send_modify(|g| *g = g.wrapping_add(1));
+            state.live_console_token.write().clear();
+            let identity_changed = {
+                let mut guard = state.active_account_identity.write();
+                let changed = guard.is_some();
+                *guard = None;
+                changed
+            };
+            if identity_changed {
+                state.host_reload_tx.send_modify(|g| *g = g.wrapping_add(1));
+            }
             Ok(())
         }
     }
@@ -4477,12 +4533,20 @@ fn spawn_embedded_host_worker(state: Arc<AppState>) {
 
         loop {
             let settings = state.settings.read().clone();
-            let (console_url, access_token, group_hash) = read_persisted_account_session(&state);
+            let (console_url, access_token, group_hash, user_id) =
+                read_persisted_account_session(&state);
+            *state.active_account_identity.write() =
+                user_id.map(|uid| (console_url.clone(), uid));
+            *state.live_console_token.write() = access_token.clone().unwrap_or_default();
+            let shared_access_token = access_token
+                .as_ref()
+                .map(|_| Arc::clone(&state.live_console_token));
             let cfg = omnidesk_service::host_runtime::HostDaemonConfig {
                 console_url,
                 username: None,
                 password: None,
                 access_token,
+                shared_access_token,
                 group_hash,
                 access_password: None,
                 allow_control: settings.security.allow_incoming_control,

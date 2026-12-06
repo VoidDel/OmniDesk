@@ -15,7 +15,7 @@ import { SettingsView } from './features/settings/SettingsView';
 import { ResizeEdges, Sidebar, StatusBar, TitleBar } from './features/shell/Chrome';
 import { buildAccountWsUrl, type AccountWsEvent } from './lib/consoleClient';
 import { applyTheme } from './lib/theme';
-import { useApp } from './store/app';
+import { SESSION_INACTIVITY_LIMIT_MS, useApp } from './store/app';
 
 export function App({ platform }: { platform: Platform }) {
   const { t } = useTranslation();
@@ -25,6 +25,9 @@ export function App({ platform }: { platform: Platform }) {
   const appearance = useApp((s) => s.settings.appearance);
   const consoleUrl = useApp((s) => s.consoleUrl);
   const accountToken = useApp((s) => s.accountToken);
+  const accountRefreshToken = useApp((s) => s.accountRefreshToken);
+  const refreshAccountToken = useApp((s) => s.refreshAccountToken);
+  const markUserActivity = useApp((s) => s.markUserActivity);
   const syncAccountNodes = useApp((s) => s.syncAccountNodes);
   const refreshNetworkStatus = useApp((s) => s.refreshNetworkStatus);
   const handleAccountWsEvent = useApp((s) => s.handleAccountWsEvent);
@@ -96,6 +99,48 @@ export function App({ platform }: { platform: Platform }) {
       unlisten?.();
     };
   }, [connectTo]);
+
+  useEffect(() => {
+    const onActive = () => markUserActivity();
+    window.addEventListener('pointerdown', onActive, { passive: true });
+    window.addEventListener('keydown', onActive, { passive: true });
+    window.addEventListener('focus', onActive);
+    return () => {
+      window.removeEventListener('pointerdown', onActive);
+      window.removeEventListener('keydown', onActive);
+      window.removeEventListener('focus', onActive);
+    };
+  }, [markUserActivity]);
+
+  useEffect(() => {
+    if (!accountToken || !accountRefreshToken) return;
+    const REFRESH_INTERVAL_MS = 10 * 60 * 1000;
+    const checkAndRenew = () => {
+      const s = useApp.getState();
+      if (!s.accountToken || !s.accountRefreshToken) return;
+      if (!s.activeSession && Date.now() - s.lastActivityAt >= SESSION_INACTIVITY_LIMIT_MS) {
+        s.signOutAccount();
+        s.notify('已连续 7 天未使用，账号已自动退出登录', 'warn');
+        return;
+      }
+      if (Date.now() - s.lastAccountRefreshAt >= REFRESH_INTERVAL_MS) {
+        void refreshAccountToken({ silent: true });
+      }
+    };
+    const timer = window.setInterval(checkAndRenew, REFRESH_INTERVAL_MS);
+    const onResume = () => {
+      if (document.visibilityState === 'visible') {
+        checkAndRenew();
+      }
+    };
+    window.addEventListener('focus', checkAndRenew);
+    document.addEventListener('visibilitychange', onResume);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', checkAndRenew);
+      document.removeEventListener('visibilitychange', onResume);
+    };
+  }, [accountToken, accountRefreshToken, refreshAccountToken]);
 
   useEffect(() => {
     if (!accountToken) return;

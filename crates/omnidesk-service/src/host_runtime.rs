@@ -50,6 +50,7 @@ pub struct HostDaemonConfig {
     pub username: Option<String>,
     pub password: Option<String>,
     pub access_token: Option<String>,
+    pub shared_access_token: Option<Arc<RwLock<String>>>,
     pub group_hash: Option<[u8; 32]>,
     pub access_password: Option<String>,
     pub allow_control: bool,
@@ -1235,10 +1236,15 @@ pub async fn run_host_daemon_with_reload(
     *runtime.signal_server.write() = node.addr.to_string();
 
     let nat_kind_shared = Arc::new(RwLock::new("unknown".to_owned()));
-    let shared_console_token = resolved
-        .auth_session
-        .as_ref()
-        .map(|a| Arc::new(RwLock::new(a.access_token.clone())))
+    let shared_console_token = cfg
+        .shared_access_token
+        .clone()
+        .or_else(|| {
+            resolved
+                .auth_session
+                .as_ref()
+                .map(|a| Arc::new(RwLock::new(a.access_token.clone())))
+        })
         .or_else(|| {
             cfg.access_token
                 .as_ref()

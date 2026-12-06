@@ -141,6 +141,18 @@ export function mapNetMapToMetrics(
   });
 }
 
+export class ConsoleApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'ConsoleApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
 async function fetchAccountJson<T>(
   baseUrl: string,
   path: string,
@@ -163,7 +175,7 @@ async function fetchAccountJson<T>(
   }
   const body = await resp.json().catch(() => ({ error: resp.statusText }));
   if (!resp.ok) {
-    throw new Error(body?.error ?? `HTTP ${resp.status}`);
+    throw new ConsoleApiError(body?.error ?? `HTTP ${resp.status}`, resp.status, body?.code);
   }
   return body as T;
 }
