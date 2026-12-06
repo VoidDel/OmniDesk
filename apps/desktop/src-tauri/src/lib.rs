@@ -1120,7 +1120,6 @@ async fn poll_session_frame(
 
             let t0 = Instant::now();
             let is_kf = live.seq == 0 || live.force_keyframe;
-            live.force_keyframe = false;
             live.session
                 .send_message(&SessionMessage::RequestFrame { keyframe: is_kf })
                 .await?;
@@ -1138,6 +1137,7 @@ async fn poll_session_frame(
                     chroma,
                     ..
                 } => {
+                    live.force_keyframe = false;
                     live.width = width;
                     live.height = height;
                     let dirty_tiles = tiles.len();

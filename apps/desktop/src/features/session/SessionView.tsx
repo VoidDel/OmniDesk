@@ -180,25 +180,22 @@ export function SessionView({
   useEffect(() => {
     let active = true;
     const pump = async () => {
+      // Ensure a full keyframe is delivered whenever this Canvas mounts (e.g. StrictMode remount).
+      await api.requestSessionKeyframe(sessionId).catch(() => {});
       while (active) {
         try {
           const frame = await api.pollSessionFrame(sessionId);
           if (!active) return;
-          setTelemetry(frame.telemetry);
-          if (typeof frame.netRttMs === 'number') setNetRttMs(frame.netRttMs);
-          if (typeof frame.frameMs === 'number') setFrameMs(frame.frameMs);
-          setPrivacyOn(frame.privacyActive);
-          if (frame.displays.length > 0) {
-            setDisplays(frame.displays);
-          }
-          setMessages((prev) =>
-            frame.messages.length !== prev.length ? frame.messages : prev,
-          );
           const canvas = canvasRef.current;
           let drewSomething = false;
           if (canvas) {
-            if (canvas.width !== frame.telemetry.width) canvas.width = frame.telemetry.width;
-            if (canvas.height !== frame.telemetry.height) canvas.height = frame.telemetry.height;
+            const needResize =
+              canvas.width !== frame.telemetry.width ||
+              canvas.height !== frame.telemetry.height;
+            if (needResize) {
+              canvas.width = frame.telemetry.width;
+              canvas.height = frame.telemetry.height;
+            }
             const ctx = canvas.getContext('2d', { alpha: false });
             if (ctx) {
               // Fast incremental dirty-tile path (avoids 47MB full-frame IPC on 4K/5K displays!)
@@ -224,9 +221,22 @@ export function SessionView({
                     0,
                   );
                 }
+              } else if (needResize) {
+                // Canvas was just resized/cleared by browser; request a fresh keyframe to fill it.
+                await api.requestSessionKeyframe(sessionId).catch(() => {});
               }
             }
           }
+          setTelemetry(frame.telemetry);
+          if (typeof frame.netRttMs === 'number') setNetRttMs(frame.netRttMs);
+          if (typeof frame.frameMs === 'number') setFrameMs(frame.frameMs);
+          setPrivacyOn(frame.privacyActive);
+          if (frame.displays.length > 0) {
+            setDisplays(frame.displays);
+          }
+          setMessages((prev) =>
+            frame.messages.length !== prev.length ? frame.messages : prev,
+          );
           await new Promise((r) => window.setTimeout(r, drewSomething ? 8 : 35));
           continue;
         } catch {
@@ -568,8 +578,6 @@ export function SessionView({
           <canvas
             ref={canvasRef}
             tabIndex={0}
-            width={telemetry?.width ?? 1280}
-            height={telemetry?.height ?? 720}
             style={(() => {
               const fw = telemetry?.width ?? 1280;
               const fh = telemetry?.height ?? 720;
