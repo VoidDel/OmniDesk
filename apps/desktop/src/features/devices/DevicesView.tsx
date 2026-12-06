@@ -9,8 +9,6 @@ import { api, type VaultEntry, type VaultProtocol } from '../../lib/api';
 import { useApp } from '../../store/app';
 import { DEFAULT_PORT, PROTOCOL_ICON } from './protocol';
 
-type FilterProto = 'all' | VaultProtocol;
-
 interface Draft {
   alias: string;
   protocol: VaultProtocol;
@@ -36,7 +34,6 @@ export function DevicesView() {
   const accountToken = useApp((s) => s.accountToken);
   const syncCloudVault = useApp((s) => s.syncCloudVault);
   const [entries, setEntries] = useState<VaultEntry[]>([]);
-  const [filter, setFilter] = useState<FilterProto>('all');
   const [query, setQuery] = useState('');
   const [draft, setDraft] = useState<Draft | null>(null);
   const [renaming, setRenaming] = useState<VaultEntry | null>(null);
@@ -58,21 +55,21 @@ export function DevicesView() {
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
     return entries
-      .filter((e) => filter === 'all' || e.protocol === filter)
       .filter((e) => !q || `${e.alias} ${e.target} ${e.username} ${e.tags.join(' ')}`.toLowerCase().includes(q))
       .sort((a, b) => Number(b.favorite) - Number(a.favorite) || a.alias.localeCompare(b.alias));
-  }, [entries, filter, query]);
+  }, [entries, query]);
 
   const favoriteEntries = useMemo(() => visible.filter((e) => e.favorite), [visible]);
 
-  const connectEntry = (e: VaultEntry) => {
+  const connectEntry = (e: VaultEntry, proto: VaultProtocol = e.protocol) => {
+    const host = e.target.trim().replace(/^(omnidesk|rdp|ssh|sftp):\/\//i, '');
     const userPrefix = e.username ? `${e.username}@` : '';
     const addr =
-      e.protocol === 'ssh'
-        ? `ssh://${userPrefix}${e.target}:${e.port}`
-        : e.protocol === 'rdp'
-          ? `rdp://${userPrefix}${e.target}:${e.port}`
-          : e.target;
+      proto === 'ssh'
+        ? `ssh://${userPrefix}${host}${e.protocol === 'ssh' && e.port ? `:${e.port}` : ''}`
+        : proto === 'rdp'
+          ? `rdp://${userPrefix}${host}${e.protocol === 'rdp' && e.port ? `:${e.port}` : ''}`
+          : host;
     void connectTo(addr, e.password?.trim() || undefined);
   };
 
@@ -171,9 +168,32 @@ export function DevicesView() {
           >
             <Icon name="trash" />
           </button>
-          <button type="button" className="btn outline" onClick={() => connectEntry(e)}>
-            <Icon name={e.protocol === 'ssh' ? 'terminal' : 'play'} />
-            <span>{e.protocol === 'ssh' ? t('devices.openTerminal') : t('devices.connect')}</span>
+          <button
+            type="button"
+            className="iconbtn fav-proto-primary"
+            title="OmniDesk 远程控制"
+            aria-label={`OmniDesk 连接 ${e.alias}`}
+            onClick={() => connectEntry(e, 'desk')}
+          >
+            <Icon name={PROTOCOL_ICON.desk} />
+          </button>
+          <button
+            type="button"
+            className="iconbtn"
+            title="RDP 远程桌面"
+            aria-label={`RDP 连接 ${e.alias}`}
+            onClick={() => connectEntry(e, 'rdp')}
+          >
+            <Icon name={PROTOCOL_ICON.rdp} />
+          </button>
+          <button
+            type="button"
+            className="iconbtn"
+            title="SSH 终端"
+            aria-label={`SSH 连接 ${e.alias}`}
+            onClick={() => connectEntry(e, 'ssh')}
+          >
+            <Icon name={PROTOCOL_ICON.ssh} />
           </button>
         </>
       }
@@ -193,17 +213,6 @@ export function DevicesView() {
             aria-label={t('devices.search')}
           />
         </label>
-        <Segmented<FilterProto>
-          label={t('devices.filter')}
-          value={filter}
-          onChange={setFilter}
-          options={[
-            ['all', t('devices.proto.all')],
-            ['desk', t('devices.proto.desk')],
-            ['rdp', t('devices.proto.rdp')],
-            ['ssh', t('devices.proto.ssh')],
-          ]}
-        />
         <span className="spacer" />
         {accountToken && (
           <button type="button" className="btn" disabled={syncBusy} onClick={() => void syncNow()}>
