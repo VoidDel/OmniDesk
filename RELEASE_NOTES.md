@@ -2,7 +2,7 @@
 
 ## v0.1.0
 
-首个完整跨平台发布版本，覆盖桌面端（Windows / macOS / Linux）、无人值守后台服务（`omnidesk-service`）与浏览器 Web 客户端。
+首个完整跨平台客户端发布版本，覆盖桌面端（Windows / macOS / Linux）与浏览器 Web 客户端。
 
 ### ✨ 核心新特性
 - **多协议远程控制**：支持 P2P / 中继远控会话、WebRTC / WebCodecs 浏览器直连、RDP 远程桌面、SSH 终端与双向安全文件传输。
