@@ -66,9 +66,7 @@ impl EncryptedSessionPipeline {
         let (client_keys, kx_reply) =
             client_complete_handshake(&root_vk, &host_id, &client_sk, &hello, None)
                 .map_err(|e| e.to_string())?;
-        let (host_keys, _) = responder
-            .finish(&kx_reply)
-            .map_err(|e| e.to_string())?;
+        let (host_keys, _) = responder.finish(&kx_reply).map_err(|e| e.to_string())?;
 
         let negotiated_codec =
             negotiate_codec(PeerCodecSupport::default(), &[PeerCodecSupport::default()]);
