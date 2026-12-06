@@ -5,7 +5,7 @@ import { useTranslation } from 'react-i18next';
 import { Icon } from '../../components/Icon';
 import { EmptyState, Field, ListRow, Panel, Pill } from '../../components/layout';
 import { Modal, Segmented } from '../../components/ui';
-import { api, type LanPeerRecord, type VaultEntry, type VaultProtocol } from '../../lib/api';
+import { api, type VaultEntry, type VaultProtocol } from '../../lib/api';
 import { useApp } from '../../store/app';
 import { DEFAULT_PORT, PROTOCOL_ICON } from './protocol';
 
@@ -36,22 +36,15 @@ export function DevicesView() {
   const accountToken = useApp((s) => s.accountToken);
   const syncCloudVault = useApp((s) => s.syncCloudVault);
   const [entries, setEntries] = useState<VaultEntry[]>([]);
-  const [peers, setPeers] = useState<LanPeerRecord[]>([]);
   const [filter, setFilter] = useState<FilterProto>('all');
   const [query, setQuery] = useState('');
   const [draft, setDraft] = useState<Draft | null>(null);
-  const [wolOpen, setWolOpen] = useState(false);
-  const [wolMac, setWolMac] = useState('');
-  const [wolAddr, setWolAddr] = useState('255.255.255.255:9');
+  const [renaming, setRenaming] = useState<VaultEntry | null>(null);
+  const [renameAlias, setRenameAlias] = useState('');
   const [syncBusy, setSyncBusy] = useState(false);
 
   useEffect(() => {
     void api.listVaultEntries().then(setEntries);
-    void api.listLanPeers().then(setPeers);
-    const timer = window.setInterval(() => {
-      void api.listLanPeers().then(setPeers);
-    }, 4000);
-    return () => window.clearInterval(timer);
   }, []);
 
   // Silently sync saved devices across this user's devices whenever signed in.
@@ -69,6 +62,8 @@ export function DevicesView() {
       .filter((e) => !q || `${e.alias} ${e.target} ${e.username} ${e.tags.join(' ')}`.toLowerCase().includes(q))
       .sort((a, b) => Number(b.favorite) - Number(a.favorite) || a.alias.localeCompare(b.alias));
   }, [entries, filter, query]);
+
+  const favoriteEntries = useMemo(() => visible.filter((e) => e.favorite), [visible]);
 
   const connectEntry = (e: VaultEntry) => {
     const userPrefix = e.username ? `${e.username}@` : '';
@@ -89,6 +84,15 @@ export function DevicesView() {
   const removeEntry = async (e: VaultEntry) => {
     setEntries(await api.deleteVaultEntry(e.id));
     notify(t('devices.toast.removed', { name: e.alias }), 'info');
+    if (accountToken) void syncCloudVault({ silent: true, pushLocal: true });
+  };
+
+  const saveRename = async () => {
+    if (!renaming || !renameAlias.trim()) return;
+    const nextName = renameAlias.trim();
+    setEntries(await api.upsertVaultEntry({ ...renaming, alias: nextName }));
+    setRenaming(null);
+    notify(t('devices.toast.saved', { name: nextName }), 'success');
     if (accountToken) void syncCloudVault({ silent: true, pushLocal: true });
   };
 
@@ -113,15 +117,6 @@ export function DevicesView() {
     if (accountToken) void syncCloudVault({ silent: true, pushLocal: true });
   };
 
-  const wake = async (mac: string, addr = '255.255.255.255:9') => {
-    try {
-      await api.sendWakeOnLan(mac, addr);
-      notify(t('devices.toast.woken', { mac }), 'success');
-    } catch (err) {
-      notify(t('devices.toast.wakeFailed', { reason: String(err) }), 'error');
-    }
-  };
-
   const syncNow = async () => {
     setSyncBusy(true);
     try {
@@ -134,6 +129,56 @@ export function DevicesView() {
 
   const describe = (e: VaultEntry) =>
     e.protocol === 'desk' ? formatDeviceId(e.target) : `${e.username ? `${e.username}@` : ''}${e.target}:${e.port}`;
+
+  const renderDeviceRow = (e: VaultEntry) => (
+    <ListRow
+      key={e.id}
+      icon={PROTOCOL_ICON[e.protocol]}
+      tone="accent"
+      title={e.alias}
+      badge={<span className="badge">{t(`devices.proto.${e.protocol}`)}</span>}
+      sub={<span className="mono">{describe(e)}</span>}
+      actions={
+        <>
+          <button
+            type="button"
+            className={`iconbtn${e.favorite ? ' on' : ' reveal'}`}
+            aria-pressed={e.favorite}
+            title={e.favorite ? t('devices.unfavorite') : t('devices.favorite')}
+            aria-label={e.favorite ? t('devices.unfavorite') : t('devices.favorite')}
+            onClick={() => void toggleFavorite(e)}
+          >
+            <Icon name="star" />
+          </button>
+          <button
+            type="button"
+            className="iconbtn reveal"
+            title="重命名"
+            aria-label={`重命名 ${e.alias}`}
+            onClick={() => {
+              setRenaming(e);
+              setRenameAlias(e.alias);
+            }}
+          >
+            <Icon name="pencil" />
+          </button>
+          <button
+            type="button"
+            className="iconbtn reveal"
+            title={t('common.remove')}
+            aria-label={t('devices.removeNamed', { name: e.alias })}
+            onClick={() => void removeEntry(e)}
+          >
+            <Icon name="trash" />
+          </button>
+          <button type="button" className="btn outline" onClick={() => connectEntry(e)}>
+            <Icon name={e.protocol === 'ssh' ? 'terminal' : 'play'} />
+            <span>{e.protocol === 'ssh' ? t('devices.openTerminal') : t('devices.connect')}</span>
+          </button>
+        </>
+      }
+    />
+  );
 
   return (
     <div className="pg">
@@ -172,123 +217,49 @@ export function DevicesView() {
         </button>
       </div>
 
-      <div className="cols main-side">
-        <Panel
-          icon="grid"
-          title={t('devices.saved.title')}
-          desc={t('devices.saved.desc')}
-          actions={<Pill tone="accent" dot={false}>{t('devices.saved.count', { count: entries.length })}</Pill>}
-          list
-        >
-          {visible.length === 0 ? (
-            <EmptyState
-              icon={entries.length ? 'search' : 'monitor'}
-              title={entries.length ? t('devices.saved.noMatch') : t('devices.saved.emptyTitle')}
-              desc={entries.length ? undefined : t('devices.saved.emptyDesc')}
-              action={
-                entries.length ? undefined : (
-                  <button type="button" className="btn primary" onClick={() => setDraft({ ...EMPTY_DRAFT })}>
-                    <Icon name="plus" />
-                    <span>{t('devices.add')}</span>
-                  </button>
-                )
-              }
-            />
-          ) : (
-            <div className="list">
-              {visible.map((e) => (
-                <ListRow
-                  key={e.id}
-                  icon={PROTOCOL_ICON[e.protocol]}
-                  tone="accent"
-                  title={e.alias}
-                  badge={<span className="badge">{t(`devices.proto.${e.protocol}`)}</span>}
-                  sub={<span className="mono">{describe(e)}</span>}
-                  actions={
-                    <>
-                      <button
-                        type="button"
-                        className={`iconbtn${e.favorite ? ' on' : ' reveal'}`}
-                        aria-pressed={e.favorite}
-                        title={e.favorite ? t('devices.unfavorite') : t('devices.favorite')}
-                        aria-label={e.favorite ? t('devices.unfavorite') : t('devices.favorite')}
-                        onClick={() => void toggleFavorite(e)}
-                      >
-                        <Icon name="star" />
-                      </button>
-                      <button
-                        type="button"
-                        className="iconbtn reveal"
-                        title={t('common.remove')}
-                        aria-label={t('devices.removeNamed', { name: e.alias })}
-                        onClick={() => void removeEntry(e)}
-                      >
-                        <Icon name="trash" />
-                      </button>
-                      <button type="button" className="btn outline" onClick={() => connectEntry(e)}>
-                        <Icon name={e.protocol === 'ssh' ? 'terminal' : 'play'} />
-                        <span>{e.protocol === 'ssh' ? t('devices.openTerminal') : t('devices.connect')}</span>
-                      </button>
-                    </>
-                  }
-                />
-              ))}
-            </div>
-          )}
-        </Panel>
+      <Panel
+        icon="star"
+        title="收藏"
+        desc="在首页「连接记录」、发现页或下方设备列表中点亮星标即可加入收藏栏。"
+        actions={<Pill tone="accent" dot={false}>共 {favoriteEntries.length} 台</Pill>}
+        list
+      >
+        {favoriteEntries.length === 0 ? (
+          <EmptyState
+            icon="star"
+            title="还没有收藏的设备"
+            desc="点击任意设备右侧的星号即可快速加入收藏栏。"
+          />
+        ) : (
+          <div className="list">{favoriteEntries.map(renderDeviceRow)}</div>
+        )}
+      </Panel>
 
-        <Panel
-          icon="radar"
-          title={t('devices.lan.title')}
-          desc={t('devices.lan.desc')}
-          actions={
-            <button type="button" className="btn" onClick={() => setWolOpen(true)}>
-              <Icon name="power" />
-              <span>{t('devices.lan.wakeByMac')}</span>
-            </button>
-          }
-          list
-        >
-          {peers.length === 0 ? (
-            <EmptyState icon="radar" title={t('devices.lan.emptyTitle')} desc={t('devices.lan.emptyDesc')} />
-          ) : (
-            <div className="list">
-              {peers.map((p) => (
-                <ListRow
-                  key={p.deviceId}
-                  icon="monitor"
-                  tone="ok"
-                  title={p.hostname}
-                  sub={
-                    <span className="mono">
-                      {formatDeviceId(p.deviceId)} · {p.addr.split(':')[0]}
-                    </span>
-                  }
-                  actions={
-                    <>
-                      {p.macAddress && (
-                        <button
-                          type="button"
-                          className="iconbtn"
-                          title={t('devices.lan.wake')}
-                          aria-label={t('devices.lan.wake')}
-                          onClick={() => void wake(p.macAddress!)}
-                        >
-                          <Icon name="power" />
-                        </button>
-                      )}
-                      <button type="button" className="btn outline" onClick={() => void connectTo(p.deviceId)}>
-                        <Icon name="play" />
-                        <span>{t('devices.connect')}</span>
-                      </button>
-                    </>
-                  }
-                />
-              ))}
-            </div>
-          )}
-        </Panel>
-      </div>
+      <Panel
+        icon="grid"
+        title={t('devices.saved.title')}
+        desc={t('devices.saved.desc')}
+        actions={<Pill tone="accent" dot={false}>{t('devices.saved.count', { count: entries.length })}</Pill>}
+        list
+      >
+        {visible.length === 0 ? (
+          <EmptyState
+            icon={entries.length ? 'search' : 'monitor'}
+            title={entries.length ? t('devices.saved.noMatch') : t('devices.saved.emptyTitle')}
+            desc={entries.length ? undefined : t('devices.saved.emptyDesc')}
+            action={
+              entries.length ? undefined : (
+                <button type="button" className="btn primary" onClick={() => setDraft({ ...EMPTY_DRAFT })}>
+                  <Icon name="plus" />
+                  <span>{t('devices.add')}</span>
+                </button>
+              )
+            }
+          />
+        ) : (
+          <div className="list">{visible.map(renderDeviceRow)}</div>
+        )}
+      </Panel>
 
       {draft && (
         <Modal
@@ -355,86 +326,75 @@ export function DevicesView() {
                   className="inp mono"
                   inputMode="numeric"
                   value={draft.port}
-                  onChange={(e) => setDraft({ ...draft, port: e.target.value.replace(/\D/g, '') })}
+                  onChange={(e) => setDraft({ ...draft, port: e.target.value })}
                   placeholder={String(DEFAULT_PORT[draft.protocol])}
                 />
               </Field>
             )}
           </div>
           {draft.protocol !== 'desk' && (
-            <Field label={t('devices.addDialog.username')} htmlFor="dev-user">
+            <Field label={t('devices.addDialog.user')} htmlFor="dev-user">
               <input
                 id="dev-user"
-                className="inp"
+                className="inp mono"
                 value={draft.username}
                 onChange={(e) => setDraft({ ...draft, username: e.target.value })}
                 spellCheck={false}
               />
             </Field>
           )}
-          <Field label="加密保存访问密码 / 口令（可选，Argon2id + AES-256-GCM）" htmlFor="dev-pass">
+          <Field label="访问密码 / 验证码（选填，加密存储于本地保险库）" htmlFor="dev-password">
             <input
-              id="dev-pass"
+              id="dev-password"
               type="password"
-              className="inp"
+              className="inp mono"
               value={draft.password}
               onChange={(e) => setDraft({ ...draft, password: e.target.value })}
               placeholder="留空则连接时手动输入"
+              autoComplete="new-password"
             />
           </Field>
-          <p className="hint">
-            <Icon name="lock" /> {t('devices.addDialog.vaultHint')}
-          </p>
         </Modal>
       )}
 
-      {wolOpen && (
+      {renaming && (
         <Modal
-          title={t('devices.wol.title')}
-          onClose={() => setWolOpen(false)}
+          title="重命名设备"
+          onClose={() => setRenaming(null)}
           closeLabel={t('common.close')}
-          width={440}
+          width={380}
           footer={
             <>
-              <button type="button" className="btn" onClick={() => setWolOpen(false)}>
+              <button type="button" className="btn" onClick={() => setRenaming(null)}>
                 {t('common.cancel')}
               </button>
               <button
                 type="button"
                 className="btn primary"
-                disabled={!wolMac.trim()}
-                onClick={() => {
-                  void wake(wolMac.trim(), wolAddr.trim());
-                  setWolOpen(false);
-                }}
+                disabled={!renameAlias.trim()}
+                onClick={() => void saveRename()}
               >
-                <Icon name="power" />
-                <span>{t('devices.wol.send')}</span>
+                {t('common.save')}
               </button>
             </>
           }
         >
-          <p className="hint">{t('devices.wol.desc')}</p>
-          <Field label={t('devices.wol.mac')} htmlFor="wol-mac">
-            <input
-              id="wol-mac"
-              className="inp mono"
-              value={wolMac}
-              onChange={(e) => setWolMac(e.target.value)}
-              placeholder="AA:BB:CC:DD:EE:FF"
-              spellCheck={false}
-              autoFocus
-            />
-          </Field>
-          <Field label={t('devices.wol.broadcast')} hint={t('devices.wol.broadcastHint')} htmlFor="wol-addr">
-            <input
-              id="wol-addr"
-              className="inp mono"
-              value={wolAddr}
-              onChange={(e) => setWolAddr(e.target.value)}
-              spellCheck={false}
-            />
-          </Field>
+          <form
+            onSubmit={(ev) => {
+              ev.preventDefault();
+              void saveRename();
+            }}
+          >
+            <Field label={t('devices.addDialog.alias')} htmlFor="dev-rename-input">
+              <input
+                id="dev-rename-input"
+                className="inp"
+                value={renameAlias}
+                onChange={(ev) => setRenameAlias(ev.target.value)}
+                autoFocus
+              />
+            </Field>
+          </form>
         </Modal>
       )}
     </div>

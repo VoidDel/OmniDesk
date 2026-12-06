@@ -7,6 +7,7 @@ import { Icon } from './components/Icon';
 import { Field } from './components/layout';
 import { Modal, PasswordInput, Segmented, Toasts } from './components/ui';
 import { DevicesView } from './features/devices/DevicesView';
+import { DiscoveryView } from './features/discovery/DiscoveryView';
 import { HomeView } from './features/home/HomeView';
 import { ControlledMonitorView } from './features/monitor/ControlledMonitorView';
 import { SessionView } from './features/session/SessionView';
@@ -151,6 +152,8 @@ export function App({ platform }: { platform: Platform }) {
             <SettingsView />
           ) : section === 'devices' ? (
             <DevicesView />
+          ) : section === 'discovery' ? (
+            <DiscoveryView />
           ) : section === 'monitor' ? (
             <ControlledMonitorView />
           ) : (

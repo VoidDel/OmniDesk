@@ -8,7 +8,7 @@ import type { Platform, ToastItem, ToastTone } from 'omni-ui';
 import { create } from 'zustand';
 
 import i18n, { systemLang } from '../i18n';
-import { api, type VaultEntry } from '../lib/api';
+import { api, type VaultEntry, type VaultProtocol } from '../lib/api';
 import {
   accountServerApi,
   mapNetMapToMetrics,
@@ -18,12 +18,60 @@ import {
 } from '../lib/consoleClient';
 import { applyTheme } from '../lib/theme';
 
-export type NavSection = 'remote' | 'devices' | 'monitor' | 'settings';
+export type NavSection = 'remote' | 'devices' | 'discovery' | 'monitor' | 'settings';
 
 export type SettingsTab = 'general' | 'appearance' | 'network' | 'security' | 'about';
 
 let nextToastId = 1;
 export const LEGACY_ACCOUNT_STORAGE_KEY = 'omnidesk.desktop.account.v1';
+const RECENT_CONNECTIONS_STORAGE_KEY = 'omnidesk.desktop.recent-connections.v1';
+
+export interface RecentConnectionRecord {
+  id: string;
+  alias: string;
+  protocol: VaultProtocol;
+  target: string;
+  port: number;
+  username: string;
+  lastConnectedAt: number;
+}
+
+function loadRecentConnections(): RecentConnectionRecord[] {
+  try {
+    const raw = globalThis.localStorage?.getItem(RECENT_CONNECTIONS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as RecentConnectionRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveRecentConnections(list: RecentConnectionRecord[]) {
+  try {
+    globalThis.localStorage?.setItem(RECENT_CONNECTIONS_STORAGE_KEY, JSON.stringify(list));
+  } catch {
+    // Ignore storage unavailability in tests/private mode
+  }
+}
+
+function parseUserHostPort(raw: string, defaultPort: number): { username: string; target: string; port: number } {
+  const clean = raw.trim().replace(/^(omnidesk|rdp|ssh|sftp):\/\//i, '');
+  const atIdx = clean.lastIndexOf('@');
+  const username = atIdx > 0 ? clean.slice(0, atIdx) : '';
+  const hostPort = atIdx > 0 ? clean.slice(atIdx + 1) : clean;
+  let target = hostPort;
+  let port = defaultPort;
+  const colonIdx = hostPort.lastIndexOf(':');
+  if (colonIdx > 0 && !hostPort.endsWith(']')) {
+    const maybePort = Number(hostPort.slice(colonIdx + 1));
+    if (Number.isInteger(maybePort) && maybePort > 0 && maybePort <= 65535) {
+      target = hostPort.slice(0, colonIdx);
+      port = maybePort;
+    }
+  }
+  return { username, target, port };
+}
 
 export interface PersistedAccountSession {
   consoleUrl: string;
@@ -107,6 +155,7 @@ export interface AppStore {
   pendingRdp: PendingRdpPrompt | null;
   settings: Settings;
   peers: PeerBookEntry[];
+  recentConnections: RecentConnectionRecord[];
   nodes: SignalNodeMetrics[];
   consoleUrl: string;
   accountToken: string | null;
@@ -115,6 +164,9 @@ export interface AppStore {
   privateServers: PrivateRelayServer[];
   accountWsConnected: boolean;
   toasts: ToastItem[];
+  recordRecentConnection: (entry: Omit<RecentConnectionRecord, 'id' | 'lastConnectedAt'>) => void;
+  renameRecentConnection: (id: string, alias: string) => void;
+  removeRecentConnection: (id: string) => void;
   setSection: (section: NavSection) => void;
   setSettingsTab: (tab: SettingsTab) => void;
   setQuickTarget: (text: string) => void;
@@ -208,6 +260,7 @@ export const useApp = create<AppStore>((set, get) => ({
     },
   },
   peers: [],
+  recentConnections: loadRecentConnections(),
   nodes: [],
   consoleUrl: 'https://omnidesk.omnikoi.com',
   accountToken: null,
@@ -216,6 +269,41 @@ export const useApp = create<AppStore>((set, get) => ({
   privateServers: [],
   accountWsConnected: false,
   toasts: [],
+
+  recordRecentConnection: (entry) => {
+    const cleanTarget = entry.target.trim();
+    if (!cleanTarget) return;
+    const normTarget = entry.protocol === 'desk' ? cleanTarget.replace(/\s+/g, '') : cleanTarget;
+    const key = `${entry.protocol}:${normTarget.toLowerCase()}`;
+    const prev = get().recentConnections;
+    const existing = prev.find((r) => r.id === key);
+    const nextItem: RecentConnectionRecord = {
+      id: key,
+      alias: existing?.alias || entry.alias.trim() || normTarget,
+      protocol: entry.protocol,
+      target: normTarget,
+      port: entry.port,
+      username: entry.username || existing?.username || '',
+      lastConnectedAt: Date.now(),
+    };
+    const next = [nextItem, ...prev.filter((r) => r.id !== key)].slice(0, 30);
+    saveRecentConnections(next);
+    set({ recentConnections: next });
+  },
+
+  renameRecentConnection: (id, alias) => {
+    const trimmed = alias.trim();
+    if (!trimmed) return;
+    const next = get().recentConnections.map((r) => (r.id === id ? { ...r, alias: trimmed } : r));
+    saveRecentConnections(next);
+    set({ recentConnections: next });
+  },
+
+  removeRecentConnection: (id) => {
+    const next = get().recentConnections.filter((r) => r.id !== id);
+    saveRecentConnections(next);
+    set({ recentConnections: next });
+  },
 
   setSection: (section) => set({ section }),
   setSettingsTab: (settingsTab) => set({ section: 'settings', settingsTab }),
@@ -414,6 +502,14 @@ export const useApp = create<AppStore>((set, get) => ({
       accessToken: accountToken ?? undefined,
       groupHashHex: accountUser?.groupHashHex ?? undefined,
     });
+    const cleanId = targetId.replace(/\s+/g, '');
+    get().recordRecentConnection({
+      alias: cleanId,
+      protocol: 'desk',
+      target: cleanId,
+      port: 36588,
+      username: '',
+    });
     await api.openSessionWindow(sessionId, targetId);
     notify(`已弹出独立远程控制窗口 (${targetId})`, 'success');
   },
@@ -436,6 +532,14 @@ export const useApp = create<AppStore>((set, get) => ({
       try {
         const opened = await api.openSshWindow(target, sshCmd);
         if (opened) {
+          const parsed = parseUserHostPort(target, 22);
+          get().recordRecentConnection({
+            alias: parsed.target,
+            protocol: 'ssh',
+            target: parsed.target,
+            port: parsed.port,
+            username: parsed.username,
+          });
           get().notify(`已弹出独立 SSH 终端窗口 (${target})`, 'success');
           return;
         }
@@ -523,6 +627,14 @@ export const useApp = create<AppStore>((set, get) => ({
     set({ pendingRdp: { ...cur, busy: true, error: undefined } });
     try {
       const res = await api.launchRdpSession(cur.target, opts);
+      const parsed = parseUserHostPort(cur.target, 3389);
+      get().recordRecentConnection({
+        alias: parsed.target,
+        protocol: 'rdp',
+        target: parsed.target,
+        port: parsed.port,
+        username: opts.username || parsed.username,
+      });
       set({ pendingRdp: null });
       get().notify(`RDP 会话已启动: ${res}`, 'success');
     } catch (err) {

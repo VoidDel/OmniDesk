@@ -11,25 +11,33 @@ import { Icon } from '../../components/Icon';
 import { EmptyState, Field, Panel, Pill } from '../../components/layout';
 import { Modal, PasswordInput, Select } from '../../components/ui';
 import { api, type VaultEntry, type VaultProtocol } from '../../lib/api';
-import { useApp } from '../../store/app';
-import { PROTOCOL_ICON } from '../devices/protocol';
+import { useApp, type RecentConnectionRecord } from '../../store/app';
+import { DEFAULT_PORT, PROTOCOL_ICON } from '../devices/protocol';
 
 function stripProtoPrefix(raw: string): string {
   return raw.trim().replace(/^(omnidesk|rdp|ssh|sftp):\/\//i, '');
 }
 
-function buildEntryTarget(entry: VaultEntry, proto: VaultProtocol): string {
-  const host = stripProtoPrefix(entry.target);
-  const userPrefix = entry.username ? `${entry.username}@` : '';
+function buildRecordTarget(rec: RecentConnectionRecord, proto: VaultProtocol): string {
+  const host = stripProtoPrefix(rec.target);
+  const userPrefix = rec.username ? `${rec.username}@` : '';
   if (proto === 'ssh') {
-    const portPart = entry.protocol === 'ssh' && entry.port ? `:${entry.port}` : '';
+    const portPart = rec.protocol === 'ssh' && rec.port ? `:${rec.port}` : '';
     return `ssh://${userPrefix}${host}${portPart}`;
   }
   if (proto === 'rdp') {
-    const portPart = entry.protocol === 'rdp' && entry.port ? `:${entry.port}` : '';
+    const portPart = rec.protocol === 'rdp' && rec.port ? `:${rec.port}` : '';
     return `rdp://${userPrefix}${host}${portPart}`;
   }
   return host;
+}
+
+function matchVaultEntry(list: VaultEntry[], rec: RecentConnectionRecord): VaultEntry | undefined {
+  const norm = rec.protocol === 'desk' ? rec.target.replace(/\s+/g, '') : rec.target.trim().toLowerCase();
+  return list.find((e) => {
+    const eNorm = e.protocol === 'desk' ? e.target.replace(/\s+/g, '') : e.target.trim().toLowerCase();
+    return e.protocol === rec.protocol && eNorm === norm;
+  });
 }
 
 export function HomeView() {
@@ -39,6 +47,9 @@ export function HomeView() {
   const security = useApp((s) => s.settings.security);
   const mode = useApp((s) => s.settings.network.connectionMode);
   const accountToken = useApp((s) => s.accountToken);
+  const recentConnections = useApp((s) => s.recentConnections);
+  const renameRecentConnection = useApp((s) => s.renameRecentConnection);
+  const removeRecentConnection = useApp((s) => s.removeRecentConnection);
   const saveSettings = useApp((s) => s.saveSettings);
   const rotateCode = useApp((s) => s.rotateCode);
   const connectTo = useApp((s) => s.connectTo);
@@ -48,8 +59,8 @@ export function HomeView() {
   const [target, setTarget] = useState('');
   const [accessCode, setAccessCode] = useState('');
   const [revealCode, setRevealCode] = useState(false);
-  const [favorites, setFavorites] = useState<VaultEntry[]>([]);
-  const [renaming, setRenaming] = useState<VaultEntry | null>(null);
+  const [vaultEntries, setVaultEntries] = useState<VaultEntry[]>([]);
+  const [renaming, setRenaming] = useState<RecentConnectionRecord | null>(null);
   const [renameAlias, setRenameAlias] = useState('');
   const [hasFixedCode, setHasFixedCode] = useState(false);
   const [fixedModalMode, setFixedModalMode] = useState<AccessCodeMode | null>(null);
@@ -60,12 +71,8 @@ export function HomeView() {
   const codeMode: AccessCodeMode = security.accessCodeMode ?? 'temp_only';
   const tempRotation: TempCodeRotation = security.tempCodeRotation ?? 'after_session';
 
-  const applyFavorites = (list: VaultEntry[]) => {
-    setFavorites(list.filter((e) => e.favorite));
-  };
-
   useEffect(() => {
-    void api.listVaultEntries().then(applyFavorites);
+    void api.listVaultEntries().then(setVaultEntries);
     const syncDaemonCodeState = () => {
       void api
         .getControlledMonitorSnapshot()
@@ -153,36 +160,55 @@ export function HomeView() {
     void connectTo(raw, accessCode.trim() || undefined);
   };
 
-  const connectEntry = (entry: VaultEntry, proto: VaultProtocol = entry.protocol) => {
-    void connectTo(buildEntryTarget(entry, proto), entry.password?.trim() || undefined);
+  const connectRecord = (rec: RecentConnectionRecord, proto: VaultProtocol = rec.protocol) => {
+    const saved = matchVaultEntry(vaultEntries, rec);
+    void connectTo(buildRecordTarget(rec, proto), saved?.password?.trim() || undefined);
   };
 
-  const toggleFavorite = async (entry: VaultEntry) => {
-    const updated = await api.upsertVaultEntry({ ...entry, favorite: !entry.favorite });
-    applyFavorites(updated);
+  const toggleFavoriteRecord = async (rec: RecentConnectionRecord) => {
+    const existing = matchVaultEntry(vaultEntries, rec);
+    const updated = existing
+      ? await api.upsertVaultEntry({ ...existing, favorite: !existing.favorite })
+      : await api.upsertVaultEntry({
+          id: `${rec.protocol}-${Date.now()}`,
+          alias: rec.alias || (rec.protocol === 'desk' ? formatDeviceId(rec.target) : rec.target),
+          protocol: rec.protocol,
+          target: rec.target,
+          port: rec.port || DEFAULT_PORT[rec.protocol],
+          username: rec.username || '',
+          password: '',
+          privateKey: '',
+          tags: [rec.protocol],
+          favorite: true,
+        });
+    setVaultEntries(updated);
+    const nowFav = existing ? !existing.favorite : true;
+    notify(nowFav ? '已收藏到「设备」收藏栏' : '已取消收藏', 'success');
     if (accountToken) void syncCloudVault({ silent: true, pushLocal: true });
   };
 
-  const startRename = (entry: VaultEntry) => {
-    setRenaming(entry);
-    setRenameAlias(entry.alias);
+  const startRename = (rec: RecentConnectionRecord, displayAlias: string) => {
+    setRenaming(rec);
+    setRenameAlias(displayAlias);
   };
 
   const saveRename = async () => {
     if (!renaming || !renameAlias.trim()) return;
     const nextName = renameAlias.trim();
-    const updated = await api.upsertVaultEntry({ ...renaming, alias: nextName });
-    applyFavorites(updated);
+    renameRecentConnection(renaming.id, nextName);
+    const existing = matchVaultEntry(vaultEntries, renaming);
+    if (existing) {
+      const updated = await api.upsertVaultEntry({ ...existing, alias: nextName });
+      setVaultEntries(updated);
+      if (accountToken) void syncCloudVault({ silent: true, pushLocal: true });
+    }
     setRenaming(null);
     notify(t('devices.toast.saved', { name: nextName }), 'success');
-    if (accountToken) void syncCloudVault({ silent: true, pushLocal: true });
   };
 
-  const removeEntry = async (entry: VaultEntry) => {
-    const updated = await api.deleteVaultEntry(entry.id);
-    applyFavorites(updated);
-    notify(t('devices.toast.removed', { name: entry.alias }), 'info');
-    if (accountToken) void syncCloudVault({ silent: true, pushLocal: true });
+  const removeRecord = (rec: RecentConnectionRecord, displayAlias: string) => {
+    removeRecentConnection(rec.id);
+    notify(`已移除连接记录「${displayAlias}」`, 'info');
   };
 
   return (
@@ -397,9 +423,9 @@ export function HomeView() {
 
       <Panel
         className="grow home-favorites"
-        icon="star"
-        title={t('home.favorites.title')}
-        desc={t('home.favorites.desc')}
+        icon="clock"
+        title="连接记录"
+        desc="最近连接过的设备，点击星标可加入「设备」收藏栏。"
         actions={
           <button type="button" className="btn" onClick={() => setSection('devices')}>
             <span>{t('home.favorites.manage')}</span>
@@ -407,123 +433,129 @@ export function HomeView() {
           </button>
         }
       >
-        {favorites.length === 0 ? (
+        {recentConnections.length === 0 ? (
           <div className="fav-empty-center">
             <EmptyState
-              icon="star"
-              title={t('home.favorites.emptyTitle')}
-              desc={t('home.favorites.emptyDesc')}
+              icon="clock"
+              title="还没有连接记录"
+              desc="发起远程控制、RDP 或 SSH 连接后，设备会自动记录在这里。"
             />
           </div>
         ) : (
           <div className="fav-scroll">
             <div className="cards tight">
-              {favorites.map((e) => (
-                <div
-                  key={e.id}
-                  role="button"
-                  tabIndex={0}
-                  className="card fav-card"
-                  title={t('home.favorites.connectTo', { name: e.alias })}
-                  onClick={() => connectEntry(e)}
-                  onKeyDown={(ev) => {
-                    if (ev.key === 'Enter' || ev.key === ' ') {
-                      ev.preventDefault();
-                      connectEntry(e);
-                    }
-                  }}
-                >
-                  <span className="ico" aria-hidden="true">
-                    <Icon name={PROTOCOL_ICON[e.protocol]} />
-                  </span>
-                  <span className="meta">
-                    <b>{e.alias}</b>
-                    <span className="mono">
-                      {e.protocol === 'desk'
-                        ? formatDeviceId(e.target)
-                        : `${e.username ? `${e.username}@` : ''}${e.target}:${e.port}`}
+              {recentConnections.map((rec) => {
+                const matched = matchVaultEntry(vaultEntries, rec);
+                const isFav = Boolean(matched?.favorite);
+                const displayAlias = matched?.alias || rec.alias;
+                return (
+                  <div
+                    key={rec.id}
+                    role="button"
+                    tabIndex={0}
+                    className="card fav-card"
+                    title={t('home.favorites.connectTo', { name: displayAlias })}
+                    onClick={() => connectRecord(rec)}
+                    onKeyDown={(ev) => {
+                      if (ev.key === 'Enter' || ev.key === ' ') {
+                        ev.preventDefault();
+                        connectRecord(rec);
+                      }
+                    }}
+                  >
+                    <span className="ico" aria-hidden="true">
+                      <Icon name={PROTOCOL_ICON[rec.protocol]} />
                     </span>
-                  </span>
+                    <span className="meta">
+                      <b>{displayAlias}</b>
+                      <span className="mono">
+                        {rec.protocol === 'desk'
+                          ? formatDeviceId(rec.target)
+                          : `${rec.username ? `${rec.username}@` : ''}${rec.target}:${rec.port}`}
+                      </span>
+                    </span>
 
-                  <div className="fav-corner fav-top-right">
-                    <button
-                      type="button"
-                      className={`iconbtn sm${e.favorite ? ' on' : ''}`}
-                      title={e.favorite ? t('devices.unfavorite') : t('devices.favorite')}
-                      aria-label={e.favorite ? t('devices.unfavorite') : t('devices.favorite')}
-                      onClick={(ev) => {
-                        ev.stopPropagation();
-                        void toggleFavorite(e);
-                      }}
-                    >
-                      <Icon name="star" />
-                    </button>
-                    <button
-                      type="button"
-                      className="iconbtn sm"
-                      title="重命名"
-                      aria-label={`重命名 ${e.alias}`}
-                      onClick={(ev) => {
-                        ev.stopPropagation();
-                        startRename(e);
-                      }}
-                    >
-                      <Icon name="pencil" />
-                    </button>
-                    <button
-                      type="button"
-                      className="iconbtn sm danger"
-                      title={t('common.remove')}
-                      aria-label={t('devices.removeNamed', { name: e.alias })}
-                      onClick={(ev) => {
-                        ev.stopPropagation();
-                        void removeEntry(e);
-                      }}
-                    >
-                      <Icon name="trash" />
-                    </button>
-                  </div>
+                    <div className="fav-corner fav-top-right">
+                      <button
+                        type="button"
+                        className={`iconbtn sm${isFav ? ' on' : ''}`}
+                        aria-pressed={isFav}
+                        title={isFav ? '取消收藏' : '收藏到设备页'}
+                        aria-label={isFav ? '取消收藏' : '收藏到设备页'}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          void toggleFavoriteRecord(rec);
+                        }}
+                      >
+                        <Icon name="star" />
+                      </button>
+                      <button
+                        type="button"
+                        className="iconbtn sm"
+                        title="重命名"
+                        aria-label={`重命名 ${displayAlias}`}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          startRename(rec, displayAlias);
+                        }}
+                      >
+                        <Icon name="pencil" />
+                      </button>
+                      <button
+                        type="button"
+                        className="iconbtn sm danger"
+                        title="移除记录"
+                        aria-label={`移除记录 ${displayAlias}`}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          removeRecord(rec, displayAlias);
+                        }}
+                      >
+                        <Icon name="trash" />
+                      </button>
+                    </div>
 
-                  <div className="fav-corner fav-bottom-right">
-                    <button
-                      type="button"
-                      className="iconbtn sm fav-proto-primary"
-                      title="OmniDesk 远程控制"
-                      aria-label={`OmniDesk 连接 ${e.alias}`}
-                      onClick={(ev) => {
-                        ev.stopPropagation();
-                        connectEntry(e, 'desk');
-                      }}
-                    >
-                      <Icon name={PROTOCOL_ICON.desk} />
-                    </button>
-                    <button
-                      type="button"
-                      className="iconbtn sm"
-                      title="RDP 远程桌面"
-                      aria-label={`RDP 连接 ${e.alias}`}
-                      onClick={(ev) => {
-                        ev.stopPropagation();
-                        connectEntry(e, 'rdp');
-                      }}
-                    >
-                      <Icon name={PROTOCOL_ICON.rdp} />
-                    </button>
-                    <button
-                      type="button"
-                      className="iconbtn sm"
-                      title="SSH 终端"
-                      aria-label={`SSH 连接 ${e.alias}`}
-                      onClick={(ev) => {
-                        ev.stopPropagation();
-                        connectEntry(e, 'ssh');
-                      }}
-                    >
-                      <Icon name={PROTOCOL_ICON.ssh} />
-                    </button>
+                    <div className="fav-corner fav-bottom-right">
+                      <button
+                        type="button"
+                        className="iconbtn sm fav-proto-primary"
+                        title="OmniDesk 远程控制"
+                        aria-label={`OmniDesk 连接 ${displayAlias}`}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          connectRecord(rec, 'desk');
+                        }}
+                      >
+                        <Icon name={PROTOCOL_ICON.desk} />
+                      </button>
+                      <button
+                        type="button"
+                        className="iconbtn sm"
+                        title="RDP 远程桌面"
+                        aria-label={`RDP 连接 ${displayAlias}`}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          connectRecord(rec, 'rdp');
+                        }}
+                      >
+                        <Icon name={PROTOCOL_ICON.rdp} />
+                      </button>
+                      <button
+                        type="button"
+                        className="iconbtn sm"
+                        title="SSH 终端"
+                        aria-label={`SSH 连接 ${displayAlias}`}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          connectRecord(rec, 'ssh');
+                        }}
+                      >
+                        <Icon name={PROTOCOL_ICON.ssh} />
+                      </button>
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         )}
