@@ -60,9 +60,9 @@
   },
   "connect": {
     "mode": {
-      "auto": "Automatic (recommended)",
+      "auto": "Auto",
       "forceDirect": "Direct only",
-      "peerRelay": "Via relay"
+      "peerRelay": "Relay only"
     },
     "toast": {
       "ssh": "Opening a terminal for {{target}}",

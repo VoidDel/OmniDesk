@@ -60,9 +60,9 @@
   },
   "connect": {
     "mode": {
-      "auto": "自動（推奨）",
-      "forceDirect": "直接接続のみ",
-      "peerRelay": "リレー経由"
+      "auto": "自動",
+      "forceDirect": "直接のみ",
+      "peerRelay": "リレーのみ"
     },
     "toast": {
       "ssh": "{{target}} のターミナルを開いています",

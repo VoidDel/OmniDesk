@@ -60,9 +60,9 @@
   },
   "connect": {
     "mode": {
-      "auto": "自動（建議）",
-      "forceDirect": "僅直接連線",
-      "peerRelay": "透過中繼"
+      "auto": "自動",
+      "forceDirect": "僅直連",
+      "peerRelay": "僅中繼"
     },
     "toast": {
       "ssh": "正在為 {{target}} 開啟終端機",
