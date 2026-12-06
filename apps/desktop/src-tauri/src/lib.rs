@@ -16,8 +16,8 @@ use omnidesk_fs::{
     ResumableReceiver, ScavengerPacer, TransferChunkWire, build_chunks_for_bytes,
     list_local_directory,
 };
-use omnidesk_input::KeyboardMode;
-use omnidesk_media::TileDeltaDecoder;
+use omnidesk_input::{KeyboardMode, build_key_message};
+use omnidesk_media::{TileDeltaDecoder, VideoQosController};
 use omnidesk_net::{
     ConsoleNetClient, DaemonIpcRequest, DaemonIpcResponse, EncryptedUdpPeerSession, NodeScheduler,
     authenticate_client_session, connect_to_remote_host_with_mode, load_or_generate_access_code,
@@ -46,12 +46,16 @@ use uuid::Uuid;
 pub struct LiveP2pGuiSession {
     pub session: EncryptedUdpPeerSession,
     pub decoder: Option<TileDeltaDecoder>,
+    pub qos: VideoQosController,
+    pub displays: Vec<DisplayInfoWire>,
+    pub active_display_id: u32,
     pub width: u32,
     pub height: u32,
     pub seq: u64,
     pub force_keyframe: bool,
     pub net_rtt_ms: f64,
     pub last_probe_at: Option<Instant>,
+    pub last_frame_at: Instant,
     pub negotiated_codec: CodecFormat,
     pub chroma: ChromaSubsampling,
     pub keyboard_mode: KeyboardMode,
@@ -727,12 +731,16 @@ async fn open_remote_session(
             LiveP2pGuiSession {
                 session: p2p,
                 decoder: None,
+                qos: VideoQosController::new(init_w, init_h, 60),
+                displays,
+                active_display_id: 0,
                 width: init_w,
                 height: init_h,
                 seq: 0,
                 force_keyframe: true,
                 net_rtt_ms: handshake_rtt,
                 last_probe_at: None,
+                last_frame_at: Instant::now(),
                 negotiated_codec: CodecFormat::TileLz4,
                 chroma: ChromaSubsampling::Yuv420,
                 keyboard_mode: KeyboardMode::Auto,
@@ -1178,26 +1186,53 @@ async fn send_session_clipboard(
     }
 }
 
-#[tauri::command]
-async fn poll_session_frame(
-    state: State<'_, Arc<AppState>>,
-    session_id: String,
-) -> Result<SessionFramePayload, String> {
+struct RawFrameResult {
+    full_rgba: Option<Vec<u8>>,
+    tiles: Vec<(u16, u16, u16, u16, Vec<u8>)>,
+    net_rtt_ms: f64,
+    frame_ms: f64,
+    telemetry: SessionTelemetry,
+    privacy_active: bool,
+    displays: Vec<DisplayInfoWire>,
+    messages: Vec<ChatMessage>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BinaryFrameHeader {
+    net_rtt_ms: f64,
+    frame_ms: f64,
+    telemetry: SessionTelemetry,
+    privacy_active: bool,
+    displays: Vec<DisplayInfoWire>,
+    messages: Vec<ChatMessage>,
+}
+
+async fn poll_session_frame_raw(
+    state: &Arc<AppState>,
+    session_id: &str,
+) -> Result<RawFrameResult, String> {
     let now_ms = now_epoch_ms();
-    let tag = session_numeric_tag(&session_id);
+    let tag = session_numeric_tag(session_id);
     let _ = state.privacy.heartbeat(tag, now_ms);
-    let privacy_active = matches!(
-        state.privacy.state(),
-        PrivacyState::Active {
-            owner_session_id,
-            ..
-        } if owner_session_id == tag
-    );
+    let privacy_active = state
+        .session_meta
+        .lock()
+        .get(session_id)
+        .map(|m| m.privacy_active)
+        .unwrap_or(false)
+        || matches!(
+            state.privacy.state(),
+            PrivacyState::Active {
+                owner_session_id,
+                ..
+            } if owner_session_id == tag
+        );
 
     let handle = state
         .sessions
         .lock()
-        .get(&session_id)
+        .get(session_id)
         .cloned()
         .ok_or_else(|| "session not found".to_owned())?;
     let mut guard = handle.lock().await;
@@ -1209,11 +1244,11 @@ async fn poll_session_frame(
             let messages = state
                 .session_chats
                 .lock()
-                .get(&session_id)
+                .get(session_id)
                 .cloned()
                 .unwrap_or_default();
-            Ok(SessionFramePayload {
-                rgba_base64: BASE64.encode(&rgba),
+            Ok(RawFrameResult {
+                full_rgba: Some(rgba),
                 tiles: Vec::new(),
                 net_rtt_ms: 1.0,
                 frame_ms: 1.5,
@@ -1224,7 +1259,6 @@ async fn poll_session_frame(
             })
         }
         ActiveRemoteSession::P2p(live) => {
-            // Periodically probe true pure-UDP network RTT via lightweight FrameTimingProbe/Ack.
             let should_probe = live
                 .last_probe_at
                 .map_or(true, |t| t.elapsed() >= Duration::from_secs(2));
@@ -1235,7 +1269,7 @@ async fn poll_session_frame(
                     .send_message(&SessionMessage::FrameTimingProbe {
                         probe_id: live.seq,
                         sent_at_us: 0,
-                        target_bitrate_kbps: 8000,
+                        target_bitrate_kbps: live.qos.base_bitrate_kbps(),
                     })
                     .await
                     .is_ok()
@@ -1267,25 +1301,30 @@ async fn poll_session_frame(
                     ..
                 } => {
                     live.force_keyframe = false;
-                    live.width = width;
-                    live.height = height;
+                    if live.width != width || live.height != height {
+                        live.width = width;
+                        live.height = height;
+                        live.qos.set_dimensions(width, height);
+                    }
                     let dirty_tiles = tiles.len();
                     let wire_bytes: usize = tiles.iter().map(|t| t.lz4_rgba.len()).sum();
-                    let decoded_tiles = TileDeltaDecoder::decode_dirty_tiles(&tiles)
-                        .map_err(|e| e.to_string())?
-                        .into_iter()
-                        .map(|(x, y, tw, th, raw)| DecodedTilePayload {
-                            x,
-                            y,
-                            width: tw,
-                            height: th,
-                            rgba_base64: BASE64.encode(&raw),
-                        })
-                        .collect::<Vec<_>>();
+                    let decoded_tiles =
+                        TileDeltaDecoder::decode_dirty_tiles(&tiles).map_err(|e| e.to_string())?;
 
                     let frame_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let elapsed_ms = live.last_frame_at.elapsed().as_millis() as u64;
+                    live.last_frame_at = Instant::now();
+                    let qos_snap = live.qos.on_delay_sample(
+                        live.net_rtt_ms.max(frame_ms),
+                        dirty_tiles > 0,
+                        elapsed_ms.max(1),
+                    );
+                    if qos_snap.needs_quality_refresh {
+                        live.force_keyframe = true;
+                    }
+
                     let net_rtt_ms = live.net_rtt_ms;
-                    if let Some(meta) = state.session_meta.lock().get_mut(&session_id) {
+                    if let Some(meta) = state.session_meta.lock().get_mut(session_id) {
                         meta.width = width;
                         meta.height = height;
                         meta.rtt_ms = net_rtt_ms;
@@ -1299,28 +1338,22 @@ async fn poll_session_frame(
                         height,
                         codec,
                         chroma,
-                        target_fps: 60,
-                        target_bitrate_kbps: 8000,
+                        target_fps: qos_snap.target_fps,
+                        target_bitrate_kbps: qos_snap.target_bitrate_kbps,
                         rtt_ms: net_rtt_ms,
-                        queuing_delay_ms: frame_ms,
+                        queuing_delay_ms: qos_snap.queuing_delay_ms,
                         dirty_tiles,
                         encrypted_bytes: wire_bytes,
                     };
                     let messages = state
                         .session_chats
                         .lock()
-                        .get(&session_id)
+                        .get(session_id)
                         .cloned()
                         .unwrap_or_default();
-                    Ok(SessionFramePayload {
-                        rgba_base64: String::new(),
-                        tiles: decoded_tiles,
-                        net_rtt_ms,
-                        frame_ms,
-                        telemetry,
-                        privacy_active,
-                        displays: vec![DisplayInfoWire {
-                            id: 0,
+                    let displays = if live.displays.is_empty() {
+                        vec![DisplayInfoWire {
+                            id: live.active_display_id,
                             name: "Remote Desktop".to_owned(),
                             x: 0,
                             y: 0,
@@ -1328,7 +1361,18 @@ async fn poll_session_frame(
                             height: live.height,
                             scale: 1.0,
                             primary: true,
-                        }],
+                        }]
+                    } else {
+                        live.displays.clone()
+                    };
+                    Ok(RawFrameResult {
+                        full_rgba: None,
+                        tiles: decoded_tiles,
+                        net_rtt_ms,
+                        frame_ms,
+                        telemetry,
+                        privacy_active,
+                        displays,
                         messages,
                     })
                 }
@@ -1336,6 +1380,84 @@ async fn poll_session_frame(
             }
         }
     }
+}
+
+#[tauri::command]
+async fn poll_session_frame(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+) -> Result<SessionFramePayload, String> {
+    let raw = poll_session_frame_raw(&state, &session_id).await?;
+    let rgba_base64 = raw
+        .full_rgba
+        .as_deref()
+        .map(|b| BASE64.encode(b))
+        .unwrap_or_default();
+    let tiles = raw
+        .tiles
+        .into_iter()
+        .map(|(x, y, tw, th, buf)| DecodedTilePayload {
+            x,
+            y,
+            width: tw,
+            height: th,
+            rgba_base64: BASE64.encode(&buf),
+        })
+        .collect();
+    Ok(SessionFramePayload {
+        rgba_base64,
+        tiles,
+        net_rtt_ms: raw.net_rtt_ms,
+        frame_ms: raw.frame_ms,
+        telemetry: raw.telemetry,
+        privacy_active: raw.privacy_active,
+        displays: raw.displays,
+        messages: raw.messages,
+    })
+}
+
+/// Zero-Base64 binary IPC frame transport for direct WebGL2 `texSubImage2D` GPU texture upload.
+/// Binary layout: `[header_len: u32 LE | header_json | tile_count: u32 LE | (x, y, w, h, len, rgba_bytes)...]`.
+#[tauri::command]
+async fn poll_session_frame_binary(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+) -> Result<tauri::ipc::Response, String> {
+    let raw = poll_session_frame_raw(&state, &session_id).await?;
+    let w = raw.telemetry.width;
+    let h = raw.telemetry.height;
+    let header = BinaryFrameHeader {
+        net_rtt_ms: raw.net_rtt_ms,
+        frame_ms: raw.frame_ms,
+        telemetry: raw.telemetry,
+        privacy_active: raw.privacy_active,
+        displays: raw.displays,
+        messages: raw.messages,
+    };
+    let header_bytes = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
+    let mut tiles: Vec<(u32, u32, u32, u32, Vec<u8>)> = raw
+        .tiles
+        .into_iter()
+        .map(|(x, y, tw, th, b)| (u32::from(x), u32::from(y), u32::from(tw), u32::from(th), b))
+        .collect();
+    if let Some(full) = raw.full_rgba {
+        tiles.push((0, 0, w, h, full));
+    }
+
+    let pixel_bytes: usize = tiles.iter().map(|(_, _, _, _, b)| 20 + b.len()).sum();
+    let mut out = Vec::with_capacity(8 + header_bytes.len() + pixel_bytes);
+    out.extend_from_slice(&(header_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&(tiles.len() as u32).to_le_bytes());
+    for (x, y, tw, th, buf) in tiles {
+        out.extend_from_slice(&x.to_le_bytes());
+        out.extend_from_slice(&y.to_le_bytes());
+        out.extend_from_slice(&tw.to_le_bytes());
+        out.extend_from_slice(&th.to_le_bytes());
+        out.extend_from_slice(&(buf.len() as u32).to_le_bytes());
+        out.extend_from_slice(&buf);
+    }
+    Ok(tauri::ipc::Response::new(out))
 }
 
 #[tauri::command]
@@ -1394,7 +1516,25 @@ async fn send_session_pointer(
 }
 
 #[tauri::command]
-fn select_session_display(_session_id: String, _display_id: u32) -> Result<(), String> {
+async fn select_session_display(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    display_id: u32,
+) -> Result<(), String> {
+    let handle = state
+        .sessions
+        .lock()
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "session not found".to_owned())?;
+    let mut guard = handle.lock().await;
+    if let ActiveRemoteSession::P2p(live) = &mut *guard {
+        live.active_display_id = display_id;
+        live.force_keyframe = true;
+        live.session
+            .send_message(&SessionMessage::SelectDisplay { display_id })
+            .await?;
+    }
     Ok(())
 }
 
@@ -1453,15 +1593,27 @@ async fn send_session_key(
         .cloned()
         .ok_or_else(|| "session not found".to_owned())?;
     let mut guard = handle.lock().await;
-    let msg = SessionMessage::KeyEvent {
-        scancode: key.scancode,
-        keysym: key.keysym,
-        text: key.text,
-        pressed: key.pressed,
-    };
     match &mut *guard {
-        ActiveRemoteSession::Loopback(pipe) => pipe.send_input(&msg).map(|_| ()),
-        ActiveRemoteSession::P2p(live) => live.session.send_message(&msg).await.map(|_| ()),
+        ActiveRemoteSession::Loopback(pipe) => {
+            let msg = build_key_message(
+                pipe.keyboard_mode,
+                key.scancode,
+                key.keysym,
+                key.text,
+                key.pressed,
+            );
+            pipe.send_input(&msg).map(|_| ())
+        }
+        ActiveRemoteSession::P2p(live) => {
+            let msg = build_key_message(
+                live.keyboard_mode,
+                key.scancode,
+                key.keysym,
+                key.text,
+                key.pressed,
+            );
+            live.session.send_message(&msg).await.map(|_| ())
+        }
     }
 }
 
@@ -2288,6 +2440,7 @@ pub fn run() {
             request_session_keyframe,
             send_session_clipboard,
             poll_session_frame,
+            poll_session_frame_binary,
             configure_session_media,
             select_session_display,
             send_session_pointer,

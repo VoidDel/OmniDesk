@@ -17,6 +17,7 @@ import {
   type SessionTelemetry,
 } from '../../lib/api';
 import { useApp } from '../../store/app';
+import { WebGlTileRenderer } from './WebGlCanvasRenderer';
 
 const DOM_CODE_TO_SCANCODE: Record<string, number> = {
   Escape: 0x01,
@@ -104,13 +105,6 @@ type ResolutionPreset =
   | '1280x720'
   | '1024x768';
 
-function decodeBase64ToClamped(b64: string) {
-  const raw = atob(b64);
-  const bytes = new Uint8ClampedArray(raw.length);
-  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-  return bytes;
-}
-
 export function SessionView({
   sessionId,
   targetId,
@@ -182,52 +176,26 @@ export function SessionView({
 
   useEffect(() => {
     let active = true;
+    let renderer: WebGlTileRenderer | null = null;
     const pump = async () => {
       // Ensure a full keyframe is delivered whenever this Canvas mounts (e.g. StrictMode remount).
       await api.requestSessionKeyframe(sessionId).catch(() => {});
       while (active) {
         try {
-          const frame = await api.pollSessionFrame(sessionId);
+          const frame = await api.pollSessionFrameBinary(sessionId);
           if (!active) return;
           const canvas = canvasRef.current;
           let drewSomething = false;
           if (canvas) {
-            const needResize =
-              canvas.width !== frame.telemetry.width ||
-              canvas.height !== frame.telemetry.height;
-            if (needResize) {
-              canvas.width = frame.telemetry.width;
-              canvas.height = frame.telemetry.height;
+            if (!renderer) {
+              renderer = new WebGlTileRenderer(canvas);
             }
-            const ctx = canvas.getContext('2d', { alpha: false });
-            if (ctx) {
-              // Fast incremental dirty-tile path (avoids 47MB full-frame IPC on 4K/5K displays!)
-              if (frame.tiles && frame.tiles.length > 0) {
-                drewSomething = true;
-                for (const tile of frame.tiles) {
-                  const bytes = decodeBase64ToClamped(tile.rgbaBase64);
-                  if (bytes.length === tile.width * tile.height * 4) {
-                    ctx.putImageData(
-                      new ImageData(bytes, tile.width, tile.height),
-                      tile.x,
-                      tile.y,
-                    );
-                  }
-                }
-              } else if (frame.rgbaBase64) {
-                drewSomething = true;
-                const bytes = decodeBase64ToClamped(frame.rgbaBase64);
-                if (bytes.length === frame.telemetry.width * frame.telemetry.height * 4) {
-                  ctx.putImageData(
-                    new ImageData(bytes, frame.telemetry.width, frame.telemetry.height),
-                    0,
-                    0,
-                  );
-                }
-              } else if (needResize) {
-                // Canvas was just resized/cleared by browser; request a fresh keyframe to fill it.
-                await api.requestSessionKeyframe(sessionId).catch(() => {});
-              }
+            const needResize = renderer.ensureSize(frame.telemetry.width, frame.telemetry.height);
+            if (frame.tiles.length > 0) {
+              drewSomething = renderer.renderTiles(frame.tiles);
+            } else if (needResize) {
+              // Texture was just resized/allocated; request a fresh keyframe to fill it.
+              await api.requestSessionKeyframe(sessionId).catch(() => {});
             }
           }
           setTelemetry(frame.telemetry);
@@ -240,7 +208,10 @@ export function SessionView({
           setMessages((prev) =>
             frame.messages.length !== prev.length ? frame.messages : prev,
           );
-          await new Promise((r) => window.setTimeout(r, drewSomething ? 8 : 35));
+          const targetDelayMs = drewSomething
+            ? Math.max(8, Math.round(1000 / Math.max(15, frame.telemetry.targetFps || 60)))
+            : 32;
+          await new Promise((r) => window.setTimeout(r, targetDelayMs));
           continue;
         } catch {
           // Transient poll error; brief backoff before retry
@@ -252,6 +223,8 @@ export function SessionView({
     void pump();
     return () => {
       active = false;
+      renderer?.dispose();
+      renderer = null;
     };
   }, [sessionId]);
 

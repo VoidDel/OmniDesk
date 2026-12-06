@@ -1,5 +1,11 @@
 //! Keyboard mapping modes, pointer coordinate scaling, and touch-to-pointer translation.
 
+#[cfg(target_os = "windows")]
+pub mod win_input;
+
+#[cfg(target_os = "windows")]
+pub use win_input::{OMNIDESK_SYNTHETIC_EXTRA, WindowsInputSink, send_sas_ctrl_alt_del};
+
 use omnidesk_proto::{MouseButtonWire, SessionMessage};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};

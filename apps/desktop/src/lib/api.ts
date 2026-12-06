@@ -236,6 +236,50 @@ const FALLBACK_SETTINGS: Settings = {
 let browserVault: VaultEntry[] = [];
 let browserAccount: unknown = null;
 
+export interface BinarySessionTile {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  rgba: Uint8Array;
+}
+
+export interface BinarySessionFramePayload {
+  tiles: BinarySessionTile[];
+  netRttMs?: number;
+  frameMs?: number;
+  telemetry: SessionTelemetry;
+  privacyActive: boolean;
+  displays: DisplayInfoWire[];
+  messages: ChatMessage[];
+}
+
+export function decodeBinarySessionFrame(buffer: ArrayBuffer): BinarySessionFramePayload {
+  const bytes = new Uint8Array(buffer);
+  const view = new DataView(buffer);
+  const headerLen = view.getUint32(0, true);
+  const headerJson = new TextDecoder().decode(bytes.subarray(4, 4 + headerLen));
+  const header = JSON.parse(headerJson) as Omit<BinarySessionFramePayload, 'tiles'>;
+
+  let offset = 4 + headerLen;
+  const tileCount = view.getUint32(offset, true);
+  offset += 4;
+
+  const tiles: BinarySessionTile[] = [];
+  for (let i = 0; i < tileCount; i++) {
+    const x = view.getUint32(offset, true);
+    const y = view.getUint32(offset + 4, true);
+    const width = view.getUint32(offset + 8, true);
+    const height = view.getUint32(offset + 12, true);
+    const len = view.getUint32(offset + 16, true);
+    offset += 20;
+    const rgba = bytes.subarray(offset, offset + len);
+    offset += len;
+    tiles.push({ x, y, width, height, rgba });
+  }
+  return { ...header, tiles };
+}
+
 export const api = {
   async bootstrap(): Promise<BootstrapPayload> {
     if (!isTauri()) {
@@ -395,6 +439,11 @@ export const api = {
 
   async pollSessionFrame(sessionId: string): Promise<SessionFramePayload> {
     return invoke<SessionFramePayload>('poll_session_frame', { sessionId });
+  },
+
+  async pollSessionFrameBinary(sessionId: string): Promise<BinarySessionFramePayload> {
+    const raw = await invoke<ArrayBuffer>('poll_session_frame_binary', { sessionId });
+    return decodeBinarySessionFrame(raw);
   },
 
   async configureSessionMedia(

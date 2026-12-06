@@ -4,7 +4,7 @@ use clap::Parser;
 use omnidesk_crypto::generate_one_time_code;
 use omnidesk_fs::{
     FileTransferManifest, ResumableReceiver, TransferChunkWire, build_chunks_for_bytes,
-    list_local_directory,
+    list_local_directory, set_system_clipboard_text,
 };
 use omnidesk_input::{InputSink, RecordedInputSink};
 use omnidesk_media::{FrameSource, SyntheticFrameSource, TileDeltaDecoder, TileDeltaEncoder};
@@ -150,6 +150,25 @@ async fn resolve_console_node(
 }
 
 fn open_host_capture_and_input() -> (Box<dyn FrameSource>, Box<dyn InputSink>, u32, u32, bool) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(win_src) = omnidesk_media::WindowsFrameSource::open() {
+            let displays = win_src.displays();
+            let (w, h) = displays
+                .first()
+                .map_or((1920, 1080), |d| (d.width, d.height));
+            let dxgi_active = win_src.is_dxgi_active();
+            tracing::info!(
+                width = w,
+                height = h,
+                displays = displays.len(),
+                dxgi = dxgi_active,
+                "Opened live Windows desktop capture (DXGI Desktop Duplication + GDI fallback)"
+            );
+            let input: Box<dyn InputSink> = Box::new(omnidesk_input::WindowsInputSink::open(w, h));
+            return (Box::new(win_src), input, w, h, true);
+        }
+    }
     #[cfg(target_os = "linux")]
     {
         // Pass 0 to default to the host's native X11 resolution.
@@ -606,22 +625,25 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                     }
                 }
 
-                let (mut source, input_sink, cap_w, cap_h, is_real_x11) =
+                let (mut source, input_sink, cap_w, cap_h, is_real_capture) =
                     open_host_capture_and_input();
-                let displays = vec![DisplayInfoWire {
-                    id: 0,
-                    name: if is_real_x11 {
-                        "X11 Desktop".to_owned()
-                    } else {
-                        "Virtual Display".to_owned()
-                    },
-                    x: 0,
-                    y: 0,
-                    width: cap_w,
-                    height: cap_h,
-                    scale: 1.0,
-                    primary: true,
-                }];
+                let mut displays = source.displays();
+                if displays.is_empty() {
+                    displays.push(DisplayInfoWire {
+                        id: 0,
+                        name: if is_real_capture {
+                            "Primary Desktop".to_owned()
+                        } else {
+                            "Virtual Display".to_owned()
+                        },
+                        x: 0,
+                        y: 0,
+                        width: cap_w,
+                        height: cap_h,
+                        scale: 1.0,
+                        primary: true,
+                    });
+                }
 
                 let live_policy = runtime.policy.read().clone();
                 let live_code = runtime.access_code.read().clone();
@@ -656,6 +678,7 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                     };
                 failed_auth.remove(&session.peer_device_id);
 
+                let mut active_display_id: u32 = 0;
                 let mut enc_w = cap_w;
                 let mut enc_h = cap_h;
                 let mut encoder = TileDeltaEncoder::new(enc_w, enc_h);
@@ -684,7 +707,7 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                     peer = %session.peer_device_id,
                     auth_method = %auth_method,
                     path = ?session.path,
-                    x11_live = is_real_x11,
+                    live_capture = is_real_capture,
                     capture = format!("{enc_w}x{enc_h}"),
                     "Authenticated and established E2EE P2P remote session"
                 );
@@ -728,10 +751,30 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                                 }
                             }
                         }
+                        Ok(SessionMessage::SelectDisplay { display_id }) => {
+                            let all_displays = source.displays();
+                            if let Some(d) = all_displays.iter().find(|d| d.id == display_id) {
+                                active_display_id = display_id;
+                                enc_w = d.width;
+                                enc_h = d.height;
+                                input_sink.set_capture_dimensions(enc_w, enc_h);
+                                encoder = TileDeltaEncoder::new(enc_w, enc_h);
+                                frame_seq = 0;
+                                tracing::info!(
+                                    session_id = %session.session_id,
+                                    display_id,
+                                    width = enc_w,
+                                    height = enc_h,
+                                    "Switched active host display"
+                                );
+                            }
+                        }
                         Ok(SessionMessage::RequestFrame { keyframe }) => {
-                            let (cur_w, cur_h) = source
-                                .displays()
-                                .first()
+                            let all_displays = source.displays();
+                            let (cur_w, cur_h) = all_displays
+                                .iter()
+                                .find(|d| d.id == active_display_id)
+                                .or_else(|| all_displays.first())
                                 .map_or((enc_w, enc_h), |d| (d.width, d.height));
                             if cur_w != enc_w || cur_h != enc_h {
                                 enc_w = cur_w;
@@ -742,7 +785,7 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                             }
                             let is_kf = keyframe || frame_seq == 0;
                             match source.capture_dirty_tiles(
-                                0,
+                                active_display_id,
                                 &mut encoder,
                                 is_kf,
                                 ChromaSubsampling::Yuv420,
@@ -751,7 +794,7 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                                     let msg = SessionMessage::VideoFrame {
                                         seq: frame_seq,
                                         pts_us: frame_seq * 33_333,
-                                        display_id: 0,
+                                        display_id: active_display_id,
                                         width: w,
                                         height: h,
                                         codec: CodecFormat::TileLz4,
@@ -844,7 +887,7 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                             let reply = SessionMessage::ChatMessage {
                                 sender: device_id.clone(),
                                 text: format!(
-                                    "ACK from host {device_id} (x11_live={is_real_x11}, {cap_w}x{cap_h}, from {sender}): {text}"
+                                    "ACK from host {device_id} (live_capture={is_real_capture}, {cap_w}x{cap_h}, from {sender}): {text}"
                                 ),
                                 sent_at_ms,
                             };
@@ -867,25 +910,33 @@ async fn run_host(cli: &Cli) -> Result<(), String> {
                         }
                         Ok(SessionMessage::ClipboardText { text }) => {
                             if runtime.policy.read().allow_clipboard_sync {
-                                #[cfg(target_os = "linux")]
-                                {
-                                    use std::io::Write;
-                                    use std::process::{Command, Stdio};
-                                    if let Ok(mut child) = Command::new("xclip")
-                                        .args(["-selection", "clipboard"])
-                                        .stdin(Stdio::piped())
-                                        .spawn()
+                                if let Err(err) = set_system_clipboard_text(&text) {
+                                    #[cfg(target_os = "linux")]
                                     {
-                                        if let Some(mut stdin) = child.stdin.take() {
-                                            let _ = stdin.write_all(text.as_bytes());
+                                        use std::io::Write;
+                                        use std::process::{Command, Stdio};
+                                        if let Ok(mut child) = Command::new("xclip")
+                                            .args(["-selection", "clipboard"])
+                                            .stdin(Stdio::piped())
+                                            .spawn()
+                                        {
+                                            if let Some(mut stdin) = child.stdin.take() {
+                                                let _ = stdin.write_all(text.as_bytes());
+                                            }
+                                            let _ = child.wait();
                                         }
-                                        let _ = child.wait();
                                     }
+                                    tracing::debug!(
+                                        error = %err,
+                                        bytes = text.len(),
+                                        "Clipboard sync fallback invoked"
+                                    );
+                                } else {
+                                    tracing::debug!(
+                                        bytes = text.len(),
+                                        "Synced remote clipboard to OS clipboard"
+                                    );
                                 }
-                                tracing::debug!(
-                                    bytes = text.len(),
-                                    "Received remote clipboard sync"
-                                );
                             }
                         }
                         Ok(SessionMessage::PrivacyModeToggle { enable }) => {

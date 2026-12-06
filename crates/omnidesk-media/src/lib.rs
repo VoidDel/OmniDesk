@@ -2,6 +2,8 @@
 
 pub mod codec;
 pub mod qos;
+#[cfg(target_os = "windows")]
+pub mod win_capture;
 
 use omnidesk_proto::{ChromaSubsampling, DisplayInfoWire, VideoTileWire};
 use std::collections::HashMap;
@@ -11,6 +13,8 @@ pub use codec::{
     negotiate_codec,
 };
 pub use qos::{VideoQosController, VideoQosSnapshot};
+#[cfg(target_os = "windows")]
+pub use win_capture::{WindowsFrameSource, enumerate_windows_displays};
 
 pub trait FrameSource: Send {
     fn displays(&self) -> Vec<DisplayInfoWire>;
@@ -119,8 +123,15 @@ impl CursorShapeCache {
     }
 }
 
-/// Queries X11 RandR displays when an X11 server is reachable, falling back cleanly on headless hosts.
+/// Queries OS displays (Windows `EnumDisplayMonitors`, Linux X11), falling back cleanly on headless hosts.
 pub fn probe_system_displays() -> Vec<DisplayInfoWire> {
+    #[cfg(target_os = "windows")]
+    {
+        let displays = win_capture::enumerate_windows_displays();
+        if !displays.is_empty() {
+            return displays;
+        }
+    }
     #[cfg(target_os = "linux")]
     {
         use x11rb::connection::Connection as _;
@@ -188,7 +199,12 @@ impl X11ShmBuffer {
             return None;
         }
         let seg = conn.generate_id().ok()?;
-        if conn.shm_attach(seg, shmid as u32, false).ok()?.check().is_err() {
+        if conn
+            .shm_attach(seg, shmid as u32, false)
+            .ok()?
+            .check()
+            .is_err()
+        {
             unsafe {
                 libc::shmdt(ptr);
             }
@@ -549,8 +565,8 @@ impl FrameSource for X11FrameSource {
         {
             Ok(r) => r,
             Err(_) => {
-                let was_native =
-                    self.out_w == u32::from(self.native_w) && self.out_h == u32::from(self.native_h);
+                let was_native = self.out_w == u32::from(self.native_w)
+                    && self.out_h == u32::from(self.native_h);
                 self.refresh_native_geometry();
                 if was_native {
                     self.out_w = u32::from(self.native_w);

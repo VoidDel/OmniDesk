@@ -1,5 +1,8 @@
 //! Controlled-side privacy desktop curtain and watchdog auto-recovery across Windows, macOS, and Linux.
 
+#[cfg(target_os = "windows")]
+pub mod win_privacy;
+
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -46,11 +49,13 @@ pub trait PrivacyBackend: Send + Sync {
     fn release_curtain(&self) -> Result<(), PrivacyError>;
 }
 
-/// Default cross-platform adapter supporting Windows DisplayAffinity, macOS WindowSharingNone,
-/// and Linux X11/Wayland composite curtain states.
-#[derive(Debug, Default)]
+/// Default cross-platform adapter supporting Windows DisplayAffinity (`WDA_EXCLUDEFROMCAPTURE`),
+/// macOS WindowSharingNone, and Linux X11/Wayland composite curtain states.
+#[derive(Default)]
 pub struct SystemPrivacyAdapter {
     engaged: Mutex<bool>,
+    #[cfg(target_os = "windows")]
+    win_curtain: Mutex<Option<win_privacy::WindowsCurtainHandle>>,
 }
 
 impl SystemPrivacyAdapter {
@@ -81,34 +86,71 @@ impl PrivacyBackend for SystemPrivacyAdapter {
     ) -> Result<(PrivacyStrategy, Option<String>), PrivacyError> {
         *self.engaged.lock() = true;
 
+        #[cfg(target_os = "windows")]
+        {
+            // Skip spawning visible Win32 overlay window during unit tests or headless CI.
+            let headless = cfg!(test)
+                || std::env::var("OMNIDESK_HEADLESS_TEST")
+                    .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            if !headless {
+                let mut slot = self.win_curtain.lock();
+                if slot.is_none() {
+                    match win_privacy::WindowsCurtainHandle::engage() {
+                        Ok(handle) => {
+                            *slot = Some(handle);
+                            info!(
+                                session_id,
+                                "engaged native Windows WDA_EXCLUDEFROMCAPTURE privacy curtain (Ctrl+Alt+P to exit)"
+                            );
+                        }
+                        Err(err) => {
+                            warn!(
+                                session_id,
+                                error = %err,
+                                "Windows privacy curtain window unavailable; keeping logical privacy guard"
+                            );
+                        }
+                    }
+                }
+            }
+            return Ok((
+                PrivacyStrategy::DisplayExclusionCurtain,
+                Some(format!("win-curtain-{session_id}")),
+            ));
+        }
+
         #[cfg(target_os = "linux")]
         {
             let has_x11 = Self::probe_linux_x11_available();
             info!(session_id, has_x11, "engaged Linux privacy desktop curtain");
-            Ok((
+            return Ok((
                 PrivacyStrategy::CompositeOverlay,
                 Some(format!("vdisp-linux-{session_id}")),
-            ))
+            ));
         }
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
-            let strategy = if cfg!(windows) {
-                PrivacyStrategy::DisplayExclusionCurtain
-            } else {
-                PrivacyStrategy::VirtualDisplayMirror
-            };
             info!(
                 session_id,
                 platform = self.platform_name(),
                 "engaged privacy desktop curtain"
             );
-            Ok((strategy, Some(format!("vdisp-{session_id}"))))
+            Ok((
+                PrivacyStrategy::VirtualDisplayMirror,
+                Some(format!("vdisp-{session_id}")),
+            ))
         }
     }
 
     fn release_curtain(&self) -> Result<(), PrivacyError> {
         let mut engaged = self.engaged.lock();
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(mut handle) = self.win_curtain.lock().take() {
+                handle.release();
+            }
+        }
         if *engaged {
             *engaged = false;
             info!(
