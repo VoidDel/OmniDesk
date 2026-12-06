@@ -420,6 +420,7 @@ pub struct AppState {
     pub remote_pty_map: Mutex<HashMap<String, (String, String)>>,
     pub tunnel_listeners: Mutex<HashMap<u16, tauri::async_runtime::JoinHandle<()>>>,
     pub pacer: Mutex<ScavengerPacer>,
+    pub host_reload_tx: tokio::sync::watch::Sender<u64>,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -552,6 +553,7 @@ impl AppState {
                 12_000,
                 120_000,
             )),
+            host_reload_tx: tokio::sync::watch::channel(0u64).0,
         }
     }
 }
@@ -671,11 +673,62 @@ fn legacy_account_session_path() -> std::path::PathBuf {
     desktop_data_dir().join("account-session.json")
 }
 
+fn read_persisted_account_session(
+    state: &AppState,
+) -> (String, Option<String>, Option<[u8; 32]>) {
+    let mut console_url = state.settings.read().network.console_url.clone();
+    let mut access_token: Option<String> = None;
+    let mut group_hash: Option<[u8; 32]> = None;
+
+    if let Ok(blob) = std::fs::read(account_session_path())
+        && let Ok(plain) = open_vault_blob(&state.vault_key_phrase, &blob)
+        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&plain)
+    {
+        if let Some(u) = val
+            .get("consoleUrl")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            console_url = u.trim().to_owned();
+        }
+        if let Some(t) = val
+            .get("accountToken")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            access_token = Some(t.trim().to_owned());
+        }
+        if let Some(gh_hex) = val
+            .get("accountUser")
+            .and_then(|u| u.get("groupHashHex"))
+            .and_then(|v| v.as_str())
+        {
+            let h = gh_hex.trim();
+            if h.len() == 64 {
+                let mut arr = [0u8; 32];
+                let mut ok = true;
+                for i in 0..32 {
+                    if let Ok(b) = u8::from_str_radix(&h[i * 2..i * 2 + 2], 16) {
+                        arr[i] = b;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    group_hash = Some(arr);
+                }
+            }
+        }
+    }
+    (console_url, access_token, group_hash)
+}
+
 #[tauri::command]
 async fn get_network_status(
     state: State<'_, Arc<AppState>>,
 ) -> Result<NetworkStatusPayload, String> {
-    let console_url = state.settings.read().network.console_url.clone();
+    let (console_url, access_token_opt, _) = read_persisted_account_session(&state);
     let mut nodes = Vec::new();
     let mut observed_addr = None;
     let mut nat_kind = "unknown".to_owned();
@@ -684,9 +737,21 @@ async fn get_network_status(
 
     if let Ok(client) = ConsoleNetClient::new(&console_url) {
         let root_vk = client.fetch_or_pin_root_vk(&data_dir).await;
-        let netmap_opt = match client.fetch_public_netmap().await {
-            Ok(nm) => Some(nm),
-            Err(_) => ConsoleNetClient::load_cached_netmap(&cache_path, root_vk.as_ref()),
+        // Signed-in users fetch their account NetMap (private servers + eligible global nodes);
+        // unauthenticated users strictly use global default Standard nodes only.
+        let netmap_opt = if let Some(tok) = access_token_opt.as_deref() {
+            match client.fetch_account_netmap(tok).await {
+                Ok(nm) => Some(nm),
+                Err(_) => match client.fetch_public_netmap().await {
+                    Ok(nm) => Some(nm),
+                    Err(_) => ConsoleNetClient::load_cached_netmap(&cache_path, root_vk.as_ref()),
+                },
+            }
+        } else {
+            match client.fetch_public_netmap().await {
+                Ok(nm) => Some(nm),
+                Err(_) => ConsoleNetClient::load_cached_netmap(&cache_path, root_vk.as_ref()),
+            }
         };
         if let Some(netmap) = netmap_opt {
             let mut sched = state.scheduler.lock().clone();
@@ -814,12 +879,19 @@ fn save_account_session(
                 use std::os::unix::fs::PermissionsExt;
                 let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
             }
+            state.host_reload_tx.send_modify(|g| *g = g.wrapping_add(1));
             Ok(())
         }
         None => {
             if path.exists() {
                 let _ = std::fs::remove_file(&path);
             }
+            // Clear cached account NetMap and pair group hash on sign-out so unauthenticated
+            // mode strictly returns to global default Standard nodes with no same-account bypass.
+            let data_dir = desktop_data_dir();
+            let _ = std::fs::remove_file(data_dir.join("netmap.cache.bin"));
+            let _ = std::fs::remove_file(data_dir.join("account_group_hash.txt"));
+            state.host_reload_tx.send_modify(|g| *g = g.wrapping_add(1));
             Ok(())
         }
     }
@@ -4401,75 +4473,41 @@ fn spawn_embedded_host_worker(state: Arc<AppState>) {
         }
 
         let data_dir = desktop_data_dir();
-        let settings = state.settings.read().clone();
+        let mut reload_rx = state.host_reload_tx.subscribe();
 
-        // Load optional persisted Console account session so embedded host joins the user's group.
-        let mut access_token: Option<String> = None;
-        let mut group_hash: Option<[u8; 32]> = None;
-        let mut console_url = settings.network.console_url.clone();
-        if let Ok(blob) = std::fs::read(account_session_path())
-            && let Ok(plain) = open_vault_blob(&state.vault_key_phrase, &blob)
-            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&plain)
-        {
-            if let Some(u) = val
-                .get("consoleUrl")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-            {
-                console_url = u.trim().to_owned();
-            }
-            if let Some(t) = val
-                .get("accountToken")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-            {
-                access_token = Some(t.trim().to_owned());
-            }
-            if let Some(gh_hex) = val
-                .get("accountUser")
-                .and_then(|u| u.get("groupHashHex"))
-                .and_then(|v| v.as_str())
-            {
-                let h = gh_hex.trim();
-                if h.len() == 64 {
-                    let mut arr = [0u8; 32];
-                    let mut ok = true;
-                    for i in 0..32 {
-                        if let Ok(b) = u8::from_str_radix(&h[i * 2..i * 2 + 2], 16) {
-                            arr[i] = b;
-                        } else {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if ok {
-                        group_hash = Some(arr);
-                    }
-                }
-            }
-        }
-
-        let cfg = omnidesk_service::host_runtime::HostDaemonConfig {
-            console_url,
-            username: None,
-            password: None,
-            access_token,
-            group_hash,
-            access_password: None,
-            allow_control: settings.security.allow_incoming_control,
-            allow_same_account_direct: settings.security.allow_same_account_direct,
-            auto_lock_on_disconnect: settings.security.auto_lock_on_disconnect,
-            data_dir,
-        };
-
-        tracing::info!(
-            device_id = %state.device_id,
-            console = %cfg.console_url,
-            "Starting embedded unattended P2P host runtime inside desktop app"
-        );
         loop {
-            match omnidesk_service::host_runtime::run_host_daemon(&cfg).await {
-                Ok(()) => break,
+            let settings = state.settings.read().clone();
+            let (console_url, access_token, group_hash) = read_persisted_account_session(&state);
+            let cfg = omnidesk_service::host_runtime::HostDaemonConfig {
+                console_url,
+                username: None,
+                password: None,
+                access_token,
+                group_hash,
+                access_password: None,
+                allow_control: settings.security.allow_incoming_control,
+                allow_same_account_direct: settings.security.allow_same_account_direct,
+                auto_lock_on_disconnect: settings.security.auto_lock_on_disconnect,
+                data_dir: data_dir.clone(),
+            };
+
+            tracing::info!(
+                device_id = %state.device_id,
+                console = %cfg.console_url,
+                signed_in = cfg.access_token.is_some(),
+                "Starting embedded unattended P2P host runtime inside desktop app"
+            );
+            let _ = reload_rx.borrow_and_update();
+            match omnidesk_service::host_runtime::run_host_daemon_with_reload(
+                &cfg,
+                reload_rx.clone(),
+            )
+            .await
+            {
+                Ok(()) => {
+                    // Brief pause so aborted IPC listener drops cleanly before rebinding.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
                 Err(err) => {
                     tracing::warn!(error = %err, "Embedded host runtime exited; restarting in 5s");
                     tokio::time::sleep(Duration::from_secs(5)).await;

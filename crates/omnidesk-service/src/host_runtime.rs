@@ -153,7 +153,7 @@ fn spawn_console_ws_agent(
     local_device_id: String,
     data_dir: PathBuf,
     root_vk: Option<ed25519_dalek::VerifyingKey>,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         use futures_util::StreamExt as _;
         let base = console_url.trim_end_matches('/');
@@ -251,7 +251,7 @@ fn spawn_console_ws_agent(
             }
             tokio::time::sleep(Duration::from_secs(10)).await;
         }
-    });
+    })
 }
 
 /// Registers this host in Console Fleet, sends 30s hardware/presence heartbeats, applies
@@ -265,7 +265,7 @@ fn spawn_console_device_agent(
     identity_pubkey_hex: String,
     node_id: String,
     nat_kind_shared: Arc<RwLock<String>>,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let Ok(client) = ConsoleNetClient::new(&console_url) else {
             return;
@@ -351,7 +351,7 @@ fn spawn_console_device_agent(
                 }
             }
         }
-    });
+    })
 }
 
 
@@ -1034,7 +1034,7 @@ where
     }
 }
 
-fn spawn_daemon_ipc_server(runtime: Arc<HostRuntimeState>) {
+fn spawn_daemon_ipc_server(runtime: Arc<HostRuntimeState>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         #[cfg(unix)]
         {
@@ -1103,10 +1103,28 @@ fn spawn_daemon_ipc_server(runtime: Arc<HostRuntimeState>) {
                 }
             }
         }
-    });
+    })
+}
+
+struct AbortTasksOnDrop(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortTasksOnDrop {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
 }
 
 pub async fn run_host_daemon(cfg: &HostDaemonConfig) -> Result<(), String> {
+    let (_tx, rx) = watch::channel(0u64);
+    run_host_daemon_with_reload(cfg, rx).await
+}
+
+pub async fn run_host_daemon_with_reload(
+    cfg: &HostDaemonConfig,
+    mut reload_rx: watch::Receiver<u64>,
+) -> Result<(), String> {
     let (sk, _vk, device_id) = load_or_generate_device_identity(&cfg.data_dir)?;
     let (access_password, password_source) = match cfg
         .access_password
@@ -1151,10 +1169,11 @@ pub async fn run_host_daemon(cfg: &HostDaemonConfig) -> Result<(), String> {
         disconnect_tx,
     });
     // Start local daemon IPC immediately so GUI controls work even before network comes online.
-    spawn_daemon_ipc_server(Arc::clone(&runtime));
+    let mut bg_tasks = AbortTasksOnDrop(Vec::new());
+    bg_tasks.0.push(spawn_daemon_ipc_server(Arc::clone(&runtime)));
     {
         let rt_rot = Arc::clone(&runtime);
-        tokio::spawn(async move {
+        bg_tasks.0.push(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(60));
             ticker.tick().await;
             loop {
@@ -1174,20 +1193,39 @@ pub async fn run_host_daemon(cfg: &HostDaemonConfig) -> Result<(), String> {
                     let _ = rt_rot.rotate_access_code_now(&format!("scheduled_{rot}"));
                 }
             }
-        });
+        }));
     }
 
+    let host_label = format!("omnidesk-host-{device_id}");
     let resolved = loop {
-        match resolve_console_node(cfg, &format!("omnidesk-host-{device_id}")).await {
-            Ok(r) => break r,
-            Err(err) => {
-                tracing::warn!(
-                    device_id = %device_id,
-                    console = %cfg.console_url,
-                    error = %err,
-                    "Failed to resolve Console SignedNetMap for host; retrying in 5s"
-                );
-                tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::select! {
+            changed = reload_rx.changed() => {
+                if changed.is_ok() {
+                    tracing::info!(device_id = %device_id, "Embedded host reloading due to account session change");
+                    return Ok(());
+                }
+            }
+            res = resolve_console_node(cfg, &host_label) => {
+                match res {
+                    Ok(r) => break r,
+                    Err(err) => {
+                        tracing::warn!(
+                            device_id = %device_id,
+                            console = %cfg.console_url,
+                            error = %err,
+                            "Failed to resolve Console SignedNetMap for host; retrying in 5s"
+                        );
+                        tokio::select! {
+                            changed = reload_rx.changed() => {
+                                if changed.is_ok() {
+                                    tracing::info!(device_id = %device_id, "Embedded host reloading due to account session change");
+                                    return Ok(());
+                                }
+                            }
+                            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                        }
+                    }
+                }
             }
         }
     };
@@ -1211,14 +1249,14 @@ pub async fn run_host_daemon(cfg: &HostDaemonConfig) -> Result<(), String> {
             .auth_session
             .as_ref()
             .and_then(|a| a.refresh_token.clone());
-        spawn_console_ws_agent(
+        bg_tasks.0.push(spawn_console_ws_agent(
             cfg.console_url.clone(),
             Arc::clone(tok_arc),
             device_id.clone(),
             cfg.data_dir.clone(),
             resolved.root_vk,
-        );
-        spawn_console_device_agent(
+        ));
+        bg_tasks.0.push(spawn_console_device_agent(
             cfg.console_url.clone(),
             Arc::clone(tok_arc),
             refresh_tok,
@@ -1226,7 +1264,7 @@ pub async fn run_host_daemon(cfg: &HostDaemonConfig) -> Result<(), String> {
             hex::encode(_vk.as_bytes()),
             node.node_id.clone(),
             Arc::clone(&nat_kind_shared),
-        );
+        ));
     }
     let peer_relay = BlindPeerRelayNode::from_pubkey_bytes(&node.node_pubkey, 8)
         .ok()
@@ -1347,23 +1385,31 @@ pub async fn run_host_daemon(cfg: &HostDaemonConfig) -> Result<(), String> {
             ws_bridge.is_some()
         );
 
-        match accept_incoming_p2p_session_with_keepalive(
-            Arc::clone(&socket),
-            effective_server_addr,
-            &sk,
-            &device_id,
-            host_cert,
-            if ws_bridge.is_none() {
-                peer_relay.clone()
-            } else {
-                None
-            },
-            Some(nat_profile),
-            group_hash,
-            ws_bridge,
-        )
-        .await
-        {
+        let accept_res = tokio::select! {
+            changed = reload_rx.changed() => {
+                if changed.is_ok() {
+                    tracing::info!(device_id = %device_id, "Embedded host reloading due to account session change");
+                    return Ok(());
+                }
+                continue;
+            }
+            res = accept_incoming_p2p_session_with_keepalive(
+                Arc::clone(&socket),
+                effective_server_addr,
+                &sk,
+                &device_id,
+                host_cert,
+                if ws_bridge.is_none() {
+                    peer_relay.clone()
+                } else {
+                    None
+                },
+                Some(nat_profile),
+                group_hash,
+                ws_bridge,
+            ) => res,
+        };
+        match accept_res {
             Ok(mut session) => {
                 // Enforce per-peer failed authentication cooldown (5 failures -> 60s block)
                 if let Some((fails, last_at)) = failed_auth.get(&session.peer_device_id) {

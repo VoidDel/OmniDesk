@@ -183,7 +183,7 @@ export function HomeView() {
         });
     setVaultEntries(updated);
     const nowFav = existing ? !existing.favorite : true;
-    notify(nowFav ? '已收藏到「设备」收藏栏' : '已取消收藏', 'success');
+    notify(nowFav ? '已收藏到「我的设备 → 我的收藏」' : '已取消收藏', 'success');
     if (accountToken) void syncCloudVault({ silent: true, pushLocal: true });
   };
 
@@ -222,10 +222,10 @@ export function HomeView() {
           actions={
             !security.allowIncomingControl ? (
               <Pill tone="danger">已禁止远程控制</Pill>
-            ) : security.allowSameAccountDirect ? (
+            ) : accountToken && security.allowSameAccountDirect ? (
               <Pill tone="ok">允许被控 · 同账户免密</Pill>
             ) : (
-              <Pill tone="warn">允许被控 · 需验证码</Pill>
+              <Pill tone={accountToken ? 'warn' : 'ok'}>允许被控 · 需验证码</Pill>
             )
           }
         >

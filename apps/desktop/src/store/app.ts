@@ -569,6 +569,8 @@ export const useApp = create<AppStore>((set, get) => ({
       pendingBrowserAuthStates: [],
       browserAuthWaiting: false,
     });
+    void get().syncAccountNodes();
+    void get().refreshNetworkStatus();
   },
 
   startRemoteSession: async (targetId, accessCode) => {

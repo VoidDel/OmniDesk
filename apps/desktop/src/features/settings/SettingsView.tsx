@@ -227,6 +227,7 @@ function NetworkSettings() {
 function SecuritySettings() {
   const { t } = useTranslation();
   const security = useApp((s) => s.settings.security);
+  const accountToken = useApp((s) => s.accountToken);
   const save = useApp((s) => s.saveSettings);
   const [events, setEvents] = useState<AuditEvent[]>([]);
 
@@ -252,7 +253,11 @@ function SecuritySettings() {
         </SettingRow>
         <SettingRow
           title="同账户设备免密直连"
-          desc="默认开启。同一 OmniDesk 账户下的设备可直接连接本机，无需输入验证码；关闭后同账户也需输入验证码。"
+          desc={
+            accountToken
+              ? '已登录生效。同一 OmniDesk 账户下的设备可直接连接本机，无需输入验证码；关闭后同账户也需输入验证码。'
+              : '需登录 OmniDesk 账号后生效。未登录时仅使用默认普通节点且连接需验证，登录后同一账户下的设备可直接免密控制。'
+          }
         >
           <Switch
             label="同账户设备免密直连"
