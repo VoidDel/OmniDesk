@@ -249,8 +249,9 @@ impl InputSink for X11InputSink {
             SessionMessage::KeyEvent {
                 scancode, pressed, ..
             } if *scancode > 0 => {
-                let evdev = xt_scancode_to_linux_evdev(*scancode);
-                if evdev > 0 {
+                if let Some(evdev) = xt_scancode_to_linux_evdev(*scancode)
+                    && evdev > 0
+                {
                     let x11_keycode = evdev.saturating_add(8).min(255) as u8;
                     let ev_type = if *pressed {
                         KEY_PRESS_EVENT
