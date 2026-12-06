@@ -6,6 +6,9 @@ use omnidesk_proto::{MouseButtonWire, SessionMessage};
 use parking_lot::Mutex;
 use std::mem::size_of;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, OpenInputDesktop, SetThreadDesktop,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
@@ -93,11 +96,33 @@ pub fn send_sas_ctrl_alt_del() -> Result<(), String> {
     Ok(())
 }
 
+/// Switches the calling thread onto the currently active Windows input desktop
+/// (`Default`, `Winlogon` lock screen, or UAC Secure Desktop) so `SendInput` succeeds
+/// across Session 0 / UAC desktop transitions.
+pub fn sync_thread_to_input_desktop() -> bool {
+    unsafe {
+        if let Ok(hdesk) = OpenInputDesktop(
+            DESKTOP_CONTROL_FLAGS(0),
+            false,
+            DESKTOP_ACCESS_FLAGS(0x01FF),
+        ) {
+            let switched = SetThreadDesktop(hdesk).is_ok();
+            let _ = CloseDesktop(hdesk);
+            switched
+        } else {
+            false
+        }
+    }
+}
+
 fn send_inputs(inputs: &[INPUT]) -> Result<(), String> {
     if inputs.is_empty() {
         return Ok(());
     }
-    let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
+    let mut sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
+    if sent == 0 && sync_thread_to_input_desktop() {
+        sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
+    }
     if sent == 0 {
         return Err("Win32 SendInput returned 0 (blocked by UIPI or desktop switch)".to_owned());
     }

@@ -71,6 +71,18 @@ struct Cli {
     #[arg(long)]
     pair: bool,
 
+    /// Run as the interactive user-session agent (paired with system service / LaunchAgent).
+    #[arg(long)]
+    session_agent: bool,
+
+    /// Install OmniDesk as an OS background service (Windows SCM / systemd / launchd) and exit.
+    #[arg(long)]
+    install_service: bool,
+
+    /// Uninstall the OmniDesk OS background service and exit.
+    #[arg(long)]
+    uninstall_service: bool,
+
     /// Connect as a P2P Controller to a remote 9-digit Device ID and test E2EE GUI screen + input + dir.
     #[arg(long)]
     connect: Option<String>,
@@ -2739,6 +2751,82 @@ async fn main() {
         return;
     }
 
+    if cli.install_service {
+        let exe = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "omnidesk-service".to_owned());
+        #[cfg(target_os = "windows")]
+        {
+            let bin_arg = format!("binPath= \"\\\"{exe}\\\" --host\"");
+            let status = std::process::Command::new("sc.exe")
+                .args([
+                    "create",
+                    "OmniDeskService",
+                    &bin_arg,
+                    "start=",
+                    "auto",
+                    "DisplayName=",
+                    "OmniDesk Unattended Remote Service",
+                ])
+                .status();
+            println!("Windows SCM install result: {status:?}");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let unit = generate_systemd_unit(&exe);
+            let _ = std::fs::write("/etc/systemd/system/omnidesk.service", unit);
+            let _ = std::process::Command::new("systemctl")
+                .args(["daemon-reload"])
+                .status();
+            let status = std::process::Command::new("systemctl")
+                .args(["enable", "--now", "omnidesk.service"])
+                .status();
+            println!("systemd install result: {status:?}");
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let plist = generate_macos_launch_daemon(&exe);
+            let path = "/Library/LaunchDaemons/io.omnidesk.service.plist";
+            let _ = std::fs::write(path, plist);
+            let status = std::process::Command::new("launchctl")
+                .args(["load", "-w", path])
+                .status();
+            println!("launchd install result: {status:?}");
+        }
+        return;
+    }
+
+    if cli.uninstall_service {
+        #[cfg(target_os = "windows")]
+        {
+            let _ = std::process::Command::new("sc.exe")
+                .args(["stop", "OmniDeskService"])
+                .status();
+            let status = std::process::Command::new("sc.exe")
+                .args(["delete", "OmniDeskService"])
+                .status();
+            println!("Windows SCM uninstall result: {status:?}");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = std::process::Command::new("systemctl")
+                .args(["disable", "--now", "omnidesk.service"])
+                .status();
+            let _ = std::fs::remove_file("/etc/systemd/system/omnidesk.service");
+            println!("Removed /etc/systemd/system/omnidesk.service");
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let path = "/Library/LaunchDaemons/io.omnidesk.service.plist";
+            let _ = std::process::Command::new("launchctl")
+                .args(["unload", "-w", path])
+                .status();
+            let _ = std::fs::remove_file(path);
+            println!("Removed {path}");
+        }
+        return;
+    }
+
     if cli.pair {
         if let Err(e) = run_pair(&cli).await {
             eprintln!("Device pairing failed: {e}");
@@ -2747,7 +2835,7 @@ async fn main() {
         return;
     }
 
-    if cli.host {
+    if cli.host || cli.session_agent {
         if let Err(e) = run_host(&cli).await {
             eprintln!("Host daemon failed: {e}");
             std::process::exit(1);

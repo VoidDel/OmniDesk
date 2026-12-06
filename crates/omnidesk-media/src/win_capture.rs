@@ -25,6 +25,9 @@ use windows::Win32::Graphics::Gdi::{
     ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW, GetDC, GetDIBits,
     GetMonitorInfoW, GetObjectW, HDC, HMONITOR, MONITORINFOEXW, ReleaseDC, SRCCOPY, SelectObject,
 };
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, OpenInputDesktop, SetThreadDesktop,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSORINFO, GetCursorInfo, GetIconInfo, HCURSOR, ICONINFO,
 };
@@ -477,8 +480,18 @@ impl WindowsFrameSource {
                 Err(err) => {
                     tracing::warn!(
                         error = %err,
-                        "DXGI capture lost; switching to GDI BitBlt fallback"
+                        "DXGI capture lost; syncing active input desktop (UAC/Winlogon) and switching to GDI fallback"
                     );
+                    unsafe {
+                        if let Ok(hdesk) = OpenInputDesktop(
+                            DESKTOP_CONTROL_FLAGS(0),
+                            false,
+                            DESKTOP_ACCESS_FLAGS(0x01FF),
+                        ) {
+                            let _ = SetThreadDesktop(hdesk);
+                            let _ = CloseDesktop(hdesk);
+                        }
+                    }
                     self.duplicator = None;
                     self.dxgi_retry_countdown = 60;
                 }

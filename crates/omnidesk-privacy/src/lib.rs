@@ -1,5 +1,9 @@
 //! Controlled-side privacy desktop curtain and watchdog auto-recovery across Windows, macOS, and Linux.
 
+#[cfg(target_os = "linux")]
+pub mod linux_privacy;
+#[cfg(target_os = "macos")]
+pub mod mac_privacy;
 #[cfg(target_os = "windows")]
 pub mod win_privacy;
 
@@ -167,6 +171,10 @@ pub struct SystemPrivacyAdapter {
     engaged: Mutex<bool>,
     #[cfg(target_os = "windows")]
     win_curtain: Mutex<Option<win_privacy::WindowsCurtainHandle>>,
+    #[cfg(target_os = "macos")]
+    mac_curtain: Mutex<Option<mac_privacy::MacPrivacyCurtain>>,
+    #[cfg(target_os = "linux")]
+    linux_curtain: Mutex<Option<linux_privacy::LinuxPrivacyCurtain>>,
 }
 
 impl SystemPrivacyAdapter {
@@ -232,6 +240,20 @@ impl PrivacyBackend for SystemPrivacyAdapter {
 
         #[cfg(target_os = "linux")]
         {
+            let headless = cfg!(test)
+                || std::env::var("OMNIDESK_HEADLESS_TEST")
+                    .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            if !headless {
+                let mut slot = self.linux_curtain.lock();
+                if slot.is_none() {
+                    match linux_privacy::LinuxPrivacyCurtain::engage() {
+                        Ok(curtain) => *slot = Some(curtain),
+                        Err(err) => {
+                            warn!(error = %err, "Linux privacy curtain fallback to logical guard");
+                        }
+                    }
+                }
+            }
             let has_x11 = Self::probe_linux_x11_available();
             info!(session_id, has_x11, "engaged Linux privacy desktop curtain");
             Ok((
@@ -240,7 +262,29 @@ impl PrivacyBackend for SystemPrivacyAdapter {
             ))
         }
 
-        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        #[cfg(target_os = "macos")]
+        {
+            let headless = cfg!(test)
+                || std::env::var("OMNIDESK_HEADLESS_TEST")
+                    .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            if !headless {
+                let mut slot = self.mac_curtain.lock();
+                if slot.is_none() {
+                    match mac_privacy::MacPrivacyCurtain::engage() {
+                        Ok(curtain) => *slot = Some(curtain),
+                        Err(err) => {
+                            warn!(error = %err, "macOS privacy curtain fallback to logical guard");
+                        }
+                    }
+                }
+            }
+            Ok((
+                PrivacyStrategy::VirtualDisplayMirror,
+                Some(format!("vdisp-macos-{session_id}")),
+            ))
+        }
+
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
         {
             info!(
                 session_id,
@@ -259,6 +303,18 @@ impl PrivacyBackend for SystemPrivacyAdapter {
         #[cfg(target_os = "windows")]
         {
             if let Some(mut handle) = self.win_curtain.lock().take() {
+                handle.release();
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(mut handle) = self.mac_curtain.lock().take() {
+                handle.release();
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(mut handle) = self.linux_curtain.lock().take() {
                 handle.release();
             }
         }

@@ -5104,6 +5104,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bincode",
+ "blake3",
  "bytes",
  "dashmap",
  "ed25519-dalek 2.2.0",
@@ -5134,6 +5135,7 @@ dependencies = [
 name = "omnidesk-privacy"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "omnidesk-proto",
  "parking_lot",
  "serde",

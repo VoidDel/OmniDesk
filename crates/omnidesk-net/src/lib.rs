@@ -7,6 +7,7 @@ pub mod netmap;
 pub mod p2p_session;
 pub mod peer_relay;
 pub mod punch;
+pub mod quic_transport;
 pub mod scheduler;
 
 use omnidesk_proto::ConnectionMode;
@@ -37,6 +38,7 @@ pub use punch::{
     birthday_collision_probability, build_punch_candidates, classify_nat_mapping,
     gather_lan_candidates, punch_udp_pair,
 };
+pub use quic_transport::{QuicDualPlaneEndpoint, QuicPeerSession};
 pub use scheduler::{
     ClientProbeSample, NodeScheduler, NodeSelection, estimate_packet_pair_mbps, evaluate_node_cost,
 };
