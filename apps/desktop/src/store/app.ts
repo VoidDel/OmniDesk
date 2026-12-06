@@ -12,6 +12,7 @@ import { api, type VaultEntry, type VaultProtocol } from '../lib/api';
 import {
   accountServerApi,
   ConsoleApiError,
+  isAccessTokenFresh,
   mapNetMapToMetrics,
   type AccountUserProfile,
   type AccountWsEvent,
@@ -463,8 +464,27 @@ export const useApp = create<AppStore>((set, get) => ({
     }
 
     const task = (async () => {
+      let usedRefreshToken = accountRefreshToken;
       try {
-        const refreshed = await accountServerApi.refresh(consoleUrl, accountRefreshToken);
+        const disk = await api.loadAccountSession<PersistedAccountSession>().catch(() => null);
+        if (
+          disk?.accountToken &&
+          disk.accountToken !== get().accountToken &&
+          isAccessTokenFresh(disk.accountToken, 5 * 60 * 1000)
+        ) {
+          set({
+            accountToken: disk.accountToken,
+            accountRefreshToken: disk.refreshToken ?? accountRefreshToken,
+            accountUser: disk.accountUser ?? get().accountUser,
+            lastAccountRefreshAt: Date.now(),
+          });
+          return disk.accountToken;
+        }
+        if (disk?.refreshToken) {
+          usedRefreshToken = disk.refreshToken;
+        }
+
+        const refreshed = await accountServerApi.refresh(consoleUrl, usedRefreshToken);
         const now = Date.now();
         await api.saveAccountSession<PersistedAccountSession>({
           consoleUrl,
@@ -481,6 +501,22 @@ export const useApp = create<AppStore>((set, get) => ({
         return refreshed.accessToken;
       } catch (err) {
         if (err instanceof ConsoleApiError && (err.status === 401 || err.status === 403)) {
+          // If another window or fast dev reload rotated the refresh token concurrently,
+          // adopt the newer on-disk session instead of falsely signing the user out.
+          const latest = await api.loadAccountSession<PersistedAccountSession>().catch(() => null);
+          if (
+            latest?.accountToken &&
+            latest.refreshToken &&
+            latest.refreshToken !== usedRefreshToken
+          ) {
+            set({
+              accountToken: latest.accountToken,
+              accountRefreshToken: latest.refreshToken,
+              accountUser: latest.accountUser ?? get().accountUser,
+              lastAccountRefreshAt: Date.now(),
+            });
+            return latest.accountToken;
+          }
           get().signOutAccount();
           if (!opts?.silent || err.status === 401 || err.status === 403) {
             get().notify('连续 7 天未使用或登录会话已失效，已自动退出登录，请重新登录', 'warn');

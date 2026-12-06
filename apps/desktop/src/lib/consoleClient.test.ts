@@ -2,12 +2,26 @@ import { describe, expect, it } from 'vitest';
 
 import {
   buildAccountWsUrl,
+  getAccessTokenExpiryMs,
+  isAccessTokenFresh,
   mapNetMapToMetrics,
   type PrivateRelayServer,
   type SignedNetMapWire,
 } from './consoleClient';
 
 describe('account server NetMap & WSS helpers', () => {
+  it('parses Ed25519 access token expiration and checks freshness accurately', () => {
+    const futureExp = Math.floor(Date.now() / 1000) + 600;
+    const freshPayload = Buffer.from(JSON.stringify({ sub: 'u1', exp: futureExp })).toString('base64url');
+    const freshTok = `${freshPayload}.dummySig`;
+    expect(getAccessTokenExpiryMs(freshTok)).toBe(futureExp * 1000);
+    expect(isAccessTokenFresh(freshTok, 3 * 60 * 1000)).toBe(true);
+
+    const soonExp = Math.floor(Date.now() / 1000) + 60;
+    const soonPayload = Buffer.from(JSON.stringify({ sub: 'u1', exp: soonExp })).toString('base64url');
+    expect(isAccessTokenFresh(`${soonPayload}.dummySig`, 3 * 60 * 1000)).toBe(false);
+  });
+
   it('converts HTTPS management URLs to WSS stream endpoints cleanly', () => {
     expect(buildAccountWsUrl('https://acct.example.com/', 'tok_123')).toBe(
       'wss://acct.example.com/api/v1/console/ws?token=tok_123',

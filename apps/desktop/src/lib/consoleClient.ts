@@ -96,6 +96,36 @@ export function normalizeBaseUrl(raw: string): string {
   return raw.trim().replace(/\/+$/, '');
 }
 
+/** Extracts Unix millisecond expiration from an OmniDesk Ed25519 signed token (`payload_b64.sig_b64`). */
+export function getAccessTokenExpiryMs(token: string | null | undefined): number | null {
+  if (!token) return null;
+  const dot = token.indexOf('.');
+  if (dot <= 0) return null;
+  try {
+    const b64 = token.slice(0, dot).replace(/-/g, '+').replace(/_/g, '/');
+    const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
+    const decoded =
+      typeof globalThis.atob === 'function'
+        ? globalThis.atob(b64 + pad)
+        : Buffer.from(b64 + pad, 'base64').toString('utf8');
+    const parsed = JSON.parse(decoded) as { exp?: unknown };
+    if (typeof parsed.exp === 'number' && Number.isFinite(parsed.exp) && parsed.exp > 0) {
+      return parsed.exp * 1000;
+    }
+  } catch {
+    // Non-standard or test token
+  }
+  return null;
+}
+
+export function isAccessTokenFresh(
+  token: string | null | undefined,
+  minRemainingMs = 3 * 60 * 1000,
+): boolean {
+  const expMs = getAccessTokenExpiryMs(token);
+  return expMs !== null && expMs - Date.now() > minRemainingMs;
+}
+
 export function buildAccountWsUrl(baseUrl: string, accessToken: string): string {
   const clean = normalizeBaseUrl(baseUrl);
   const wsBase = clean.startsWith('https://')

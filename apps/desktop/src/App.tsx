@@ -13,7 +13,7 @@ import { ControlledMonitorView } from './features/monitor/ControlledMonitorView'
 import { SessionView } from './features/session/SessionView';
 import { SettingsView } from './features/settings/SettingsView';
 import { ResizeEdges, Sidebar, StatusBar, TitleBar } from './features/shell/Chrome';
-import { buildAccountWsUrl, type AccountWsEvent } from './lib/consoleClient';
+import { buildAccountWsUrl, isAccessTokenFresh, type AccountWsEvent } from './lib/consoleClient';
 import { applyTheme } from './lib/theme';
 import { SESSION_INACTIVITY_LIMIT_MS, useApp } from './store/app';
 
@@ -120,7 +120,8 @@ export function App({ platform }: { platform: Platform }) {
 
   useEffect(() => {
     if (!accountToken || !accountRefreshToken) return;
-    const REFRESH_INTERVAL_MS = 10 * 60 * 1000;
+    const CHECK_INTERVAL_MS = 2 * 60 * 1000;
+    const RENEW_BEFORE_EXPIRY_MS = 5 * 60 * 1000;
     const checkAndRenew = () => {
       const s = useApp.getState();
       if (!s.accountToken || !s.accountRefreshToken) return;
@@ -129,11 +130,11 @@ export function App({ platform }: { platform: Platform }) {
         s.notify('已连续 7 天未使用，账号已自动退出登录', 'warn');
         return;
       }
-      if (Date.now() - s.lastAccountRefreshAt >= REFRESH_INTERVAL_MS) {
+      if (!isAccessTokenFresh(s.accountToken, RENEW_BEFORE_EXPIRY_MS)) {
         void refreshAccountToken({ silent: true });
       }
     };
-    const timer = window.setInterval(checkAndRenew, REFRESH_INTERVAL_MS);
+    const timer = window.setInterval(checkAndRenew, CHECK_INTERVAL_MS);
     const onResume = () => {
       if (document.visibilityState === 'visible') {
         checkAndRenew();

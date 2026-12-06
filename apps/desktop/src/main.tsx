@@ -14,6 +14,7 @@ import { TerminalView } from './features/terminals/TerminalView';
 import { FileTransferView } from './features/transfers/FileTransferView';
 import i18n, { systemLang } from './i18n';
 import { api } from './lib/api';
+import { getAccessTokenExpiryMs, isAccessTokenFresh } from './lib/consoleClient';
 import { applyTheme, setSystemLook } from './lib/theme';
 import {
   LEGACY_ACCOUNT_STORAGE_KEY,
@@ -55,6 +56,14 @@ async function init() {
   await i18n.changeLanguage(lang);
   applyTheme(boot.settings.appearance, boot.platform, false);
 
+  const params = new URLSearchParams(window.location.search);
+  const windowMode = params.get('windowMode');
+  const popupSessionId = params.get('sessionId');
+  const popupTargetId = params.get('targetId');
+
+  const tokenExpMs = getAccessTokenExpiryMs(acct?.accountToken);
+  const estimatedRefreshAt = tokenExpMs ? Math.max(0, tokenExpMs - 15 * 60 * 1000) : 0;
+
   useApp.setState({
     version: boot.version,
     platform: boot.platform,
@@ -71,20 +80,20 @@ async function init() {
           accountToken: acct.accountToken,
           accountRefreshToken: acct.refreshToken ?? null,
           accountUser: acct.accountUser,
+          lastAccountRefreshAt: estimatedRefreshAt,
         }
       : {}),
   });
 
-  if (acct?.refreshToken) {
-    void useApp.getState().refreshAccountToken();
+  // Only the main window manages background token renewal (never popup windows),
+  // and skip startup refresh if the current access token is still fresh (> 3 min left).
+  if (!windowMode) {
+    if (acct?.refreshToken && !isAccessTokenFresh(acct.accountToken, 3 * 60 * 1000)) {
+      void useApp.getState().refreshAccountToken({ silent: true });
+    }
+    void useApp.getState().refreshNetworkStatus();
+    void useApp.getState().syncAccountNodes();
   }
-  void useApp.getState().refreshNetworkStatus();
-  void useApp.getState().syncAccountNodes();
-
-  const params = new URLSearchParams(window.location.search);
-  const windowMode = params.get('windowMode');
-  const popupSessionId = params.get('sessionId');
-  const popupTargetId = params.get('targetId');
 
   function StandaloneToastHost() {
     const toasts = useApp((s) => s.toasts);
