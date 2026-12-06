@@ -174,7 +174,8 @@ impl X11ShmBuffer {
         if len == 0 {
             return None;
         }
-        let shmid = unsafe { libc::shmget(libc::IPC_PRIVATE, len, libc::IPC_CREAT | 0o600) };
+        // Use 0o666 so a root systemd daemon can share MIT-SHM with a non-root user Xorg/xrdp server.
+        let shmid = unsafe { libc::shmget(libc::IPC_PRIVATE, len, libc::IPC_CREAT | 0o666) };
         if shmid < 0 {
             return None;
         }
@@ -458,7 +459,32 @@ impl FrameSource for X11FrameSource {
             self.shm = X11ShmBuffer::create(&self.conn, self.native_w, self.native_h);
         }
 
-        // Scaled resolution or non-SHM fallback: encode directly from reusable rgba_scratch (no 47MB clone!)
+        // Fallback non-SHM native 1:1 path: still hash BGRX directly without 47MB RGBA conversion/clone!
+        if self.out_w == u32::from(self.native_w) && self.out_h == u32::from(self.native_h) {
+            use x11rb::protocol::xproto::ConnectionExt as _;
+            if let Ok(reply) = self
+                .conn
+                .get_image(
+                    ImageFormat::Z_PIXMAP,
+                    self.root,
+                    0,
+                    0,
+                    self.native_w,
+                    self.native_h,
+                    !0,
+                )
+                .map_err(|e| e.to_string())
+                .and_then(|c| c.reply().map_err(|e| e.to_string()))
+                && reply.data.len() >= usize::from(self.native_w) * usize::from(self.native_h) * 4
+            {
+                let tiles = encoder
+                    .encode_bgrx(&reply.data, force_keyframe, chroma)
+                    .map_err(|e| e.to_string())?;
+                return Ok((self.out_w, self.out_h, tiles));
+            }
+        }
+
+        // Scaled resolution fallback
         let (w, h, rgba) = self.capture_rgba(display_id)?;
         let tiles = encoder
             .encode_rgba(&rgba, force_keyframe, chroma)
