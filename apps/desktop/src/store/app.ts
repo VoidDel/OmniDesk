@@ -168,7 +168,7 @@ export const useApp = create<AppStore>((set, get) => ({
     },
     network: {
       connectionMode: 'auto',
-      bootstrapServers: ['127.0.0.1:36580'],
+      bootstrapServers: [],
       enableIpv6: true,
       enableUpnp: true,
       peerRelayAssist: true,

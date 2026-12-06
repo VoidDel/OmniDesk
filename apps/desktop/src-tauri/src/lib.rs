@@ -5,7 +5,7 @@ pub mod wgpu_renderer;
 use chrono::Utc;
 use omnidesk_core::{
     AddressBookVault, AuditEvent, AuditKind, AuditLogRing, ChatMessage, EncryptedSessionPipeline,
-    LanBeacon, LanDiscoveryNode, LanPeerRecord, SessionTelemetry, VaultEntry, VaultProtocol,
+    LanBeacon, LanDiscoveryNode, LanPeerRecord, SessionTelemetry, VaultEntry,
     derive_device_id, parse_mac_address, send_wol_magic_packet,
 };
 use omnidesk_crypto::{
@@ -513,78 +513,13 @@ impl AppState {
         let vault_key_phrase = local_storage_passphrase(&data_dir);
         let initial_code =
             load_or_generate_access_code(&data_dir).unwrap_or_else(|_| generate_one_time_code());
-        let now_ms = now_epoch_ms();
         let audit = AuditLogRing::new(256);
-        audit.record(
-            now_ms,
-            AuditKind::SessionAccepted,
-            &device_id,
-            "Unattended runtime initialized and ready for P2P discovery",
-        );
-
-        let default_peers = vec![
-            LanPeerRecord {
-                device_id: "310482915".to_owned(),
-                hostname: "workstation-render-01".to_owned(),
-                platform: "linux".to_owned(),
-                addr: "192.168.1.42:36588".parse().unwrap(),
-                mac_address: Some("00:1A:2B:3C:4D:5E".to_owned()),
-                last_seen_ms: now_ms,
-            },
-            LanPeerRecord {
-                device_id: "749201638".to_owned(),
-                hostname: "mac-studio-edit".to_owned(),
-                platform: "mac".to_owned(),
-                addr: "192.168.1.68:36588".parse().unwrap(),
-                mac_address: Some("AC:DE:48:00:11:22".to_owned()),
-                last_seen_ms: now_ms,
-            },
-        ];
 
         let vault_path = encrypted_vault_path();
         let loaded_vault = std::fs::read(&vault_path)
             .ok()
             .and_then(|bytes| AddressBookVault::unlock_encrypted(&vault_key_phrase, &bytes).ok())
-            .unwrap_or_else(|| {
-                AddressBookVault::new(vec![
-                    VaultEntry {
-                        id: "desk-01".to_owned(),
-                        alias: "Design Workstation".to_owned(),
-                        protocol: VaultProtocol::Desk,
-                        target: "310482915".to_owned(),
-                        port: 36588,
-                        username: "designer".to_owned(),
-                        password: String::new(),
-                        private_key: String::new(),
-                        tags: vec!["lan".to_owned(), "gpu".to_owned()],
-                        favorite: true,
-                    },
-                    VaultEntry {
-                        id: "rdp-01".to_owned(),
-                        alias: "Windows Build Host (P2P Mux)".to_owned(),
-                        protocol: VaultProtocol::Rdp,
-                        target: "10.20.4.18".to_owned(),
-                        port: 3389,
-                        username: "Administrator".to_owned(),
-                        password: String::new(),
-                        private_key: String::new(),
-                        tags: vec!["rdp".to_owned(), "ci".to_owned()],
-                        favorite: true,
-                    },
-                    VaultEntry {
-                        id: "ssh-01".to_owned(),
-                        alias: "Core Signaling Node".to_owned(),
-                        protocol: VaultProtocol::Ssh,
-                        target: "192.168.1.10".to_owned(),
-                        port: 22,
-                        username: "devops".to_owned(),
-                        password: String::new(),
-                        private_key: String::new(),
-                        tags: vec!["ssh".to_owned(), "infra".to_owned()],
-                        favorite: false,
-                    },
-                ])
-            });
+            .unwrap_or_else(|| AddressBookVault::new(Vec::new()));
 
         let loaded_settings = settings_file_path()
             .and_then(|p| std::fs::read_to_string(p).ok())
@@ -603,7 +538,7 @@ impl AppState {
             ssh_records: Mutex::new(HashMap::new()),
             privacy: PrivacyManager::with_system_adapter(),
             audit,
-            lan_peers: RwLock::new(default_peers),
+            lan_peers: RwLock::new(Vec::new()),
             session_chats: Mutex::new(HashMap::new()),
             vault: loaded_vault,
             vault_key_phrase,
@@ -4439,16 +4374,12 @@ fn spawn_lan_discovery_worker(state: Arc<AppState>) {
                     let _ = node.announce_to(broadcast_addr, now_ms).await;
                     let _ = node.prune_stale(45_000, now_ms);
                     let live = node.list_peers();
-                    if !live.is_empty() {
-                        *state.lan_peers.write() = live;
-                    }
+                    *state.lan_peers.write() = live;
                 }
                 res = node.recv_once(now_epoch_ms()) => {
                     if let Ok(Some(_)) = res {
                         let live = node.list_peers();
-                        if !live.is_empty() {
-                            *state.lan_peers.write() = live;
-                        }
+                        *state.lan_peers.write() = live;
                     }
                 }
             }
@@ -4632,7 +4563,7 @@ mod tests {
         let st = AppState::new();
         assert_eq!(st.device_id.len(), 9);
         assert_eq!(st.one_time_code.read().len(), 6);
-        assert!(!st.lan_peers.read().is_empty());
-        assert_eq!(st.vault.list().len(), 3);
+        assert!(st.lan_peers.read().is_empty());
+        assert!(st.vault.list().is_empty());
     }
 }
