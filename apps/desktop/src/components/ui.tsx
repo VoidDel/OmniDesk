@@ -108,7 +108,7 @@ function SelectList<T extends string>({
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [active, setActive] = useState(Math.max(0, options.findIndex(([v]) => v === value)));
-  const [pos, setPos] = useState<CSSProperties>({ visibility: 'hidden' });
+  const [pos, setPos] = useState<CSSProperties>({ visibility: 'hidden', minWidth: 0 });
 
   useLayoutEffect(() => {
     const el = ref.current;
@@ -119,8 +119,13 @@ function SelectList<T extends string>({
     const up = el.scrollHeight > below && above > below;
     const max = Math.max(80, up ? above : below) - 4;
     const height = Math.min(el.scrollHeight, max);
+    const width = Math.max(el.offsetWidth, a.width);
+    const left =
+      a.left + width > window.innerWidth - 8
+        ? Math.max(8, a.right - width)
+        : Math.max(8, a.left);
     setPos({
-      left: Math.max(8, Math.min(a.left, window.innerWidth - Math.max(el.offsetWidth, a.width) - 8)),
+      left,
       top: up ? a.top - 4 - height : a.bottom + 4,
       minWidth: a.width,
       maxHeight: max,
