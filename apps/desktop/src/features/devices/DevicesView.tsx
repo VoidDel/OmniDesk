@@ -169,12 +169,12 @@ export function DevicesView() {
     overrideMode?: ConnectionMode,
   ) => {
     const saved = vaultByDeskId.get(normalizeDeviceKey(d.deviceId));
-    const host = d.lanIp?.trim() || d.deviceId;
+    const sshHost = d.lanIp?.trim() || d.deviceId;
     const addr =
       proto === 'ssh'
-        ? `ssh://${host}`
+        ? `ssh://${sshHost}`
         : proto === 'rdp'
-          ? `rdp://${host}`
+          ? `rdp://${d.deviceId}`
           : d.deviceId;
     void connectTo(addr, saved?.password?.trim() || undefined, overrideMode);
   };

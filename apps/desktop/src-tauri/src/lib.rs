@@ -324,6 +324,7 @@ pub struct LiveRdpGuiSession {
     pub seq: u64,
     pub last_frame_at: Instant,
     pub tunnel_port: Option<u16>,
+    pub owned_p2p_session_id: Option<String>,
 }
 
 pub enum ActiveRemoteSession {
@@ -1033,10 +1034,50 @@ async fn rotate_one_time_code(state: State<'_, Arc<AppState>>) -> Result<String,
     Ok(next)
 }
 
-#[tauri::command]
-async fn open_remote_session(
-    state: State<'_, Arc<AppState>>,
-    target_id: String,
+fn parse_nine_digit_device_id(host: &str) -> Option<String> {
+    let trimmed = host.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_digit() || c.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let digits: String = trimmed.chars().filter(char::is_ascii_digit).collect();
+    (digits.len() == 9).then_some(digits)
+}
+
+fn cleanup_session_resources(state: &Arc<AppState>, session_id: &str) {
+    if let Some(ctrl) = state.wgpu_sessions.lock().remove(session_id) {
+        ctrl.stop.store(true, Ordering::Relaxed);
+    }
+    state.hud_snapshots.lock().remove(session_id);
+    let tag = session_numeric_tag(session_id);
+    let _ = state.privacy.deactivate(tag);
+    let mut owned_p2p: Option<String> = None;
+    if let Some(arc) = state.sessions.lock().remove(session_id)
+        && let Ok(guard) = arc.try_lock()
+        && let ActiveRemoteSession::Rdp(rdp) = &*guard
+    {
+        if let Some(tp) = rdp.tunnel_port
+            && let Some(abort) = state.tunnel_listeners.lock().remove(&tp)
+        {
+            abort.abort();
+        }
+        owned_p2p = rdp.owned_p2p_session_id.clone();
+    }
+    state.session_meta.lock().remove(session_id);
+    state.session_chats.lock().remove(session_id);
+    if let Some(p2p_sid) = owned_p2p {
+        state.sessions.lock().remove(&p2p_sid);
+        state.session_meta.lock().remove(&p2p_sid);
+        state.session_chats.lock().remove(&p2p_sid);
+    }
+}
+
+async fn establish_remote_session_internal(
+    state: &Arc<AppState>,
+    target_id: &str,
     access_code: Option<String>,
     console_url: Option<String>,
     access_token: Option<String>,
@@ -1070,10 +1111,9 @@ async fn open_remote_session(
         return Ok(session_id);
     }
 
-    let clean_target: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
-    if clean_target.len() != 9 {
+    let Some(clean_target) = parse_nine_digit_device_id(trimmed) else {
         return Err("请输入有效的 9 位设备识别码（例如 176878045）".to_owned());
-    }
+    };
 
     let code_opt = access_code
         .map(|s| s.trim().to_owned())
@@ -1284,6 +1324,28 @@ async fn open_remote_session(
 }
 
 #[tauri::command]
+async fn open_remote_session(
+    state: State<'_, Arc<AppState>>,
+    target_id: String,
+    access_code: Option<String>,
+    console_url: Option<String>,
+    access_token: Option<String>,
+    group_hash_hex: Option<String>,
+    connection_mode: Option<omnidesk_proto::ConnectionMode>,
+) -> Result<String, String> {
+    establish_remote_session_internal(
+        state.inner(),
+        &target_id,
+        access_code,
+        console_url,
+        access_token,
+        group_hash_hex,
+        connection_mode,
+    )
+    .await
+}
+
+#[tauri::command]
 async fn open_session_window(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -1325,14 +1387,7 @@ async fn open_session_window(
     let sid_clone = session_id.clone();
     win.on_window_event(move |event| {
         if matches!(event, tauri::WindowEvent::Destroyed) {
-            if let Some(ctrl) = state_clone.wgpu_sessions.lock().remove(&sid_clone) {
-                ctrl.stop.store(true, Ordering::Relaxed);
-            }
-            state_clone.hud_snapshots.lock().remove(&sid_clone);
-            let tag = session_numeric_tag(&sid_clone);
-            let _ = state_clone.privacy.deactivate(tag);
-            state_clone.sessions.lock().remove(&sid_clone);
-            state_clone.session_meta.lock().remove(&sid_clone);
+            cleanup_session_resources(&state_clone, &sid_clone);
         }
     });
     Ok(())
@@ -3481,7 +3536,7 @@ async fn bind_local_p2p_tunnel_listener(
                 let sid_pump = sid.clone();
                 let idle_rx_pump = tauri::async_runtime::spawn(async move {
                     loop {
-                        tokio::time::sleep(Duration::from_millis(12)).await;
+                        tokio::time::sleep(Duration::from_millis(2)).await;
                         if st_pump.wgpu_sessions.lock().contains_key(&sid_pump) {
                             continue;
                         }
@@ -3600,6 +3655,11 @@ async fn launch_rdp_session(
     domain: Option<String>,
     via_session_id: Option<String>,
     use_native_client: Option<bool>,
+    access_code: Option<String>,
+    console_url: Option<String>,
+    access_token: Option<String>,
+    group_hash_hex: Option<String>,
+    connection_mode: Option<omnidesk_proto::ConnectionMode>,
 ) -> Result<String, String> {
     let (parsed_user, host, port) = parse_user_host_port(&target, 3389);
     let effective_user = username
@@ -3607,36 +3667,78 @@ async fn launch_rdp_session(
         .or(parsed_user)
         .unwrap_or_else(|| "Administrator".to_owned());
 
-    let clean_digits: String = host.chars().filter(char::is_ascii_digit).collect();
-    let matched_p2p_sid = via_session_id.filter(|s| !s.trim().is_empty()).or_else(|| {
-        if clean_digits.len() == 9 {
-            state
-                .session_meta
-                .lock()
-                .values()
-                .find(|m| m.peer_device_id == clean_digits)
-                .map(|m| m.session_id.clone())
+    let device_id_opt = parse_nine_digit_device_id(&host);
+    if let Some(ref dev_id) = device_id_opt
+        && dev_id == &state.device_id
+    {
+        return Err(
+            "不能通过本机设备 ID 发起远程桌面 (RDP) 连接（Windows 不支持本机回环 RDP）；请输入其他远程设备的 9 位 ID，或填写目标服务器 IP / 域名。"
+                .to_owned(),
+        );
+    }
+
+    let mut auto_opened_p2p_sid: Option<String> = None;
+    let matched_p2p_sid = if let Some(sid) = via_session_id.filter(|s| !s.trim().is_empty()) {
+        Some(sid)
+    } else if let Some(ref dev_id) = device_id_opt {
+        if let Some(existing) = state
+            .session_meta
+            .lock()
+            .values()
+            .find(|m| m.peer_device_id == *dev_id)
+            .map(|m| m.session_id.clone())
+        {
+            Some(existing)
         } else {
-            None
+            // Automatically establish a background E2EE P2P tunnel session to the 9-digit device ID!
+            let new_sid = establish_remote_session_internal(
+                state.inner(),
+                dev_id,
+                access_code,
+                console_url,
+                access_token,
+                group_hash_hex,
+                connection_mode,
+            )
+            .await?;
+            auto_opened_p2p_sid = Some(new_sid.clone());
+            Some(new_sid)
         }
-    });
+    } else {
+        None
+    };
 
     let (connect_host, connect_port, bound_tunnel_port, transport_mode) = if let Some(p2p_sid) =
         matched_p2p_sid.as_deref()
     {
-        let remote_host = if clean_digits.len() == 9 {
+        let remote_host = if device_id_opt.is_some() {
             "127.0.0.1".to_owned()
         } else {
             host.clone()
         };
-        let local_port =
-            bind_local_p2p_tunnel_listener(state.inner(), p2p_sid, remote_host, port, 0).await?;
+        let local_port = match bind_local_p2p_tunnel_listener(
+            state.inner(),
+            p2p_sid,
+            remote_host,
+            port,
+            0,
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                if let Some(ref auto_sid) = auto_opened_p2p_sid {
+                    cleanup_session_resources(state.inner(), auto_sid);
+                }
+                return Err(e);
+            }
+        };
         (
             "127.0.0.1".to_owned(),
             local_port,
             Some(local_port),
             RdpTransportMode::P2pTunnel {
-                peer_device_id: host.clone(),
+                peer_device_id: device_id_opt.clone().unwrap_or_else(|| host.clone()),
                 remote_port: port,
             },
         )
@@ -3667,9 +3769,25 @@ async fn launch_rdp_session(
             height: 900,
             enable_credssp: true,
         };
-        let rdp_client = IronRdpClientSession::connect(opts)
-            .await
-            .map_err(|e| format!("IronRDP connection failed: {e}"))?;
+        let rdp_client = match IronRdpClientSession::connect(opts).await {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(tp) = bound_tunnel_port
+                    && let Some(abort) = state.tunnel_listeners.lock().remove(&tp)
+                {
+                    abort.abort();
+                }
+                if let Some(ref auto_sid) = auto_opened_p2p_sid {
+                    cleanup_session_resources(state.inner(), auto_sid);
+                }
+                let hint = if bound_tunnel_port.is_some() {
+                    "（已建立 E2EE P2P 隧道，但目标设备本机 3389 远程桌面服务连接失败，请确认对方已开启 Windows 远程桌面且凭据正确）"
+                } else {
+                    ""
+                };
+                return Err(format!("IronRDP connection failed: {e}{hint}"));
+            }
+        };
         let (rw, rh) = rdp_client.dimensions();
         let rdp_session_id = format!("rdp-{}", Uuid::new_v4());
         let path_label = match bound_tunnel_port {
@@ -3687,6 +3805,7 @@ async fn launch_rdp_session(
                     seq: 0,
                     last_frame_at: Instant::now(),
                     tunnel_port: bound_tunnel_port,
+                    owned_p2p_session_id: auto_opened_p2p_sid,
                 },
             )))),
         );
@@ -3803,22 +3922,7 @@ async fn set_session_privacy(
 
 #[tauri::command]
 fn close_remote_session(state: State<'_, Arc<AppState>>, session_id: String) {
-    if let Some(ctrl) = state.wgpu_sessions.lock().remove(&session_id) {
-        ctrl.stop.store(true, Ordering::Relaxed);
-    }
-    state.hud_snapshots.lock().remove(&session_id);
-    let tag = session_numeric_tag(&session_id);
-    let _ = state.privacy.deactivate(tag);
-    if let Some(arc) = state.sessions.lock().remove(&session_id)
-        && let Ok(guard) = arc.try_lock()
-        && let ActiveRemoteSession::Rdp(rdp) = &*guard
-        && let Some(tp) = rdp.tunnel_port
-        && let Some(abort) = state.tunnel_listeners.lock().remove(&tp)
-    {
-        abort.abort();
-    }
-    state.session_meta.lock().remove(&session_id);
-    state.session_chats.lock().remove(&session_id);
+    cleanup_session_resources(state.inner(), &session_id);
     state.audit.record(
         now_epoch_ms(),
         AuditKind::SessionEnded,
@@ -4137,8 +4241,7 @@ async fn open_ssh_session(
     let (connect_host, connect_port, label_override) = if let Some(p2p_sid) =
         via_session_id.as_deref().filter(|s| !s.trim().is_empty())
     {
-        let clean_digits: String = host.chars().filter(char::is_ascii_digit).collect();
-        let remote_host = if clean_digits.len() == 9 {
+        let remote_host = if parse_nine_digit_device_id(&host).is_some() {
             "127.0.0.1".to_owned()
         } else {
             host.clone()
@@ -4973,5 +5076,20 @@ mod tests {
         assert_eq!(st.one_time_code.read().len(), 6);
         assert!(st.lan_peers.read().is_empty());
         assert!(st.vault.list().is_empty());
+    }
+
+    #[test]
+    fn parse_nine_digit_device_id_distinguishes_ids_from_ipv4() {
+        assert_eq!(
+            parse_nine_digit_device_id("254 302 511").as_deref(),
+            Some("254302511")
+        );
+        assert_eq!(
+            parse_nine_digit_device_id("715779457").as_deref(),
+            Some("715779457")
+        );
+        assert_eq!(parse_nine_digit_device_id("192.168.1.10"), None);
+        assert_eq!(parse_nine_digit_device_id("10.0.10.120"), None);
+        assert_eq!(parse_nine_digit_device_id("rdp.example.com"), None);
     }
 }

@@ -45,6 +45,7 @@ export function App({ platform }: { platform: Platform }) {
   const [rdpUser, setRdpUser] = useState('Administrator');
   const [rdpPassword, setRdpPassword] = useState('');
   const [rdpDomain, setRdpDomain] = useState('');
+  const [rdpAccessCode, setRdpAccessCode] = useState('');
   const [rdpEngine, setRdpEngine] = useState<'ironrdp' | 'native'>('ironrdp');
 
   useEffect(() => {
@@ -59,6 +60,7 @@ export function App({ platform }: { platform: Platform }) {
       setRdpUser(raw.slice(0, at));
     }
     setRdpPassword('');
+    setRdpAccessCode(pendingRdp.accessCode ?? '');
   }, [pendingRdp?.target]);
 
   useEffect(() => {
@@ -274,109 +276,142 @@ export function App({ platform }: { platform: Platform }) {
           </div>
         </Modal>
       )}
-      {pendingRdp && (
-        <Modal
-          title="RDP 远程桌面连接 (IronRDP / P2P 隧道)"
-          onClose={cancelRdpPrompt}
-          closeLabel={t('common.close')}
-          width={460}
-          footer={
-            <>
-              <button
-                type="button"
-                className="btn"
-                disabled={pendingRdp.busy}
-                onClick={cancelRdpPrompt}
-              >
-                {t('common.cancel')}
-              </button>
-              <button
-                type="button"
-                className="btn primary"
-                disabled={
-                  pendingRdp.busy ||
-                  !rdpUser.trim() ||
-                  (rdpEngine === 'ironrdp' && !rdpPassword)
-                }
-                onClick={() =>
-                  void submitRdpConnect({
-                    username: rdpUser.trim(),
-                    password: rdpPassword,
-                    domain: rdpDomain.trim() || undefined,
-                    viaSessionId: activeSession?.sessionId,
-                    useNativeClient: rdpEngine === 'native',
-                  })
-                }
-              >
-                <Icon name="play" />
-                <span>{pendingRdp.busy ? '正在建立 RDP 会话...' : '启动 RDP 连接'}</span>
-              </button>
-            </>
-          }
-        >
-          <div className="form-stack">
-            <p className="hint" style={{ margin: 0 }}>
-              目标主机: <b className="mono">{pendingRdp.target}</b>
-              {activeSession ? ` · 将自动经由当前 E2EE P2P 多路隧道转发` : ''}
-            </p>
-            <Field label="连接引擎">
-              <Segmented<'ironrdp' | 'native'>
-                label="连接引擎"
-                value={rdpEngine}
-                onChange={setRdpEngine}
-                options={[
-                  ['ironrdp', '内置 IronRDP (wgpu 渲染)'],
-                  ['native', '系统原生 (.rdp 隧道)'],
-                ]}
-              />
-            </Field>
-            <div className="form-grid">
-              <Field label="用户名">
-                <input
-                  className="inp"
-                  value={rdpUser}
-                  onChange={(e) => setRdpUser(e.target.value)}
-                  spellCheck={false}
-                />
-              </Field>
-              <Field label="域 (可选)">
-                <input
-                  className="inp"
-                  value={rdpDomain}
-                  onChange={(e) => setRdpDomain(e.target.value)}
-                  placeholder="WORKGROUP"
-                  spellCheck={false}
-                />
-              </Field>
-            </div>
-            {rdpEngine === 'ironrdp' && (
-              <Field label="登录密码 (CredSSP / NTLMv2)">
-                <PasswordInput
-                  value={rdpPassword}
-                  onChange={setRdpPassword}
-                  label="登录密码"
-                  toggleLabel={t('common.show')}
-                  autoFocus
-                  onEnter={() =>
+      {pendingRdp && (() => {
+        const rawHost = pendingRdp.target.replace(/^rdp:\/\//i, '');
+        const atIdx = rawHost.lastIndexOf('@');
+        const hostPort = atIdx > 0 ? rawHost.slice(atIdx + 1) : rawHost;
+        const hostOnly = hostPort.split(':')[0]?.trim() ?? '';
+        const isNineDigitDeviceId =
+          /^[\d\s]+$/.test(hostOnly) && hostOnly.replace(/\s+/g, '').length === 9;
+        const rdpModeLabel =
+          pendingRdp.connectionMode === 'force_direct'
+            ? '仅直连'
+            : pendingRdp.connectionMode === 'peer_relay'
+              ? '仅中转'
+              : null;
+        return (
+          <Modal
+            title="RDP 远程桌面连接 (IronRDP / P2P 隧道)"
+            onClose={cancelRdpPrompt}
+            closeLabel={t('common.close')}
+            width={460}
+            footer={
+              <>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={pendingRdp.busy}
+                  onClick={cancelRdpPrompt}
+                >
+                  {t('common.cancel')}
+                </button>
+                <button
+                  type="button"
+                  className="btn primary"
+                  disabled={
+                    pendingRdp.busy ||
+                    !rdpUser.trim() ||
+                    (rdpEngine === 'ironrdp' && !rdpPassword)
+                  }
+                  onClick={() =>
                     void submitRdpConnect({
                       username: rdpUser.trim(),
                       password: rdpPassword,
                       domain: rdpDomain.trim() || undefined,
+                      accessCode: rdpAccessCode.trim() || undefined,
                       viaSessionId: activeSession?.sessionId,
-                      useNativeClient: false,
+                      useNativeClient: rdpEngine === 'native',
                     })
                   }
+                >
+                  <Icon name="play" />
+                  <span>{pendingRdp.busy ? '正在建立 RDP 会话...' : '启动 RDP 连接'}</span>
+                </button>
+              </>
+            }
+          >
+            <div className="form-stack">
+              <p className="hint" style={{ margin: 0 }}>
+                {isNineDigitDeviceId ? '目标设备: ' : '目标主机: '}
+                <b className="mono">
+                  {isNineDigitDeviceId ? formatDeviceId(hostOnly) : pendingRdp.target}
+                </b>
+                {isNineDigitDeviceId
+                  ? ` · 自动通过 E2EE P2P 隧道转发至对方 3389 端口${rdpModeLabel ? `（${rdpModeLabel}）` : ''}`
+                  : activeSession
+                    ? ' · 将自动经由当前 E2EE P2P 多路隧道转发'
+                    : ''}
+              </p>
+              <Field label="连接引擎">
+                <Segmented<'ironrdp' | 'native'>
+                  label="连接引擎"
+                  value={rdpEngine}
+                  onChange={setRdpEngine}
+                  options={[
+                    ['ironrdp', '内置 IronRDP (wgpu 渲染)'],
+                    ['native', '系统原生 (.rdp 隧道)'],
+                  ]}
                 />
               </Field>
-            )}
-            {pendingRdp.error && (
-              <p style={{ margin: 0, color: 'var(--danger, #e5484d)', fontSize: '0.86rem' }}>
-                {pendingRdp.error}
-              </p>
-            )}
-          </div>
-        </Modal>
-      )}
+              {isNineDigitDeviceId && (
+                <Field label="对方设备验证码 / 访问密码（同账号免密可留空）">
+                  <PasswordInput
+                    value={rdpAccessCode}
+                    onChange={setRdpAccessCode}
+                    label="对方设备验证码"
+                    toggleLabel={t('common.show')}
+                  />
+                </Field>
+              )}
+              <div className="form-grid">
+                <Field label="用户名">
+                  <input
+                    className="inp"
+                    value={rdpUser}
+                    onChange={(e) => setRdpUser(e.target.value)}
+                    spellCheck={false}
+                  />
+                </Field>
+                <Field label="域 (可选)">
+                  <input
+                    className="inp"
+                    value={rdpDomain}
+                    onChange={(e) => setRdpDomain(e.target.value)}
+                    placeholder="WORKGROUP"
+                    spellCheck={false}
+                  />
+                </Field>
+              </div>
+              {rdpEngine === 'ironrdp' && (
+                <Field label="登录密码 (CredSSP / NTLMv2)">
+                  <PasswordInput
+                    value={rdpPassword}
+                    onChange={setRdpPassword}
+                    label="登录密码"
+                    toggleLabel={t('common.show')}
+                    autoFocus
+                    onEnter={() =>
+                      void submitRdpConnect({
+                        username: rdpUser.trim(),
+                        password: rdpPassword,
+                        domain: rdpDomain.trim() || undefined,
+                        accessCode: rdpAccessCode.trim() || undefined,
+                        viaSessionId: activeSession?.sessionId,
+                        useNativeClient: false,
+                      })
+                    }
+                  />
+                </Field>
+              )}
+              {pendingRdp.error && (
+                <p style={{ margin: 0, color: 'var(--danger, #e5484d)', fontSize: '0.86rem' }}>
+                  {pendingRdp.error}
+                </p>
+              )}
+            </div>
+          </Modal>
+        );
+      })()}
       <Toasts toasts={toasts} onDismiss={dismissToast} closeLabel={t('common.close')} />
       <ResizeEdges platform={platform} />
     </div>

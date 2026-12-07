@@ -163,6 +163,8 @@ export interface PendingAuthPrompt {
 
 export interface PendingRdpPrompt {
   target: string;
+  accessCode?: string;
+  connectionMode?: ConnectionMode;
   error?: string;
   busy?: boolean;
 }
@@ -249,6 +251,7 @@ export interface AppStore {
     username: string;
     password: string;
     domain?: string;
+    accessCode?: string;
     viaSessionId?: string;
     useNativeClient?: boolean;
   }) => Promise<void>;
@@ -906,7 +909,13 @@ export const useApp = create<AppStore>((set, get) => ({
       return;
     }
     if (protocol === 'rdp') {
-      set({ pendingRdp: { target } });
+      set({
+        pendingRdp: {
+          target,
+          accessCode: accessCode?.trim() || undefined,
+          connectionMode,
+        },
+      });
       return;
     }
 
@@ -982,9 +991,25 @@ export const useApp = create<AppStore>((set, get) => ({
   submitRdpConnect: async (opts) => {
     const cur = get().pendingRdp;
     if (!cur) return;
-    set({ pendingRdp: { ...cur, busy: true, error: undefined } });
+    const effectiveCode = opts.accessCode?.trim() || cur.accessCode?.trim() || undefined;
+    set({
+      pendingRdp: {
+        ...cur,
+        accessCode: effectiveCode,
+        busy: true,
+        error: undefined,
+      },
+    });
     try {
-      const res = await api.launchRdpSession(cur.target, opts);
+      const { consoleUrl, accountToken, accountUser } = get();
+      const res = await api.launchRdpSession(cur.target, {
+        ...opts,
+        accessCode: effectiveCode,
+        consoleUrl,
+        accessToken: accountToken ?? undefined,
+        groupHashHex: accountUser?.groupHashHex ?? undefined,
+        connectionMode: cur.connectionMode,
+      });
       const parsed = parseUserHostPort(cur.target, 3389);
       get().recordRecentConnection({
         alias: parsed.target,
@@ -996,8 +1021,19 @@ export const useApp = create<AppStore>((set, get) => ({
       set({ pendingRdp: null });
       get().notify(`RDP 会话已启动: ${res}`, 'success');
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      set({ pendingRdp: { target: cur.target, busy: false, error: msg } });
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const msg = rawMsg
+        .replace(/^.*?(AUTH_REQUIRED:|AUTH_REJECTED:|CONTROL_DISABLED:)/, '')
+        .trim();
+      set({
+        pendingRdp: {
+          target: cur.target,
+          accessCode: effectiveCode,
+          connectionMode: cur.connectionMode,
+          busy: false,
+          error: msg || rawMsg,
+        },
+      });
     }
   },
 

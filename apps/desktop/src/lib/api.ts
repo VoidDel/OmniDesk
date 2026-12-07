@@ -843,6 +843,11 @@ export const api = {
       domain?: string;
       viaSessionId?: string;
       useNativeClient?: boolean;
+      accessCode?: string;
+      consoleUrl?: string;
+      accessToken?: string;
+      groupHashHex?: string;
+      connectionMode?: ConnectionMode;
     },
   ): Promise<string> {
     if (!isTauri()) {
@@ -855,6 +860,11 @@ export const api = {
       domain: opts?.domain ?? null,
       viaSessionId: opts?.viaSessionId ?? null,
       useNativeClient: opts?.useNativeClient ?? false,
+      accessCode: opts?.accessCode ?? null,
+      consoleUrl: opts?.consoleUrl ?? null,
+      accessToken: opts?.accessToken ?? null,
+      groupHashHex: opts?.groupHashHex ?? null,
+      connectionMode: opts?.connectionMode ?? null,
     });
   },
 
