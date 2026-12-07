@@ -472,6 +472,9 @@ pub struct UnifiedVideoEncoder {
     inner: Option<ActiveEncoder>,
 }
 
+/// Largest frame (in pixels) the software HEVC fallback may encode in real time (~640x360).
+const MAX_SOFTWARE_HEVC_PIXELS: u64 = 640 * 360;
+
 fn default_prefer_hardware_mft_encoder() -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -761,6 +764,13 @@ impl UnifiedVideoEncoder {
             }
         }
 
+        // Software HEVC (zvidlib) measures 1-18s per 1080p frame: unusable for live remote desktop.
+        // Refuse it above thumbnail sizes so hosts switch to H.264 instead of stalling the session.
+        if u64::from(width) * u64::from(height) > MAX_SOFTWARE_HEVC_PIXELS {
+            return Err(format!(
+                "no hardware HEVC encoder available; software H.265 too slow for {width}x{height}"
+            ));
+        }
         let (pw, ph, padded) = pad_rgba_to_multiple(rgba, width, height, 16);
         let need_init = !matches!(
             &self.inner,
@@ -1811,6 +1821,54 @@ mod tests {
             sum += u64::from(pa[2].abs_diff(pb[2]));
         }
         sum as f64 / ((a.len() / 4) * 3) as f64
+    }
+
+    /// Timing benchmark across all codecs at 1080p (run: cargo test --release -p omnidesk-media
+    /// codec_speed_bench -- --ignored --nocapture).
+    #[test]
+    #[ignore]
+    fn codec_speed_bench() {
+        let (w, h) = (1920u32, 1080u32);
+        for (codec, prefer_hw) in [
+            (CodecFormat::H264, true),
+            (CodecFormat::H264, false),
+            (CodecFormat::H265, true),
+            (CodecFormat::H265, false),
+            (CodecFormat::Vp9, false),
+            (CodecFormat::Av1, false),
+        ] {
+            let mut enc = UnifiedVideoEncoder::new(codec, 2500).with_hardware_preference(prefer_hw);
+            let mut dec = UnifiedVideoDecoder::new();
+            let mut enc_ms = Vec::new();
+            let mut dec_ms = Vec::new();
+            let mut bytes = Vec::new();
+            let mut hw = false;
+            for i in 0..6u32 {
+                let src = synthetic_test_rgba(w, h, i * 24);
+                let t = std::time::Instant::now();
+                let pkt = match enc.encode_rgba(&src, w, h, i == 0) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        println!("{codec:?} encode #{i} FAILED: {e}");
+                        break;
+                    }
+                };
+                enc_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                hw |= enc.is_hardware_active();
+                bytes.push(pkt.bitstream.len());
+                let t = std::time::Instant::now();
+                if let Err(e) = dec.decode_native(pkt.codec, w, h, pkt.keyframe, &pkt.bitstream) {
+                    println!("{codec:?} decode #{i} FAILED: {e}");
+                }
+                dec_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            println!(
+                "BENCH {codec:?} hw_enc={hw} enc_ms={:?} dec_ms={:?} bytes={:?}",
+                enc_ms.iter().map(|v| v.round() as u64).collect::<Vec<_>>(),
+                dec_ms.iter().map(|v| v.round() as u64).collect::<Vec<_>>(),
+                bytes
+            );
+        }
     }
 
     fn verify_codec_roundtrip(codec: CodecFormat, width: u32, height: u32) {

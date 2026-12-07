@@ -122,6 +122,17 @@ pub struct LiveP2pGuiSession {
     pub last_probe_at: Option<Instant>,
     pub last_frame_at: Instant,
     pub negotiated_codec: CodecFormat,
+    /// Codec the controller has asked the host to send (user choice or recovery fallback).
+    /// Bitstream frames of any other codec are stale in-flight frames and are discarded.
+    pub requested_codec: CodecFormat,
+    /// Consecutive discarded frames whose codec mismatched `requested_codec`.
+    pub stale_codec_frames: u32,
+    /// Whether at least one frame of `requested_codec` decoded successfully since it was requested.
+    pub requested_codec_confirmed: bool,
+    /// Set once either side sent `SessionClose` (or the host stopped responding).
+    pub remote_closed: bool,
+    /// Last time any message arrived from the host (liveness detection).
+    pub last_rx_at: Instant,
     pub chroma: ChromaSubsampling,
     pub keyboard_mode: KeyboardMode,
     pub mux: Arc<PortForwardMux>,
@@ -181,6 +192,11 @@ impl LiveP2pGuiSession {
                 return Err("timed out waiting for expected P2P session message".to_owned());
             }
             let msg = self.session.recv_message(rem).await?;
+            self.last_rx_at = Instant::now();
+            if matches!(msg, SessionMessage::SessionClose) {
+                self.remote_closed = true;
+                return Err("SESSION_CLOSED:对方已断开连接".to_owned());
+            }
             let matched = pred(&msg);
 
             match &msg {
@@ -1077,6 +1093,29 @@ fn parse_nine_digit_device_id(host: &str) -> Option<String> {
     (digits.len() == 9).then_some(digits)
 }
 
+/// Sends `SessionClose` to the remote host in the background so it ends the session immediately
+/// (instead of waiting for its idle timeout while staying unregistered => `PEER_OFFLINE`).
+fn spawn_graceful_p2p_close(arc: Arc<tokio::sync::Mutex<ActiveRemoteSession>>) {
+    tauri::async_runtime::spawn(async move {
+        // The frame poller may hold the lock for up to one frame timeout (~5s).
+        let Ok(mut guard) = tokio::time::timeout(Duration::from_secs(8), arc.lock()).await else {
+            return;
+        };
+        if let ActiveRemoteSession::P2p(live) = &mut *guard
+            && !live.remote_closed
+        {
+            for _ in 0..3 {
+                let _ = live
+                    .session
+                    .send_message(&SessionMessage::SessionClose)
+                    .await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            live.remote_closed = true;
+        }
+    });
+}
+
 fn cleanup_session_resources(state: &Arc<AppState>, session_id: &str) {
     if let Some(ctrl) = state.wgpu_sessions.lock().remove(session_id) {
         ctrl.stop.store(true, Ordering::Relaxed);
@@ -1085,21 +1124,27 @@ fn cleanup_session_resources(state: &Arc<AppState>, session_id: &str) {
     let tag = session_numeric_tag(session_id);
     let _ = state.privacy.deactivate(tag);
     let mut owned_p2p: Option<String> = None;
-    if let Some(arc) = state.sessions.lock().remove(session_id)
-        && let Ok(guard) = arc.try_lock()
-        && let ActiveRemoteSession::Rdp(rdp) = &*guard
-    {
-        if let Some(tp) = rdp.tunnel_port
-            && let Some(abort) = state.tunnel_listeners.lock().remove(&tp)
+    let removed = state.sessions.lock().remove(session_id);
+    if let Some(arc) = removed {
+        if let Ok(guard) = arc.try_lock()
+            && let ActiveRemoteSession::Rdp(rdp) = &*guard
         {
-            abort.abort();
+            if let Some(tp) = rdp.tunnel_port
+                && let Some(abort) = state.tunnel_listeners.lock().remove(&tp)
+            {
+                abort.abort();
+            }
+            owned_p2p = rdp.owned_p2p_session_id.clone();
         }
-        owned_p2p = rdp.owned_p2p_session_id.clone();
+        spawn_graceful_p2p_close(arc);
     }
     state.session_meta.lock().remove(session_id);
     state.session_chats.lock().remove(session_id);
     if let Some(p2p_sid) = owned_p2p {
-        state.sessions.lock().remove(&p2p_sid);
+        let removed_p2p = state.sessions.lock().remove(&p2p_sid);
+        if let Some(arc) = removed_p2p {
+            spawn_graceful_p2p_close(arc);
+        }
         state.session_meta.lock().remove(&p2p_sid);
         state.session_chats.lock().remove(&p2p_sid);
     }
@@ -1225,14 +1270,35 @@ async fn establish_remote_session_internal(
     );
     let preferred_mode =
         connection_mode.unwrap_or_else(|| state.settings.read().network.connection_mode);
-    let (mut p2p, node) = connect_to_remote_host_across_nodes(
+    let (mut p2p, node) = match connect_to_remote_host_across_nodes(
         &candidate_nodes,
         &sk,
         &clean_target,
         group_hash,
         preferred_mode,
     )
-    .await?;
+    .await
+    {
+        Ok(v) => v,
+        Err(err) if err.contains("PEER_OFFLINE") => {
+            // Right after a previous session ends the host needs ~1-3s to re-register on its
+            // signal nodes; retry once before reporting the target as offline.
+            tracing::info!(
+                target = %clean_target,
+                "Target reported offline; retrying once after host re-registration window"
+            );
+            tokio::time::sleep(Duration::from_millis(3000)).await;
+            connect_to_remote_host_across_nodes(
+                &candidate_nodes,
+                &sk,
+                &clean_target,
+                group_hash,
+                preferred_mode,
+            )
+            .await?
+        }
+        Err(err) => return Err(err),
+    };
     let displays = match authenticate_client_session(&mut p2p, code_opt.as_deref(), group_hash)
         .await
     {
@@ -1408,6 +1474,11 @@ async fn establish_remote_session_internal(
                 last_probe_at: None,
                 last_frame_at: Instant::now(),
                 negotiated_codec: CodecFormat::H264,
+                requested_codec: CodecFormat::H264,
+                stale_codec_frames: 0,
+                requested_codec_confirmed: true,
+                remote_closed: false,
+                last_rx_at: Instant::now(),
                 chroma: ChromaSubsampling::Yuv420,
                 keyboard_mode: KeyboardMode::Auto,
                 mux: Arc::new(PortForwardMux::new()),
@@ -1443,7 +1514,40 @@ async fn establish_remote_session_internal(
         &clean_target,
         format!("Established real E2EE P2P session ({session_id}) via {path_desc}"),
     );
+    spawn_p2p_keepalive(Arc::clone(state), session_id.clone());
     Ok(session_id)
+}
+
+/// Keeps the host's session alive while the UI frame pump is throttled (hidden/minimized
+/// WebView windows throttle timers), so the host can use a short idle timeout to detect
+/// vanished controllers quickly.
+fn spawn_p2p_keepalive(state: Arc<AppState>, session_id: String) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let Some(arc) = state.sessions.lock().get(&session_id).cloned() else {
+                break;
+            };
+            // Skip when the frame pump holds the lock: it is already talking to the host.
+            let Ok(mut guard) = arc.try_lock() else {
+                continue;
+            };
+            let ActiveRemoteSession::P2p(live) = &mut *guard else {
+                break;
+            };
+            if live.remote_closed {
+                break;
+            }
+            let _ = live
+                .session
+                .send_message(&SessionMessage::FrameTimingProbe {
+                    probe_id: u64::MAX,
+                    sent_at_us: 0,
+                    target_bitrate_kbps: 0,
+                })
+                .await;
+        }
+    });
 }
 
 #[tauri::command]
@@ -2017,7 +2121,7 @@ async fn request_session_keyframe(
     if let ActiveRemoteSession::P2p(live) = &mut *guard {
         live.force_keyframe = true;
         live.keyframe_requested_at = None;
-        if live.negotiated_codec == CodecFormat::H264 && !live.video_decoder.has_h264_param_sets() {
+        if live.requested_codec == CodecFormat::H264 && !live.video_decoder.has_h264_param_sets() {
             let kbps = live.last_target_bitrate_kbps.clamp(350, 2_500);
             live.force_remote_h264_header_reset(kbps).await;
         }
@@ -2215,6 +2319,9 @@ async fn poll_session_frame_native(
             })
         }
         ActiveRemoteSession::P2p(live) => {
+            if live.remote_closed {
+                return Err("SESSION_CLOSED:对方已断开连接".to_owned());
+            }
             let should_probe = live
                 .last_probe_at
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
@@ -2300,6 +2407,53 @@ async fn poll_session_frame_native(
                     live.inflight_frame_requests = live.inflight_frame_requests.saturating_sub(1);
                     live.consecutive_frame_timeouts = 0;
                     let is_bitstream = !bitstream.is_empty() && codec != CodecFormat::TileLz4;
+                    if is_bitstream && codec != live.requested_codec && keyframe {
+                        // A keyframe in another codec means the host substituted the codec (e.g. it
+                        // has no GPU HEVC encoder and switched itself to H.264): adopt it.
+                        tracing::warn!(
+                            session_id,
+                            requested = ?live.requested_codec,
+                            received = ?codec,
+                            "Host substituted video codec; adopting host codec"
+                        );
+                        live.requested_codec = codec;
+                        live.requested_codec_confirmed = true;
+                        live.awaiting_keyframe = false;
+                    }
+                    if is_bitstream && codec != live.requested_codec {
+                        // Stale frame of the previous codec still in flight after a codec switch.
+                        // Never decode it on the freshly reset decoder (that used to trip the
+                        // recovery ladder and silently revert the host back to H.264).
+                        live.stale_codec_frames = live.stale_codec_frames.saturating_add(1);
+                        live.force_keyframe = true;
+                        if live.stale_codec_frames % 8 == 0 {
+                            // SetVideoCodec may have been lost on a lossy UDP path: resend it.
+                            let _ = live
+                                .session
+                                .send_message(&SessionMessage::SetVideoCodec {
+                                    codec: live.requested_codec,
+                                    chroma: live.chroma,
+                                    target_bitrate_kbps: live.last_target_bitrate_kbps,
+                                })
+                                .await;
+                            live.keyframe_requested_at = None;
+                        }
+                        if live.stale_codec_frames < 32 {
+                            return Err(format!("正在切换到 {:?} 编码...", live.requested_codec));
+                        }
+                        // Host persistently ignores the switch (e.g. it cannot encode that codec):
+                        // accept what it sends instead of hanging forever.
+                        tracing::warn!(
+                            session_id,
+                            requested = ?live.requested_codec,
+                            received = ?codec,
+                            "Host ignored codec switch; accepting host codec"
+                        );
+                        live.requested_codec = codec;
+                        live.video_decoder.reset();
+                        live.awaiting_keyframe = true;
+                    }
+                    live.stale_codec_frames = 0;
                     if live.awaiting_keyframe && is_bitstream && !keyframe {
                         // Stale inter frame requested before the decoder reset: drop it silently
                         // without counting it as a decode failure.
@@ -2330,6 +2484,9 @@ async fn poll_session_frame_native(
                             Ok(d) => {
                                 live.consecutive_decode_errors = 0;
                                 live.awaiting_keyframe = false;
+                                if codec == live.requested_codec {
+                                    live.requested_codec_confirmed = true;
+                                }
                                 if keyframe {
                                     live.keyframe_requested_at = None;
                                 }
@@ -2351,18 +2508,22 @@ async fn poll_session_frame_native(
                                 // Stage 0 retries H.264 once with a remote encoder header reset;
                                 // later stages walk H.265 -> VP9 -> TileLz4 exactly once each.
                                 let next = if codec == CodecFormat::H264
+                                    && live.requested_codec == CodecFormat::H264
                                     && live.codec_fallback_stage == 0
                                     && live.consecutive_decode_errors == 1
                                 {
                                     None
                                 } else {
-                                    live.codec_fallback_stage =
-                                        live.codec_fallback_stage.saturating_add(1).min(3);
-                                    Some(match live.codec_fallback_stage {
-                                        1 => CodecFormat::H265,
-                                        2 => CodecFormat::Vp9,
-                                        _ => CodecFormat::TileLz4,
-                                    })
+                                    let mut target = codec;
+                                    while target == codec && live.codec_fallback_stage < 3 {
+                                        live.codec_fallback_stage += 1;
+                                        target = match live.codec_fallback_stage {
+                                            1 => CodecFormat::H265,
+                                            2 => CodecFormat::Vp9,
+                                            _ => CodecFormat::TileLz4,
+                                        };
+                                    }
+                                    Some(target)
                                 };
                                 match next {
                                     None => {
@@ -2388,6 +2549,8 @@ async fn poll_session_frame_native(
                                             "Keyframe decode failed; escalating remote codec fallback"
                                         );
                                         live.negotiated_codec = target;
+                                        live.requested_codec = target;
+                                        live.requested_codec_confirmed = false;
                                         let _ = live
                                             .session
                                             .send_message(&SessionMessage::SetVideoCodec {
@@ -2401,7 +2564,7 @@ async fn poll_session_frame_native(
                                 }
                                 return Err(format!(
                                     "远端视频流自动恢复中 (第 {} 次, 当前编码 {:?})...",
-                                    live.consecutive_decode_errors, live.negotiated_codec
+                                    live.consecutive_decode_errors, live.requested_codec
                                 ));
                             }
                         };
@@ -2483,6 +2646,15 @@ async fn poll_session_frame_native(
                     })
                 }
                 _ => {
+                    if live.remote_closed {
+                        return Err("SESSION_CLOSED:对方已断开连接".to_owned());
+                    }
+                    if live.last_rx_at.elapsed() >= Duration::from_secs(20) {
+                        live.remote_closed = true;
+                        return Err(
+                            "SESSION_CLOSED:与对方的连接已中断（20 秒无任何响应）".to_owned()
+                        );
+                    }
                     live.inflight_frame_requests = 0;
                     live.force_keyframe = true;
                     live.consecutive_frame_timeouts =
@@ -2495,18 +2667,48 @@ async fn poll_session_frame_native(
                     };
                     live.last_target_bitrate_kbps = next_bitrate;
                     live.keyframe_requested_at = None;
+                    if live.requested_codec != CodecFormat::H264
+                        && live.requested_codec != CodecFormat::TileLz4
+                        && !live.requested_codec_confirmed
+                        && live.consecutive_frame_timeouts >= 2
+                    {
+                        // The host never delivered the requested codec (older hosts fall back to
+                        // 1-18s/frame software HEVC when the GPU lacks an encoder): revert to H.264.
+                        tracing::warn!(
+                            session_id,
+                            requested = ?live.requested_codec,
+                            "Requested codec never arrived; reverting remote stream to H.264"
+                        );
+                        let failed = live.requested_codec;
+                        live.requested_codec = CodecFormat::H264;
+                        live.requested_codec_confirmed = false;
+                        live.awaiting_keyframe = true;
+                        live.video_decoder.reset();
+                        let _ = live
+                            .session
+                            .send_message(&SessionMessage::SetVideoCodec {
+                                codec: CodecFormat::H264,
+                                chroma: live.chroma,
+                                target_bitrate_kbps: next_bitrate,
+                            })
+                            .await;
+                        return Err(format!(
+                            "对方设备无法实时输出 {failed:?} 编码（可能缺少硬件编码器），已自动切回 H.264"
+                        ));
+                    }
                     // Only recreate the remote hardware encoder when we never received SPS/PPS or
                     // after repeated timeouts; a plain keyframe request is enough otherwise.
-                    if live.negotiated_codec == CodecFormat::H264
+                    if live.requested_codec == CodecFormat::H264
                         && (!live.video_decoder.has_h264_param_sets()
                             || live.consecutive_frame_timeouts >= 2)
                     {
                         live.force_remote_h264_header_reset(next_bitrate).await;
                     } else {
+                        // Re-assert the requested codec (also repairs a lost SetVideoCodec).
                         let _ = live
                             .session
                             .send_message(&SessionMessage::SetVideoCodec {
-                                codec: live.negotiated_codec,
+                                codec: live.requested_codec,
                                 chroma: live.chroma,
                                 target_bitrate_kbps: next_bitrate,
                             })
@@ -2921,10 +3123,18 @@ async fn configure_session_media(
         }
         ActiveRemoteSession::P2p(live) => {
             live.negotiated_codec = codec;
+            live.requested_codec = codec;
+            live.requested_codec_confirmed = false;
+            live.stale_codec_frames = 0;
             live.chroma = chroma;
             live.keyboard_mode = keyboard_mode;
             live.video_decoder.reset();
             live.force_keyframe = true;
+            live.awaiting_keyframe = true;
+            live.keyframe_requested_at = None;
+            live.consecutive_decode_errors = 0;
+            // Explicit user choice restarts the automatic recovery ladder.
+            live.codec_fallback_stage = 0;
             let msg = SessionMessage::SetVideoCodec {
                 codec,
                 chroma,

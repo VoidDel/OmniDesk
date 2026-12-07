@@ -159,6 +159,7 @@ export function SessionView({
   const [hudNotice, setHudNotice] = useState<string | null>(null);
   const [hasFrame, setHasFrame] = useState(false);
   const [frameError, setFrameError] = useState<string | null>(null);
+  const [sessionEnded, setSessionEnded] = useState<string | null>(null);
 
   useEffect(() => {
     const syncDpr = () => setDpr(window.devicePixelRatio || 1);
@@ -361,6 +362,14 @@ export function SessionView({
           if (!active) return;
           consecutiveErrors += 1;
           const msg = err instanceof Error ? err.message : String(err);
+          if (msg.startsWith('SESSION_CLOSED:') || msg.includes('session not found')) {
+            // Remote host ended the session (or it timed out): stop polling instead of
+            // spinning forever on keyframe requests.
+            setSessionEnded(
+              msg.startsWith('SESSION_CLOSED:') ? msg.slice('SESSION_CLOSED:'.length) : '会话已结束',
+            );
+            return;
+          }
           if (consecutiveErrors >= 2) {
             setFrameError(msg);
           }
@@ -1043,26 +1052,47 @@ export function SessionView({
                 style={{ width: '100%', height: '100%', display: 'block' }}
               />
             )}
-            {!hasFrame && (
+            {(!hasFrame || sessionEnded) && (
               <div className="remote-viewport-status" role="status" aria-live="polite">
                 <div className="remote-viewport-status-card">
-                  <strong>{frameError ? '等待远端画面恢复…' : '正在同步远端桌面画面…'}</strong>
+                  <strong>
+                    {sessionEnded
+                      ? '连接已断开'
+                      : frameError
+                        ? '等待远端画面恢复…'
+                        : '正在同步远端桌面画面…'}
+                  </strong>
                   <span>
-                    {frameError
-                      ? frameError
-                      : `已建立端到端加密连接 (${formatDeviceId(targetId)})`}
+                    {sessionEnded
+                      ? sessionEnded
+                      : frameError
+                        ? frameError
+                        : `已建立端到端加密连接 (${formatDeviceId(targetId)})`}
                   </span>
-                  {frameError && (
+                  {sessionEnded ? (
                     <button
                       type="button"
                       className="btn sm primary"
                       onClick={(e) => {
                         e.stopPropagation();
-                        void handleRefreshFrame();
+                        onClose();
                       }}
                     >
-                      重新请求关键帧
+                      关闭
                     </button>
+                  ) : (
+                    frameError && (
+                      <button
+                        type="button"
+                        className="btn sm primary"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleRefreshFrame();
+                        }}
+                      >
+                        重新请求关键帧
+                      </button>
+                    )
                   )}
                 </div>
               </div>

@@ -37,6 +37,11 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// End a remote session when the controller has sent nothing for this long (controllers send a
+/// keepalive every 5s even when their window is minimized), so a vanished controller no longer
+/// leaves the host unregistered from all signal nodes (`PEER_OFFLINE`) indefinitely.
+const HOST_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 #[cfg(not(unix))]
 use tokio::net::TcpListener;
@@ -1554,15 +1559,32 @@ pub async fn run_host_daemon_with_reload(
 
                 let mut watchdog_tick = tokio::time::interval(Duration::from_secs(1));
                 watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                // Liveness: the select! below recreates the recv future every watchdog tick, so a
+                // per-call recv timeout never elapses. Track the last inbound message explicitly.
+                let mut last_peer_rx = Instant::now();
 
                 loop {
                     let msg_res = tokio::select! {
                         _ = disconnect_rx.changed() => {
                             tracing::info!(session_id = %session.session_id, "Session terminated via local GUI/IPC");
-                            let _ = session.send_message(&SessionMessage::SessionClose).await;
+                            // Send several copies: a single UDP datagram may be lost, leaving the
+                            // controller stuck polling a session that no longer exists.
+                            for _ in 0..3 {
+                                let _ = session.send_message(&SessionMessage::SessionClose).await;
+                                tokio::time::sleep(Duration::from_millis(30)).await;
+                            }
                             break;
                         }
                         _ = watchdog_tick.tick() => {
+                            if last_peer_rx.elapsed() >= HOST_SESSION_IDLE_TIMEOUT {
+                                tracing::info!(
+                                    session_id = %session.session_id,
+                                    idle_secs = last_peer_rx.elapsed().as_secs(),
+                                    "Controller stopped responding; ending session"
+                                );
+                                let _ = session.send_message(&SessionMessage::SessionClose).await;
+                                break;
+                            }
                             if privacy.poll_watchdog(now_epoch_ms()) {
                                 if let Some(c) = runtime
                                     .controllers
@@ -1595,6 +1617,9 @@ pub async fn run_host_daemon_with_reload(
                         Ok(bulk_msg) = recv_bulk_lane_opt(bulk_lane.as_ref()) => Ok(bulk_msg),
                         res = session.recv_message(Duration::from_secs(60)) => res,
                     };
+                    if msg_res.is_ok() {
+                        last_peer_rx = Instant::now();
+                    }
                     match msg_res {
                         Ok(SessionMessage::SetDisplayResolution { width, height, .. }) => {
                             match source.set_target_resolution(width, height) {
@@ -1818,6 +1843,47 @@ pub async fn run_host_daemon_with_reload(
                                                 if let Err(e) = session.send_message(&msg).await {
                                                     tracing::warn!(error = %e, "Failed to send encoded VideoFrame");
                                                     break;
+                                                }
+                                            }
+                                            Err(e) if active_codec != CodecFormat::H264 => {
+                                                // Requested codec is unusable on this host (e.g. no GPU HEVC
+                                                // encoder: software HEVC takes 1-18s per 1080p frame). Switch
+                                                // the session to H.264 and send a fresh keyframe; controllers
+                                                // adopt a host-substituted codec on its first keyframe.
+                                                tracing::warn!(
+                                                    from_codec = ?active_codec,
+                                                    error = %e,
+                                                    "Requested video codec unavailable on host; switching session to H.264"
+                                                );
+                                                active_codec = CodecFormat::H264;
+                                                video_encoder.reconfigure_with_chroma(
+                                                    CodecFormat::H264,
+                                                    active_chroma,
+                                                    video_encoder.target_bitrate_kbps(),
+                                                );
+                                                if let Ok(pkt) = video_encoder
+                                                    .encode_rgba_with_chroma(
+                                                        &rgba,
+                                                        w,
+                                                        h,
+                                                        active_chroma,
+                                                        true,
+                                                    )
+                                                {
+                                                    let msg = SessionMessage::VideoFrame {
+                                                        seq: frame_seq,
+                                                        pts_us: frame_seq * 33_333,
+                                                        display_id: active_display_id,
+                                                        width: pkt.width,
+                                                        height: pkt.height,
+                                                        codec: pkt.codec,
+                                                        chroma: active_chroma,
+                                                        keyframe: pkt.keyframe,
+                                                        tiles: Vec::new(),
+                                                        bitstream: pkt.bitstream,
+                                                    };
+                                                    frame_seq += 1;
+                                                    let _ = session.send_message(&msg).await;
                                                 }
                                             }
                                             Err(e) => {
