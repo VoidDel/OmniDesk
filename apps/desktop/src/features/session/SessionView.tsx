@@ -157,6 +157,8 @@ export function SessionView({
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [remoteCursor, setRemoteCursor] = useState<RemoteCursorSnapshot | null>(null);
   const [hudNotice, setHudNotice] = useState<string | null>(null);
+  const [hasFrame, setHasFrame] = useState(false);
+  const [frameError, setFrameError] = useState<string | null>(null);
 
   useEffect(() => {
     const syncDpr = () => setDpr(window.devicePixelRatio || 1);
@@ -249,12 +251,16 @@ export function SessionView({
     let active = true;
     let renderer: WebGlTileRenderer | null = null;
     let attachedWgpu = false;
+    setHasFrame(false);
+    setFrameError(null);
 
     const pump = async () => {
       await api.requestSessionKeyframe(sessionId).catch(() => {});
 
-      // Primary path (Plan C): Native Rust wgpu surface bound directly to the OS window handle,
-      // eliminating 100% of pixel copies across Tauri/WebView IPC.
+      // Primary path on macOS/Linux (Plan C): Native Rust wgpu surface bound directly to the OS
+      // window handle. On Windows, attachSessionWgpu returns `active: false` so WebView2's
+      // hardware-accelerated WebGL2 (ANGLE D3D11) planar-YUV pipeline renders directly without
+      // DWM/DirectComposition occlusion.
       try {
         const info = await api.attachSessionWgpu(sessionId, computeViewportRect());
         if (active && info.active) {
@@ -268,6 +274,8 @@ export function SessionView({
               if (!active) return;
               if (hud.telemetry) {
                 setTelemetry(hud.telemetry);
+                setHasFrame(true);
+                setFrameError(null);
               }
               if (hud.netRttMs > 0) setNetRttMs(hud.netRttMs);
               if (hud.frameMs > 0) setFrameMs(hud.frameMs);
@@ -300,6 +308,7 @@ export function SessionView({
       setWgpuBackend(null);
       delete document.documentElement.dataset.wgpuSession;
 
+      let consecutiveErrors = 0;
       while (active) {
         try {
           const frame = await api.pollSessionFrameBinary(sessionId);
@@ -310,12 +319,21 @@ export function SessionView({
             if (!renderer) {
               renderer = new WebGlTileRenderer(canvas);
             }
-            const needResize = renderer.ensureSize(frame.telemetry.width, frame.telemetry.height);
-            if (frame.tiles.length > 0) {
-              drewSomething = renderer.renderTiles(frame.tiles);
-            } else if (needResize) {
-              await api.requestSessionKeyframe(sessionId).catch(() => {});
+            if (frame.i420) {
+              drewSomething = renderer.renderI420(frame.i420);
+            } else {
+              const needResize = renderer.ensureSize(frame.telemetry.width, frame.telemetry.height);
+              if (frame.tiles.length > 0) {
+                drewSomething = renderer.renderTiles(frame.tiles);
+              } else if (needResize) {
+                await api.requestSessionKeyframe(sessionId).catch(() => {});
+              }
             }
+          }
+          consecutiveErrors = 0;
+          if (drewSomething) {
+            setHasFrame(true);
+            setFrameError(null);
           }
           setTelemetry(frame.telemetry);
           if (typeof frame.netRttMs === 'number') setNetRttMs(frame.netRttMs);
@@ -339,8 +357,18 @@ export function SessionView({
             ? Math.max(8, Math.round(1000 / Math.max(15, frame.telemetry.targetFps || 60)))
             : 32;
           await new Promise((r) => window.setTimeout(r, targetDelayMs));
-        } catch {
-          await new Promise((r) => window.setTimeout(r, 150));
+        } catch (err) {
+          if (!active) return;
+          consecutiveErrors += 1;
+          const msg = err instanceof Error ? err.message : String(err);
+          if (consecutiveErrors >= 2) {
+            setFrameError(msg);
+          }
+          if (consecutiveErrors === 2 || consecutiveErrors % 4 === 0) {
+            await api.requestSessionKeyframe(sessionId).catch(() => {});
+          }
+          const backoffMs = Math.min(800, 150 * consecutiveErrors);
+          await new Promise((r) => window.setTimeout(r, backoffMs));
         }
       }
     };
@@ -1014,6 +1042,30 @@ export function SessionView({
                 ref={canvasRef}
                 style={{ width: '100%', height: '100%', display: 'block' }}
               />
+            )}
+            {!hasFrame && (
+              <div className="remote-viewport-status" role="status" aria-live="polite">
+                <div className="remote-viewport-status-card">
+                  <strong>{frameError ? '等待远端画面恢复…' : '正在同步远端桌面画面…'}</strong>
+                  <span>
+                    {frameError
+                      ? frameError
+                      : `已建立端到端加密连接 (${formatDeviceId(targetId)})`}
+                  </span>
+                  {frameError && (
+                    <button
+                      type="button"
+                      className="btn sm primary"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleRefreshFrame();
+                      }}
+                    >
+                      重新请求关键帧
+                    </button>
+                  )}
+                </div>
+              </div>
             )}
             {whiteboardOn && (
               <canvas

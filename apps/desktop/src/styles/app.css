@@ -281,6 +281,36 @@ button.card:focus-visible { outline-offset: 2px; }
   box-shadow: none;
 }
 .remote-viewport:focus-visible { border-color: var(--border-focus); box-shadow: 0 0 0 2px var(--accent-subtle); }
+.remote-viewport-status {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  background: radial-gradient(circle at center, rgba(15, 23, 42, 0.72), rgba(11, 14, 20, 0.92));
+  z-index: 4;
+}
+.remote-viewport-status-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  max-width: 440px;
+  padding: 16px 20px;
+  border-radius: var(--radius-md);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(15, 23, 42, 0.86);
+  color: #e2e8f0;
+  text-align: center;
+  pointer-events: auto;
+}
+.remote-viewport-status-card strong { font-size: .92rem; font-weight: 600; }
+.remote-viewport-status-card span {
+  font-size: .8rem;
+  color: rgba(226, 232, 240, 0.78);
+  word-break: break-word;
+}
 .stage-canvas canvas {
   max-width: 100%; max-height: 100%; background: transparent; cursor: crosshair; outline: none;
 }

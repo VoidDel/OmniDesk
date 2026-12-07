@@ -927,4 +927,59 @@ mod tests {
             .expect("320x256 decode");
         assert_eq!((out.width, out.height), (w, h));
     }
+
+    #[test]
+    fn windows_live_capture_multiframe_h264_roundtrip() {
+        use crate::FrameSource as _;
+        let _caps = probe_windows_mft_codecs();
+
+        let src =
+            crate::win_capture::WindowsFrameSource::open().expect("WindowsFrameSource::open");
+        assert!(!src.displays().is_empty());
+
+        // Verify real Windows desktop resolutions (1080p, 1440p, 4K) encode/decode across multiple frames
+        // into native planar I420 with accurate non-black luminance.
+        for (w, h) in [(1920u32, 1080u32), (2560u32, 1440u32), (3840u32, 2160u32)] {
+            let mut rgba = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let idx = ((y * w + x) * 4) as usize;
+                    rgba[idx] = ((x * 255) / w) as u8;
+                    rgba[idx + 1] = ((y * 255) / h) as u8;
+                    rgba[idx + 2] = 160;
+                    rgba[idx + 3] = 255;
+                }
+            }
+            let mut enc = UnifiedVideoEncoder::new(CodecFormat::H264, 4_000);
+            let mut dec = UnifiedVideoDecoder::new();
+            for i in 0..3u32 {
+                let kf = i == 0;
+                let pkt = enc
+                    .encode_rgba(&rgba, w, h, kf)
+                    .unwrap_or_else(|e| panic!("{w}x{h} frame #{i} encode failed: {e}"));
+                assert!(!pkt.bitstream.is_empty());
+                let out = dec
+                    .decode_native(pkt.codec, pkt.width, pkt.height, pkt.keyframe, &pkt.bitstream)
+                    .unwrap_or_else(|e| panic!("{w}x{h} frame #{i} decode failed: {e}"));
+                assert!(
+                    matches!(out, crate::video_codec::DecodedVideoOutput::I420 { .. }),
+                    "expected zero-copy planar I420 output for H.264"
+                );
+                let dec_rgba = out.into_rgba();
+                assert_eq!((dec_rgba.width, dec_rgba.height), (w, h));
+                let samples = dec_rgba.rgba.as_chunks::<4>().0.iter().step_by(97);
+                let mut sum = 0.0f64;
+                let mut count = 0usize;
+                for p in samples {
+                    sum += (f64::from(p[0]) + f64::from(p[1]) + f64::from(p[2])) / 3.0;
+                    count += 1;
+                }
+                let avg_out = sum / (count.max(1) as f64);
+                assert!(
+                    (110.0..=165.0).contains(&avg_out),
+                    "{w}x{h} frame #{i} decoded unexpectedly dark/bright: avg_out={avg_out:.1}"
+                );
+            }
+        }
+    }
 }

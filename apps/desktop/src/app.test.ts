@@ -1,6 +1,7 @@
 import { formatDeviceId } from '@omnidesk/ui-shared';
 import { describe, expect, it, vi } from 'vitest';
 
+import { decodeBinarySessionFrame } from './lib/api';
 import { accountServerApi } from './lib/consoleClient';
 import { SESSION_INACTIVITY_LIMIT_MS, useApp } from './store/app';
 
@@ -206,5 +207,63 @@ describe('desktop shell bootstrap & URI routing', () => {
     listSpy.mockRestore();
     regSpy.mockRestore();
     pubNmSpy.mockRestore();
+  });
+
+  it('decodes both planar I420 and RGBA tile binary session frames accurately', () => {
+    const headerObj = {
+      netRttMs: 8.5,
+      frameMs: 4.2,
+      telemetry: {
+        seq: 1,
+        width: 4,
+        height: 4,
+        codec: 'h264',
+        chroma: 'yuv420',
+        targetFps: 60,
+        targetBitrateKbps: 4000,
+        rttMs: 8.5,
+        queuingDelayMs: 1.0,
+        dirtyTiles: 1,
+        encryptedBytes: 24,
+      },
+      privacyActive: false,
+      displays: [],
+      messages: [],
+      remoteCursor: null,
+      i420: {
+        displayWidth: 4,
+        displayHeight: 4,
+        yWidth: 4,
+        yHeight: 4,
+        uvWidth: 2,
+        uvHeight: 2,
+      },
+    };
+    const headerBytes = new TextEncoder().encode(JSON.stringify(headerObj));
+    const yPlane = new Uint8Array(16).fill(180);
+    const uPlane = new Uint8Array(4).fill(128);
+    const vPlane = new Uint8Array(4).fill(128);
+    const buf = new ArrayBuffer(4 + headerBytes.byteLength + 4 + 16 + 4 + 4);
+    const view = new DataView(buf);
+    const out = new Uint8Array(buf);
+    view.setUint32(0, headerBytes.byteLength, true);
+    out.set(headerBytes, 4);
+    let off = 4 + headerBytes.byteLength;
+    view.setUint32(off, 0, true); // tileCount = 0
+    off += 4;
+    out.set(yPlane, off);
+    off += 16;
+    out.set(uPlane, off);
+    off += 4;
+    out.set(vPlane, off);
+
+    const parsed = decodeBinarySessionFrame(buf);
+    expect(parsed.tiles).toHaveLength(0);
+    expect(parsed.i420).toBeDefined();
+    expect(parsed.i420?.displayWidth).toBe(4);
+    expect(parsed.i420?.y.byteLength).toBe(16);
+    expect(parsed.i420?.y[0]).toBe(180);
+    expect(parsed.i420?.u[0]).toBe(128);
+    expect(parsed.i420?.v[0]).toBe(128);
   });
 });

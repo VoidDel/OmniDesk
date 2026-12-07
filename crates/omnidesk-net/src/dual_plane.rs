@@ -107,8 +107,7 @@ impl BulkUdpLane {
         } else {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
         };
-        let socket = UdpSocket::bind(bind_addr)
-            .await
+        let socket = crate::bind_tuned_udp_socket(&bind_addr.to_string())
             .map_err(|e| format!("failed to bind Bulk-UDP socket: {e}"))?;
         Ok(Self {
             socket: Arc::new(socket),

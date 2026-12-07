@@ -40,7 +40,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 #[cfg(not(unix))]
 use tokio::net::TcpListener;
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
 /// Configuration for running the unattended P2P host runtime (either standalone or embedded in desktop).
@@ -1291,7 +1291,7 @@ pub async fn run_host_daemon_with_reload(
     let mut failed_auth: HashMap<String, (u32, Instant)> = HashMap::new();
 
     loop {
-        let socket = match UdpSocket::bind("0.0.0.0:0").await {
+        let socket = match omnidesk_net::bind_tuned_udp_socket("0.0.0.0:0") {
             Ok(s) => Arc::new(s),
             Err(e) => {
                 tracing::warn!(error = %e, "Host UDP bind failed; retrying in 3s");
@@ -1927,7 +1927,39 @@ pub async fn run_host_daemon_with_reload(
                                         }
                                     }
                                     Err(e) => {
-                                        tracing::warn!(error = %e, "RGBA frame capture failed")
+                                        tracing::warn!(error = %e, "RGBA frame capture failed; attempting to re-open capture source");
+                                        #[cfg(target_os = "windows")]
+                                        if let Ok(fresh_win) =
+                                            omnidesk_media::WindowsFrameSource::open()
+                                        {
+                                            source = Box::new(fresh_win);
+                                            if let Ok((rw, rh, rrgba)) =
+                                                source.capture_rgba(active_display_id)
+                                                && let Ok(pkt) = video_encoder
+                                                    .encode_rgba_with_chroma(
+                                                        &rrgba,
+                                                        rw,
+                                                        rh,
+                                                        active_chroma,
+                                                        true,
+                                                    )
+                                            {
+                                                let msg = SessionMessage::VideoFrame {
+                                                    seq: frame_seq,
+                                                    pts_us: frame_seq * 33_333,
+                                                    display_id: active_display_id,
+                                                    width: pkt.width,
+                                                    height: pkt.height,
+                                                    codec: pkt.codec,
+                                                    chroma: active_chroma,
+                                                    keyframe: pkt.keyframe,
+                                                    tiles: Vec::new(),
+                                                    bitstream: pkt.bitstream,
+                                                };
+                                                frame_seq += 1;
+                                                let _ = session.send_message(&msg).await;
+                                            }
+                                        }
                                     }
                                 }
                             }

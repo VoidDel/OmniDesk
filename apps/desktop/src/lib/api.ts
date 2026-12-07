@@ -280,8 +280,24 @@ export interface BinarySessionTile {
   rgba: Uint8Array;
 }
 
+export interface BinarySessionI420Meta {
+  displayWidth: number;
+  displayHeight: number;
+  yWidth: number;
+  yHeight: number;
+  uvWidth: number;
+  uvHeight: number;
+}
+
+export interface BinarySessionI420Frame extends BinarySessionI420Meta {
+  y: Uint8Array;
+  u: Uint8Array;
+  v: Uint8Array;
+}
+
 export interface BinarySessionFramePayload {
   tiles: BinarySessionTile[];
+  i420?: BinarySessionI420Frame;
   netRttMs?: number;
   frameMs?: number;
   telemetry: SessionTelemetry;
@@ -296,7 +312,10 @@ export function decodeBinarySessionFrame(buffer: ArrayBuffer): BinarySessionFram
   const view = new DataView(buffer);
   const headerLen = view.getUint32(0, true);
   const headerJson = new TextDecoder().decode(bytes.subarray(4, 4 + headerLen));
-  const header = JSON.parse(headerJson) as Omit<BinarySessionFramePayload, 'tiles'>;
+  const rawHeader = JSON.parse(headerJson) as Omit<BinarySessionFramePayload, 'tiles' | 'i420'> & {
+    i420?: BinarySessionI420Meta;
+  };
+  const { i420: i420Meta, ...header } = rawHeader;
 
   let offset = 4 + headerLen;
   const tileCount = view.getUint32(offset, true);
@@ -314,7 +333,22 @@ export function decodeBinarySessionFrame(buffer: ArrayBuffer): BinarySessionFram
     offset += len;
     tiles.push({ x, y, width, height, rgba });
   }
-  return { ...header, tiles };
+
+  let i420: BinarySessionI420Frame | undefined;
+  if (i420Meta) {
+    const yLen = i420Meta.yWidth * i420Meta.yHeight;
+    const uvLen = i420Meta.uvWidth * i420Meta.uvHeight;
+    if (offset + yLen + uvLen * 2 <= bytes.byteLength) {
+      const y = bytes.subarray(offset, offset + yLen);
+      offset += yLen;
+      const u = bytes.subarray(offset, offset + uvLen);
+      offset += uvLen;
+      const v = bytes.subarray(offset, offset + uvLen);
+      i420 = { ...i420Meta, y, u, v };
+    }
+  }
+
+  return { ...header, tiles, ...(i420 ? { i420 } : {}) };
 }
 
 export const api = {

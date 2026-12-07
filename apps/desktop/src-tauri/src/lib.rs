@@ -1375,7 +1375,13 @@ async fn open_session_window(
         .inner_size(win_w, win_h)
         .min_inner_size(640.0, 420.0)
         .decorations(true)
-        .resizable(true)
+        .resizable(true);
+    #[cfg(target_os = "windows")]
+    let builder = builder
+        .background_color(tauri::window::Color(11, 14, 20, 255))
+        .visible(true);
+    #[cfg(not(target_os = "windows"))]
+    let builder = builder
         .transparent(true)
         .background_color(tauri::window::Color(0, 0, 0, 0))
         .visible(true);
@@ -1928,6 +1934,17 @@ struct NativeFrameResult {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct BinaryPlanarYuvMeta {
+    display_width: u32,
+    display_height: u32,
+    y_width: u32,
+    y_height: u32,
+    uv_width: u32,
+    uv_height: u32,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct BinaryFrameHeader {
     net_rtt_ms: f64,
     frame_ms: f64,
@@ -1936,6 +1953,8 @@ struct BinaryFrameHeader {
     displays: Vec<DisplayInfoWire>,
     messages: Vec<ChatMessage>,
     remote_cursor: Option<RemoteCursorSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    i420: Option<BinaryPlanarYuvMeta>,
 }
 
 async fn poll_session_frame_native(
@@ -2100,9 +2119,9 @@ async fn poll_session_frame_native(
                 .send_message(&SessionMessage::RequestFrame { keyframe: is_kf })
                 .await?;
             let frame_timeout = if is_kf {
-                Duration::from_secs(20)
+                Duration::from_secs(5)
             } else {
-                Duration::from_secs(8)
+                Duration::from_secs(3)
             };
             let next_video = live
                 .recv_matching(session_id, &state.session_chats, frame_timeout, |m| {
@@ -2136,10 +2155,27 @@ async fn poll_session_frame_native(
                                     started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
                                 let _ = rec.write_chunk(offset_ms, &bitstream);
                             }
-                            // Zero-CPU-conversion planar I420 for H.264/VP9, RGBA for HEVC/AV1!
-                            let decoded = live
-                                .video_decoder
-                                .decode_native(codec, width, height, keyframe, &bitstream)?;
+                            // Zero-CPU-conversion planar I420/I444 for H.264/VP9, RGBA for HEVC/AV1!
+                            let decoded = match live.video_decoder.decode_native(
+                                codec, width, height, keyframe, &bitstream,
+                            ) {
+                                Ok(d) => d,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        session_id,
+                                        ?codec,
+                                        width,
+                                        height,
+                                        keyframe,
+                                        bytes = bitstream.len(),
+                                        error = %err,
+                                        "Video frame decode failed; resetting decoder and requesting fresh keyframe"
+                                    );
+                                    live.video_decoder.reset();
+                                    live.force_keyframe = true;
+                                    return Err(err);
+                                }
+                            };
                             (NativeFramePixels::Decoded(decoded), 1usize, bitstream.len())
                         } else {
                             let dt = tiles.len();
@@ -2216,12 +2252,22 @@ async fn poll_session_frame_native(
                         remote_cursor: live.cursor_state.clone(),
                     })
                 }
-                _ => Err("timed out waiting for VideoFrame after audio frames".to_owned()),
+                _ => {
+                    live.force_keyframe = true;
+                    tracing::warn!(
+                        session_id,
+                        seq = live.seq,
+                        is_kf,
+                        "Timed out waiting for VideoFrame; requesting fresh keyframe"
+                    );
+                    Err("timed out waiting for VideoFrame; requesting fresh keyframe".to_owned())
+                }
             }
         }
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn spawn_wgpu_render_pump(
     state: Arc<AppState>,
     session_id: String,
@@ -2311,7 +2357,7 @@ async fn attach_session_wgpu(
         prev.stop.store(true, Ordering::Relaxed);
     }
 
-    // Request a fresh keyframe so the newly bound wgpu swapchain fills immediately.
+    // Request a fresh keyframe so the newly bound renderer fills immediately.
     let session_arc = state.sessions.lock().get(&session_id).cloned();
     if let Some(handle) = session_arc {
         let mut guard = handle.lock().await;
@@ -2320,25 +2366,42 @@ async fn attach_session_wgpu(
         }
     }
 
-    let presenter = WgpuWindowPresenter::attach(&app, window, viewport).await?;
-    let info = presenter.attach_info();
-    let backend_label = info.backend.clone();
-    let controller = Arc::new(WgpuSessionController {
-        presenter: Mutex::new(presenter),
-        stop: AtomicBool::new(false),
-    });
-    state
-        .wgpu_sessions
-        .lock()
-        .insert(session_id.clone(), Arc::clone(&controller));
+    // On Windows, Tauri hosts Edge WebView2 inside a child HWND (`Chrome_WidgetWin_0`)
+    // backed by DirectComposition that completely occludes a `wgpu::Surface` (`CreateSwapChainForHwnd`)
+    // bound to the parent HWND, causing a solid black viewport. Route Windows directly to
+    // WebView2's hardware-accelerated WebGL2 (ANGLE D3D11) planar-YUV pipeline instead.
+    #[cfg(target_os = "windows")]
+    {
+        let _ = (&app, &window, &viewport);
+        Ok(WgpuAttachInfo {
+            active: false,
+            backend: "WebGL2 (ANGLE D3D)".to_owned(),
+            adapter_name: "WebView2 GPU".to_owned(),
+        })
+    }
 
-    spawn_wgpu_render_pump(
-        Arc::clone(state.inner()),
-        session_id,
-        controller,
-        backend_label,
-    );
-    Ok(info)
+    #[cfg(not(target_os = "windows"))]
+    {
+        let presenter = WgpuWindowPresenter::attach(&app, window, viewport).await?;
+        let info = presenter.attach_info();
+        let backend_label = info.backend.clone();
+        let controller = Arc::new(WgpuSessionController {
+            presenter: Mutex::new(presenter),
+            stop: AtomicBool::new(false),
+        });
+        state
+            .wgpu_sessions
+            .lock()
+            .insert(session_id.clone(), Arc::clone(&controller));
+
+        spawn_wgpu_render_pump(
+            Arc::clone(state.inner()),
+            session_id,
+            controller,
+            backend_label,
+        );
+        Ok(info)
+    }
 }
 
 #[tauri::command]
@@ -2405,8 +2468,35 @@ fn capture_session_screenshot_png(
     Ok(tauri::ipc::Response::new(png))
 }
 
-/// Binary IPC fallback frame transport (WebGL2 fallback when native `wgpu` adapter is unavailable).
-/// Zero Base64 encoding: `[header_len: u32 LE | header_json | tile_count: u32 LE | (x, y, w, h, len, rgba_bytes)...]`.
+fn pack_strided_plane(out: &mut Vec<u8>, src: &[u8], width: u32, height: u32, stride: usize) {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 {
+        return;
+    }
+    if stride == w && src.len() >= w * h {
+        out.extend_from_slice(&src[..w * h]);
+        return;
+    }
+    let eff_stride = stride.max(w);
+    for row in 0..h {
+        let start = row * eff_stride;
+        let end = start + w;
+        if end <= src.len() {
+            out.extend_from_slice(&src[start..end]);
+        } else if start < src.len() {
+            let avail = src.len() - start;
+            out.extend_from_slice(&src[start..]);
+            out.resize(out.len() + (w - avail), 0);
+        } else {
+            out.resize(out.len() + w, 0);
+        }
+    }
+}
+
+/// Binary IPC frame transport (primary on Windows WebGL2 ANGLE D3D11, fallback on macOS/Linux).
+/// Zero Base64 encoding and zero CPU YUV->RGBA conversion for planar I420/I444 frames:
+/// `[header_len: u32 LE | header_json | tile_count: u32 LE | tiles... | optional Y+U+V planes]`.
 #[tauri::command]
 async fn poll_session_frame_binary(
     state: State<'_, Arc<AppState>>,
@@ -2428,20 +2518,54 @@ async fn poll_session_frame_binary(
             remote_cursor: raw.remote_cursor.clone(),
         },
     );
-    let header = BinaryFrameHeader {
-        net_rtt_ms: raw.net_rtt_ms,
-        frame_ms: raw.frame_ms,
-        telemetry: raw.telemetry,
-        privacy_active: raw.privacy_active,
-        displays: raw.displays,
-        messages: raw.messages,
-        remote_cursor: raw.remote_cursor,
-    };
-    let header_bytes = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
+
     let mut tiles: Vec<(u32, u32, u32, u32, Vec<u8>)> = Vec::new();
+    let mut planar_meta: Option<BinaryPlanarYuvMeta> = None;
+    let mut planar_bytes: Vec<u8> = Vec::new();
     match raw.pixels {
-        NativeFramePixels::Decoded(dec) => {
-            let rgba_frame = dec.into_rgba();
+        NativeFramePixels::Decoded(DecodedVideoOutput::I420 {
+            display_width,
+            display_height,
+            frame,
+        }) => {
+            let y_w = frame.width.max(2);
+            let y_h = frame.height.max(2);
+            let uv_w = y_w.div_ceil(2);
+            let uv_h = y_h.div_ceil(2);
+            planar_bytes.reserve((y_w as usize) * (y_h as usize) + 2 * (uv_w as usize) * (uv_h as usize));
+            pack_strided_plane(&mut planar_bytes, &frame.y, y_w, y_h, frame.y_stride);
+            pack_strided_plane(&mut planar_bytes, &frame.u, uv_w, uv_h, frame.u_stride);
+            pack_strided_plane(&mut planar_bytes, &frame.v, uv_w, uv_h, frame.v_stride);
+            planar_meta = Some(BinaryPlanarYuvMeta {
+                display_width: display_width.max(1),
+                display_height: display_height.max(1),
+                y_width: y_w,
+                y_height: y_h,
+                uv_width: uv_w,
+                uv_height: uv_h,
+            });
+        }
+        NativeFramePixels::Decoded(DecodedVideoOutput::I444 {
+            display_width,
+            display_height,
+            frame,
+        }) => {
+            let y_w = frame.width.max(2);
+            let y_h = frame.height.max(2);
+            planar_bytes.reserve(3 * (y_w as usize) * (y_h as usize));
+            pack_strided_plane(&mut planar_bytes, &frame.y, y_w, y_h, frame.stride);
+            pack_strided_plane(&mut planar_bytes, &frame.u, y_w, y_h, frame.stride);
+            pack_strided_plane(&mut planar_bytes, &frame.v, y_w, y_h, frame.stride);
+            planar_meta = Some(BinaryPlanarYuvMeta {
+                display_width: display_width.max(1),
+                display_height: display_height.max(1),
+                y_width: y_w,
+                y_height: y_h,
+                uv_width: y_w,
+                uv_height: y_h,
+            });
+        }
+        NativeFramePixels::Decoded(DecodedVideoOutput::Rgba(rgba_frame)) => {
             tiles.push((0, 0, rgba_frame.width, rgba_frame.height, rgba_frame.rgba));
         }
         NativeFramePixels::FullRgba(full) => {
@@ -2454,8 +2578,20 @@ async fn poll_session_frame_binary(
         }
     }
 
+    let header = BinaryFrameHeader {
+        net_rtt_ms: raw.net_rtt_ms,
+        frame_ms: raw.frame_ms,
+        telemetry: raw.telemetry,
+        privacy_active: raw.privacy_active,
+        displays: raw.displays,
+        messages: raw.messages,
+        remote_cursor: raw.remote_cursor,
+        i420: planar_meta,
+    };
+    let header_bytes = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
+
     let pixel_bytes: usize = tiles.iter().map(|(_, _, _, _, b)| 20 + b.len()).sum();
-    let mut out = Vec::with_capacity(8 + header_bytes.len() + pixel_bytes);
+    let mut out = Vec::with_capacity(8 + header_bytes.len() + pixel_bytes + planar_bytes.len());
     out.extend_from_slice(&(header_bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(&header_bytes);
     out.extend_from_slice(&(tiles.len() as u32).to_le_bytes());
@@ -2466,6 +2602,9 @@ async fn poll_session_frame_binary(
         out.extend_from_slice(&th.to_le_bytes());
         out.extend_from_slice(&(buf.len() as u32).to_le_bytes());
         out.extend_from_slice(&buf);
+    }
+    if !planar_bytes.is_empty() {
+        out.extend_from_slice(&planar_bytes);
     }
     Ok(tauri::ipc::Response::new(out))
 }
@@ -5091,5 +5230,18 @@ mod tests {
         assert_eq!(parse_nine_digit_device_id("192.168.1.10"), None);
         assert_eq!(parse_nine_digit_device_id("10.0.10.120"), None);
         assert_eq!(parse_nine_digit_device_id("rdp.example.com"), None);
+    }
+
+    #[test]
+    fn pack_strided_plane_strips_row_padding_for_webgl_upload() {
+        // Simulate a 4x3 Y plane with OpenH264 stride=6 (2 padding bytes per row).
+        let src = vec![
+            10, 11, 12, 13, 0xFF, 0xFF, // row 0
+            20, 21, 22, 23, 0xFF, 0xFF, // row 1
+            30, 31, 32, 33, 0xFF, 0xFF, // row 2
+        ];
+        let mut out = Vec::new();
+        pack_strided_plane(&mut out, &src, 4, 3, 6);
+        assert_eq!(out, vec![10, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33]);
     }
 }

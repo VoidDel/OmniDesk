@@ -43,6 +43,70 @@ pub const DIRECT_E2EE_MAGIC: u8 = 0x45;
 /// Safe per-datagram chunk payload size to avoid IPv4/IPv6 UDP fragmentation across the internet.
 const MAX_UDP_CHUNK_PAYLOAD: usize = 1100;
 
+/// Binds a non-blocking UDP socket with enlarged OS socket buffers (4 MiB -> 1 MiB fallback)
+/// so multi-chunk 1080p/4K video keyframes never overflow Windows' 64 KiB default `SO_RCVBUF`.
+pub fn bind_tuned_udp_socket(bind_addr: &str) -> Result<UdpSocket, String> {
+    let addr: SocketAddr = bind_addr
+        .parse()
+        .map_err(|e| format!("invalid UDP bind address '{bind_addr}': {e}"))?;
+    let domain = match addr {
+        SocketAddr::V4(_) => socket2::Domain::IPV4,
+        SocketAddr::V6(_) => socket2::Domain::IPV6,
+    };
+    let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
+        .map_err(|e| format!("create UDP socket: {e}"))?;
+    let _ = sock
+        .set_recv_buffer_size(4 * 1024 * 1024)
+        .or_else(|_| sock.set_recv_buffer_size(1024 * 1024));
+    let _ = sock
+        .set_send_buffer_size(4 * 1024 * 1024)
+        .or_else(|_| sock.set_send_buffer_size(1024 * 1024));
+    sock.set_nonblocking(true)
+        .map_err(|e| format!("set UDP nonblocking: {e}"))?;
+    sock.bind(&addr.into())
+        .map_err(|e| format!("bind UDP socket {addr}: {e}"))?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::io::AsRawSocket;
+        // SIO_UDP_CONNRESET (IOC_IN | IOC_VENDOR | 12): prevent Winsock from turning
+        // ICMP Port Unreachable responses to hole-punch probes into fatal WSAECONNRESET (10054)
+        // errors on subsequent `recv_from` calls.
+        const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+        unsafe extern "system" {
+            fn WSAIoctl(
+                s: usize,
+                dw_io_control_code: u32,
+                lpv_in_buffer: *const core::ffi::c_void,
+                cb_in_buffer: u32,
+                lpv_out_buffer: *mut core::ffi::c_void,
+                cb_out_buffer: u32,
+                lpcb_bytes_returned: *mut u32,
+                lp_overlapped: *mut core::ffi::c_void,
+                lp_completion_routine: *const core::ffi::c_void,
+            ) -> i32;
+        }
+        let mut enable: u32 = 0;
+        let mut bytes_returned: u32 = 0;
+        let raw = std_sock.as_raw_socket() as usize;
+        // SAFETY: valid bound Winsock UDP socket handle with properly sized BOOL (u32) input buffer.
+        unsafe {
+            let _ = WSAIoctl(
+                raw,
+                SIO_UDP_CONNRESET,
+                (&raw mut enable).cast(),
+                std::mem::size_of::<u32>() as u32,
+                std::ptr::null_mut(),
+                0,
+                &raw mut bytes_returned,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+        }
+    }
+    UdpSocket::from_std(std_sock).map_err(|e| format!("tokio UdpSocket::from_std: {e}"))
+}
+
 fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1010,10 +1074,14 @@ impl EncryptedUdpPeerSession {
             if rem.is_zero() {
                 return Err("timed out waiting for encrypted peer message".into());
             }
-            let (n, _src) = tokio::time::timeout(rem, self.socket.recv_from(&mut buf))
+            let (n, _src) = match tokio::time::timeout(rem, self.socket.recv_from(&mut buf))
                 .await
                 .map_err(|_| "timed out waiting for encrypted peer message".to_owned())?
-                .map_err(|e| e.to_string())?;
+            {
+                Ok(v) => v,
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                Err(e) => return Err(e.to_string()),
+            };
             let pkt = &buf[..n];
             let ciphertext = match self.path {
                 P2pTransportPath::DirectUdp(_) => {
@@ -1034,10 +1102,11 @@ impl EncryptedUdpPeerSession {
                     }
                 }
             };
-            let plain = self
-                .cipher
-                .open_packet(ciphertext)
-                .map_err(|e| e.to_string())?;
+            // Silently ignore stray, replayed, or unauthenticated UDP datagrams (WireGuard/DTLS rule)
+            // so a single stale/duplicate packet never aborts reassembly or terminates an active session.
+            let Ok(plain) = self.cipher.open_packet(ciphertext) else {
+                continue;
+            };
             if plain.len() < 8 {
                 continue;
             }
@@ -1119,10 +1188,14 @@ async fn recv_handshake_msg(
         if rem.is_zero() {
             return Err("E2EE handshake timed out".into());
         }
-        let (n, src) = tokio::time::timeout(rem, socket.recv_from(&mut buf))
+        let (n, src) = match tokio::time::timeout(rem, socket.recv_from(&mut buf))
             .await
             .map_err(|_| "E2EE handshake timed out".to_owned())?
-            .map_err(|e| e.to_string())?;
+        {
+            Ok(v) => v,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+            Err(e) => return Err(e.to_string()),
+        };
         let raw = &buf[..n];
         // Also answer late Disco::Ping so peer finishes punch cleanly.
         if let Ok((
@@ -1327,11 +1400,7 @@ pub async fn connect_to_remote_host_with_mode(
 ) -> Result<EncryptedUdpPeerSession, String> {
     let client_vk = client_sk.verifying_key();
     let my_device_id = derive_device_id(client_vk.as_bytes());
-    let socket = Arc::new(
-        UdpSocket::bind("0.0.0.0:0")
-            .await
-            .map_err(|e| e.to_string())?,
-    );
+    let socket = Arc::new(bind_tuned_udp_socket("0.0.0.0:0")?);
     let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
     let (mut my_nat_profile, udp_rtt) = probe_nat_profile(
         &socket,
@@ -1649,7 +1718,11 @@ pub async fn accept_incoming_p2p_session_with_keepalive(
                 }
             }
             recv_res = socket.recv_from(&mut buf) => {
-                let (n, src) = recv_res.map_err(|e| e.to_string())?;
+                let (n, src) = match recv_res {
+                    Ok(v) => v,
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                    Err(e) => return Err(e.to_string()),
+                };
                 let raw = &buf[..n];
                 // Service blind PeerRelay forwarding when configured on this host socket.
                 if raw.first() == Some(&PEER_RELAY_MAGIC)
@@ -2139,5 +2212,93 @@ mod auth_tests {
         let p_bad = compute_auth_proof(&v_bad, &challenge, &transcript);
         assert!(constant_time_eq_32(&p_ok, &p_ok));
         assert!(!constant_time_eq_32(&p_ok, &p_bad));
+    }
+
+    #[tokio::test]
+    async fn tuned_udp_session_transfers_multichunk_video_frames_with_stray_packets() {
+        let host_sock = Arc::new(bind_tuned_udp_socket("127.0.0.1:0").expect("host bind"));
+        let client_sock = Arc::new(bind_tuned_udp_socket("127.0.0.1:0").expect("client bind"));
+        let host_addr = host_sock.local_addr().expect("host addr");
+        let client_addr = client_sock.local_addr().expect("client addr");
+
+        let k_a = [0x42u8; 32];
+        let k_b = [0x99u8; 32];
+        let mut host = EncryptedUdpPeerSession {
+            session_id: Uuid::new_v4(),
+            local_device_id: "715779457".to_owned(),
+            peer_device_id: "254302511".to_owned(),
+            path: P2pTransportPath::DirectUdp(client_addr),
+            socket: Arc::clone(&host_sock),
+            cipher: AeadSessionCipher::new(&k_a, &k_b),
+            bulk_cipher: None,
+            transcript_hash: [0x11u8; 32],
+            bulk_channel_token: [0x22u8; 16],
+            handshake_rtt_ms: 1,
+            next_msg_id: 1,
+            reassembly: HashMap::new(),
+            _ws_bridge: None,
+        };
+        let mut client = EncryptedUdpPeerSession {
+            session_id: host.session_id,
+            local_device_id: "254302511".to_owned(),
+            peer_device_id: "715779457".to_owned(),
+            path: P2pTransportPath::DirectUdp(host_addr),
+            socket: Arc::clone(&client_sock),
+            cipher: AeadSessionCipher::new(&k_b, &k_a),
+            bulk_cipher: None,
+            transcript_hash: [0x11u8; 32],
+            bulk_channel_token: [0x22u8; 16],
+            handshake_rtt_ms: 1,
+            next_msg_id: 1,
+            reassembly: HashMap::new(),
+            _ws_bridge: None,
+        };
+
+        // Inject an unauthenticated stray packet (matching DIRECT_E2EE_MAGIC) before valid video chunks.
+        let mut stray = vec![DIRECT_E2EE_MAGIC];
+        stray.extend_from_slice(&[0xDE; 48]);
+        host_sock.send_to(&stray, client_addr).await.expect("send stray");
+
+        // Send 5 large 96 KiB multi-chunk VideoFrames (> Windows default 64 KiB SO_RCVBUF).
+        let payload = vec![0xA5u8; 96 * 1024];
+        let sender = tokio::spawn(async move {
+            for seq in 0..5u64 {
+                let msg = SessionMessage::VideoFrame {
+                    seq,
+                    pts_us: seq * 16_666,
+                    display_id: 0,
+                    width: 1920,
+                    height: 1080,
+                    codec: omnidesk_proto::CodecFormat::H264,
+                    chroma: omnidesk_proto::ChromaSubsampling::Yuv420,
+                    keyframe: seq == 0,
+                    tiles: Vec::new(),
+                    bitstream: payload.clone(),
+                };
+                host.send_message(&msg).await.expect("send VideoFrame");
+            }
+        });
+
+        for expected_seq in 0..5u64 {
+            let received = client
+                .recv_message(Duration::from_secs(5))
+                .await
+                .unwrap_or_else(|e| panic!("recv frame #{expected_seq} failed: {e}"));
+            match received {
+                SessionMessage::VideoFrame {
+                    seq,
+                    width,
+                    height,
+                    bitstream,
+                    ..
+                } => {
+                    assert_eq!(seq, expected_seq);
+                    assert_eq!((width, height), (1920, 1080));
+                    assert_eq!(bitstream.len(), 96 * 1024);
+                }
+                other => panic!("unexpected message: {other:?}"),
+            }
+        }
+        sender.await.expect("sender task");
     }
 }

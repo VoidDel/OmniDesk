@@ -471,13 +471,26 @@ pub struct UnifiedVideoEncoder {
     inner: Option<ActiveEncoder>,
 }
 
+fn default_prefer_hardware_mft() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        // Prefer deterministic OpenH264 Constrained Baseline on Windows unless explicitly opted in
+        // via OMNIDESK_WIN_MFT_HW=1, avoiding driver-specific async MFT drain/stride black frames.
+        std::env::var("OMNIDESK_WIN_MFT_HW").ok().as_deref() == Some("1")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
+}
+
 impl UnifiedVideoEncoder {
     pub fn new(codec: CodecFormat, target_bitrate_kbps: u32) -> Self {
         Self {
             codec,
             chroma: ChromaSubsampling::Yuv420,
             target_bitrate_kbps: target_bitrate_kbps.clamp(250, 60_000),
-            prefer_hardware: true,
+            prefer_hardware: default_prefer_hardware_mft(),
             hw_disabled: false,
             inner: None,
         }
@@ -991,7 +1004,7 @@ impl Default for UnifiedVideoDecoder {
 impl UnifiedVideoDecoder {
     pub fn new() -> Self {
         Self {
-            prefer_hardware: true,
+            prefer_hardware: default_prefer_hardware_mft(),
             hw_disabled: false,
             inner: None,
         }
