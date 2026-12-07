@@ -6,8 +6,21 @@ import { Icon } from '../../components/Icon';
 import { EmptyState, Field, ListRow, Panel, Pill } from '../../components/layout';
 import { ContextMenu, Modal, Segmented, type MenuItem } from '../../components/ui';
 import { api, type VaultEntry, type VaultProtocol } from '../../lib/api';
+import type { ManagedDevice } from '../../lib/consoleClient';
 import { useApp } from '../../store/app';
 import { DEFAULT_PORT, PROTOCOL_ICON } from './protocol';
+
+function normalizeDeviceKey(raw: string): string {
+  return raw.trim().replace(/\s+/g, '');
+}
+
+function formatPlatformLabel(raw: string): string {
+  const lower = raw.trim().toLowerCase();
+  if (lower.includes('win')) return 'Windows';
+  if (lower.includes('mac') || lower.includes('darwin')) return 'macOS';
+  if (lower.includes('linux')) return 'Linux';
+  return raw.trim() || 'Desktop';
+}
 
 interface Draft {
   alias: string;
@@ -31,19 +44,25 @@ export function DevicesView() {
   const { t } = useTranslation();
   const connectTo = useApp((s) => s.connectTo);
   const notify = useApp((s) => s.notify);
+  const currentDeviceId = useApp((s) => s.deviceId);
   const consoleUrl = useApp((s) => s.consoleUrl);
   const accountToken = useApp((s) => s.accountToken);
   const accountUser = useApp((s) => s.accountUser);
+  const accountDevices = useApp((s) => s.accountDevices);
   const privateServers = useApp((s) => s.privateServers);
   const browserAuthWaiting = useApp((s) => s.browserAuthWaiting);
   const startBrowserLogin = useApp((s) => s.startBrowserLogin);
   const signOutAccount = useApp((s) => s.signOutAccount);
+  const syncAccountDevices = useApp((s) => s.syncAccountDevices);
+  const updateAccountDevice = useApp((s) => s.updateAccountDevice);
+  const removeAccountDevice = useApp((s) => s.removeAccountDevice);
   const syncCloudVault = useApp((s) => s.syncCloudVault);
   const mode = useApp((s) => s.settings.network.connectionMode);
   const [entries, setEntries] = useState<VaultEntry[]>([]);
   const [query, setQuery] = useState('');
   const [draft, setDraft] = useState<Draft | null>(null);
   const [renaming, setRenaming] = useState<VaultEntry | null>(null);
+  const [renamingAccount, setRenamingAccount] = useState<ManagedDevice | null>(null);
   const [renameAlias, setRenameAlias] = useState('');
   const [syncBusy, setSyncBusy] = useState(false);
   const [routeMenu, setRouteMenu] = useState<{
@@ -56,22 +75,77 @@ export function DevicesView() {
     void api.listVaultEntries().then(setEntries);
   }, []);
 
-  // Silently sync saved devices across this user's devices whenever signed in.
+  // Silently sync both account-bound devices and saved vault entries whenever signed in.
   useEffect(() => {
     if (!accountToken) return;
+    void syncAccountDevices({ silent: true });
     void syncCloudVault({ silent: true }).then((merged) => {
       if (merged) setEntries(merged);
     });
-  }, [accountToken, syncCloudVault]);
+  }, [accountToken, syncAccountDevices, syncCloudVault]);
 
-  const visible = useMemo(() => {
+  const selfKey = normalizeDeviceKey(currentDeviceId);
+
+  const vaultByDeskId = useMemo(() => {
+    const map = new Map<string, VaultEntry>();
+    for (const e of entries) {
+      if (e.protocol === 'desk') {
+        map.set(normalizeDeviceKey(e.target), e);
+      }
+    }
+    return map;
+  }, [entries]);
+
+  const accountDeviceKeys = useMemo(
+    () => new Set(accountDevices.map((d) => normalizeDeviceKey(d.deviceId))),
+    [accountDevices],
+  );
+
+  const standaloneVaultEntries = useMemo(
+    () =>
+      entries.filter(
+        (e) => !(e.protocol === 'desk' && accountDeviceKeys.has(normalizeDeviceKey(e.target))),
+      ),
+    [entries, accountDeviceKeys],
+  );
+
+  const visibleAccountDevices = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return entries
+    return accountDevices
+      .filter((d) => {
+        if (!q) return true;
+        return `${d.alias} ${d.hostname} ${d.deviceId} ${formatDeviceId(d.deviceId)} ${d.platform} ${d.tags.join(' ')}`
+          .toLowerCase()
+          .includes(q);
+      })
+      .sort((a, b) => {
+        const aOnline = a.presence !== 'offline' ? 1 : 0;
+        const bOnline = b.presence !== 'offline' ? 1 : 0;
+        if (bOnline !== aOnline) return bOnline - aOnline;
+        if (Number(b.favorite) !== Number(a.favorite)) return Number(b.favorite) - Number(a.favorite);
+        return (a.alias || a.hostname).localeCompare(b.alias || b.hostname);
+      });
+  }, [accountDevices, query]);
+
+  const visibleVaultEntries = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return standaloneVaultEntries
       .filter((e) => !q || `${e.alias} ${e.target} ${e.username} ${e.tags.join(' ')}`.toLowerCase().includes(q))
       .sort((a, b) => Number(b.favorite) - Number(a.favorite) || a.alias.localeCompare(b.alias));
-  }, [entries, query]);
+  }, [standaloneVaultEntries, query]);
 
-  const favoriteEntries = useMemo(() => visible.filter((e) => e.favorite), [visible]);
+  const favoriteAccountDevices = useMemo(
+    () => visibleAccountDevices.filter((d) => d.favorite),
+    [visibleAccountDevices],
+  );
+  const favoriteVaultEntries = useMemo(
+    () => visibleVaultEntries.filter((e) => e.favorite),
+    [visibleVaultEntries],
+  );
+
+  const totalDevicesCount = accountDevices.length + standaloneVaultEntries.length;
+  const visibleDevicesCount = visibleAccountDevices.length + visibleVaultEntries.length;
+  const totalFavoritesCount = favoriteAccountDevices.length + favoriteVaultEntries.length;
 
   const connectEntry = (
     e: VaultEntry,
@@ -89,6 +163,22 @@ export function DevicesView() {
     void connectTo(addr, e.password?.trim() || undefined, overrideMode);
   };
 
+  const connectAccountDevice = (
+    d: ManagedDevice,
+    proto: VaultProtocol = 'desk',
+    overrideMode?: ConnectionMode,
+  ) => {
+    const saved = vaultByDeskId.get(normalizeDeviceKey(d.deviceId));
+    const host = d.lanIp?.trim() || d.deviceId;
+    const addr =
+      proto === 'ssh'
+        ? `ssh://${host}`
+        : proto === 'rdp'
+          ? `rdp://${host}`
+          : d.deviceId;
+    void connectTo(addr, saved?.password?.trim() || undefined, overrideMode);
+  };
+
   const currentModeLabel =
     mode === 'force_direct'
       ? t('connect.mode.forceDirect')
@@ -98,8 +188,8 @@ export function DevicesView() {
 
   const openRouteContextMenu = (
     ev: ReactMouseEvent<HTMLElement>,
-    e: VaultEntry,
-    proto: VaultProtocol,
+    onSelect: (overrideMode?: ConnectionMode) => void,
+    disabled = false,
   ) => {
     ev.preventDefault();
     ev.stopPropagation();
@@ -107,13 +197,14 @@ export function DevicesView() {
       x: ev.clientX,
       y: ev.clientY,
       items: [
-        { label: '直连', icon: 'link', run: () => connectEntry(e, proto, 'force_direct') },
-        { label: '中转', icon: 'globe', run: () => connectEntry(e, proto, 'peer_relay') },
+        { label: '直连', icon: 'link', disabled, run: () => onSelect('force_direct') },
+        { label: '中转', icon: 'globe', disabled, run: () => onSelect('peer_relay') },
         { separator: true },
         {
           label: `跟随设置（${currentModeLabel}）`,
           icon: 'gear',
-          run: () => connectEntry(e, proto, undefined),
+          disabled,
+          run: () => onSelect(undefined),
         },
       ],
     });
@@ -124,15 +215,35 @@ export function DevicesView() {
     if (accountToken) void syncCloudVault({ silent: true, pushLocal: true });
   };
 
+  const toggleAccountFavorite = async (d: ManagedDevice) => {
+    await updateAccountDevice(d.deviceId, { favorite: !d.favorite });
+  };
+
   const removeEntry = async (e: VaultEntry) => {
     setEntries(await api.deleteVaultEntry(e.id));
     notify(t('devices.toast.removed', { name: e.alias }), 'info');
     if (accountToken) void syncCloudVault({ silent: true, pushLocal: true });
   };
 
+  const removeAccountDev = async (d: ManagedDevice) => {
+    const ok = await removeAccountDevice(d.deviceId);
+    if (ok) {
+      notify(t('devices.toast.removed', { name: d.alias || d.hostname }), 'info');
+    }
+  };
+
   const saveRename = async () => {
-    if (!renaming || !renameAlias.trim()) return;
     const nextName = renameAlias.trim();
+    if (!nextName) return;
+    if (renamingAccount) {
+      const updated = await updateAccountDevice(renamingAccount.deviceId, { alias: nextName });
+      if (updated) {
+        setRenamingAccount(null);
+        notify(t('devices.toast.saved', { name: nextName }), 'success');
+      }
+      return;
+    }
+    if (!renaming) return;
     setEntries(await api.upsertVaultEntry({ ...renaming, alias: nextName }));
     setRenaming(null);
     notify(t('devices.toast.saved', { name: nextName }), 'success');
@@ -163,8 +274,27 @@ export function DevicesView() {
   const syncNow = async () => {
     setSyncBusy(true);
     try {
-      const merged = await syncCloudVault({ silent: false });
-      if (merged) setEntries(merged);
+      const [syncedDevices, mergedVault] = await Promise.all([
+        syncAccountDevices({ silent: false }),
+        syncCloudVault({ silent: true }),
+      ]);
+      if (mergedVault) setEntries(mergedVault);
+      if (syncedDevices !== null) {
+        const devKeys = new Set(syncedDevices.map((d) => normalizeDeviceKey(d.deviceId)));
+        const extraVaultCount = (mergedVault ?? entries).filter(
+          (e) => !(e.protocol === 'desk' && devKeys.has(normalizeDeviceKey(e.target))),
+        ).length;
+        if (syncedDevices.length === 0 && extraVaultCount === 0) {
+          notify('同步完成，当前账号下暂无已绑定设备', 'info');
+        } else if (extraVaultCount > 0) {
+          notify(
+            `已同步：账号设备 ${syncedDevices.length} 台，手动添加 ${extraVaultCount} 台`,
+            'success',
+          );
+        } else {
+          notify(`已同步 ${syncedDevices.length} 台账号设备`, 'success');
+        }
+      }
     } finally {
       setSyncBusy(false);
     }
@@ -172,6 +302,123 @@ export function DevicesView() {
 
   const describe = (e: VaultEntry) =>
     e.protocol === 'desk' ? formatDeviceId(e.target) : `${e.username ? `${e.username}@` : ''}${e.target}:${e.port}`;
+
+  const renderAccountDeviceRow = (d: ManagedDevice) => {
+    const isSelf = normalizeDeviceKey(d.deviceId) === selfKey;
+    const displayName = d.alias?.trim() || d.hostname || formatDeviceId(d.deviceId);
+    const presenceTone =
+      d.presence === 'online' ? 'ok' : d.presence === 'in_session' ? 'accent' : 'muted';
+    const presenceLabel =
+      d.presence === 'online' ? '在线' : d.presence === 'in_session' ? '会话中' : '离线';
+    return (
+      <ListRow
+        key={`acct-${d.deviceId}`}
+        icon={PROTOCOL_ICON.desk}
+        tone={d.presence !== 'offline' ? 'ok' : 'accent'}
+        title={displayName}
+        badge={
+          <>
+            <span className="badge">{formatPlatformLabel(d.platform)}</span>
+            {isSelf && <span className="badge">本机</span>}
+          </>
+        }
+        sub={
+          <>
+            <span className="mono">{formatDeviceId(d.deviceId)}</span>
+            {d.hostname && d.hostname !== displayName ? ` · ${d.hostname}` : ''}
+          </>
+        }
+        meta={<Pill tone={presenceTone}>{presenceLabel}</Pill>}
+        actions={
+          <>
+            <button
+              type="button"
+              className={`iconbtn${d.favorite ? ' on' : ' reveal'}`}
+              aria-pressed={d.favorite}
+              title={d.favorite ? t('devices.unfavorite') : t('devices.favorite')}
+              aria-label={d.favorite ? t('devices.unfavorite') : t('devices.favorite')}
+              onClick={() => void toggleAccountFavorite(d)}
+            >
+              <Icon name="star" />
+            </button>
+            <button
+              type="button"
+              className="iconbtn reveal"
+              title="重命名"
+              aria-label={`重命名 ${displayName}`}
+              onClick={() => {
+                setRenaming(null);
+                setRenamingAccount(d);
+                setRenameAlias(displayName);
+              }}
+            >
+              <Icon name="pencil" />
+            </button>
+            <button
+              type="button"
+              className="iconbtn reveal"
+              title="从账号解绑设备"
+              aria-label={`移除 ${displayName}`}
+              onClick={() => void removeAccountDev(d)}
+            >
+              <Icon name="trash" />
+            </button>
+            <span
+              className="proto-btn-wrap"
+              onContextMenu={(ev) =>
+                openRouteContextMenu(ev, (m) => connectAccountDevice(d, 'desk', m), isSelf)
+              }
+            >
+              <button
+                type="button"
+                className="iconbtn fav-proto-primary"
+                disabled={isSelf}
+                title={isSelf ? '当前本机设备' : 'OmniDesk 远程控制（右键选择直连/中转）'}
+                aria-label={`OmniDesk 连接 ${displayName}`}
+                onClick={() => connectAccountDevice(d, 'desk')}
+              >
+                <Icon name={PROTOCOL_ICON.desk} />
+              </button>
+            </span>
+            <span
+              className="proto-btn-wrap"
+              onContextMenu={(ev) =>
+                openRouteContextMenu(ev, (m) => connectAccountDevice(d, 'rdp', m), isSelf)
+              }
+            >
+              <button
+                type="button"
+                className="iconbtn"
+                disabled={isSelf}
+                title={isSelf ? '当前本机设备' : 'RDP 远程桌面（右键选择直连/中转）'}
+                aria-label={`RDP 连接 ${displayName}`}
+                onClick={() => connectAccountDevice(d, 'rdp')}
+              >
+                <Icon name={PROTOCOL_ICON.rdp} />
+              </button>
+            </span>
+            <span
+              className="proto-btn-wrap"
+              onContextMenu={(ev) =>
+                openRouteContextMenu(ev, (m) => connectAccountDevice(d, 'ssh', m), isSelf)
+              }
+            >
+              <button
+                type="button"
+                className="iconbtn"
+                disabled={isSelf}
+                title={isSelf ? '当前本机设备' : 'SSH 终端（右键选择直连/中转）'}
+                aria-label={`SSH 连接 ${displayName}`}
+                onClick={() => connectAccountDevice(d, 'ssh')}
+              >
+                <Icon name={PROTOCOL_ICON.ssh} />
+              </button>
+            </span>
+          </>
+        }
+      />
+    );
+  };
 
   const renderDeviceRow = (e: VaultEntry) => (
     <ListRow
@@ -199,6 +446,7 @@ export function DevicesView() {
             title="重命名"
             aria-label={`重命名 ${e.alias}`}
             onClick={() => {
+              setRenamingAccount(null);
               setRenaming(e);
               setRenameAlias(e.alias);
             }}
@@ -220,7 +468,7 @@ export function DevicesView() {
             title="OmniDesk 远程控制（右键选择直连/中转）"
             aria-label={`OmniDesk 连接 ${e.alias}`}
             onClick={() => connectEntry(e, 'desk')}
-            onContextMenu={(ev) => openRouteContextMenu(ev, e, 'desk')}
+            onContextMenu={(ev) => openRouteContextMenu(ev, (m) => connectEntry(e, 'desk', m))}
           >
             <Icon name={PROTOCOL_ICON.desk} />
           </button>
@@ -230,7 +478,7 @@ export function DevicesView() {
             title="RDP 远程桌面（右键选择直连/中转）"
             aria-label={`RDP 连接 ${e.alias}`}
             onClick={() => connectEntry(e, 'rdp')}
-            onContextMenu={(ev) => openRouteContextMenu(ev, e, 'rdp')}
+            onContextMenu={(ev) => openRouteContextMenu(ev, (m) => connectEntry(e, 'rdp', m))}
           >
             <Icon name={PROTOCOL_ICON.rdp} />
           </button>
@@ -240,7 +488,7 @@ export function DevicesView() {
             title="SSH 终端（右键选择直连/中转）"
             aria-label={`SSH 连接 ${e.alias}`}
             onClick={() => connectEntry(e, 'ssh')}
-            onContextMenu={(ev) => openRouteContextMenu(ev, e, 'ssh')}
+            onContextMenu={(ev) => openRouteContextMenu(ev, (m) => connectEntry(e, 'ssh', m))}
           >
             <Icon name={PROTOCOL_ICON.ssh} />
           </button>
@@ -339,19 +587,19 @@ export function DevicesView() {
         title="我的设备"
         desc={
           signedIn
-            ? '已开启账号自动加密同步，增删改设备会自动同步到名下所有设备。'
-            : '保存在本机，未登录也可直接使用；登录后将自动与账号云端同步。'
+            ? '自动同步名下所有已绑定设备与云端保存的常用设备，状态实时更新。'
+            : '保存在本机，未登录也可直接使用；登录后将自动同步账号名下所有设备。'
         }
-        actions={<Pill tone="accent" dot={false}>{t('devices.saved.count', { count: entries.length })}</Pill>}
+        actions={<Pill tone="accent" dot={false}>{t('devices.saved.count', { count: totalDevicesCount })}</Pill>}
         list
       >
-        {visible.length === 0 ? (
+        {visibleDevicesCount === 0 ? (
           <EmptyState
-            icon={entries.length ? 'search' : 'monitor'}
-            title={entries.length ? t('devices.saved.noMatch') : t('devices.saved.emptyTitle')}
-            desc={entries.length ? undefined : t('devices.saved.emptyDesc')}
+            icon={totalDevicesCount ? 'search' : 'monitor'}
+            title={totalDevicesCount ? t('devices.saved.noMatch') : t('devices.saved.emptyTitle')}
+            desc={totalDevicesCount ? undefined : t('devices.saved.emptyDesc')}
             action={
-              entries.length ? undefined : (
+              totalDevicesCount ? undefined : (
                 <button type="button" className="btn primary" onClick={() => setDraft({ ...EMPTY_DRAFT })}>
                   <Icon name="plus" />
                   <span>{t('devices.add')}</span>
@@ -360,7 +608,10 @@ export function DevicesView() {
             }
           />
         ) : (
-          <div className="list">{visible.map(renderDeviceRow)}</div>
+          <div className="list">
+            {visibleAccountDevices.map(renderAccountDeviceRow)}
+            {visibleVaultEntries.map(renderDeviceRow)}
+          </div>
         )}
       </Panel>
 
@@ -368,17 +619,20 @@ export function DevicesView() {
         icon="star"
         title="我的收藏"
         desc="在首页「连接记录」、发现页或上方「我的设备」中点亮星标即可加入我的收藏。"
-        actions={<Pill tone="accent" dot={false}>共 {favoriteEntries.length} 台</Pill>}
+        actions={<Pill tone="accent" dot={false}>共 {totalFavoritesCount} 台</Pill>}
         list
       >
-        {favoriteEntries.length === 0 ? (
+        {totalFavoritesCount === 0 ? (
           <EmptyState
             icon="star"
             title="还没有收藏的设备"
             desc="点击任意设备右侧的星号即可快速加入我的收藏。"
           />
         ) : (
-          <div className="list">{favoriteEntries.map(renderDeviceRow)}</div>
+          <div className="list">
+            {favoriteAccountDevices.map(renderAccountDeviceRow)}
+            {favoriteVaultEntries.map(renderDeviceRow)}
+          </div>
         )}
       </Panel>
 
@@ -487,15 +741,25 @@ export function DevicesView() {
         </Modal>
       )}
 
-      {renaming && (
+      {(renaming || renamingAccount) && (
         <Modal
           title="重命名设备"
-          onClose={() => setRenaming(null)}
+          onClose={() => {
+            setRenaming(null);
+            setRenamingAccount(null);
+          }}
           closeLabel={t('common.close')}
           width={380}
           footer={
             <>
-              <button type="button" className="btn" onClick={() => setRenaming(null)}>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  setRenaming(null);
+                  setRenamingAccount(null);
+                }}
+              >
                 {t('common.cancel')}
               </button>
               <button

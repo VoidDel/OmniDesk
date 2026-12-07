@@ -224,6 +224,8 @@ export interface BootstrapPayload {
   version: string;
   platform: Platform;
   deviceId: string;
+  identityPubkeyHex: string;
+  hostname: string;
   oneTimeCode: string;
   directPort: number;
   materialSupported: boolean;
@@ -322,6 +324,8 @@ export const api = {
         version: __APP_VERSION__,
         platform: 'linux',
         deviceId: '829401552',
+        identityPubkeyHex: '',
+        hostname: 'omnidesk-preview',
         oneTimeCode: 'k7m4p9',
         directPort: 36588,
         materialSupported: false,

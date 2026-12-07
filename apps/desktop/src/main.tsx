@@ -109,6 +109,8 @@ async function init() {
     version: boot.version,
     platform: boot.platform,
     deviceId: boot.deviceId,
+    identityPubkeyHex: boot.identityPubkeyHex,
+    hostname: boot.hostname,
     oneTimeCode: boot.oneTimeCode,
     directPort: boot.directPort,
     settings: boot.settings,
@@ -134,6 +136,10 @@ async function init() {
     }
     void useApp.getState().refreshNetworkStatus();
     void useApp.getState().syncAccountNodes();
+    if (acct?.accountToken) {
+      void useApp.getState().syncAccountDevices({ silent: true });
+      void useApp.getState().syncCloudVault({ silent: true });
+    }
   }
 
   function StandaloneToastHost() {

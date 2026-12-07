@@ -92,6 +92,7 @@ describe('desktop shell bootstrap & URI routing', () => {
       signature: [],
     });
     const srvSpy = vi.spyOn(accountServerApi, 'listMyServers').mockResolvedValue([]);
+    const devSpy = vi.spyOn(accountServerApi, 'listDevices').mockResolvedValue([]);
     const vaultSpy = vi.spyOn(accountServerApi, 'getCloudVault').mockResolvedValue({
       revision: 0,
       ciphertextB64: '',
@@ -113,6 +114,97 @@ describe('desktop shell bootstrap & URI routing', () => {
     exSpy.mockRestore();
     nmSpy.mockRestore();
     srvSpy.mockRestore();
+    devSpy.mockRestore();
     vaultSpy.mockRestore();
+  });
+
+  it('syncs bound account devices, auto-registers current PC if missing, and clears on sign-out', async () => {
+    const remoteDev = {
+      deviceId: '715779457',
+      userId: 'u-sync',
+      groupId: null,
+      identityPubkeyHex: 'aa'.repeat(32),
+      alias: 'Workstation-715',
+      hostname: 'omni-host-715',
+      platform: 'linux',
+      osVersion: 'Ubuntu 22.04',
+      arch: 'x86_64',
+      clientVersion: '0.1.0',
+      lanIp: '192.168.1.50',
+      publicIp: null,
+      tags: [],
+      favorite: true,
+      sameAccountOnly: false,
+      unattendedActive: true,
+      peerRelayAssist: true,
+      connectedNodeId: null,
+      rttMs: 12,
+      natKind: 'full_cone',
+      activeSessions: 0,
+      presence: 'online' as const,
+      lastSeenAt: 1796570000,
+      revoked: false,
+      createdAt: 1796480000,
+    };
+    const selfDev = {
+      ...remoteDev,
+      deviceId: '254302511',
+      identityPubkeyHex: 'cc'.repeat(32),
+      alias: 'DESKTOP-LOCAL',
+      hostname: 'DESKTOP-LOCAL',
+      platform: 'windows',
+      favorite: false,
+    };
+    const listSpy = vi.spyOn(accountServerApi, 'listDevices').mockResolvedValue([remoteDev]);
+    const regSpy = vi.spyOn(accountServerApi, 'registerDevice').mockResolvedValue(selfDev);
+    const pubNmSpy = vi.spyOn(accountServerApi, 'getPublicNetMap').mockResolvedValue({
+      payload: { revision: 1, issued_at_unix: 0, expires_at_unix: 9999999999, signal_nodes: [] },
+      signature: [],
+    });
+
+    useApp.setState({
+      deviceId: '254302511',
+      identityPubkeyHex: 'cc'.repeat(32),
+      hostname: 'DESKTOP-LOCAL',
+      platform: 'win',
+      accountToken: 'sync_tok',
+      accountUser: {
+        id: 'u-sync',
+        customerUid: 'U-30000001',
+        serverDeployKey: 'U-30000001.sec',
+        username: 'carol',
+        email: 'carol@example.com',
+        displayName: 'Carol',
+        groupHashHex: 'c'.repeat(64),
+      },
+      accountDevices: [],
+    });
+
+    const synced = await useApp.getState().syncAccountDevices({ silent: true });
+    expect(listSpy).toHaveBeenCalledTimes(1);
+    expect(regSpy).toHaveBeenCalledTimes(1);
+    expect(synced?.map((d) => d.deviceId)).toEqual(['254302511', '715779457']);
+    expect(useApp.getState().accountDevices).toHaveLength(2);
+
+    useApp.getState().handleAccountWsEvent({
+      type: 'device_updated',
+      device: { ...remoteDev, alias: 'Build Server', presence: 'in_session' },
+    });
+    expect(
+      useApp.getState().accountDevices.find((d) => d.deviceId === '715779457')?.alias,
+    ).toBe('Build Server');
+
+    useApp.getState().handleAccountWsEvent({
+      type: 'device_removed',
+      device_id: '715779457',
+    });
+    expect(useApp.getState().accountDevices.map((d) => d.deviceId)).toEqual(['254302511']);
+
+    useApp.getState().signOutAccount();
+    expect(useApp.getState().accountDevices).toEqual([]);
+
+    listSpy.mockRestore();
+    regSpy.mockRestore();
+    pubNmSpy.mockRestore();
   });
 });

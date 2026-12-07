@@ -17,7 +17,9 @@ import {
   mapNetMapToMetrics,
   type AccountUserProfile,
   type AccountWsEvent,
+  type ManagedDevice,
   type PrivateRelayServer,
+  type UpdateDevicePatch,
 } from '../lib/consoleClient';
 import { applyTheme } from '../lib/theme';
 
@@ -169,6 +171,8 @@ export interface AppStore {
   version: string;
   platform: Platform;
   deviceId: string;
+  identityPubkeyHex: string;
+  hostname: string;
   oneTimeCode: string;
   directPort: number;
   natKind: string;
@@ -189,6 +193,7 @@ export interface AppStore {
   accountToken: string | null;
   accountRefreshToken: string | null;
   accountUser: AccountUserProfile | null;
+  accountDevices: ManagedDevice[];
   privateServers: PrivateRelayServer[];
   accountWsConnected: boolean;
   pendingBrowserAuthStates: string[];
@@ -216,6 +221,9 @@ export interface AppStore {
   refreshAccountToken: (opts?: { silent?: boolean }) => Promise<string | null>;
   markUserActivity: () => void;
   withValidAccountToken: <T>(fn: (token: string) => Promise<T>) => Promise<T>;
+  syncAccountDevices: (opts?: { silent?: boolean }) => Promise<ManagedDevice[] | null>;
+  updateAccountDevice: (deviceId: string, patch: UpdateDevicePatch) => Promise<ManagedDevice | null>;
+  removeAccountDevice: (deviceId: string) => Promise<boolean>;
   syncCloudVault: (opts?: { silent?: boolean; pushLocal?: boolean }) => Promise<VaultEntry[] | null>;
   setAccountUser: (user: AccountUserProfile) => void;
   syncAccountNodes: () => Promise<void>;
@@ -255,6 +263,8 @@ export const useApp = create<AppStore>((set, get) => ({
   version: __APP_VERSION__,
   platform: 'linux',
   deviceId: '000000000',
+  identityPubkeyHex: '',
+  hostname: '',
   oneTimeCode: '------',
   directPort: 36588,
   natKind: 'lan_ready',
@@ -309,6 +319,7 @@ export const useApp = create<AppStore>((set, get) => ({
   accountToken: null,
   accountRefreshToken: null,
   accountUser: null,
+  accountDevices: [],
   privateServers: [],
   accountWsConnected: false,
   pendingBrowserAuthStates: [],
@@ -450,6 +461,7 @@ export const useApp = create<AppStore>((set, get) => ({
       lastActivityAt: now,
     });
     await get().syncAccountNodes();
+    void get().syncAccountDevices({ silent: true });
     void get().syncCloudVault({ silent: true });
   },
 
@@ -564,13 +576,101 @@ export const useApp = create<AppStore>((set, get) => ({
     }
   },
 
+  syncAccountDevices: async (opts) => {
+    const {
+      consoleUrl,
+      accountToken,
+      accountUser,
+      deviceId,
+      identityPubkeyHex,
+      hostname,
+      platform,
+      version,
+      withValidAccountToken,
+      notify,
+    } = get();
+    if (!accountToken || !accountUser) return null;
+    try {
+      const devices = await withValidAccountToken(async (tok) => {
+        const list = await accountServerApi.listDevices(consoleUrl, tok);
+        const cleanSelfId = deviceId.replace(/\s+/g, '');
+        const hasSelf =
+          Boolean(cleanSelfId) &&
+          list.some((d) => d.deviceId.replace(/\s+/g, '') === cleanSelfId && !d.revoked);
+        if (!hasSelf && cleanSelfId && /^[0-9a-fA-F]{64}$/.test(identityPubkeyHex)) {
+          try {
+            const registered = await accountServerApi.registerDevice(consoleUrl, tok, {
+              deviceId: cleanSelfId,
+              identityPubkeyHex,
+              alias: hostname || `omnidesk-${cleanSelfId}`,
+              hostname: hostname || `omnidesk-${cleanSelfId}`,
+              platform: platform === 'win' ? 'windows' : platform === 'mac' ? 'macos' : platform,
+              clientVersion: version,
+            });
+            return [registered, ...list.filter((d) => d.deviceId !== registered.deviceId)];
+          } catch {
+            // Host daemon may already be registering or quota reached; return server list
+          }
+        }
+        return list;
+      });
+      set({ accountDevices: devices });
+      return devices;
+    } catch (err) {
+      if (!opts?.silent && !isTokenExpiredError(err)) {
+        notify(err instanceof Error ? err.message : String(err), 'error');
+      }
+      return null;
+    }
+  },
+
+  updateAccountDevice: async (targetDeviceId, patch) => {
+    const { consoleUrl, accountToken, withValidAccountToken, notify } = get();
+    if (!accountToken) return null;
+    try {
+      const updated = await withValidAccountToken((tok) =>
+        accountServerApi.updateDevice(consoleUrl, tok, targetDeviceId, patch),
+      );
+      set((s) => ({
+        accountDevices: s.accountDevices.map((d) =>
+          d.deviceId === updated.deviceId ? updated : d,
+        ),
+      }));
+      return updated;
+    } catch (err) {
+      if (!isTokenExpiredError(err)) {
+        notify(err instanceof Error ? err.message : String(err), 'error');
+      }
+      return null;
+    }
+  },
+
+  removeAccountDevice: async (targetDeviceId) => {
+    const { consoleUrl, accountToken, withValidAccountToken, notify } = get();
+    if (!accountToken) return false;
+    try {
+      await withValidAccountToken((tok) =>
+        accountServerApi.revokeDevice(consoleUrl, tok, targetDeviceId),
+      );
+      set((s) => ({
+        accountDevices: s.accountDevices.filter((d) => d.deviceId !== targetDeviceId),
+      }));
+      return true;
+    } catch (err) {
+      if (!isTokenExpiredError(err)) {
+        notify(err instanceof Error ? err.message : String(err), 'error');
+      }
+      return false;
+    }
+  },
+
   syncCloudVault: async (opts) => {
     const { consoleUrl, accountToken, accountUser, withValidAccountToken, notify } = get();
     if (!accountToken || !accountUser) return null;
     const passphrase = deriveAutoVaultPassphrase(accountUser);
     try {
       return await withValidAccountToken(async (tok) => {
-        const snap = await accountServerApi.getCloudVault(consoleUrl, tok);
+        let snap = await accountServerApi.getCloudVault(consoleUrl, tok);
         let latestList: VaultEntry[] = await api.listVaultEntries();
         if (snap.ciphertextB64 && !opts?.pushLocal) {
           try {
@@ -581,7 +681,24 @@ export const useApp = create<AppStore>((set, get) => ({
         }
         if (opts?.pushLocal || latestList.length > 0) {
           const b64 = await api.exportEncryptedVaultBlob(passphrase);
-          await accountServerApi.putCloudVault(consoleUrl, tok, snap.revision, b64);
+          try {
+            await accountServerApi.putCloudVault(consoleUrl, tok, snap.revision, b64);
+          } catch (putErr) {
+            if (putErr instanceof ConsoleApiError && putErr.status === 409) {
+              snap = await accountServerApi.getCloudVault(consoleUrl, tok);
+              if (snap.ciphertextB64 && !opts?.pushLocal) {
+                try {
+                  latestList = await api.importEncryptedVaultBlob(snap.ciphertextB64, passphrase);
+                } catch {
+                  // Ignore unreadable conflicting blob
+                }
+              }
+              const retryB64 = await api.exportEncryptedVaultBlob(passphrase);
+              await accountServerApi.putCloudVault(consoleUrl, tok, snap.revision, retryB64);
+            } else {
+              throw putErr;
+            }
+          }
         }
         if (!opts?.silent) {
           notify('设备列表已同步', 'success');
@@ -653,7 +770,24 @@ export const useApp = create<AppStore>((set, get) => ({
   },
 
   handleAccountWsEvent: (evt) => {
-    if (evt.type === 'user_server_updated') {
+    if (evt.type === 'device_updated') {
+      set((s) => {
+        if (evt.device.revoked) {
+          return {
+            accountDevices: s.accountDevices.filter((x) => x.deviceId !== evt.device.deviceId),
+          };
+        }
+        const exists = s.accountDevices.some((x) => x.deviceId === evt.device.deviceId);
+        const next = exists
+          ? s.accountDevices.map((x) => (x.deviceId === evt.device.deviceId ? evt.device : x))
+          : [evt.device, ...s.accountDevices];
+        return { accountDevices: next };
+      });
+    } else if (evt.type === 'device_removed') {
+      set((s) => ({
+        accountDevices: s.accountDevices.filter((x) => x.deviceId !== evt.device_id),
+      }));
+    } else if (evt.type === 'user_server_updated') {
       set((s) => {
         const exists = s.privateServers.some((x) => x.serverId === evt.server.serverId);
         const next = exists
@@ -688,6 +822,7 @@ export const useApp = create<AppStore>((set, get) => ({
       accountToken: null,
       accountRefreshToken: null,
       accountUser: null,
+      accountDevices: [],
       privateServers: [],
       accountWsConnected: false,
       pendingBrowserAuthStates: [],

@@ -400,6 +400,8 @@ pub struct WgpuSessionController {
 
 pub struct AppState {
     pub device_id: String,
+    pub identity_pubkey_hex: String,
+    pub hostname: String,
     pub one_time_code: RwLock<String>,
     pub settings: RwLock<Settings>,
     pub sessions: Mutex<HashMap<String, Arc<tokio::sync::Mutex<ActiveRemoteSession>>>>,
@@ -507,12 +509,30 @@ fn persist_encrypted_vault(vault: &AddressBookVault, key_phrase: &str) {
 impl AppState {
     pub fn new() -> Self {
         let data_dir = desktop_data_dir();
-        let device_id = load_or_generate_device_identity(&data_dir)
-            .map(|(_, _, id)| id)
+        let (identity_pubkey_hex, device_id) = load_or_generate_device_identity(&data_dir)
+            .map(|(_, vk, id)| {
+                let mut hex_pk = String::with_capacity(64);
+                for b in vk.as_bytes() {
+                    use std::fmt::Write as _;
+                    let _ = write!(hex_pk, "{b:02x}");
+                }
+                (hex_pk, id)
+            })
             .unwrap_or_else(|_| {
                 let (_, vk) = generate_identity_keypair();
-                derive_device_id(vk.as_bytes())
+                let mut hex_pk = String::with_capacity(64);
+                for b in vk.as_bytes() {
+                    use std::fmt::Write as _;
+                    let _ = write!(hex_pk, "{b:02x}");
+                }
+                (hex_pk, derive_device_id(vk.as_bytes()))
             });
+        let hostname = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("omnidesk-{device_id}"));
         let vault_key_phrase = local_storage_passphrase(&data_dir);
         let initial_code =
             load_or_generate_access_code(&data_dir).unwrap_or_else(|_| generate_one_time_code());
@@ -531,6 +551,8 @@ impl AppState {
 
         Self {
             device_id,
+            identity_pubkey_hex,
+            hostname,
             one_time_code: RwLock::new(initial_code),
             settings: RwLock::new(loaded_settings),
             sessions: Mutex::new(HashMap::new()),
@@ -574,6 +596,8 @@ pub struct BootstrapPayload {
     pub version: String,
     pub platform: String,
     pub device_id: String,
+    pub identity_pubkey_hex: String,
+    pub hostname: String,
     pub one_time_code: String,
     pub direct_port: u16,
     pub material_supported: bool,
@@ -661,6 +685,8 @@ async fn bootstrap(state: State<'_, Arc<AppState>>) -> Result<BootstrapPayload, 
         version: env!("CARGO_PKG_VERSION").to_owned(),
         platform: current_platform_tag().to_owned(),
         device_id,
+        identity_pubkey_hex: state.identity_pubkey_hex.clone(),
+        hostname: state.hostname.clone(),
         one_time_code,
         direct_port: 36588,
         material_supported: material::supported(),

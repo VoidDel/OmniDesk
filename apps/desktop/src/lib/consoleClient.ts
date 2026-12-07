@@ -79,6 +79,55 @@ export interface SignedNetMapWire {
   signature: number[];
 }
 
+export type DevicePresence = 'online' | 'in_session' | 'offline';
+
+export interface ManagedDevice {
+  deviceId: string;
+  userId: string;
+  groupId: string | null;
+  identityPubkeyHex: string;
+  alias: string;
+  hostname: string;
+  platform: string;
+  osVersion: string;
+  arch: string;
+  clientVersion: string;
+  lanIp: string | null;
+  publicIp: string | null;
+  tags: string[];
+  favorite: boolean;
+  sameAccountOnly: boolean;
+  unattendedActive: boolean;
+  peerRelayAssist: boolean;
+  connectedNodeId: string | null;
+  rttMs: number | null;
+  natKind: string;
+  activeSessions: number;
+  presence: DevicePresence;
+  lastSeenAt: number;
+  revoked: boolean;
+  createdAt: number;
+}
+
+export interface RegisterDevicePayload {
+  deviceId: string;
+  identityPubkeyHex: string;
+  alias: string;
+  hostname: string;
+  platform: string;
+  osVersion?: string;
+  arch?: string;
+  clientVersion?: string;
+}
+
+export interface UpdateDevicePatch {
+  alias?: string;
+  groupId?: string | null;
+  tags?: string[];
+  favorite?: boolean;
+  sameAccountOnly?: boolean;
+}
+
 export interface CloudVaultSnapshot {
   revision: number;
   ciphertextB64: string;
@@ -88,6 +137,8 @@ export interface CloudVaultSnapshot {
 
 export type AccountWsEvent =
   | { type: 'connected'; user_id: string; online_devices: number }
+  | { type: 'device_updated'; device: ManagedDevice }
+  | { type: 'device_removed'; device_id: string }
   | { type: 'user_server_updated'; server: PrivateRelayServer }
   | { type: 'user_server_removed'; server_id: string }
   | { type: 'account_netmap_updated'; netmap: SignedNetMapWire };
@@ -247,6 +298,41 @@ export const accountServerApi = {
 
   listMyServers: (baseUrl: string, token: string) =>
     fetchAccountJson<PrivateRelayServer[]>(baseUrl, '/api/v1/user-servers', {}, token),
+
+  listDevices: (baseUrl: string, token: string) =>
+    fetchAccountJson<ManagedDevice[]>(baseUrl, '/api/v1/devices', {}, token),
+
+  registerDevice: (baseUrl: string, token: string, payload: RegisterDevicePayload) =>
+    fetchAccountJson<ManagedDevice>(
+      baseUrl,
+      '/api/v1/devices/register',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      token,
+    ),
+
+  updateDevice: (baseUrl: string, token: string, deviceId: string, patch: UpdateDevicePatch) =>
+    fetchAccountJson<ManagedDevice>(
+      baseUrl,
+      `/api/v1/devices/${encodeURIComponent(deviceId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      },
+      token,
+    ),
+
+  revokeDevice: (baseUrl: string, token: string, deviceId: string) =>
+    fetchAccountJson<void>(
+      baseUrl,
+      `/api/v1/devices/${encodeURIComponent(deviceId)}`,
+      {
+        method: 'DELETE',
+      },
+      token,
+    ),
 
   reportSessionEvent: (
     baseUrl: string,
