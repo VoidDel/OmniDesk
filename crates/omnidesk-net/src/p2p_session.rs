@@ -1890,6 +1890,9 @@ pub struct HostAuthPolicy<'a> {
     pub allow_incoming_control: bool,
     /// When `true` and `host_group_hash` matches the controller's cryptographic proof, skip password prompt.
     pub allow_same_account_direct: bool,
+    /// Console Zero-Trust Lock: when `true`, reject any peer that cannot prove ownership of `host_group_hash`
+    /// even if they possess a temporary access code or permanent password.
+    pub same_account_only: bool,
     /// Account isolation hash from Console login (`None` if host is not signed into an account).
     pub host_group_hash: Option<[u8; 32]>,
     /// Allowed temporary verification codes.
@@ -1977,6 +1980,22 @@ pub async fn authenticate_host_session(
         }
         _ => false,
     };
+
+    // 1a. Enforce Console Same-Account Zero-Trust Lock (reject non-same-account peers even with access code)
+    if policy.same_account_only && !same_account_verified {
+        let _ = session
+            .send_message(&SessionMessage::AuthResult {
+                accepted: false,
+                reason: Some(
+                    "CONTROL_DISABLED:对方设备已开启仅限同账户连接（零信任锁定）".to_owned(),
+                ),
+                displays: vec![],
+                negotiated_codec: CodecFormat::TileLz4,
+                new_trusted_device_token: None,
+            })
+            .await;
+        return Err("authentication rejected: same_account_only zero-trust lock active".to_owned());
+    }
 
     if same_account_verified && policy.allow_same_account_direct {
         session
@@ -2300,5 +2319,122 @@ mod auth_tests {
             }
         }
         sender.await.expect("sender task");
+    }
+
+    async fn make_loopback_peer_pair() -> (EncryptedUdpPeerSession, EncryptedUdpPeerSession) {
+        let host_sock = Arc::new(bind_tuned_udp_socket("127.0.0.1:0").expect("host bind"));
+        let client_sock = Arc::new(bind_tuned_udp_socket("127.0.0.1:0").expect("client bind"));
+        let host_addr = host_sock.local_addr().expect("host addr");
+        let client_addr = client_sock.local_addr().expect("client addr");
+        let k_a = [0x42u8; 32];
+        let k_b = [0x99u8; 32];
+        let sid = Uuid::new_v4();
+        let host = EncryptedUdpPeerSession {
+            session_id: sid,
+            local_device_id: "960051570".to_owned(),
+            peer_device_id: "254302511".to_owned(),
+            path: P2pTransportPath::DirectUdp(client_addr),
+            socket: host_sock,
+            cipher: AeadSessionCipher::new(&k_a, &k_b),
+            bulk_cipher: None,
+            transcript_hash: [0x55u8; 32],
+            bulk_channel_token: [0x66u8; 16],
+            handshake_rtt_ms: 1,
+            next_msg_id: 1,
+            reassembly: HashMap::new(),
+            _ws_bridge: None,
+        };
+        let client = EncryptedUdpPeerSession {
+            session_id: sid,
+            local_device_id: "254302511".to_owned(),
+            peer_device_id: "960051570".to_owned(),
+            path: P2pTransportPath::DirectUdp(host_addr),
+            socket: client_sock,
+            cipher: AeadSessionCipher::new(&k_b, &k_a),
+            bulk_cipher: None,
+            transcript_hash: [0x55u8; 32],
+            bulk_channel_token: [0x66u8; 16],
+            handshake_rtt_ms: 1,
+            next_msg_id: 1,
+            reassembly: HashMap::new(),
+            _ws_bridge: None,
+        };
+        (host, client)
+    }
+
+    #[tokio::test]
+    async fn same_account_direct_and_same_account_only_policies_work_independently() {
+        let gh = [0xABu8; 32];
+        let other_gh = [0xCDu8; 32];
+
+        // Case 1 (default): allow_same_account_direct = true, same_account_only = false
+        // Same-account peer connects WITHOUT code!
+        {
+            let (mut host, mut client) = make_loopback_peer_pair().await;
+            let host_task = tokio::spawn(async move {
+                let policy = HostAuthPolicy {
+                    allow_incoming_control: true,
+                    allow_same_account_direct: true,
+                    same_account_only: false,
+                    host_group_hash: Some(gh),
+                    expected_codes: &["abc123"],
+                    permanent_password: None,
+                    require_2fa: false,
+                    totp_secret: None,
+                };
+                authenticate_host_session(&mut host, &policy, vec![]).await
+            });
+            let client_res = authenticate_client_session(&mut client, None, Some(gh)).await;
+            assert!(client_res.is_ok(), "same-account passwordless connect failed: {client_res:?}");
+            assert_eq!(host_task.await.expect("join").expect("host auth"), "same_account");
+        }
+
+        // Case 2: Console Zero-Trust Lock ON (same_account_only = true, allow_same_account_direct = true)
+        // Other-account peer MUST be rejected even with valid temporary code!
+        {
+            let (mut host, mut client) = make_loopback_peer_pair().await;
+            let host_task = tokio::spawn(async move {
+                let policy = HostAuthPolicy {
+                    allow_incoming_control: true,
+                    allow_same_account_direct: true,
+                    same_account_only: true,
+                    host_group_hash: Some(gh),
+                    expected_codes: &["abc123"],
+                    permanent_password: None,
+                    require_2fa: false,
+                    totp_secret: None,
+                };
+                authenticate_host_session(&mut host, &policy, vec![]).await
+            });
+            let client_err = authenticate_client_session(&mut client, Some("abc123"), Some(other_gh))
+                .await
+                .expect_err("other account must be blocked by same_account_only lock");
+            assert!(client_err.starts_with("CONTROL_DISABLED:"), "unexpected err: {client_err}");
+            assert!(host_task.await.expect("join").is_err());
+        }
+
+        // Case 3: allow_same_account_direct = false, same_account_only = false
+        // Same-account peer without code gets explicit AUTH_REQUIRED prompt.
+        {
+            let (mut host, mut client) = make_loopback_peer_pair().await;
+            let host_task = tokio::spawn(async move {
+                let policy = HostAuthPolicy {
+                    allow_incoming_control: true,
+                    allow_same_account_direct: false,
+                    same_account_only: false,
+                    host_group_hash: Some(gh),
+                    expected_codes: &["abc123"],
+                    permanent_password: None,
+                    require_2fa: false,
+                    totp_secret: None,
+                };
+                authenticate_host_session(&mut host, &policy, vec![]).await
+            });
+            let client_err = authenticate_client_session(&mut client, None, Some(gh))
+                .await
+                .expect_err("same-account without code should prompt when direct disabled");
+            assert!(client_err.starts_with("AUTH_REQUIRED:"), "unexpected err: {client_err}");
+            assert!(host_task.await.expect("join").is_err());
+        }
     }
 }

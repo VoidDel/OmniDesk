@@ -344,7 +344,9 @@ fn spawn_console_device_agent(
             let tok = access_token.read().clone();
             match client.send_device_heartbeat(&tok, &hb).await {
                 Ok(Some(same_acct_only)) => {
-                    runtime.policy.write().allow_same_account_direct = same_acct_only;
+                    // Console's `sameAccountOnly` is the Zero-Trust Lock ("reject other accounts"),
+                    // orthogonal to the host's local `allow_same_account_direct` ("skip code for same account").
+                    runtime.policy.write().same_account_only = same_acct_only;
                 }
                 Ok(None) => {}
                 Err(e) => {
@@ -671,6 +673,8 @@ fn now_epoch_ms() -> u64 {
 struct HostRuntimePolicy {
     allow_incoming_control: bool,
     allow_same_account_direct: bool,
+    #[serde(default)]
+    same_account_only: bool,
     allow_remote_input: bool,
     allow_clipboard_sync: bool,
     allow_file_transfer: bool,
@@ -720,6 +724,7 @@ impl HostRuntimePolicy {
         Self {
             allow_incoming_control: cfg.allow_control,
             allow_same_account_direct: cfg.allow_same_account_direct,
+            same_account_only: false,
             allow_remote_input: true,
             allow_clipboard_sync: true,
             allow_file_transfer: true,
@@ -1477,6 +1482,7 @@ pub async fn run_host_daemon_with_reload(
                 let auth_policy = HostAuthPolicy {
                     allow_incoming_control: live_policy.allow_incoming_control,
                     allow_same_account_direct: live_policy.allow_same_account_direct,
+                    same_account_only: live_policy.same_account_only,
                     host_group_hash: group_hash,
                     expected_codes: expected_slice,
                     permanent_password: effective_perm,
