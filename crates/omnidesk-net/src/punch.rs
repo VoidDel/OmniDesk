@@ -50,12 +50,38 @@ pub fn classify_nat_mapping(
     }
 }
 
-/// Enumerates non-loopback local LAN interface socket candidates for Stage L0 direct discovery.
+fn is_usable_lan_candidate_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            if v4.is_loopback() || v4.is_unspecified() || v4.is_link_local() || v4.is_multicast() {
+                return false;
+            }
+            // Exclude RFC 2544 benchmark / Clash-Mihomo-Surge fake-IP TUN adapters (198.18.0.0/15)
+            if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
+                return false;
+            }
+            true
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return false;
+            }
+            // Exclude IPv6 link-local fe80::/10 without zone scope
+            if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                return false;
+            }
+            true
+        }
+    }
+}
+
+/// Enumerates non-loopback, non-TUN local LAN interface socket candidates for Stage L0 direct discovery.
 pub fn gather_lan_candidates(local_port: u16) -> Vec<SocketAddr> {
     let mut out = Vec::new();
     if let Ok(ifs) = if_addrs::get_if_addrs() {
         for iface in ifs {
-            if iface.is_loopback() {
+            if iface.is_loopback() || !is_usable_lan_candidate_ip(iface.ip()) {
                 continue;
             }
             out.push(SocketAddr::new(iface.ip(), local_port));
@@ -182,8 +208,21 @@ pub async fn punch_udp_pair(
                         }
                     }
                     DiscoPacket::Pong {
-                        session_id: sid, ..
+                        tx_id: peer_tx,
+                        session_id: sid,
+                        sent_at_us,
+                        ..
                     } if sid == session_id => {
+                        // Echo a symmetric Pong back before exiting so the peer completes its punch loop in 1 RTT
+                        let echo_pong = DiscoPacket::Pong {
+                            tx_id: peer_tx,
+                            session_id: sid,
+                            observed_sender_addr: peer_addr,
+                            sent_at_us,
+                        };
+                        if let Ok(bytes) = encode_frame(&echo_pong) {
+                            let _ = socket.send_to(&bytes, peer_addr).await;
+                        }
                         return Ok(peer_addr);
                     }
                     _ => {}

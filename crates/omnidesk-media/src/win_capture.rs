@@ -43,7 +43,8 @@ static DPI_INIT: Once = Once::new();
 
 fn ensure_per_monitor_dpi_aware() {
     DPI_INIT.call_once(|| {
-        let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let _ =
+            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     });
 }
 
@@ -341,37 +342,24 @@ fn capture_gdi_bgrx(
     device_name_wide: Option<&[u16]>,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
-    let capture_from_dc = |hdc_screen: HDC, src_x: i32, src_y: i32, out: &mut Vec<u8>| -> Result<(), String> {
-        let hdc_mem = unsafe { CreateCompatibleDC(Some(hdc_screen)) };
-        if hdc_mem.is_invalid() {
-            return Err("CreateCompatibleDC failed".to_owned());
-        }
-        let hbm = unsafe { CreateCompatibleBitmap(hdc_screen, width as i32, height as i32) };
-        if hbm.is_invalid() {
-            unsafe {
-                let _ = DeleteDC(hdc_mem);
+    let capture_from_dc =
+        |hdc_screen: HDC, src_x: i32, src_y: i32, out: &mut Vec<u8>| -> Result<(), String> {
+            let hdc_mem = unsafe { CreateCompatibleDC(Some(hdc_screen)) };
+            if hdc_mem.is_invalid() {
+                return Err("CreateCompatibleDC failed".to_owned());
             }
-            return Err("CreateCompatibleBitmap failed".to_owned());
-        }
+            let hbm = unsafe { CreateCompatibleBitmap(hdc_screen, width as i32, height as i32) };
+            if hbm.is_invalid() {
+                unsafe {
+                    let _ = DeleteDC(hdc_mem);
+                }
+                return Err("CreateCompatibleBitmap failed".to_owned());
+            }
 
-        let old = unsafe { SelectObject(hdc_mem, hbm.into()) };
-        // Try SRCCOPY | CAPTUREBLT first; some virtual/RDP display drivers reject CAPTUREBLT,
-        // so fall back to plain SRCCOPY automatically.
-        let mut blt_ok = unsafe {
-            BitBlt(
-                hdc_mem,
-                0,
-                0,
-                width as i32,
-                height as i32,
-                Some(hdc_screen),
-                src_x,
-                src_y,
-                SRCCOPY | CAPTUREBLT,
-            )
-        };
-        if blt_ok.is_err() {
-            blt_ok = unsafe {
+            let old = unsafe { SelectObject(hdc_mem, hbm.into()) };
+            // Try SRCCOPY | CAPTUREBLT first; some virtual/RDP display drivers reject CAPTUREBLT,
+            // so fall back to plain SRCCOPY automatically.
+            let mut blt_ok = unsafe {
                 BitBlt(
                     hdc_mem,
                     0,
@@ -381,56 +369,70 @@ fn capture_gdi_bgrx(
                     Some(hdc_screen),
                     src_x,
                     src_y,
-                    SRCCOPY,
+                    SRCCOPY | CAPTUREBLT,
                 )
             };
-        }
-
-        let mut bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width as i32,
-                biHeight: -(height as i32), // top-down BGRX
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let total = (width * height * 4) as usize;
-        if out.len() != total {
-            out.resize(total, 0);
-        }
-
-        let lines = if blt_ok.is_ok() {
-            unsafe {
-                GetDIBits(
-                    hdc_mem,
-                    hbm,
-                    0,
-                    height,
-                    Some(out.as_mut_ptr() as *mut _),
-                    &mut bmi,
-                    DIB_RGB_COLORS,
-                )
+            if blt_ok.is_err() {
+                blt_ok = unsafe {
+                    BitBlt(
+                        hdc_mem,
+                        0,
+                        0,
+                        width as i32,
+                        height as i32,
+                        Some(hdc_screen),
+                        src_x,
+                        src_y,
+                        SRCCOPY,
+                    )
+                };
             }
-        } else {
-            0
+
+            let mut bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width as i32,
+                    biHeight: -(height as i32), // top-down BGRX
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+
+            let total = (width * height * 4) as usize;
+            if out.len() != total {
+                out.resize(total, 0);
+            }
+
+            let lines = if blt_ok.is_ok() {
+                unsafe {
+                    GetDIBits(
+                        hdc_mem,
+                        hbm,
+                        0,
+                        height,
+                        Some(out.as_mut_ptr() as *mut _),
+                        &mut bmi,
+                        DIB_RGB_COLORS,
+                    )
+                }
+            } else {
+                0
+            };
+
+            unsafe {
+                let _ = SelectObject(hdc_mem, old);
+                let _ = DeleteObject(hbm.into());
+                let _ = DeleteDC(hdc_mem);
+            }
+
+            if lines == 0 {
+                return Err("GDI BitBlt/GetDIBits captured 0 scanlines".to_owned());
+            }
+            Ok(())
         };
-
-        unsafe {
-            let _ = SelectObject(hdc_mem, old);
-            let _ = DeleteObject(hbm.into());
-            let _ = DeleteDC(hdc_mem);
-        }
-
-        if lines == 0 {
-            return Err("GDI BitBlt/GetDIBits captured 0 scanlines".to_owned());
-        }
-        Ok(())
-    };
 
     let hdc_screen = unsafe { GetDC(None) };
     if !hdc_screen.is_invalid() {
@@ -443,7 +445,14 @@ fn capture_gdi_bgrx(
 
     // Fallback: open the specific display device DC (e.g. `\\.\DISPLAY1` or RDP display) directly.
     if let Some(dev_wide) = device_name_wide.filter(|w| !w.is_empty()) {
-        let hdc_dev = unsafe { CreateDCW(PCWSTR(dev_wide.as_ptr()), PCWSTR::null(), PCWSTR::null(), None) };
+        let hdc_dev = unsafe {
+            CreateDCW(
+                PCWSTR(dev_wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                None,
+            )
+        };
         if !hdc_dev.is_invalid() {
             let res = capture_from_dc(hdc_dev, 0, 0, out);
             unsafe {

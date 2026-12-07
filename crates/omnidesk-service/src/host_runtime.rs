@@ -15,12 +15,13 @@ use omnidesk_media::{
 #[cfg(not(unix))]
 use omnidesk_net::DEFAULT_WINDOWS_IPC_ADDR;
 use omnidesk_net::{
-    BlindPeerRelayNode, BulkUdpLane, ConsoleNetClient, DaemonControllerInfo, DaemonIpcEnvelope,
-    DaemonIpcRequest, DaemonIpcResponse, DaemonPendingConsent, DaemonStatusSnapshot,
-    DaemonTransferInfo, EncryptedUdpPeerSession, HostAuthPolicy, LocalWsUdpBridge, NodeScheduler,
-    P2pTransportPath, accept_incoming_p2p_session_with_keepalive, authenticate_host_session,
-    load_or_generate_access_code, load_or_generate_device_identity, load_or_generate_ipc_token,
-    probe_nat_profile, register_with_signal_server_with_options, verify_ipc_token,
+    BlindPeerRelayNode, BulkBurstPacer, BulkUdpLane, ConsoleNetClient, DaemonControllerInfo,
+    DaemonIpcEnvelope, DaemonIpcRequest, DaemonIpcResponse, DaemonPendingConsent,
+    DaemonStatusSnapshot, DaemonTransferInfo, EncryptedUdpPeerSession, HostAuthPolicy,
+    LocalWsUdpBridge, NodeScheduler, P2pTransportPath, accept_incoming_p2p_session_with_keepalive,
+    authenticate_host_session, load_or_generate_access_code, load_or_generate_device_identity,
+    load_or_generate_ipc_token, local_ip_facing_peer, probe_nat_profile,
+    register_with_signal_server_with_options, resolve_peer_bulk_addr, verify_ipc_token,
 };
 #[cfg(unix)]
 use omnidesk_net::{DEFAULT_UNIX_IPC_SOCKET, FALLBACK_UNIX_IPC_SOCKET};
@@ -357,11 +358,12 @@ fn spawn_console_device_agent(
     })
 }
 
-
 fn open_host_capture_and_input() -> (Box<dyn FrameSource>, Box<dyn InputSink>, u32, u32, bool) {
     #[cfg(target_os = "windows")]
     {
-        if let Ok(win_src) = omnidesk_media::WindowsFrameSource::open() {
+        if let Ok(mut win_src) = omnidesk_media::WindowsFrameSource::open()
+            && win_src.capture_rgba(0).is_ok()
+        {
             let displays = win_src.displays();
             let (w, h) = displays
                 .first()
@@ -436,12 +438,12 @@ fn open_host_capture_and_input() -> (Box<dyn FrameSource>, Box<dyn InputSink>, u
             return (Box::new(wl_src), input, w, h, true);
         }
     }
-    let src = SyntheticFrameSource::new(1280, 720);
+    let src = SyntheticFrameSource::new(1920, 1080);
     (
         Box::new(src),
         Box::new(RecordedInputSink::new()),
-        1280,
-        720,
+        1920,
+        1080,
         false,
     )
 }
@@ -505,6 +507,7 @@ async fn send_file_plane_message(
     msg: &SessionMessage,
 ) {
     if let Some(lane) = bulk_lane
+        && lane.is_verified()
         && lane.peer_addr().is_some()
         && lane.send_message(msg).await.is_ok()
     {
@@ -1176,7 +1179,9 @@ pub async fn run_host_daemon_with_reload(
     });
     // Start local daemon IPC immediately so GUI controls work even before network comes online.
     let mut bg_tasks = AbortTasksOnDrop(Vec::new());
-    bg_tasks.0.push(spawn_daemon_ipc_server(Arc::clone(&runtime)));
+    bg_tasks
+        .0
+        .push(spawn_daemon_ipc_server(Arc::clone(&runtime)));
     {
         let rt_rot = Arc::clone(&runtime);
         bg_tasks.0.push(tokio::spawn(async move {
@@ -1308,7 +1313,8 @@ pub async fn run_host_daemon_with_reload(
         let stun_alt = node
             .stun_alt_addr()
             .or_else(|| backup_node.as_ref().map(|b| b.addr));
-        let (nat_profile, udp_rtt) = probe_nat_profile(&socket, node.addr, stun_alt, local_port).await;
+        let (nat_profile, udp_rtt) =
+            probe_nat_profile(&socket, node.addr, stun_alt, local_port).await;
         *nat_kind_shared.write() = format!("{:?}", nat_profile.mapping);
 
         let mut ws_bridge: Option<Arc<LocalWsUdpBridge>> = None;
@@ -1611,6 +1617,7 @@ pub async fn run_host_daemon_with_reload(
                 // Clear any pending disconnect trigger before entering active session loop.
                 let _ = disconnect_rx.borrow_and_update();
                 let mut active_receivers: HashMap<String, ResumableReceiver> = HashMap::new();
+                let mut active_downloads: HashMap<String, Vec<TransferChunkWire>> = HashMap::new();
                 let privacy_session_tag = (session.session_id.as_u128() as u64).max(1);
                 let mux = Arc::new(PortForwardMux::new());
                 let mut tunnel_writers: HashMap<u32, mpsc::UnboundedSender<Vec<u8>>> =
@@ -2198,25 +2205,41 @@ pub async fn run_host_daemon_with_reload(
                                 && let Some(lane) = &bulk_lane
                                 && let Ok(local_bulk) = lane.local_addr()
                             {
+                                let direct_peer = match session.path {
+                                    P2pTransportPath::DirectUdp(peer) => Some(peer),
+                                    P2pTransportPath::BlindRelay { .. } => None,
+                                };
+                                let is_initial_bind = client_bulk_addr.is_some();
                                 if let Some(caddr) = client_bulk_addr {
-                                    lane.set_peer_addr(caddr);
+                                    let resolved = resolve_peer_bulk_addr(direct_peer, caddr);
+                                    if !resolved.ip().is_unspecified() {
+                                        lane.set_peer_addr(resolved);
+                                    }
                                 }
                                 let advertised_ip = match session.path {
-                                    P2pTransportPath::DirectUdp(peer)
-                                        if peer.ip().is_loopback() =>
-                                    {
-                                        peer.ip()
+                                    P2pTransportPath::DirectUdp(peer) => {
+                                        if peer.ip().is_loopback() {
+                                            peer.ip()
+                                        } else {
+                                            local_ip_facing_peer(peer).unwrap_or(obs_addr.ip())
+                                        }
                                     }
-                                    _ => obs_addr.ip(),
+                                    P2pTransportPath::BlindRelay { .. } => obs_addr.ip(),
                                 };
                                 let host_bulk_addr =
                                     SocketAddr::new(advertised_ip, local_bulk.port());
-                                let _ = session
-                                    .send_message(&SessionMessage::BulkPlaneReady {
-                                        bulk_token,
-                                        host_bulk_addr,
-                                    })
-                                    .await;
+                                let ready_msg = SessionMessage::BulkPlaneReady {
+                                    bulk_token,
+                                    host_bulk_addr,
+                                };
+                                // Punch host outbound stateful Windows Firewall / NAT pinhole on `lane`
+                                // AND echo reachability confirmation when probed over `lane`.
+                                if lane.peer_addr().is_some() {
+                                    let _ = lane.send_message(&ready_msg).await;
+                                }
+                                if is_initial_bind {
+                                    let _ = session.send_message(&ready_msg).await;
+                                }
                             }
                         }
                         Ok(SessionMessage::DirectoryListRequest { request_id, path }) => {
@@ -2468,7 +2491,83 @@ pub async fn run_host_daemon_with_reload(
                                 }
                             }
                         }
-                        Ok(SessionMessage::FileTransferComplete { transfer_id, .. }) => {
+                        Ok(SessionMessage::FileTransferComplete {
+                            transfer_id,
+                            success,
+                            message,
+                        }) => {
+                            if !success
+                                && let Some(ref msg_str) = message
+                                && let Some(csv) = msg_str.strip_prefix("MISSING_CHUNKS:")
+                            {
+                                if let Some(cached) = active_downloads.get(&transfer_id) {
+                                    let is_direct =
+                                        matches!(session.path, P2pTransportPath::DirectUdp(_));
+                                    let mut pacer = BulkBurstPacer::new(if is_direct {
+                                        120_000
+                                    } else {
+                                        32_000
+                                    });
+                                    for part in csv.split(',') {
+                                        if let Ok(idx) = part.trim().parse::<usize>()
+                                            && let Some(ch) = cached.get(idx)
+                                        {
+                                            let len = ch.payload.len();
+                                            send_file_plane_message(
+                                                &mut session,
+                                                bulk_lane.as_ref(),
+                                                &SessionMessage::FileTransferChunk {
+                                                    transfer_id: transfer_id.clone(),
+                                                    chunk_index: ch.chunk_index,
+                                                    uncompressed_len: ch.uncompressed_len,
+                                                    chunk_blake3: ch.chunk_blake3,
+                                                    compressed: ch.compressed,
+                                                    payload: ch.payload.clone(),
+                                                },
+                                            )
+                                            .await;
+                                            pacer.pace_bytes(len).await;
+                                        }
+                                    }
+                                    send_file_plane_message(
+                                        &mut session,
+                                        bulk_lane.as_ref(),
+                                        &SessionMessage::FileTransferComplete {
+                                            transfer_id,
+                                            success: true,
+                                            message: Some("Retransmitted missing chunks".into()),
+                                        },
+                                    )
+                                    .await;
+                                }
+                                continue;
+                            }
+                            if success && let Some(cached) = active_downloads.remove(&transfer_id) {
+                                drop(cached);
+                            }
+                            let missing = active_receivers
+                                .get(&transfer_id)
+                                .map(|r| r.missing_chunks())
+                                .unwrap_or_default();
+                            if success && !missing.is_empty() {
+                                let csv = missing
+                                    .iter()
+                                    .take(256)
+                                    .map(u32::to_string)
+                                    .collect::<Vec<_>>()
+                                    .join(",");
+                                send_file_plane_message(
+                                    &mut session,
+                                    bulk_lane.as_ref(),
+                                    &SessionMessage::FileTransferComplete {
+                                        transfer_id,
+                                        success: false,
+                                        message: Some(format!("MISSING_CHUNKS:{csv}")),
+                                    },
+                                )
+                                .await;
+                                continue;
+                            }
                             if let Some(rx) = active_receivers.remove(&transfer_id) {
                                 let (ok, msg) = match rx.finalize() {
                                     Ok(final_path) => {
@@ -2555,7 +2654,17 @@ pub async fn run_host_daemon_with_reload(
                                                 },
                                             )
                                             .await;
-                                            for (idx, ch) in chunks.into_iter().enumerate() {
+                                            let is_direct = matches!(
+                                                session.path,
+                                                P2pTransportPath::DirectUdp(_)
+                                            );
+                                            let mut pacer = BulkBurstPacer::new(if is_direct {
+                                                120_000
+                                            } else {
+                                                32_000
+                                            });
+                                            for ch in &chunks {
+                                                let len = ch.payload.len();
                                                 send_file_plane_message(
                                                     &mut session,
                                                     bulk_lane.as_ref(),
@@ -2565,19 +2674,17 @@ pub async fn run_host_daemon_with_reload(
                                                         uncompressed_len: ch.uncompressed_len,
                                                         chunk_blake3: ch.chunk_blake3,
                                                         compressed: ch.compressed,
-                                                        payload: ch.payload,
+                                                        payload: ch.payload.clone(),
                                                     },
                                                 )
                                                 .await;
-                                                if idx % 4 == 3 {
-                                                    let delay_ms =
-                                                        if bulk_lane.is_some() { 2 } else { 4 };
-                                                    tokio::time::sleep(Duration::from_millis(
-                                                        delay_ms,
-                                                    ))
-                                                    .await;
-                                                }
+                                                pacer.pace_bytes(len).await;
                                             }
+                                            if active_downloads.len() >= 4 {
+                                                active_downloads.clear();
+                                            }
+                                            active_downloads
+                                                .insert(manifest.transfer_id.clone(), chunks);
                                             send_file_plane_message(
                                                 &mut session,
                                                 bulk_lane.as_ref(),
@@ -2645,7 +2752,9 @@ pub async fn run_host_daemon_with_reload(
                 }
                 {
                     let pol = runtime.policy.read().clone();
-                    if pol.access_code_mode != "fixed_only" && pol.temp_code_rotation == "after_session" {
+                    if pol.access_code_mode != "fixed_only"
+                        && pol.temp_code_rotation == "after_session"
+                    {
                         let _ = runtime.rotate_access_code_now("after_session");
                     }
                 }
@@ -2679,4 +2788,3 @@ pub async fn run_host_daemon_with_reload(
         }
     }
 }
-

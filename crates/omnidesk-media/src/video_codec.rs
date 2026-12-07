@@ -468,14 +468,26 @@ pub struct UnifiedVideoEncoder {
     target_bitrate_kbps: u32,
     prefer_hardware: bool,
     hw_disabled: bool,
+    hw_verified: bool,
     inner: Option<ActiveEncoder>,
+}
+
+fn default_prefer_hardware_mft_encoder() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        // Enable GPU hardware MFT encoding (NVENC / AMF / QSV) by default with 1-frame decode
+        // self-verification and zero-drop software fallback; opt out via OMNIDESK_WIN_MFT_HW=0.
+        std::env::var("OMNIDESK_WIN_MFT_HW").ok().as_deref() != Some("0")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
 }
 
 fn default_prefer_hardware_mft() -> bool {
     #[cfg(target_os = "windows")]
     {
-        // Prefer deterministic OpenH264 Constrained Baseline on Windows unless explicitly opted in
-        // via OMNIDESK_WIN_MFT_HW=1, avoiding driver-specific async MFT drain/stride black frames.
         std::env::var("OMNIDESK_WIN_MFT_HW").ok().as_deref() == Some("1")
     }
     #[cfg(not(target_os = "windows"))]
@@ -490,8 +502,9 @@ impl UnifiedVideoEncoder {
             codec,
             chroma: ChromaSubsampling::Yuv420,
             target_bitrate_kbps: target_bitrate_kbps.clamp(250, 60_000),
-            prefer_hardware: default_prefer_hardware_mft(),
+            prefer_hardware: default_prefer_hardware_mft_encoder(),
             hw_disabled: false,
+            hw_verified: false,
             inner: None,
         }
     }
@@ -543,6 +556,7 @@ impl UnifiedVideoEncoder {
         {
             if self.codec != codec {
                 self.hw_disabled = false;
+                self.hw_verified = false;
             }
             self.codec = codec;
             self.chroma = chroma;
@@ -584,7 +598,7 @@ impl UnifiedVideoEncoder {
         }
 
         match self.codec {
-            CodecFormat::H265 => self.encode_h265(rgba, width, height),
+            CodecFormat::H265 => self.encode_h265(rgba, width, height, force_keyframe),
             CodecFormat::H264 => self.encode_h264(rgba, width, height, force_keyframe),
             CodecFormat::Av1 => {
                 let i420 = rgba_to_i420(rgba, width, height)?;
@@ -635,7 +649,7 @@ impl UnifiedVideoEncoder {
                     px[2] = g;
                     px[3] = 255;
                 }
-                self.encode_h265(&gray_rgba, stacked.width, stacked.height)?
+                self.encode_h265(&gray_rgba, stacked.width, stacked.height, force_keyframe)?
             }
             CodecFormat::TileLz4 => {
                 return Err(
@@ -663,7 +677,89 @@ impl UnifiedVideoEncoder {
         rgba: &[u8],
         width: u32,
         height: u32,
+        force_keyframe: bool,
     ) -> Result<EncodedVideoPacket, String> {
+        #[cfg(target_os = "windows")]
+        if self.prefer_hardware && !self.hw_disabled && width <= 4096 && height <= 4096 {
+            let coded_w = width.div_ceil(16) * 16;
+            let coded_h = height.div_ceil(16) * 16;
+            let need_init = match &self.inner {
+                Some(ActiveEncoder::MftHw(hw)) => {
+                    hw.codec != CodecFormat::H265
+                        || hw.coded_w != coded_w
+                        || hw.coded_h != coded_h
+                        || hw.bitrate_kbps != self.target_bitrate_kbps
+                }
+                _ => true,
+            };
+            let init_ok = if need_init {
+                self.hw_verified = false;
+                match crate::win_mft::MftHardwareEncoder::try_new(
+                    CodecFormat::H265,
+                    coded_w,
+                    coded_h,
+                    self.target_bitrate_kbps,
+                ) {
+                    Ok(hw) => {
+                        self.inner = Some(ActiveEncoder::MftHw(hw));
+                        true
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "MFT H.265 hardware encoder unavailable, falling back to software HEVC: {e}"
+                        );
+                        self.hw_disabled = true;
+                        self.inner = None;
+                        false
+                    }
+                }
+            } else {
+                true
+            };
+
+            if init_ok && let Some(ActiveEncoder::MftHw(hw)) = &self.inner {
+                match hw.encode_rgba(rgba, width, height, force_keyframe) {
+                    Ok((bitstream, keyframe)) => {
+                        let compat_ok = if !self.hw_verified {
+                            let mut probe_dec =
+                                UnifiedVideoDecoder::new().with_hardware_preference(false);
+                            probe_dec
+                                .decode_native(
+                                    CodecFormat::H265,
+                                    width,
+                                    height,
+                                    keyframe,
+                                    &bitstream,
+                                )
+                                .is_ok()
+                        } else {
+                            true
+                        };
+                        if compat_ok {
+                            self.hw_verified = true;
+                            return Ok(EncodedVideoPacket {
+                                codec: CodecFormat::H265,
+                                width,
+                                height,
+                                keyframe,
+                                bitstream,
+                            });
+                        }
+                        tracing::debug!(
+                            "MFT H.265 hardware stream incompatible with universal decoder; falling back"
+                        );
+                        self.hw_disabled = true;
+                        self.inner = None;
+                    }
+                    Err(e) => {
+                        tracing::debug!("MFT H.265 hardware encode fallback to software HEVC: {e}");
+                        self.hw_disabled = true;
+                        self.inner = None;
+                    }
+                }
+            }
+        }
+
         let (pw, ph, padded) = pad_rgba_to_multiple(rgba, width, height, 16);
         let need_init = !matches!(
             &self.inner,
@@ -695,7 +791,7 @@ impl UnifiedVideoEncoder {
         force_keyframe: bool,
     ) -> Result<EncodedVideoPacket, String> {
         #[cfg(target_os = "windows")]
-        if self.prefer_hardware && !self.hw_disabled {
+        if self.prefer_hardware && !self.hw_disabled && width <= 4096 && height <= 4096 {
             let coded_w = width.div_ceil(16) * 16;
             let coded_h = height.div_ceil(16) * 16;
             let need_init = match &self.inner {
@@ -704,11 +800,11 @@ impl UnifiedVideoEncoder {
                         || hw.coded_w != coded_w
                         || hw.coded_h != coded_h
                         || hw.bitrate_kbps != self.target_bitrate_kbps
-                        || force_keyframe
                 }
                 _ => true,
             };
             let init_ok = if need_init {
+                self.hw_verified = false;
                 match crate::win_mft::MftHardwareEncoder::try_new(
                     CodecFormat::H264,
                     coded_w,
@@ -733,15 +829,30 @@ impl UnifiedVideoEncoder {
             };
 
             if init_ok && let Some(ActiveEncoder::MftHw(hw)) = &self.inner {
-                match hw.encode_rgba(rgba, width, height) {
+                match hw.encode_rgba(rgba, width, height, force_keyframe) {
                     Ok((bitstream, keyframe)) => {
-                        return Ok(EncodedVideoPacket {
-                            codec: CodecFormat::H264,
-                            width,
-                            height,
-                            keyframe,
-                            bitstream,
-                        });
+                        let compat_ok = if !self.hw_verified {
+                            OpenH264Decoder::new().is_ok_and(|mut d| {
+                                d.decode(&bitstream).is_ok_and(|opt| opt.is_some())
+                            })
+                        } else {
+                            true
+                        };
+                        if compat_ok {
+                            self.hw_verified = true;
+                            return Ok(EncodedVideoPacket {
+                                codec: CodecFormat::H264,
+                                width,
+                                height,
+                                keyframe,
+                                bitstream,
+                            });
+                        }
+                        tracing::debug!(
+                            "MFT H.264 hardware stream used non-Baseline syntax; falling back to OpenH264"
+                        );
+                        self.hw_disabled = true;
+                        self.inner = None;
                     }
                     Err(e) => {
                         tracing::debug!("MFT H.264 hardware encode fallback to OpenH264: {e}");

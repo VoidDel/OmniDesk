@@ -311,6 +311,7 @@ impl IronRdpClientSession {
 
         let raw_tcp = pre_tls_framed.into_inner_no_leftover();
 
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

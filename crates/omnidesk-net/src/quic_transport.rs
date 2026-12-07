@@ -24,6 +24,7 @@ struct PinnedFingerprintVerifier {
 }
 
 impl PinnedFingerprintVerifier {
+    #[allow(deprecated)]
     fn new(expected_blake3: Option<[u8; 32]>) -> Self {
         Self {
             expected_blake3,
@@ -115,6 +116,7 @@ impl QuicDualPlaneEndpoint {
         let cert_fingerprint = *blake3::hash(cert_der.as_ref()).as_bytes();
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
 
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut server_tls = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -140,6 +142,7 @@ impl QuicDualPlaneEndpoint {
         bind_addr: SocketAddr,
         expected_fingerprint: Option<[u8; 32]>,
     ) -> Result<Self, String> {
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut client_tls = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

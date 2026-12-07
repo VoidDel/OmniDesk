@@ -181,7 +181,10 @@ pub struct ResumableReceiver {
     final_path: PathBuf,
     part_path: PathBuf,
     digest_path: PathBuf,
+    part_file: Option<File>,
     sidecar: PartSidecar,
+    sidecar_dirty: bool,
+    chunks_since_checkpoint: u32,
 }
 
 impl ResumableReceiver {
@@ -194,25 +197,44 @@ impl ResumableReceiver {
         let part_path = PathBuf::from(format!("{}.omnipart", final_path.display()));
         let digest_path = PathBuf::from(format!("{}.omnipart.digest", final_path.display()));
 
-        let sidecar = if digest_path.exists() && part_path.exists() {
+        let (sidecar, part_file) = if digest_path.exists() && part_path.exists() {
             let raw = fs::read(&digest_path)?;
             let parsed: PartSidecar =
                 serde_json::from_slice(&raw).unwrap_or_else(|_| PartSidecar::default());
             if parsed.file_blake3_hex == manifest.file_blake3_hex {
-                parsed
+                let f = OpenOptions::new().read(true).write(true).open(&part_path)?;
+                (parsed, f)
             } else {
+                let f = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&part_path)?;
+                f.set_len(manifest.total_bytes)?;
+                (
+                    PartSidecar {
+                        file_blake3_hex: manifest.file_blake3_hex.clone(),
+                        completed_chunks: BTreeSet::new(),
+                    },
+                    f,
+                )
+            }
+        } else {
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&part_path)?;
+            f.set_len(manifest.total_bytes)?;
+            (
                 PartSidecar {
                     file_blake3_hex: manifest.file_blake3_hex.clone(),
                     completed_chunks: BTreeSet::new(),
-                }
-            }
-        } else {
-            let f = File::create(&part_path)?;
-            f.set_len(manifest.total_bytes)?;
-            PartSidecar {
-                file_blake3_hex: manifest.file_blake3_hex.clone(),
-                completed_chunks: BTreeSet::new(),
-            }
+                },
+                f,
+            )
         };
 
         Ok(Self {
@@ -220,7 +242,10 @@ impl ResumableReceiver {
             final_path,
             part_path,
             digest_path,
+            part_file: Some(part_file),
             sidecar,
+            sidecar_dirty: false,
+            chunks_since_checkpoint: 0,
         })
     }
 
@@ -228,6 +253,18 @@ impl ResumableReceiver {
         (0..self.manifest.total_chunks)
             .filter(|idx| !self.sidecar.completed_chunks.contains(idx))
             .collect()
+    }
+
+    fn persist_sidecar(&mut self) -> Result<(), FsError> {
+        if !self.sidecar_dirty {
+            return Ok(());
+        }
+        let sidecar_bytes =
+            serde_json::to_vec(&self.sidecar).map_err(|e| FsError::Manifest(e.to_string()))?;
+        fs::write(&self.digest_path, sidecar_bytes)?;
+        self.sidecar_dirty = false;
+        self.chunks_since_checkpoint = 0;
+        Ok(())
     }
 
     pub fn write_chunk(&mut self, chunk: &TransferChunkWire) -> Result<(), FsError> {
@@ -245,19 +282,28 @@ impl ResumableReceiver {
         }
 
         let offset = u64::from(chunk.chunk_index) * u64::from(self.manifest.chunk_size);
-        let mut f = OpenOptions::new().write(true).open(&self.part_path)?;
+        let f = self
+            .part_file
+            .as_mut()
+            .ok_or_else(|| FsError::Manifest("part file already closed".into()))?;
         f.seek(SeekFrom::Start(offset))?;
         f.write_all(&raw)?;
-        f.flush()?;
 
         self.sidecar.completed_chunks.insert(chunk.chunk_index);
-        let sidecar_bytes =
-            serde_json::to_vec(&self.sidecar).map_err(|e| FsError::Manifest(e.to_string()))?;
-        fs::write(&self.digest_path, sidecar_bytes)?;
+        self.sidecar_dirty = true;
+        self.chunks_since_checkpoint += 1;
+        // Batch sidecar disk checkpoints every 32 chunks (~768 KiB) to avoid per-chunk NTFS open/close overhead
+        if self.chunks_since_checkpoint >= 32 {
+            self.persist_sidecar()?;
+        }
         Ok(())
     }
 
-    pub fn finalize(self) -> Result<PathBuf, FsError> {
+    pub fn finalize(mut self) -> Result<PathBuf, FsError> {
+        if let Some(mut f) = self.part_file.take() {
+            f.flush()?;
+        }
+        self.sidecar_dirty = false;
         let bytes = fs::read(&self.part_path)?;
         let actual_hex = blake3::hash(&bytes).to_hex().to_string();
         if actual_hex != self.manifest.file_blake3_hex {
@@ -271,7 +317,18 @@ impl ResumableReceiver {
             let mtime = UNIX_EPOCH + Duration::from_secs(secs);
             let _ = f.set_times(FileTimes::new().set_modified(mtime));
         }
-        Ok(self.final_path)
+        Ok(std::mem::take(&mut self.final_path))
+    }
+}
+
+impl Drop for ResumableReceiver {
+    fn drop(&mut self) {
+        if let Some(mut f) = self.part_file.take() {
+            let _ = f.flush();
+        }
+        if self.sidecar_dirty {
+            let _ = self.persist_sidecar();
+        }
     }
 }
 

@@ -7,7 +7,7 @@ use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 
@@ -82,6 +82,102 @@ pub fn plan_dual_plane_routes(
     })
 }
 
+/// Resolves the local interface IP that the OS routing table uses to reach `peer`.
+pub fn local_ip_facing_peer(peer: SocketAddr) -> Option<IpAddr> {
+    let bind_any = if peer.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let probe = std::net::UdpSocket::bind(bind_any).ok()?;
+    probe.connect(peer).ok()?;
+    let ip = probe.local_addr().ok()?.ip();
+    (!ip.is_unspecified()).then_some(ip)
+}
+
+fn is_private_or_cgnat_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        }
+        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
+/// Normalizes a peer-advertised `Bulk-UDP` socket address against an established `DirectUdp` peer IP,
+/// preventing LAN/VPN hairpin blackholes when signaling traversed a loopback `/ws/session` bridge
+/// (`127.0.0.1`) or reported the router's external WAN address.
+pub fn resolve_peer_bulk_addr(
+    direct_peer: Option<SocketAddr>,
+    advertised_bulk: SocketAddr,
+) -> SocketAddr {
+    if let Some(peer) = direct_peer {
+        let adv_ip = advertised_bulk.ip();
+        if adv_ip.is_unspecified()
+            || (adv_ip.is_loopback() && !peer.ip().is_loopback())
+            || (is_private_or_cgnat_ip(peer.ip()) && adv_ip != peer.ip())
+        {
+            return SocketAddr::new(peer.ip(), advertised_bulk.port());
+        }
+    }
+    advertised_bulk
+}
+
+/// Wall-clock token-bucket pacer immune to Windows' `15.625 ms` (`64 Hz`) minimum `tokio::time::sleep`
+/// timer quantum. Accumulates ~16 ms bursts (~240 KiB at 120 Mbps, <6% of 4 MiB `SO_RCVBUF`) before
+/// yielding for a single OS timer tick instead of sleeping 15.6 ms every 8.8 KiB.
+pub struct BulkBurstPacer {
+    target_kbps: u64,
+    window_start: Instant,
+    window_bytes: u64,
+}
+
+impl BulkBurstPacer {
+    pub fn new(target_kbps: u64) -> Self {
+        Self {
+            target_kbps: target_kbps.max(512),
+            window_start: Instant::now(),
+            window_bytes: 0,
+        }
+    }
+
+    pub fn set_target_kbps(&mut self, target_kbps: u64) {
+        let clamped = target_kbps.max(512);
+        if clamped != self.target_kbps {
+            self.target_kbps = clamped;
+            self.window_start = Instant::now();
+            self.window_bytes = 0;
+        }
+    }
+
+    pub async fn pace_bytes(&mut self, bytes: usize) {
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(self.window_start);
+        // Reset window after idle gaps so accumulated idle time cannot trigger an unbounded burst.
+        if elapsed > Duration::from_millis(250) && self.window_bytes == 0 {
+            self.window_start = now;
+        }
+        self.window_bytes = self.window_bytes.saturating_add(bytes as u64);
+        let expected_secs = (self.window_bytes as f64 * 8.0) / (self.target_kbps as f64 * 1_000.0);
+        let expected = Duration::from_secs_f64(expected_secs);
+        let elapsed_now = self.window_start.elapsed();
+        if let Some(ahead) = expected.checked_sub(elapsed_now)
+            && ahead >= Duration::from_millis(16)
+        {
+            tokio::time::sleep(ahead).await;
+        }
+        // Roll window forward periodically to maintain tight responsiveness to rate changes.
+        if self.window_start.elapsed() >= Duration::from_millis(500) {
+            self.window_start = Instant::now();
+            self.window_bytes = 0;
+        }
+    }
+}
+
 type BulkReassemblyMap = HashMap<u32, (u16, Vec<Option<Vec<u8>>>)>;
 
 /// Dedicated `Bulk-UDP-Plane` encrypted socket using HKDF-derived `tx_bulk_key` / `rx_bulk_key`
@@ -90,6 +186,7 @@ pub struct BulkUdpLane {
     socket: Arc<UdpSocket>,
     bulk_token: [u8; 16],
     peer_addr: RwLock<Option<SocketAddr>>,
+    verified: AtomicBool,
     cipher: tokio::sync::Mutex<AeadSessionCipher>,
     next_msg_id: AtomicU32,
     reassembly: tokio::sync::Mutex<BulkReassemblyMap>,
@@ -113,10 +210,15 @@ impl BulkUdpLane {
             socket: Arc::new(socket),
             bulk_token,
             peer_addr: RwLock::new(initial_peer),
+            verified: AtomicBool::new(false),
             cipher: tokio::sync::Mutex::new(cipher),
             next_msg_id: AtomicU32::new(1),
             reassembly: tokio::sync::Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn is_verified(&self) -> bool {
+        self.verified.load(Ordering::Acquire)
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, String> {
@@ -173,10 +275,6 @@ impl BulkUdpLane {
                 .await
                 .map_err(|e| e.to_string())?;
             sent_bytes += wire.len();
-
-            if total_chunks > 8 && (idx + 1).is_multiple_of(8) {
-                tokio::time::sleep(Duration::from_micros(350)).await;
-            }
         }
         Ok(sent_bytes)
     }
@@ -206,8 +304,9 @@ impl BulkUdpLane {
                     Err(_) => continue,
                 }
             };
-            // Authenticated packet! Update peer NAT mapping dynamically.
+            // Authenticated packet! Update peer NAT mapping dynamically and mark bidirectional reachability verified.
             *self.peer_addr.write() = Some(src);
+            self.verified.store(true, Ordering::Release);
 
             if plain.len() < 8 {
                 continue;
@@ -226,8 +325,8 @@ impl BulkUdpLane {
                 continue;
             }
             let mut map = self.reassembly.lock().await;
-            if map.len() > 24 {
-                map.clear();
+            if map.len() > 256 {
+                map.retain(|&id, _| msg_id.wrapping_sub(id) < 128);
             }
             let entry = map
                 .entry(msg_id)

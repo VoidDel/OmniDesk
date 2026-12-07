@@ -37,7 +37,7 @@ use crate::scheduler::{ClientProbeSample, NodeScheduler, evaluate_node_cost};
 /// Server topology is dynamically distributed via `SignedNetMap`).
 pub const DEFAULT_CONSOLE_URL: &str = "https://omnidesk.omnikoi.com";
 /// Standard User-Agent so Cloudflare/WAF never blocks native client HTTP requests.
-pub const CLIENT_USER_AGENT: &str = "OmniDesk-Client/0.1.0";
+pub const CLIENT_USER_AGENT: &str = concat!("OmniDesk-Client/", env!("CARGO_PKG_VERSION"));
 /// Magic byte (`'E'`) for direct P2P AEAD-encrypted session datagrams on the shared UDP socket.
 pub const DIRECT_E2EE_MAGIC: u8 = 0x45;
 /// Safe per-datagram chunk payload size to avoid IPv4/IPv6 UDP fragmentation across the internet.
@@ -263,11 +263,13 @@ pub struct LocalWsUdpBridge {
 
 impl LocalWsUdpBridge {
     pub async fn connect(ws_url: String) -> Result<Arc<Self>, String> {
-        let (ws_stream, _) =
-            tokio::time::timeout(Duration::from_secs(5), tokio_tungstenite::connect_async(&ws_url))
-                .await
-                .map_err(|_| format!("WebSocket fallback timed out connecting to {ws_url}"))?
-                .map_err(|e| format!("WebSocket fallback connect failed ({ws_url}): {e}"))?;
+        let (ws_stream, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio_tungstenite::connect_async(&ws_url),
+        )
+        .await
+        .map_err(|_| format!("WebSocket fallback timed out connecting to {ws_url}"))?
+        .map_err(|e| format!("WebSocket fallback connect failed ({ws_url}): {e}"))?;
 
         let bridge_udp = UdpSocket::bind("127.0.0.1:0")
             .await
@@ -895,21 +897,39 @@ impl ConsoleNetClient {
                         estimated_downlink_mbps: 100.0,
                     }
                 } else {
-                    // Fallback TCP reachability probe on ws_port if UDP echo blocked
-                    let tcp_target = SocketAddr::new(addr.ip(), n.ws_port);
-                    let t0 = Instant::now();
-                    if tokio::time::timeout(
-                        Duration::from_millis(450),
-                        tokio::net::TcpStream::connect(tcp_target),
+                    // Fallback WebSocket `/ws/session` STUN echo probe if direct UDP echo is blocked
+                    // (e.g., enterprise edge firewall blocking WAN high-port UDP, or local TUN proxy).
+                    // Measures real end-to-end server application RTT so local TUN SYN-ACK spoofing
+                    // (`<1ms` fake TCP connect) and synthetic packet-loss penalties never misroute
+                    // domestic users to distant overseas nodes.
+                    let ws_port = if n.ws_port > 0 {
+                        n.ws_port
+                    } else {
+                        addr.port()
+                    };
+                    let ws_url = match addr.ip() {
+                        std::net::IpAddr::V4(v4) => format!("ws://{v4}:{ws_port}/ws/session"),
+                        std::net::IpAddr::V6(v6) => format!("ws://[{v6}]:{ws_port}/ws/session"),
+                    };
+                    if let Ok(Ok(bridge)) = tokio::time::timeout(
+                        Duration::from_millis(1200),
+                        LocalWsUdpBridge::connect(ws_url),
                     )
                     .await
-                    .is_ok_and(|r| r.is_ok())
+                        && let Some((_, ws_rtt)) = probe_stun_echo(
+                            &sock,
+                            bridge.local_server_addr,
+                            Duration::from_millis(750),
+                        )
+                        .await
                     {
                         ClientProbeSample {
-                            rtt_ewma_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                            // Add mild +8ms preference for native UDP when RTTs are comparable,
+                            // while keeping loss_ratio=0.0 since WebSocket/TCP is lossless.
+                            rtt_ewma_ms: ws_rtt + 8.0,
                             jitter_ewma_ms: 2.0,
-                            loss_ratio: 0.05,
-                            estimated_downlink_mbps: 50.0,
+                            loss_ratio: 0.0,
+                            estimated_downlink_mbps: 80.0,
                         }
                     } else {
                         ClientProbeSample {
@@ -1003,7 +1023,7 @@ impl EncryptedUdpPeerSession {
     /// so a dedicated `BulkUdpLane` socket can run zero-HoL file transfers concurrently.
     /// Returns `None` when tunneled over WebSocket so bulk data stays on the primary E2EE tunnel.
     pub fn take_bulk_cipher(&mut self) -> Option<([u8; 16], AeadSessionCipher)> {
-        if self._ws_bridge.is_some() {
+        if self._ws_bridge.is_some() && matches!(self.path, P2pTransportPath::BlindRelay { .. }) {
             return None;
         }
         self.bulk_cipher
@@ -1058,9 +1078,6 @@ impl EncryptedUdpPeerSession {
                         .map_err(|e| e.to_string())?;
                     total_wire_bytes += wire.len();
                 }
-            }
-            if total_chunks > 8 && (idx + 1).is_multiple_of(8) {
-                tokio::time::sleep(Duration::from_micros(400)).await;
             }
         }
         Ok(total_wire_bytes)
@@ -1123,8 +1140,9 @@ impl EncryptedUdpPeerSession {
             if chunk_idx >= usize::from(total_chunks) {
                 continue;
             }
-            if self.reassembly.len() > 16 {
-                self.reassembly.clear();
+            if self.reassembly.len() > 256 {
+                self.reassembly
+                    .retain(|&id, _| msg_id.wrapping_sub(id) < 128);
             }
             let entry = self
                 .reassembly
@@ -1198,15 +1216,18 @@ async fn recv_handshake_msg(
         };
         let raw = &buf[..n];
         // Also answer late Disco::Ping so peer finishes punch cleanly.
-        if let Ok((
-            DiscoPacket::Ping {
-                tx_id,
-                session_id,
-                sent_at_us,
-                ..
-            },
-            _,
-        )) = decode_frame::<DiscoPacket>(raw)
+        // Guard `raw.len() <= 128` so `SessionMessage::SignedHello` (variant 0, >200B) can never
+        // be misparsed by `bincode::deserialize` as `DiscoPacket::Ping` (variant 0, ~60B).
+        if raw.len() <= 128
+            && let Ok((
+                DiscoPacket::Ping {
+                    tx_id,
+                    session_id,
+                    sent_at_us,
+                    ..
+                },
+                _,
+            )) = decode_frame::<DiscoPacket>(raw)
         {
             let pong = DiscoPacket::Pong {
                 tx_id,
@@ -1412,7 +1433,7 @@ pub async fn connect_to_remote_host_with_mode(
 
     let mut ws_bridge: Option<Arc<LocalWsUdpBridge>> = None;
     let mut effective_server_addr = server_node.addr;
-    let mut effective_mode = mode;
+    let effective_mode = mode;
 
     // Fast-path: if UDP STUN echo succeeded, register directly over UDP; if UDP is blocked
     // (e.g. TCP-only proxy/TUN or strict firewall), transparently fall back to `/ws/session`.
@@ -1441,13 +1462,10 @@ pub async fn connect_to_remote_host_with_mode(
                 error = %udp_err,
                 "Direct UDP signaling failed; falling back to TCP WebSocket /ws/session bridge"
             );
-            let bridge = LocalWsUdpBridge::connect(ws_url).await.map_err(|ws_err| {
-                format!("{udp_err}; WebSocket fallback failed: {ws_err}")
-            })?;
+            let bridge = LocalWsUdpBridge::connect(ws_url)
+                .await
+                .map_err(|ws_err| format!("{udp_err}; WebSocket fallback failed: {ws_err}"))?;
             effective_server_addr = bridge.local_server_addr;
-            if effective_mode != ConnectionMode::ForceDirect {
-                effective_mode = ConnectionMode::PeerRelay;
-            }
             let res = register_with_signal_server_with_options(
                 &socket,
                 effective_server_addr,
@@ -1462,10 +1480,18 @@ pub async fn connect_to_remote_host_with_mode(
             res
         }
     };
-    if my_nat_profile.public_v4.is_none() && my_pub_addr.is_ipv4() {
+    if my_nat_profile.public_v4.is_none()
+        && my_pub_addr.is_ipv4()
+        && !my_pub_addr.ip().is_loopback()
+        && !my_pub_addr.ip().is_unspecified()
+    {
         my_nat_profile.public_v4 = Some(my_pub_addr);
     }
-    if my_nat_profile.public_v6.is_none() && my_pub_addr.is_ipv6() {
+    if my_nat_profile.public_v6.is_none()
+        && my_pub_addr.is_ipv6()
+        && !my_pub_addr.ip().is_loopback()
+        && !my_pub_addr.ip().is_unspecified()
+    {
         my_nat_profile.public_v6 = Some(my_pub_addr);
     }
 
@@ -1553,26 +1579,43 @@ pub async fn connect_to_remote_host_with_mode(
         }
         ConnectionMode::Auto => {
             let candidates = build_punch_candidates(&host_profile, 64, 42);
-            match punch_udp_pair(
-                Arc::clone(&socket),
-                session_id,
-                my_device_id.clone(),
-                candidates,
-                Duration::from_secs(4),
-            )
-            .await
-            {
-                Ok(peer_addr) => P2pTransportPath::DirectUdp(peer_addr),
-                Err(_) => {
-                    request_blind_relay_path(
-                        &socket,
-                        effective_server_addr,
-                        session_id,
-                        &my_device_id,
-                        target_device_id,
-                        group_hash,
-                    )
-                    .await?
+            let punch_budget = if ws_bridge.is_some() || host_profile.public_v4.is_none() {
+                Duration::from_millis(850)
+            } else {
+                Duration::from_millis(2400)
+            };
+            if candidates.is_empty() {
+                request_blind_relay_path(
+                    &socket,
+                    effective_server_addr,
+                    session_id,
+                    &my_device_id,
+                    target_device_id,
+                    group_hash,
+                )
+                .await?
+            } else {
+                match punch_udp_pair(
+                    Arc::clone(&socket),
+                    session_id,
+                    my_device_id.clone(),
+                    candidates,
+                    punch_budget,
+                )
+                .await
+                {
+                    Ok(peer_addr) => P2pTransportPath::DirectUdp(peer_addr),
+                    Err(_) => {
+                        request_blind_relay_path(
+                            &socket,
+                            effective_server_addr,
+                            session_id,
+                            &my_device_id,
+                            target_device_id,
+                            group_hash,
+                        )
+                        .await?
+                    }
                 }
             }
         }
@@ -1593,6 +1636,11 @@ pub async fn connect_to_remote_host_with_mode(
     send_framed_on_path(&socket, &path, &kx_reply).await?;
 
     let handshake_rtt_ms = punch_start.elapsed().as_millis() as u64;
+    let keep_ws_bridge = if matches!(path, P2pTransportPath::DirectUdp(_)) {
+        None
+    } else {
+        ws_bridge
+    };
     Ok(EncryptedUdpPeerSession {
         session_id,
         local_device_id: my_device_id,
@@ -1609,7 +1657,7 @@ pub async fn connect_to_remote_host_with_mode(
         )),
         next_msg_id: 1,
         reassembly: HashMap::new(),
-        _ws_bridge: ws_bridge,
+        _ws_bridge: keep_ws_bridge,
     })
 }
 
@@ -1628,6 +1676,115 @@ pub async fn connect_to_remote_host(
         ConnectionMode::Auto,
     )
     .await
+}
+
+/// Host-side simultaneous UDP punch + early `PeerRelayReady` watcher so `PeerRelayReady` arriving
+/// from `server_addr` during `ConnectionMode::Auto` hole punching is never discarded.
+async fn punch_or_accept_host_relay(
+    socket: Arc<UdpSocket>,
+    server_addr: SocketAddr,
+    session_id: Uuid,
+    host_device_id: String,
+    candidates: Vec<SocketAddr>,
+    punch_budget: Duration,
+) -> Result<P2pTransportPath, String> {
+    if candidates.is_empty() {
+        return wait_for_host_relay(&socket, server_addr, session_id).await;
+    }
+    let tx_id = [0x3Au8; 12];
+    let ping = DiscoPacket::Ping {
+        tx_id,
+        session_id,
+        sender_device_id: host_device_id,
+        sent_at_us: 1_000,
+    };
+    let encoded_ping = encode_frame(&ping).map_err(|e| e.to_string())?;
+    let send_sock = Arc::clone(&socket);
+    let probe_task = tokio::spawn(async move {
+        for _round in 0..8 {
+            for &cand in &candidates {
+                let _ = send_sock.send_to(&encoded_ping, cand).await;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    });
+
+    let mut buf = vec![0u8; 8192];
+    let res = tokio::time::timeout(punch_budget, async {
+        loop {
+            let (n, src) = match socket.recv_from(&mut buf).await {
+                Ok(v) => v,
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                Err(e) => return Err(e.to_string()),
+            };
+            if src == server_addr
+                && let Ok((
+                    SignalEnvelope::PeerRelayReady {
+                        session_id: sid,
+                        relay_addr,
+                        session_tag,
+                        ..
+                    },
+                    _,
+                )) = decode_frame::<SignalEnvelope>(&buf[..n])
+                && sid == session_id
+            {
+                let prime = encode_blind_relay_packet(&session_tag, b"prime-host");
+                let _ = socket.send_to(&prime, relay_addr).await;
+                return Ok(P2pTransportPath::BlindRelay {
+                    relay_addr,
+                    session_tag,
+                });
+            }
+            if n <= 128
+                && let Ok((pkt, _)) = decode_frame::<DiscoPacket>(&buf[..n])
+            {
+                match pkt {
+                    DiscoPacket::Ping {
+                        tx_id: peer_tx,
+                        session_id: sid,
+                        sent_at_us,
+                        ..
+                    } if sid == session_id => {
+                        let pong = DiscoPacket::Pong {
+                            tx_id: peer_tx,
+                            session_id: sid,
+                            observed_sender_addr: src,
+                            sent_at_us,
+                        };
+                        if let Ok(bytes) = encode_frame(&pong) {
+                            let _ = socket.send_to(&bytes, src).await;
+                        }
+                    }
+                    DiscoPacket::Pong {
+                        tx_id: peer_tx,
+                        session_id: sid,
+                        sent_at_us,
+                        ..
+                    } if sid == session_id => {
+                        let echo_pong = DiscoPacket::Pong {
+                            tx_id: peer_tx,
+                            session_id: sid,
+                            observed_sender_addr: src,
+                            sent_at_us,
+                        };
+                        if let Ok(bytes) = encode_frame(&echo_pong) {
+                            let _ = socket.send_to(&bytes, src).await;
+                        }
+                        return Ok(P2pTransportPath::DirectUdp(src));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await;
+
+    probe_task.abort();
+    match res {
+        Ok(Ok(path)) => Ok(path),
+        _ => wait_for_host_relay(&socket, server_addr, session_id).await,
+    }
 }
 
 async fn wait_for_host_relay(
@@ -1768,12 +1925,7 @@ pub async fn accept_incoming_p2p_session_with_keepalive(
     };
 
     let punch_start = Instant::now();
-    let effective_mode = if ws_bridge.is_some() && requested_mode != ConnectionMode::ForceDirect {
-        ConnectionMode::PeerRelay
-    } else {
-        requested_mode
-    };
-    let path = match effective_mode {
+    let path = match requested_mode {
         ConnectionMode::PeerRelay => wait_for_host_relay(&socket, server_addr, session_id).await?,
         ConnectionMode::ForceDirect => {
             let candidates = build_punch_candidates(&controller_profile, 64, 42);
@@ -1789,30 +1941,39 @@ pub async fn accept_incoming_p2p_session_with_keepalive(
         }
         ConnectionMode::Auto => {
             let candidates = build_punch_candidates(&controller_profile, 64, 42);
-            match punch_udp_pair(
+            let punch_budget = if ws_bridge.is_some() || controller_profile.public_v4.is_none() {
+                Duration::from_millis(850)
+            } else {
+                Duration::from_millis(2400)
+            };
+            punch_or_accept_host_relay(
                 Arc::clone(&socket),
+                server_addr,
                 session_id,
                 host_device_id.to_owned(),
                 candidates,
-                Duration::from_secs(4),
+                punch_budget,
             )
-            .await
-            {
-                Ok(peer_addr) => P2pTransportPath::DirectUdp(peer_addr),
-                Err(_) => wait_for_host_relay(&socket, server_addr, session_id).await?,
-            }
+            .await?
         }
     };
 
     // Host initiates E2EE SignedHello and waits for ClientKeyExchange
+    // Fast 350ms retransmission interval (up to 10 attempts = 3.5s) recovers immediately if
+    // the initial SignedHello arrives at a BlindRelay server 10ms before the client's prime packet.
     let (responder, hello) = HostHandshake::begin(host_sk, host_cert, None);
-    for _ in 0..3 {
+    for _ in 0..10 {
         send_framed_on_path(&socket, &path, &hello).await?;
-        if let Ok(reply) = recv_handshake_msg(&socket, &path, Duration::from_secs(2)).await
+        if let Ok(reply) = recv_handshake_msg(&socket, &path, Duration::from_millis(350)).await
             && matches!(reply, SessionMessage::ClientKeyExchange { .. })
         {
             let (host_keys, verified_client_id) =
                 responder.finish(&reply).map_err(|e| e.to_string())?;
+            let keep_ws_bridge = if matches!(path, P2pTransportPath::DirectUdp(_)) {
+                None
+            } else {
+                ws_bridge
+            };
             return Ok(EncryptedUdpPeerSession {
                 session_id,
                 local_device_id: host_device_id.to_owned(),
@@ -1833,7 +1994,7 @@ pub async fn accept_incoming_p2p_session_with_keepalive(
                 )),
                 next_msg_id: 1,
                 reassembly: HashMap::new(),
-                _ws_bridge: ws_bridge,
+                _ws_bridge: keep_ws_bridge,
             });
         }
     }
@@ -2276,7 +2437,10 @@ mod auth_tests {
         // Inject an unauthenticated stray packet (matching DIRECT_E2EE_MAGIC) before valid video chunks.
         let mut stray = vec![DIRECT_E2EE_MAGIC];
         stray.extend_from_slice(&[0xDE; 48]);
-        host_sock.send_to(&stray, client_addr).await.expect("send stray");
+        host_sock
+            .send_to(&stray, client_addr)
+            .await
+            .expect("send stray");
 
         // Send 5 large 96 KiB multi-chunk VideoFrames (> Windows default 64 KiB SO_RCVBUF).
         let payload = vec![0xA5u8; 96 * 1024];
@@ -2385,8 +2549,14 @@ mod auth_tests {
                 authenticate_host_session(&mut host, &policy, vec![]).await
             });
             let client_res = authenticate_client_session(&mut client, None, Some(gh)).await;
-            assert!(client_res.is_ok(), "same-account passwordless connect failed: {client_res:?}");
-            assert_eq!(host_task.await.expect("join").expect("host auth"), "same_account");
+            assert!(
+                client_res.is_ok(),
+                "same-account passwordless connect failed: {client_res:?}"
+            );
+            assert_eq!(
+                host_task.await.expect("join").expect("host auth"),
+                "same_account"
+            );
         }
 
         // Case 2: Console Zero-Trust Lock ON (same_account_only = true, allow_same_account_direct = true)
@@ -2406,10 +2576,14 @@ mod auth_tests {
                 };
                 authenticate_host_session(&mut host, &policy, vec![]).await
             });
-            let client_err = authenticate_client_session(&mut client, Some("abc123"), Some(other_gh))
-                .await
-                .expect_err("other account must be blocked by same_account_only lock");
-            assert!(client_err.starts_with("CONTROL_DISABLED:"), "unexpected err: {client_err}");
+            let client_err =
+                authenticate_client_session(&mut client, Some("abc123"), Some(other_gh))
+                    .await
+                    .expect_err("other account must be blocked by same_account_only lock");
+            assert!(
+                client_err.starts_with("CONTROL_DISABLED:"),
+                "unexpected err: {client_err}"
+            );
             assert!(host_task.await.expect("join").is_err());
         }
 
@@ -2433,7 +2607,10 @@ mod auth_tests {
             let client_err = authenticate_client_session(&mut client, None, Some(gh))
                 .await
                 .expect_err("same-account without code should prompt when direct disabled");
-            assert!(client_err.starts_with("AUTH_REQUIRED:"), "unexpected err: {client_err}");
+            assert!(
+                client_err.starts_with("AUTH_REQUIRED:"),
+                "unexpected err: {client_err}"
+            );
             assert!(host_task.await.expect("join").is_err());
         }
     }

@@ -20,8 +20,8 @@ pub use daemon_ipc::{
     verify_ipc_token,
 };
 pub use dual_plane::{
-    BULK_UDP_MAGIC, BulkUdpLane, BulkUdpRouteKind, DualPlaneRoutes, RtRouteKind,
-    plan_dual_plane_routes,
+    BULK_UDP_MAGIC, BulkBurstPacer, BulkUdpLane, BulkUdpRouteKind, DualPlaneRoutes, RtRouteKind,
+    local_ip_facing_peer, plan_dual_plane_routes, resolve_peer_bulk_addr,
 };
 pub use netmap::{DnsBootstrapHint, NetMapError, NetMapStore, parse_dns_bootstrap_txt};
 pub use p2p_session::{

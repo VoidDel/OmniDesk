@@ -273,9 +273,7 @@ impl SshSessionManager {
             client::connect_stream(config, stream, handler),
         )
         .await
-        .map_err(|_| {
-            SshClientError::Io(format!("SSH handshake timed out for {host_label}"))
-        })??;
+        .map_err(|_| SshClientError::Io(format!("SSH handshake timed out for {host_label}")))??;
 
         let auth_res = match creds {
             SshCredentials::Password(password) => {

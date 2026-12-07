@@ -5,8 +5,8 @@ pub mod wgpu_renderer;
 use chrono::Utc;
 use omnidesk_core::{
     AddressBookVault, AuditEvent, AuditKind, AuditLogRing, ChatMessage, EncryptedSessionPipeline,
-    LanBeacon, LanDiscoveryNode, LanPeerRecord, SessionTelemetry, VaultEntry,
-    derive_device_id, parse_mac_address, send_wol_magic_packet,
+    LanBeacon, LanDiscoveryNode, LanPeerRecord, SessionTelemetry, VaultEntry, derive_device_id,
+    parse_mac_address, send_wol_magic_packet,
 };
 use omnidesk_crypto::{
     generate_identity_keypair, generate_one_time_code, open_vault_blob, seal_vault_blob,
@@ -22,11 +22,11 @@ use omnidesk_media::{
     VideoQosController,
 };
 use omnidesk_net::{
-    BulkUdpLane, BulkUdpRouteKind, ConsoleNetClient, DaemonIpcRequest, DaemonIpcResponse,
-    EncryptedUdpPeerSession, NodeScheduler, P2pTransportPath, authenticate_client_session,
-    connect_to_remote_host_with_mode, load_or_generate_access_code,
-    load_or_generate_device_identity, plan_dual_plane_routes, probe_nat_profile,
-    send_daemon_ipc_request,
+    BulkBurstPacer, BulkUdpLane, BulkUdpRouteKind, ConsoleNetClient, DaemonIpcRequest,
+    DaemonIpcResponse, EncryptedUdpPeerSession, NodeScheduler, P2pTransportPath,
+    authenticate_client_session, connect_to_remote_host_with_mode, load_or_generate_access_code,
+    load_or_generate_device_identity, local_ip_facing_peer, plan_dual_plane_routes,
+    probe_nat_profile, resolve_peer_bulk_addr, send_daemon_ipc_request,
 };
 use omnidesk_privacy::{PrivacyManager, PrivacyState};
 use omnidesk_proto::{
@@ -109,6 +109,7 @@ pub struct LiveP2pGuiSession {
     pub height: u32,
     pub seq: u64,
     pub force_keyframe: bool,
+    pub inflight_frame_requests: u8,
     pub net_rtt_ms: f64,
     pub last_probe_at: Option<Instant>,
     pub last_frame_at: Instant,
@@ -1211,31 +1212,52 @@ async fn establish_remote_session_internal(
     let path_desc = format!("{:?}", p2p.path);
     let handshake_rtt = p2p.handshake_rtt_ms as f64;
 
-    // Negotiate Dual-Plane Bulk-UDP socket so file transfers never block RT-Plane video/input/PTY!
+    // Negotiate Dual-Plane Bulk-UDP socket on DirectUdp sessions so file transfers never block RT-Plane video/input/PTY!
+    let can_use_raw_bulk_udp = matches!(p2p.path, P2pTransportPath::DirectUdp(_));
     let mut bulk_lane = None;
-    if let Some((bulk_token, bulk_cipher)) = p2p.take_bulk_cipher() {
-        let (direct_opt, relay_opt, peer_hint) = match p2p.path {
-            P2pTransportPath::DirectUdp(addr) => (Some((addr, 0.0)), None, addr),
+    if can_use_raw_bulk_udp && let Some((bulk_token, bulk_cipher)) = p2p.take_bulk_cipher() {
+        let (direct_peer, direct_opt, relay_opt, peer_hint) = match p2p.path {
+            P2pTransportPath::DirectUdp(addr) => (Some(addr), Some((addr, 0.0)), None, addr),
             P2pTransportPath::BlindRelay {
                 relay_addr,
                 session_tag,
-            } => (None, Some((relay_addr, session_tag)), relay_addr),
+            } => (None, None, Some((relay_addr, session_tag)), relay_addr),
         };
         if let Ok(lane) = BulkUdpLane::bind_for_peer(peer_hint, bulk_token, bulk_cipher, None).await
         {
-            let client_bulk_addr = lane.local_addr().ok();
+            let client_bulk_addr = lane.local_addr().ok().map(|la| {
+                if let Some(peer) = direct_peer
+                    && let Some(my_ip) = local_ip_facing_peer(peer)
+                {
+                    std::net::SocketAddr::new(my_ip, la.port())
+                } else {
+                    la
+                }
+            });
             let _ = p2p
                 .send_message(&SessionMessage::BulkPlaneBind {
                     bulk_token,
                     client_bulk_addr,
                 })
                 .await;
-            if let Ok(SessionMessage::BulkPlaneReady {
-                bulk_token: ready_tok,
-                host_bulk_addr,
-            }) = p2p.recv_message(Duration::from_millis(450)).await
-                && ready_tok == bulk_token
-            {
+            let bind_deadline = Instant::now() + Duration::from_millis(750);
+            let mut ready_host_addr = None;
+            while Instant::now() < bind_deadline {
+                let rem = bind_deadline.saturating_duration_since(Instant::now());
+                match p2p.recv_message(rem).await {
+                    Ok(SessionMessage::BulkPlaneReady {
+                        bulk_token: ready_tok,
+                        host_bulk_addr,
+                    }) if ready_tok == bulk_token => {
+                        ready_host_addr = Some(host_bulk_addr);
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            }
+            if let Some(raw_host_bulk) = ready_host_addr {
+                let host_bulk_addr = resolve_peer_bulk_addr(direct_peer, raw_host_bulk);
                 let target_bulk_addr = if let Some(routes) = plan_dual_plane_routes(
                     direct_opt,
                     relay_opt,
@@ -1252,15 +1274,31 @@ async fn establish_remote_session_internal(
                     host_bulk_addr
                 };
                 lane.set_peer_addr(target_bulk_addr);
-                // Punch/prime NAT pinhole on the dedicated Bulk-UDP socket
-                let _ = lane
-                    .send_message(&SessionMessage::BulkPlaneBind {
-                        bulk_token,
-                        client_bulk_addr,
-                    })
-                    .await;
+                // Punch/verify bidirectional NAT & stateful Windows Firewall pinholes on `BulkUdpLane`
+                let mut lane_verified = false;
+                for _ in 0..2 {
+                    let _ = lane
+                        .send_message(&SessionMessage::BulkPlaneBind {
+                            bulk_token,
+                            client_bulk_addr: None,
+                        })
+                        .await;
+                    if let Ok(SessionMessage::BulkPlaneReady {
+                        bulk_token: rtok, ..
+                    }) = lane.recv_message(Duration::from_millis(140)).await
+                        && rtok == bulk_token
+                    {
+                        lane_verified = true;
+                        break;
+                    }
+                }
+                while let Ok(SessionMessage::BulkPlaneReady { .. }) =
+                    lane.recv_message(Duration::from_millis(8)).await
+                {}
+                if lane_verified {
+                    bulk_lane = Some(Arc::new(lane));
+                }
             }
-            bulk_lane = Some(Arc::new(lane));
         }
     }
 
@@ -1281,6 +1319,7 @@ async fn establish_remote_session_internal(
                 height: init_h,
                 seq: 0,
                 force_keyframe: true,
+                inflight_frame_requests: 0,
                 net_rtt_ms: handshake_rtt,
                 last_probe_at: None,
                 last_frame_at: Instant::now(),
@@ -2115,9 +2154,27 @@ async fn poll_session_frame_native(
 
             let t0 = Instant::now();
             let is_kf = live.seq == 0 || live.force_keyframe;
-            live.session
-                .send_message(&SessionMessage::RequestFrame { keyframe: is_kf })
-                .await?;
+            let is_relay = matches!(live.session.path, P2pTransportPath::BlindRelay { .. });
+            let desired_pipeline: u8 = if is_kf {
+                1
+            } else if is_relay || live.net_rtt_ms >= 20.0 {
+                if live.net_rtt_ms >= 90.0 { 3 } else { 2 }
+            } else {
+                1
+            };
+            if is_kf {
+                live.session
+                    .send_message(&SessionMessage::RequestFrame { keyframe: true })
+                    .await?;
+                live.inflight_frame_requests = live.inflight_frame_requests.saturating_add(1);
+            } else {
+                while live.inflight_frame_requests < desired_pipeline {
+                    live.session
+                        .send_message(&SessionMessage::RequestFrame { keyframe: false })
+                        .await?;
+                    live.inflight_frame_requests += 1;
+                }
+            }
             let frame_timeout = if is_kf {
                 Duration::from_secs(5)
             } else {
@@ -2140,6 +2197,7 @@ async fn poll_session_frame_native(
                     keyframe,
                     ..
                 }) => {
+                    live.inflight_frame_requests = live.inflight_frame_requests.saturating_sub(1);
                     live.force_keyframe = false;
                     live.negotiated_codec = codec;
                     if live.width != width || live.height != height {
@@ -2148,42 +2206,44 @@ async fn poll_session_frame_native(
                         live.qos.set_dimensions(width, height);
                     }
 
-                    let (pixels, dirty_tiles, wire_bytes) =
-                        if !bitstream.is_empty() && codec != CodecFormat::TileLz4 {
-                            if let Some((rec, started, _)) = live.recorder.as_mut() {
-                                let offset_ms =
-                                    started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
-                                let _ = rec.write_chunk(offset_ms, &bitstream);
+                    let (pixels, dirty_tiles, wire_bytes) = if !bitstream.is_empty()
+                        && codec != CodecFormat::TileLz4
+                    {
+                        if let Some((rec, started, _)) = live.recorder.as_mut() {
+                            let offset_ms =
+                                started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+                            let _ = rec.write_chunk(offset_ms, &bitstream);
+                        }
+                        // Zero-CPU-conversion planar I420/I444 for H.264/VP9, RGBA for HEVC/AV1!
+                        let decoded = match live
+                            .video_decoder
+                            .decode_native(codec, width, height, keyframe, &bitstream)
+                        {
+                            Ok(d) => d,
+                            Err(err) => {
+                                tracing::warn!(
+                                    session_id,
+                                    ?codec,
+                                    width,
+                                    height,
+                                    keyframe,
+                                    bytes = bitstream.len(),
+                                    error = %err,
+                                    "Video frame decode failed; resetting decoder and requesting fresh keyframe"
+                                );
+                                live.video_decoder.reset();
+                                live.force_keyframe = true;
+                                return Err(err);
                             }
-                            // Zero-CPU-conversion planar I420/I444 for H.264/VP9, RGBA for HEVC/AV1!
-                            let decoded = match live.video_decoder.decode_native(
-                                codec, width, height, keyframe, &bitstream,
-                            ) {
-                                Ok(d) => d,
-                                Err(err) => {
-                                    tracing::warn!(
-                                        session_id,
-                                        ?codec,
-                                        width,
-                                        height,
-                                        keyframe,
-                                        bytes = bitstream.len(),
-                                        error = %err,
-                                        "Video frame decode failed; resetting decoder and requesting fresh keyframe"
-                                    );
-                                    live.video_decoder.reset();
-                                    live.force_keyframe = true;
-                                    return Err(err);
-                                }
-                            };
-                            (NativeFramePixels::Decoded(decoded), 1usize, bitstream.len())
-                        } else {
-                            let dt = tiles.len();
-                            let wb: usize = tiles.iter().map(|t| t.lz4_rgba.len()).sum();
-                            let dec_tiles = TileDeltaDecoder::decode_dirty_tiles(&tiles)
-                                .map_err(|e| e.to_string())?;
-                            (NativeFramePixels::DirtyTiles(dec_tiles), dt, wb)
                         };
+                        (NativeFramePixels::Decoded(decoded), 1usize, bitstream.len())
+                    } else {
+                        let dt = tiles.len();
+                        let wb: usize = tiles.iter().map(|t| t.lz4_rgba.len()).sum();
+                        let dec_tiles = TileDeltaDecoder::decode_dirty_tiles(&tiles)
+                            .map_err(|e| e.to_string())?;
+                        (NativeFramePixels::DirtyTiles(dec_tiles), dt, wb)
+                    };
 
                     let frame_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     let elapsed_ms = live.last_frame_at.elapsed().as_millis() as u64;
@@ -2253,6 +2313,7 @@ async fn poll_session_frame_native(
                     })
                 }
                 _ => {
+                    live.inflight_frame_requests = 0;
                     live.force_keyframe = true;
                     tracing::warn!(
                         session_id,
@@ -2532,7 +2593,8 @@ async fn poll_session_frame_binary(
             let y_h = frame.height.max(2);
             let uv_w = y_w.div_ceil(2);
             let uv_h = y_h.div_ceil(2);
-            planar_bytes.reserve((y_w as usize) * (y_h as usize) + 2 * (uv_w as usize) * (uv_h as usize));
+            planar_bytes
+                .reserve((y_w as usize) * (y_h as usize) + 2 * (uv_w as usize) * (uv_h as usize));
             pack_strided_plane(&mut planar_bytes, &frame.y, y_w, y_h, frame.y_stride);
             pack_strided_plane(&mut planar_bytes, &frame.u, uv_w, uv_h, frame.u_stride);
             pack_strided_plane(&mut planar_bytes, &frame.v, uv_w, uv_h, frame.v_stride);
@@ -2938,14 +3000,15 @@ async fn list_remote_directory(
     }
 }
 
-fn pace_bulk_chunk_delay_us(state: &AppState, session_id: &str, chunk_bytes: usize) -> u64 {
+fn pace_bulk_target_kbps(state: &AppState, session_id: &str, is_direct: bool) -> u64 {
     let hud = state.hud_snapshots.lock().get(session_id).cloned();
     let (video_kbps, rt_q_ms, in_motion) = match hud.and_then(|h| h.telemetry) {
         Some(t) => (t.target_bitrate_kbps, t.queuing_delay_ms, t.dirty_tiles > 2),
         None => (2_500, 2.0, false),
     };
+    let default_cap = if is_direct { 120_000 } else { 32_000 };
     let snap = state.pacer.lock().update(PacerTelemetryInput {
-        estimated_link_kbps: 60_000,
+        estimated_link_kbps: default_cap,
         video_target_kbps: u64::from(video_kbps),
         rt_queuing_delay_ms: rt_q_ms,
         bulk_queuing_delay_ms: rt_q_ms.max(2.5),
@@ -2953,10 +3016,9 @@ fn pace_bulk_chunk_delay_us(state: &AppState, session_id: &str, chunk_bytes: usi
     });
     let should_pace = snap.yielding_to_screen || matches!(snap.mode, PacerMode::FixedCapKbps(_));
     if should_pace && snap.allowed_bulk_kbps > 0 {
-        let bits = (chunk_bytes as u64).saturating_mul(8);
-        (bits * 1_000) / snap.allowed_bulk_kbps.max(256)
+        snap.allowed_bulk_kbps.clamp(512, default_cap)
     } else {
-        0
+        default_cap
     }
 }
 
@@ -3097,11 +3159,10 @@ async fn send_file_to_remote(
 
             if offer_ok {
                 let mut chunks_ok = true;
+                let mut pacer =
+                    BulkBurstPacer::new(pace_bulk_target_kbps(&state, &session_id, true));
                 for ch in &chunks {
-                    let delay_us = pace_bulk_chunk_delay_us(&state, &session_id, ch.payload.len());
-                    if delay_us > 0 {
-                        tokio::time::sleep(Duration::from_micros(delay_us.min(25_000))).await;
-                    }
+                    pacer.set_target_kbps(pace_bulk_target_kbps(&state, &session_id, true));
                     if lane
                         .send_message(&SessionMessage::FileTransferChunk {
                             transfer_id: manifest.transfer_id.clone(),
@@ -3117,6 +3178,7 @@ async fn send_file_to_remote(
                         chunks_ok = false;
                         break;
                     }
+                    pacer.pace_bytes(ch.payload.len()).await;
                 }
                 if chunks_ok
                     && lane
@@ -3127,20 +3189,60 @@ async fn send_file_to_remote(
                         })
                         .await
                         .is_ok()
-                    && let Ok(SessionMessage::FileTransferComplete {
-                        transfer_id: tid,
-                        success,
-                        message,
-                    }) = lane.recv_message(Duration::from_secs(5)).await
-                    && tid == manifest.transfer_id
                 {
-                    sent_via_bulk_plane = true;
-                    if !success {
-                        final_status = "failed".to_owned();
-                        result_msg = message
-                            .unwrap_or_else(|| "Remote host rejected file transfer".to_owned());
-                    } else if let Some(m) = message {
-                        result_msg = format!("Saved remotely (Bulk-UDP) at {m}");
+                    for _round in 0..8 {
+                        let (tid, success, message) =
+                            match lane.recv_message(Duration::from_secs(6)).await {
+                                Ok(SessionMessage::FileTransferComplete {
+                                    transfer_id,
+                                    success,
+                                    message,
+                                }) => (transfer_id, success, message),
+                                Ok(_) => continue,
+                                Err(_) => break,
+                            };
+                        if tid != manifest.transfer_id {
+                            continue;
+                        }
+                        if !success
+                            && let Some(ref m) = message
+                            && let Some(csv) = m.strip_prefix("MISSING_CHUNKS:")
+                        {
+                            for part in csv.split(',') {
+                                if let Ok(idx) = part.trim().parse::<usize>()
+                                    && let Some(ch) = chunks.get(idx)
+                                {
+                                    let _ = lane
+                                        .send_message(&SessionMessage::FileTransferChunk {
+                                            transfer_id: manifest.transfer_id.clone(),
+                                            chunk_index: ch.chunk_index,
+                                            uncompressed_len: ch.uncompressed_len,
+                                            chunk_blake3: ch.chunk_blake3,
+                                            compressed: ch.compressed,
+                                            payload: ch.payload.clone(),
+                                        })
+                                        .await;
+                                    pacer.pace_bytes(ch.payload.len()).await;
+                                }
+                            }
+                            let _ = lane
+                                .send_message(&SessionMessage::FileTransferComplete {
+                                    transfer_id: manifest.transfer_id.clone(),
+                                    success: true,
+                                    message: None,
+                                })
+                                .await;
+                            continue;
+                        }
+                        sent_via_bulk_plane = true;
+                        if !success {
+                            final_status = "failed".to_owned();
+                            result_msg = message
+                                .unwrap_or_else(|| "Remote host rejected file transfer".to_owned());
+                        } else if let Some(m) = message {
+                            result_msg = format!("Saved remotely (Bulk-UDP) at {m}");
+                        }
+                        break;
                     }
                 }
             }
@@ -3163,11 +3265,11 @@ async fn send_file_to_remote(
                     })
                     .await?;
 
+                let is_direct = matches!(live.session.path, P2pTransportPath::DirectUdp(_));
+                let mut pacer =
+                    BulkBurstPacer::new(pace_bulk_target_kbps(&state, &session_id, is_direct));
                 for ch in &chunks {
-                    let delay_us = pace_bulk_chunk_delay_us(&state, &session_id, ch.payload.len());
-                    if delay_us > 0 {
-                        tokio::time::sleep(Duration::from_micros(delay_us.min(25_000))).await;
-                    }
+                    pacer.set_target_kbps(pace_bulk_target_kbps(&state, &session_id, is_direct));
                     live.session
                         .send_message(&SessionMessage::FileTransferChunk {
                             transfer_id: manifest.transfer_id.clone(),
@@ -3178,6 +3280,7 @@ async fn send_file_to_remote(
                             payload: ch.payload.clone(),
                         })
                         .await?;
+                    pacer.pace_bytes(ch.payload.len()).await;
                 }
 
                 live.session
@@ -3189,23 +3292,56 @@ async fn send_file_to_remote(
                     .await?;
 
                 let target_tid = manifest.transfer_id.clone();
-                if let Ok(SessionMessage::FileTransferComplete {
-                    success, message, ..
-                }) = live
-                    .recv_matching(
-                        &session_id,
-                        &state.session_chats,
-                        Duration::from_secs(10),
-                        |m| {
-                            matches!(
-                                m,
-                                SessionMessage::FileTransferComplete { transfer_id, .. }
-                                    if *transfer_id == target_tid
-                            )
-                        },
-                    )
-                    .await
-                {
+                for _round in 0..4 {
+                    let Ok(SessionMessage::FileTransferComplete {
+                        success, message, ..
+                    }) = live
+                        .recv_matching(
+                            &session_id,
+                            &state.session_chats,
+                            Duration::from_secs(10),
+                            |m| {
+                                matches!(
+                                    m,
+                                    SessionMessage::FileTransferComplete { transfer_id, .. }
+                                        if *transfer_id == target_tid
+                                )
+                            },
+                        )
+                        .await
+                    else {
+                        break;
+                    };
+                    if !success
+                        && let Some(ref m) = message
+                        && let Some(csv) = m.strip_prefix("MISSING_CHUNKS:")
+                    {
+                        for part in csv.split(',') {
+                            if let Ok(idx) = part.trim().parse::<usize>()
+                                && let Some(ch) = chunks.get(idx)
+                            {
+                                live.session
+                                    .send_message(&SessionMessage::FileTransferChunk {
+                                        transfer_id: manifest.transfer_id.clone(),
+                                        chunk_index: ch.chunk_index,
+                                        uncompressed_len: ch.uncompressed_len,
+                                        chunk_blake3: ch.chunk_blake3,
+                                        compressed: ch.compressed,
+                                        payload: ch.payload.clone(),
+                                    })
+                                    .await?;
+                                pacer.pace_bytes(ch.payload.len()).await;
+                            }
+                        }
+                        live.session
+                            .send_message(&SessionMessage::FileTransferComplete {
+                                transfer_id: manifest.transfer_id.clone(),
+                                success: true,
+                                message: None,
+                            })
+                            .await?;
+                        continue;
+                    }
                     if !success {
                         final_status = "failed".to_owned();
                         result_msg = message
@@ -3213,6 +3349,7 @@ async fn send_file_to_remote(
                     } else if let Some(m) = message {
                         result_msg = format!("Saved remotely at {m}");
                     }
+                    break;
                 }
             }
         }
@@ -3847,51 +3984,45 @@ async fn launch_rdp_session(
         None
     };
 
-    let (connect_host, connect_port, bound_tunnel_port, transport_mode) = if let Some(p2p_sid) =
-        matched_p2p_sid.as_deref()
-    {
-        let remote_host = if device_id_opt.is_some() {
-            "127.0.0.1".to_owned()
+    let (connect_host, connect_port, bound_tunnel_port, transport_mode) =
+        if let Some(p2p_sid) = matched_p2p_sid.as_deref() {
+            let remote_host = if device_id_opt.is_some() {
+                "127.0.0.1".to_owned()
+            } else {
+                host.clone()
+            };
+            let local_port =
+                match bind_local_p2p_tunnel_listener(state.inner(), p2p_sid, remote_host, port, 0)
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        if let Some(ref auto_sid) = auto_opened_p2p_sid {
+                            cleanup_session_resources(state.inner(), auto_sid);
+                        }
+                        return Err(e);
+                    }
+                };
+            (
+                "127.0.0.1".to_owned(),
+                local_port,
+                Some(local_port),
+                RdpTransportMode::P2pTunnel {
+                    peer_device_id: device_id_opt.clone().unwrap_or_else(|| host.clone()),
+                    remote_port: port,
+                },
+            )
         } else {
-            host.clone()
-        };
-        let local_port = match bind_local_p2p_tunnel_listener(
-            state.inner(),
-            p2p_sid,
-            remote_host,
-            port,
-            0,
-        )
-        .await
-        {
-            Ok(p) => p,
-            Err(e) => {
-                if let Some(ref auto_sid) = auto_opened_p2p_sid {
-                    cleanup_session_resources(state.inner(), auto_sid);
-                }
-                return Err(e);
-            }
-        };
-        (
-            "127.0.0.1".to_owned(),
-            local_port,
-            Some(local_port),
-            RdpTransportMode::P2pTunnel {
-                peer_device_id: device_id_opt.clone().unwrap_or_else(|| host.clone()),
-                remote_port: port,
-            },
-        )
-    } else {
-        (
-            host.clone(),
-            port,
-            None,
-            RdpTransportMode::DirectLan {
-                host: host.clone(),
+            (
+                host.clone(),
                 port,
-            },
-        )
-    };
+                None,
+                RdpTransportMode::DirectLan {
+                    host: host.clone(),
+                    port,
+                },
+            )
+        };
 
     let pw_opt = password.filter(|p| !p.is_empty());
     if let Some(pw) = pw_opt
@@ -4234,10 +4365,11 @@ async fn open_pty_session(
     rows: u16,
 ) -> Result<String, String> {
     let app_state = Arc::clone(state.inner());
-    let id = tokio::task::spawn_blocking(move || app_state.pty_manager.spawn_shell(cols, rows, None))
-        .await
-        .map_err(|e| format!("failed to join PTY spawn task: {e}"))?
-        .map_err(|e| e.to_string())?;
+    let id =
+        tokio::task::spawn_blocking(move || app_state.pty_manager.spawn_shell(cols, rows, None))
+            .await
+            .map_err(|e| format!("failed to join PTY spawn task: {e}"))?
+            .map_err(|e| e.to_string())?;
     state.ssh_records.lock().insert(
         id.clone(),
         SshMonitorEntry {
@@ -4795,7 +4927,9 @@ fn spawn_embedded_host_worker(state: Arc<AppState>) {
             .await
             .is_ok()
         {
-            tracing::info!("External omnidesk-service daemon detected via local IPC; skipping embedded host");
+            tracing::info!(
+                "External omnidesk-service daemon detected via local IPC; skipping embedded host"
+            );
             return;
         }
 
@@ -4806,8 +4940,7 @@ fn spawn_embedded_host_worker(state: Arc<AppState>) {
             let settings = state.settings.read().clone();
             let (console_url, access_token, group_hash, user_id) =
                 read_persisted_account_session(&state);
-            *state.active_account_identity.write() =
-                user_id.map(|uid| (console_url.clone(), uid));
+            *state.active_account_identity.write() = user_id.map(|uid| (console_url.clone(), uid));
             *state.live_console_token.write() = access_token.clone().unwrap_or_default();
             let shared_access_token = access_token
                 .as_ref()
@@ -4963,10 +5096,7 @@ async fn begin_browser_auth(
     let console_home = base.clone();
     tauri::async_runtime::spawn(async move {
         let deadline = Instant::now() + Duration::from_secs(600);
-        loop {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
             let accept_res = tokio::time::timeout(remaining, listener.accept()).await;
             let Ok(Ok((mut stream, _))) = accept_res else {
                 break;

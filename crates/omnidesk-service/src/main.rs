@@ -121,7 +121,6 @@ struct Cli {
     auto_lock_on_disconnect: bool,
 }
 
-
 impl Cli {
     fn to_host_config(&self) -> HostDaemonConfig {
         HostDaemonConfig {
@@ -176,10 +175,10 @@ async fn run_pair(cli: &Cli) -> Result<(), String> {
     Err("Pairing timed out after 180 seconds".into())
 }
 
-
 async fn run_connect(cli: &Cli, target_device_id: &str) -> Result<(), String> {
     let (sk, _vk, my_id) = load_or_generate_device_identity(&cli.data_dir)?;
-    let resolved = resolve_console_node(&cli.to_host_config(), &format!("omnidesk-ctrl-{my_id}")).await?;
+    let resolved =
+        resolve_console_node(&cli.to_host_config(), &format!("omnidesk-ctrl-{my_id}")).await?;
     let node = resolved.node;
     let group_hash = resolved.group_hash;
     println!(
@@ -318,7 +317,8 @@ async fn run_connect(cli: &Cli, target_device_id: &str) -> Result<(), String> {
 
 async fn run_rdp_tunnel(cli: &Cli, target_device_id: &str) -> Result<(), String> {
     let (sk, _vk, my_id) = load_or_generate_device_identity(&cli.data_dir)?;
-    let resolved = resolve_console_node(&cli.to_host_config(), &format!("omnidesk-rdp-{my_id}")).await?;
+    let resolved =
+        resolve_console_node(&cli.to_host_config(), &format!("omnidesk-rdp-{my_id}")).await?;
     let node = resolved.node;
     let group_hash = resolved.group_hash;
     let listener = TcpListener::bind(("127.0.0.1", cli.local_port))
