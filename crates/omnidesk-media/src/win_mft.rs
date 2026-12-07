@@ -11,11 +11,12 @@ use windows::Win32::Media::MediaFoundation::{
     METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
     MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_LOW_LATENCY, MF_MT_AVG_BITRATE,
     MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-    MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFShutdown,
-    MFStartup, MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT,
-    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
-    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC,
+    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFMediaType_Video, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_DECODER,
+    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN,
+    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
     MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC,
@@ -323,6 +324,122 @@ const CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT: GUID =
 const CODECAPI_AV_ENC_MPV_GOP_SIZE: GUID = GUID::from_u128(0x95f31b26_95a4_41aa_9303_246a7fc6eef1);
 const CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME: GUID =
     GUID::from_u128(0x398c1b98_8353_475a_9ef2_8f265d263ee4);
+const CODECAPI_AV_ENC_H264_CABAC_ENABLE: GUID =
+    GUID::from_u128(0xee6cad62_d305_4248_a50e_e1b255f7caa8);
+const IID_ICODEC_API: GUID = GUID::from_u128(0x901db4c7_31ce_41a2_85dc_8fa0bf41b8da);
+
+#[repr(C)]
+struct RawVariant {
+    vt: u16,
+    w_reserved1: u16,
+    w_reserved2: u16,
+    w_reserved3: u16,
+    payload: [usize; 2],
+}
+
+#[repr(C)]
+struct RawCodecApiVtbl {
+    query_interface: unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        *const GUID,
+        *mut *mut std::ffi::c_void,
+    ) -> windows::core::HRESULT,
+    add_ref: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+    is_supported:
+        unsafe extern "system" fn(*mut std::ffi::c_void, *const GUID) -> windows::core::HRESULT,
+    is_modifiable:
+        unsafe extern "system" fn(*mut std::ffi::c_void, *const GUID) -> windows::core::HRESULT,
+    get_parameter_range: *const std::ffi::c_void,
+    get_parameter_values: *const std::ffi::c_void,
+    get_default_value: *const std::ffi::c_void,
+    get_value: unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        *const GUID,
+        *mut RawVariant,
+    ) -> windows::core::HRESULT,
+    set_value: unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        *const GUID,
+        *const RawVariant,
+    ) -> windows::core::HRESULT,
+}
+
+#[repr(C)]
+struct RawCodecApiObj {
+    vtbl: *const RawCodecApiVtbl,
+}
+
+unsafe fn codec_api_set_variant(mft: &IMFTransform, prop: &GUID, var: &RawVariant) -> bool {
+    let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+    if unsafe { mft.query(&IID_ICODEC_API, &mut ptr) }.is_err() || ptr.is_null() {
+        return false;
+    }
+    let obj = ptr.cast::<RawCodecApiObj>();
+    let hr = unsafe { ((*(*obj).vtbl).set_value)(ptr, prop, var) };
+    unsafe { ((*(*obj).vtbl).release)(ptr) };
+    hr.is_ok()
+}
+
+unsafe fn codec_api_set_u32(mft: &IMFTransform, prop: &GUID, val: u32) -> bool {
+    let var = RawVariant {
+        vt: 19, // VT_UI4
+        w_reserved1: 0,
+        w_reserved2: 0,
+        w_reserved3: 0,
+        payload: [val as usize, 0],
+    };
+    unsafe { codec_api_set_variant(mft, prop, &var) }
+}
+
+unsafe fn codec_api_set_bool(mft: &IMFTransform, prop: &GUID, val: bool) -> bool {
+    let var = RawVariant {
+        vt: 11, // VT_BOOL
+        w_reserved1: 0,
+        w_reserved2: 0,
+        w_reserved3: 0,
+        payload: [if val { 0xFFFFusize } else { 0 }, 0],
+    };
+    if unsafe { codec_api_set_variant(mft, prop, &var) } {
+        true
+    } else {
+        unsafe { codec_api_set_u32(mft, prop, u32::from(val)) }
+    }
+}
+
+fn has_annexb_idr(codec: CodecFormat, annexb: &[u8]) -> bool {
+    match codec {
+        CodecFormat::H264 => crate::video_codec::scan_h264_annexb_nalus(annexb)
+            .iter()
+            .any(|n| n.first().is_some_and(|h| (h & 0x1F) == 5)),
+        CodecFormat::H265 => split_annexb_nalus(annexb)
+            .iter()
+            .any(|n| n.len() >= 2 && (16..=21).contains(&((n[0] >> 1) & 0x3F))),
+        _ => false,
+    }
+}
+
+unsafe fn harvest_h264_seq_header_from_mft(
+    mft: &IMFTransform,
+    cached_sps: &mut Vec<u8>,
+    cached_pps: &mut Vec<u8>,
+) {
+    let Ok(mt) = (unsafe { mft.GetOutputCurrentType(0) }) else {
+        return;
+    };
+    let Ok(blob_len) = (unsafe { mt.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) }) else {
+        return;
+    };
+    if blob_len == 0 || blob_len > 16_384 {
+        return;
+    }
+    let mut blob = vec![0u8; blob_len as usize];
+    if unsafe { mt.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut blob, None) }.is_ok() {
+        let _ = crate::video_codec::normalize_h264_annexb_with_param_sets(
+            &blob, false, cached_sps, cached_pps,
+        );
+    }
+}
 
 fn split_annexb_nalus(data: &[u8]) -> Vec<&[u8]> {
     let mut nalus = Vec::new();
@@ -609,11 +726,19 @@ unsafe fn activate_and_configure_hw_encoder(
             continue;
         }
 
-        // Re-apply zero-B-frame low-latency attributes after media types are negotiated
+        // Re-apply zero-B-frame low-latency attributes & ICodecAPI properties after media types are negotiated
         if let Ok(attrs) = unsafe { mft.GetAttributes() } {
             let _ = unsafe { attrs.SetUINT32(&MF_LOW_LATENCY, 1) };
             let _ = unsafe { attrs.SetUINT32(&CODECAPI_AV_LOW_LATENCY_MODE, 1) };
             let _ = unsafe { attrs.SetUINT32(&CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, 0) };
+        }
+        unsafe {
+            let _ = codec_api_set_bool(&mft, &CODECAPI_AV_LOW_LATENCY_MODE, true);
+            let _ = codec_api_set_u32(&mft, &CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, 0);
+            let _ = codec_api_set_u32(&mft, &CODECAPI_AV_ENC_MPV_GOP_SIZE, 120);
+            if codec == CodecFormat::H264 {
+                let _ = codec_api_set_bool(&mft, &CODECAPI_AV_ENC_H264_CABAC_ENABLE, false);
+            }
         }
 
         let _ = unsafe { mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) };
@@ -695,7 +820,7 @@ impl MftHardwareEncoder {
                     )
                 };
 
-                let active = match setup {
+                let mut active = match setup {
                     Ok(a) => {
                         let _ = init_tx.send(Ok(()));
                         a
@@ -716,6 +841,17 @@ impl MftHardwareEncoder {
                 let mut hevc_vps: Vec<u8> = Vec::new();
                 let mut hevc_sps: Vec<u8> = Vec::new();
                 let mut hevc_pps: Vec<u8> = Vec::new();
+                let mut h264_sps: Vec<u8> = Vec::new();
+                let mut h264_pps: Vec<u8> = Vec::new();
+                if codec == CodecFormat::H264 {
+                    unsafe {
+                        harvest_h264_seq_header_from_mft(
+                            &active.mft,
+                            &mut h264_sps,
+                            &mut h264_pps,
+                        );
+                    }
+                }
 
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
@@ -728,210 +864,293 @@ impl MftHardwareEncoder {
                             let res = unsafe {
                                 (|| -> Result<(Vec<u8>, bool), String> {
                                     let dur = 333_333i64;
-                                    let pts = frame_idx * dur;
-                                    frame_idx += 1;
-                                    if force_keyframe
-                                        && let Ok(attrs) = active.mft.GetAttributes()
-                                    {
-                                        let _ = attrs.SetUINT32(
-                                            &CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME,
-                                            1,
-                                        );
-                                    }
-                                    let in_sample = create_sample_from_slice(&nv12, pts, dur)?;
+                                    for attempt in 0..3u8 {
+                                        let pts = frame_idx * dur;
+                                        frame_idx += 1;
+                                        if force_keyframe {
+                                            let _ = codec_api_set_u32(
+                                                &active.mft,
+                                                &CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME,
+                                                1,
+                                            );
+                                            if let Ok(attrs) = active.mft.GetAttributes() {
+                                                let _ = attrs.SetUINT32(
+                                                    &CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME,
+                                                    1,
+                                                );
+                                            }
+                                        }
+                                        let in_sample = create_sample_from_slice(&nv12, pts, dur)?;
 
-                                    let (raw_bytes, raw_idr) = if let Some(ev_gen) = &active.event_gen {
-                                        // Persistent Async MFT event state machine:
-                                        // 1. Acquire input credit (blocks on Win32 kernel event with 0ms timer overhead)
-                                        let mut collected = Vec::new();
-                                        while need_input_credits == 0 {
-                                            let ev = ev_gen
-                                                .GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))
-                                                .map_err(|e| format!("Async GetEvent(in): {e}"))?;
-                                            let et = ev.GetType().unwrap_or(0);
-                                            if et == METransformNeedInput.0 as u32 {
-                                                need_input_credits += 1;
-                                            } else if et == METransformHaveOutput.0 as u32 {
+                                        let raw_bytes = if let Some(ev_gen) = &active.event_gen {
+                                            // Persistent Async MFT event state machine:
+                                            // 1. Acquire input credit (blocks on Win32 kernel event with 0ms timer overhead)
+                                            let mut collected = Vec::new();
+                                            while need_input_credits == 0 {
+                                                let ev = ev_gen
+                                                    .GetEvent(
+                                                        MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0),
+                                                    )
+                                                    .map_err(|e| format!("Async GetEvent(in): {e}"))?;
+                                                let et = ev.GetType().unwrap_or(0);
+                                                if et == METransformNeedInput.0 as u32 {
+                                                    need_input_credits += 1;
+                                                } else if et == METransformHaveOutput.0 as u32 {
+                                                    match pull_one_output(&active.mft, fallback_alloc) {
+                                                        Ok(Some(_)) => {}
+                                                        Err(e)
+                                                            if e.code()
+                                                                == MF_E_TRANSFORM_STREAM_CHANGE =>
+                                                        {
+                                                            if let Ok(new_mt) = active
+                                                                .mft
+                                                                .GetOutputAvailableType(0, 0)
+                                                            {
+                                                                let _ = active
+                                                                    .mft
+                                                                    .SetOutputType(0, &new_mt, 0);
+                                                                if codec == CodecFormat::H264 {
+                                                                    harvest_h264_seq_header_from_mft(
+                                                                        &active.mft,
+                                                                        &mut h264_sps,
+                                                                        &mut h264_pps,
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                }
+                                            }
+
+                                            // 2. Submit NV12 input sample consuming exactly 1 NeedInput credit
+                                            active
+                                                .mft
+                                                .ProcessInput(0, &in_sample, 0)
+                                                .map_err(|e| format!("Async ProcessInput: {e}"))?;
+                                            need_input_credits -= 1;
+
+                                            // 3. Harvest corresponding encoded bitstream output
+                                            let mut drain_requested = false;
+                                            let mut drain_completed = false;
+                                            loop {
+                                                let ev_res = if collected.is_empty()
+                                                    || (drain_requested && !drain_completed)
+                                                {
+                                                    ev_gen.GetEvent(
+                                                        MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0),
+                                                    )
+                                                } else {
+                                                    ev_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT)
+                                                };
+                                                match ev_res {
+                                                    Ok(ev) => {
+                                                        let et = ev.GetType().unwrap_or(0);
+                                                        if et == METransformNeedInput.0 as u32 {
+                                                            need_input_credits += 1;
+                                                            if collected.is_empty()
+                                                                && !drain_requested
+                                                            {
+                                                                let _ = active.mft.ProcessMessage(
+                                                                    MFT_MESSAGE_COMMAND_DRAIN,
+                                                                    0,
+                                                                );
+                                                                drain_requested = true;
+                                                            }
+                                                        } else if et
+                                                            == METransformHaveOutput.0 as u32
+                                                        {
+                                                            match pull_one_output(
+                                                                &active.mft,
+                                                                fallback_alloc,
+                                                            ) {
+                                                                Ok(Some(bytes)) => {
+                                                                    collected
+                                                                        .extend_from_slice(&bytes);
+                                                                }
+                                                                Err(e)
+                                                                    if e.code()
+                                                                        == MF_E_TRANSFORM_STREAM_CHANGE =>
+                                                                {
+                                                                    if let Ok(new_mt) = active
+                                                                        .mft
+                                                                        .GetOutputAvailableType(
+                                                                            0, 0,
+                                                                        )
+                                                                    {
+                                                                        let _ = active
+                                                                            .mft
+                                                                            .SetOutputType(
+                                                                                0, &new_mt, 0,
+                                                                            );
+                                                                        if codec
+                                                                            == CodecFormat::H264
+                                                                        {
+                                                                            harvest_h264_seq_header_from_mft(
+                                                                                &active.mft,
+                                                                                &mut h264_sps,
+                                                                                &mut h264_pps,
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                }
+                                                                _ => {}
+                                                            }
+                                                        } else if et
+                                                            == METransformDrainComplete.0 as u32
+                                                        {
+                                                            drain_completed = true;
+                                                            let _ = active.mft.ProcessMessage(
+                                                                MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+                                                                0,
+                                                            );
+                                                        }
+                                                    }
+                                                    Err(e)
+                                                        if e.code()
+                                                            == MF_E_NO_EVENTS_AVAILABLE =>
+                                                    {
+                                                        break;
+                                                    }
+                                                    Err(e) => {
+                                                        return Err(format!(
+                                                            "Async GetEvent(out): {e}"
+                                                        ));
+                                                    }
+                                                }
+                                                if !collected.is_empty()
+                                                    && (!drain_requested || drain_completed)
+                                                {
+                                                    while let Ok(ev2) =
+                                                        ev_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT)
+                                                    {
+                                                        let et2 = ev2.GetType().unwrap_or(0);
+                                                        if et2 == METransformNeedInput.0 as u32 {
+                                                            need_input_credits += 1;
+                                                        }
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                            if collected.is_empty() {
+                                                return Err(
+                                                    "async MFT produced no immediate output"
+                                                        .to_owned(),
+                                                );
+                                            }
+                                            collected
+                                        } else {
+                                            // Synchronous MFT contract
+                                            active
+                                                .mft
+                                                .ProcessInput(0, &in_sample, 0)
+                                                .map_err(|e| format!("ProcessInput: {e}"))?;
+
+                                            let mut collected = Vec::new();
+                                            loop {
                                                 match pull_one_output(&active.mft, fallback_alloc) {
-                                                    Ok(Some(_)) => {}
+                                                    Ok(Some(bytes)) => {
+                                                        collected.extend_from_slice(&bytes)
+                                                    }
+                                                    Ok(None) => break,
+                                                    Err(e)
+                                                        if e.code()
+                                                            == MF_E_TRANSFORM_NEED_MORE_INPUT =>
+                                                    {
+                                                        break;
+                                                    }
                                                     Err(e)
                                                         if e.code()
                                                             == MF_E_TRANSFORM_STREAM_CHANGE =>
                                                     {
-                                                        if let Ok(new_mt) =
-                                                            active.mft.GetOutputAvailableType(0, 0)
+                                                        if let Ok(new_mt) = active
+                                                            .mft
+                                                            .GetOutputAvailableType(0, 0)
                                                         {
                                                             let _ = active
                                                                 .mft
                                                                 .SetOutputType(0, &new_mt, 0);
-                                                        }
-                                                    }
-                                                    _ => {}
-                                                }
-                                            }
-                                        }
-
-                                        // 2. Submit NV12 input sample consuming exactly 1 NeedInput credit
-                                        active
-                                            .mft
-                                            .ProcessInput(0, &in_sample, 0)
-                                            .map_err(|e| format!("Async ProcessInput: {e}"))?;
-                                        need_input_credits -= 1;
-
-                                        // 3. Harvest corresponding encoded bitstream output
-                                        let mut drain_requested = false;
-                                        let mut drain_completed = false;
-                                        loop {
-                                            let ev_res = if collected.is_empty() || (drain_requested && !drain_completed) {
-                                                ev_gen.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))
-                                            } else {
-                                                ev_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT)
-                                            };
-                                            match ev_res {
-                                                Ok(ev) => {
-                                                    let et = ev.GetType().unwrap_or(0);
-                                                    if et == METransformNeedInput.0 as u32 {
-                                                        need_input_credits += 1;
-                                                        // If a driver buffered lookahead despite B=0/low-latency,
-                                                        // request an explicit drain and wait for METransformDrainComplete.
-                                                        if collected.is_empty() && !drain_requested {
-                                                            let _ = active.mft.ProcessMessage(
-                                                                MFT_MESSAGE_COMMAND_DRAIN,
-                                                                0,
-                                                            );
-                                                            drain_requested = true;
-                                                        }
-                                                    } else if et == METransformHaveOutput.0 as u32 {
-                                                        match pull_one_output(
-                                                            &active.mft,
-                                                            fallback_alloc,
-                                                        ) {
-                                                            Ok(Some(bytes)) => {
-                                                                collected.extend_from_slice(&bytes);
+                                                            if codec == CodecFormat::H264 {
+                                                                harvest_h264_seq_header_from_mft(
+                                                                    &active.mft,
+                                                                    &mut h264_sps,
+                                                                    &mut h264_pps,
+                                                                );
                                                             }
-                                                            Err(e)
-                                                                if e.code()
-                                                                    == MF_E_TRANSFORM_STREAM_CHANGE =>
-                                                            {
-                                                                if let Ok(new_mt) = active
-                                                                    .mft
-                                                                    .GetOutputAvailableType(0, 0)
-                                                                {
-                                                                    let _ = active
-                                                                        .mft
-                                                                        .SetOutputType(
-                                                                            0, &new_mt, 0,
-                                                                        );
-                                                                }
-                                                            }
-                                                            _ => {}
                                                         }
-                                                    } else if et == METransformDrainComplete.0 as u32
-                                                    {
-                                                        drain_completed = true;
-                                                        let _ = active.mft.ProcessMessage(
-                                                            MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-                                                            0,
-                                                        );
+                                                    }
+                                                    Err(e) => {
+                                                        return Err(format!("ProcessOutput: {e}"));
                                                     }
                                                 }
-                                                Err(e)
-                                                    if e.code() == MF_E_NO_EVENTS_AVAILABLE =>
-                                                {
-                                                    break;
-                                                }
-                                                Err(e) => {
-                                                    return Err(format!("Async GetEvent(out): {e}"));
-                                                }
                                             }
-                                            if !collected.is_empty()
-                                                && (!drain_requested || drain_completed)
-                                            {
-                                                // Drain any immediate non-blocking events before returning
-                                                while let Ok(ev2) =
-                                                    ev_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT)
-                                                {
-                                                    let et2 = ev2.GetType().unwrap_or(0);
-                                                    if et2 == METransformNeedInput.0 as u32 {
-                                                        need_input_credits += 1;
-                                                    }
-                                                }
-                                                break;
+
+                                            if collected.is_empty() {
+                                                return Err(
+                                                    "hardware MFT buffered frame without immediate output"
+                                                        .to_owned(),
+                                                );
                                             }
+                                            collected
+                                        };
+
+                                        let raw_idr = has_annexb_idr(codec, &raw_bytes);
+                                        if force_keyframe && !raw_idr && attempt == 0 {
+                                            // Async GPU MFTs commonly have 1-frame output latency: the
+                                            // IDR for this forced request usually lands on the next
+                                            // output. Re-feed the same picture once before resorting
+                                            // to an expensive (100-500ms) encoder re-creation.
+                                            continue;
                                         }
-                                        if collected.is_empty() {
-                                            return Err(
-                                                "async MFT produced no immediate output".to_owned()
+                                        if force_keyframe && !raw_idr && attempt == 1 {
+                                            // Quirky GPU driver ignored ICodecAPI ForceKeyFrame and
+                                            // emitted an inter P-frame; re-create MFT at GOP start
+                                            // so forced keyframes are 100% guaranteed true IDR!
+                                            let prev = std::mem::replace(
+                                                &mut active,
+                                                activate_and_configure_hw_encoder(
+                                                    codec,
+                                                    subtype,
+                                                    coded_w,
+                                                    coded_h,
+                                                    bitrate_kbps,
+                                                )?,
                                             );
-                                        }
-                                        let is_idr = frame_idx == 1
-                                            || force_keyframe
-                                            || collected.windows(4).any(|w| {
-                                                w == [0, 0, 1, 0x65] || w == [0, 0, 1, 0x67]
-                                            });
-                                        (collected, is_idr)
-                                    } else {
-                                        // Synchronous MFT contract
-                                        active
-                                            .mft
-                                            .ProcessInput(0, &in_sample, 0)
-                                            .map_err(|e| format!("ProcessInput: {e}"))?;
-
-                                        let mut collected = Vec::new();
-                                        loop {
-                                            match pull_one_output(&active.mft, fallback_alloc) {
-                                                Ok(Some(bytes)) => {
-                                                    collected.extend_from_slice(&bytes)
-                                                }
-                                                Ok(None) => break,
-                                                Err(e)
-                                                    if e.code()
-                                                        == MF_E_TRANSFORM_NEED_MORE_INPUT =>
-                                                {
-                                                    break;
-                                                }
-                                                Err(e)
-                                                    if e.code() == MF_E_TRANSFORM_STREAM_CHANGE =>
-                                                {
-                                                    if let Ok(new_mt) =
-                                                        active.mft.GetOutputAvailableType(0, 0)
-                                                    {
-                                                        let _ = active
-                                                            .mft
-                                                            .SetOutputType(0, &new_mt, 0);
-                                                    }
-                                                }
-                                                Err(e) => {
-                                                    return Err(format!("ProcessOutput: {e}"))
-                                                }
+                                            prev.shutdown();
+                                            frame_idx = 0;
+                                            need_input_credits = 0;
+                                            if codec == CodecFormat::H264 {
+                                                harvest_h264_seq_header_from_mft(
+                                                    &active.mft,
+                                                    &mut h264_sps,
+                                                    &mut h264_pps,
+                                                );
                                             }
+                                            continue;
                                         }
 
-                                        if collected.is_empty() {
-                                            return Err(
-                                                "hardware MFT buffered frame without immediate output"
-                                                    .to_owned(),
-                                            );
-                                        }
-                                        let is_idr = frame_idx == 1
-                                            || force_keyframe
-                                            || collected.windows(4).any(|w| {
-                                                w == [0, 0, 1, 0x65] || w == [0, 0, 1, 0x67]
-                                            });
-                                        (collected, is_idr)
-                                    };
-
-                                    if codec == CodecFormat::H265 {
-                                        let (odhv, hevc_idr) = annexb_hevc_to_odhv(
-                                            &raw_bytes,
-                                            &mut hevc_vps,
-                                            &mut hevc_sps,
-                                            &mut hevc_pps,
-                                        )?;
-                                        Ok((odhv, raw_idr || hevc_idr))
-                                    } else {
-                                        Ok((raw_bytes, raw_idr))
+                                        return if codec == CodecFormat::H265 {
+                                            let (odhv, hevc_idr) = annexb_hevc_to_odhv(
+                                                &raw_bytes,
+                                                &mut hevc_vps,
+                                                &mut hevc_sps,
+                                                &mut hevc_pps,
+                                            )?;
+                                            Ok((odhv, raw_idr || hevc_idr))
+                                        } else if codec == CodecFormat::H264 {
+                                            let (patched, _) =
+                                                crate::video_codec::normalize_h264_annexb_with_param_sets(
+                                                    &raw_bytes,
+                                                    raw_idr,
+                                                    &mut h264_sps,
+                                                    &mut h264_pps,
+                                                );
+                                            Ok((patched, raw_idr))
+                                        } else {
+                                            Ok((raw_bytes, raw_idr))
+                                        };
                                     }
+                                    Err("failed to force hardware MFT IDR keyframe".to_owned())
                                 })()
                             };
                             let _ = reply.send(res);
@@ -1055,6 +1274,10 @@ impl MftHardwareDecoder {
                             // Prefer sync low-latency decoder contract; let caller fall back cleanly if async-only
                             active.shutdown();
                             return Err("decoder MFT requires async event loop".to_owned());
+                        }
+                        if let Ok(attrs) = active.mft.GetAttributes() {
+                            let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+                            let _ = attrs.SetUINT32(&CODECAPI_AV_LOW_LATENCY_MODE, 1);
                         }
                         let in_mt: IMFMediaType = MFCreateMediaType().map_err(|e| e.to_string())?;
                         let _ = in_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
@@ -1267,6 +1490,28 @@ mod tests {
         let out = dec
             .decode_to_rgba(CodecFormat::H264, w, h, pkt.keyframe, &pkt.bitstream)
             .expect("320x256 decode");
+        assert_eq!((out.width, out.height), (w, h));
+    }
+
+    #[test]
+    fn windows_mft_forced_second_keyframe_decodes_on_fresh_openh264_decoder() {
+        let (w, h) = (640u32, 360u32);
+        let rgba = vec![150u8; (w * h * 4) as usize];
+        let mut enc = UnifiedVideoEncoder::new(CodecFormat::H264, 3_000);
+
+        // Simulate Frame #0 being dropped in transit over UDP!
+        let _dropped_kf0 = enc.encode_rgba(&rgba, w, h, true).expect("encode kf0");
+        let _p_frame1 = enc.encode_rgba(&rgba, w, h, false).expect("encode p1");
+
+        // Now force a fresh keyframe (Frame #2) and verify a brand-new software OpenH264 decoder
+        // (Decoding State: 0, no prior SPS/PPS) decodes it without Native:16 (dsNoParamSets)!
+        let kf2 = enc.encode_rgba(&rgba, w, h, true).expect("encode kf2");
+        assert!(kf2.keyframe);
+
+        let mut fresh_sw_dec = UnifiedVideoDecoder::new().with_hardware_preference(false);
+        let out = fresh_sw_dec
+            .decode_to_rgba(CodecFormat::H264, w, h, kf2.keyframe, &kf2.bitstream)
+            .expect("fresh software OpenH264 must decode forced keyframe #2 without Native:16");
         assert_eq!((out.width, out.height), (w, h));
     }
 

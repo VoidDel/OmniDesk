@@ -837,14 +837,18 @@ export const useApp = create<AppStore>((set, get) => ({
 
   startRemoteSession: async (targetId, accessCode, connectionMode) => {
     get().markUserActivity();
-    const { consoleUrl, accountToken, accountUser, notify } = get();
+    const { consoleUrl, accountToken, accountUser, accountDevices, notify } = get();
+    const cleanId = targetId.replace(/\s+/g, '');
+    const matchedDevice = accountDevices.find(
+      (d) => d.deviceId.replace(/\s+/g, '') === cleanId && !d.revoked,
+    );
     const sessionId = await api.openRemoteSession(targetId, accessCode, {
       consoleUrl,
       accessToken: accountToken ?? undefined,
       groupHashHex: accountUser?.groupHashHex ?? undefined,
       connectionMode,
+      preferredNodeId: matchedDevice?.connectedNodeId ?? undefined,
     });
-    const cleanId = targetId.replace(/\s+/g, '');
     get().recordRecentConnection({
       alias: cleanId,
       protocol: 'desk',

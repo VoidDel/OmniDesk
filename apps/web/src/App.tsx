@@ -1,5 +1,6 @@
 import '@xterm/xterm/css/xterm.css';
 
+import appIcon from '@icons/app-icon.svg';
 import {
   BrowserRemoteSessionClient,
   WebCodecsCanvasPlayer,
@@ -689,23 +690,58 @@ export function App() {
     try {
       const resolved = await resolveNodeWsSessionUrl(serverEndpoint);
       setNodes(resolved.nodes);
-      const client = new BrowserRemoteSessionClient({
-        onDisconnect: (reason) => {
-          setSession(null);
-          setConnectError(reason);
-        },
-      });
       const initialCodec: WireCodecFormat = hwCodecs.length > 0 ? codec : 'tilelz4';
-      const info = await client.connect({
-        wsSessionUrl: resolved.primary.wsSessionUrl,
-        nodePubkeyHex: resolved.primary.nodePubkeyHex || null,
-        targetDeviceId: parsed.target,
-        accessCode: accessCode.trim() || null,
-        initialCodec,
-      });
-      setDisplays(info.displays);
-      setCodec(info.negotiatedCodec);
-      setSession(client);
+      const candidateNodes =
+        resolved.nodes.length > 0
+          ? [
+              resolved.primary,
+              ...resolved.nodes.filter((n) => n.nodeId !== resolved.primary.nodeId),
+            ]
+          : [resolved.primary];
+
+      let connectedClient: BrowserRemoteSessionClient | null = null;
+      let connectedInfo: Awaited<ReturnType<BrowserRemoteSessionClient['connect']>> | null = null;
+      let lastErr: unknown = null;
+
+      for (let i = 0; i < candidateNodes.length; i++) {
+        const cand = candidateNodes[i]!;
+        const attemptClient = new BrowserRemoteSessionClient({
+          onDisconnect: (reason) => {
+            setSession(null);
+            setConnectError(reason);
+          },
+        });
+        try {
+          connectedInfo = await attemptClient.connect({
+            wsSessionUrl: cand.wsSessionUrl,
+            nodePubkeyHex: cand.nodePubkeyHex || null,
+            targetDeviceId: parsed.target,
+            accessCode: accessCode.trim() || null,
+            initialCodec,
+          });
+          connectedClient = attemptClient;
+          break;
+        } catch (err) {
+          attemptClient.close();
+          lastErr = err;
+          const msg = err instanceof Error ? err.message : String(err);
+          const shouldFailover =
+            i + 1 < candidateNodes.length &&
+            (msg.includes('PEER_OFFLINE') ||
+              msg.includes('NODE_DRAINING') ||
+              msg.includes('timed out') ||
+              msg.includes('WebSocket'));
+          if (!shouldFailover) {
+            throw err;
+          }
+        }
+      }
+      if (!connectedClient || !connectedInfo) {
+        throw lastErr instanceof Error ? lastErr : new Error('Target device is offline');
+      }
+      setDisplays(connectedInfo.displays);
+      setCodec(connectedInfo.negotiatedCodec);
+      setSession(connectedClient);
       if (parsed.protocol === 'ssh') {
         setSection('terminal');
       } else {
@@ -727,6 +763,7 @@ export function App() {
     <div className="window">
       <aside className="sidebar">
         <div className="sb-top">
+          <img className="logo" src={appIcon} width={22} height={22} alt="" draggable={false} />
           <span className="brandname">
             OmniDesk Web<span className="ver">{__APP_VERSION__}</span>
           </span>

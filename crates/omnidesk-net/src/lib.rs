@@ -28,11 +28,13 @@ pub use p2p_session::{
     CLIENT_USER_AGENT, ConsoleAuthSession, ConsoleNetClient, DEFAULT_CONSOLE_URL,
     DIRECT_E2EE_MAGIC, DiscoveredSignalNode, EncryptedUdpPeerSession, HostAuthPolicy,
     LocalWsUdpBridge, P2pTransportPath, accept_incoming_p2p_session,
-    accept_incoming_p2p_session_with_keepalive, accept_incoming_p2p_session_with_relay,
-    authenticate_client_session, authenticate_host_session, bind_tuned_udp_socket,
-    connect_to_remote_host, connect_to_remote_host_with_mode, load_or_generate_access_code,
-    load_or_generate_device_identity, probe_nat_profile, probe_stun_echo,
-    register_with_signal_server, register_with_signal_server_with_options,
+    accept_incoming_p2p_session_multi_node, accept_incoming_p2p_session_with_keepalive,
+    accept_incoming_p2p_session_with_relay, authenticate_client_session, authenticate_host_session,
+    bind_tuned_udp_socket, connect_to_remote_host, connect_to_remote_host_across_nodes,
+    connect_to_remote_host_via_tcp_ws, connect_to_remote_host_with_mode, is_routed_via_tun_proxy,
+    load_or_generate_access_code, load_or_generate_device_identity, probe_nat_profile,
+    probe_stun_echo, register_with_signal_server, register_with_signal_server_with_options,
+    should_failover_signal_node,
 };
 pub use peer_relay::{BlindPeerRelayNode, RelayProvider};
 pub use punch::{

@@ -15,13 +15,12 @@ use omnidesk_media::{
 #[cfg(not(unix))]
 use omnidesk_net::DEFAULT_WINDOWS_IPC_ADDR;
 use omnidesk_net::{
-    BlindPeerRelayNode, BulkBurstPacer, BulkUdpLane, ConsoleNetClient, DaemonControllerInfo,
-    DaemonIpcEnvelope, DaemonIpcRequest, DaemonIpcResponse, DaemonPendingConsent,
-    DaemonStatusSnapshot, DaemonTransferInfo, EncryptedUdpPeerSession, HostAuthPolicy,
-    LocalWsUdpBridge, NodeScheduler, P2pTransportPath, accept_incoming_p2p_session_with_keepalive,
-    authenticate_host_session, load_or_generate_access_code, load_or_generate_device_identity,
-    load_or_generate_ipc_token, local_ip_facing_peer, probe_nat_profile,
-    register_with_signal_server_with_options, resolve_peer_bulk_addr, verify_ipc_token,
+    BulkBurstPacer, BulkUdpLane, ConsoleNetClient, DaemonControllerInfo, DaemonIpcEnvelope,
+    DaemonIpcRequest, DaemonIpcResponse, DaemonPendingConsent, DaemonStatusSnapshot,
+    DaemonTransferInfo, EncryptedUdpPeerSession, HostAuthPolicy, NodeScheduler, P2pTransportPath,
+    accept_incoming_p2p_session_multi_node, authenticate_host_session,
+    load_or_generate_access_code, load_or_generate_device_identity, load_or_generate_ipc_token,
+    local_ip_facing_peer, resolve_peer_bulk_addr, verify_ipc_token,
 };
 #[cfg(unix)]
 use omnidesk_net::{DEFAULT_UNIX_IPC_SOCKET, FALLBACK_UNIX_IPC_SOCKET};
@@ -63,6 +62,8 @@ pub struct HostDaemonConfig {
 pub struct ResolvedConsoleContext {
     pub node: omnidesk_net::DiscoveredSignalNode,
     pub backup_node: Option<omnidesk_net::DiscoveredSignalNode>,
+    pub candidate_nodes: Vec<omnidesk_net::DiscoveredSignalNode>,
+    pub healthy_host_nodes: Vec<omnidesk_net::DiscoveredSignalNode>,
     pub group_hash: Option<[u8; 32]>,
     pub auth_session: Option<omnidesk_net::ConsoleAuthSession>,
     pub root_vk: Option<ed25519_dalek::VerifyingKey>,
@@ -130,16 +131,22 @@ pub async fn resolve_console_node(
         }
     };
 
-    let (node, backup_node, _) = ConsoleNetClient::probe_and_select_nodes(
+    let (node, backup_node, probes) = ConsoleNetClient::probe_and_select_nodes(
         &netmap,
         root_vk.as_ref(),
         Some(&cache_path),
         &mut scheduler,
     )
     .await?;
+    let candidate_nodes =
+        ConsoleNetClient::rank_candidate_nodes(&netmap, &node, backup_node.as_ref(), &probes, None);
+    let healthy_host_nodes =
+        ConsoleNetClient::healthy_host_nodes(&netmap, &node, backup_node.as_ref(), &probes, 4);
     Ok(ResolvedConsoleContext {
         node,
         backup_node,
+        candidate_nodes,
+        healthy_host_nodes,
         group_hash,
         auth_session,
         root_vk,
@@ -278,9 +285,11 @@ fn spawn_console_device_agent(
             .unwrap_or_else(|_| format!("omnidesk-{}", runtime.device_id));
         let platform = std::env::consts::OS.to_owned();
         let arch = std::env::consts::ARCH.to_owned();
-        let lan_ip = omnidesk_net::gather_lan_candidates(36588)
-            .into_iter()
-            .next()
+        let lan_cands = omnidesk_net::gather_lan_candidates(36588);
+        let lan_ip = lan_cands
+            .iter()
+            .find(|a| a.is_ipv4())
+            .or_else(|| lan_cands.first())
             .map(|a| a.ip().to_string());
         let lan_subnet_hint = lan_ip.as_deref().and_then(|ip| {
             let parts: Vec<&str> = ip.split('.').collect();
@@ -785,7 +794,7 @@ struct HostRuntimeState {
     ipc_token: String,
     started_at: Instant,
     signal_server: RwLock<String>,
-    observed_public_addr: RwLock<Option<String>>,
+    observed_public_addr: Arc<RwLock<Option<String>>>,
     access_code: RwLock<String>,
     code_rotated_at: RwLock<Instant>,
     permanent_password: RwLock<Option<String>>,
@@ -1164,7 +1173,7 @@ pub async fn run_host_daemon_with_reload(
         ipc_token,
         started_at: Instant::now(),
         signal_server: RwLock::new("resolving".to_owned()),
-        observed_public_addr: RwLock::new(None),
+        observed_public_addr: Arc::new(RwLock::new(None)),
         access_code: RwLock::new(access_password),
         code_rotated_at: RwLock::new(Instant::now()),
         permanent_password: RwLock::new(persisted_perm_pw),
@@ -1241,7 +1250,7 @@ pub async fn run_host_daemon_with_reload(
         }
     };
     let node = resolved.node;
-    let backup_node = resolved.backup_node;
+    let healthy_host_nodes = resolved.healthy_host_nodes;
     let group_hash = resolved.group_hash;
     *runtime.signal_server.write() = node.addr.to_string();
 
@@ -1282,126 +1291,26 @@ pub async fn run_host_daemon_with_reload(
             Arc::clone(&nat_kind_shared),
         ));
     }
-    let peer_relay = BlindPeerRelayNode::from_pubkey_bytes(&node.node_pubkey, 8)
-        .ok()
-        .map(Arc::new);
     let privacy = PrivacyManager::with_system_adapter();
     let recv_dir = cfg.data_dir.join("received-files");
+    let registered_node_ids: Vec<String> = healthy_host_nodes
+        .iter()
+        .map(|n| n.node_id.clone())
+        .collect();
 
     tracing::info!(
         device_id = %device_id,
         console = %cfg.console_url,
-        signal_node = %node.node_id,
-        signal_addr = %node.addr,
+        primary_signal_node = %node.node_id,
+        multi_homed_nodes = ?registered_node_ids,
         auth_mode = %password_source,
-        peer_relay_ready = peer_relay.is_some(),
-        "Resolved signal node from Console SignedNetMap (access password authentication enforced, authenticated IPC & PeerRelay active)"
+        "Resolved signal topology from Console SignedNetMap (multi-node host registration & authenticated IPC active)"
     );
 
     let mut failed_auth: HashMap<String, (u32, Instant)> = HashMap::new();
 
     loop {
-        let socket = match omnidesk_net::bind_tuned_udp_socket("0.0.0.0:0") {
-            Ok(s) => Arc::new(s),
-            Err(e) => {
-                tracing::warn!(error = %e, "Host UDP bind failed; retrying in 3s");
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                continue;
-            }
-        };
-        let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
-        let stun_alt = node
-            .stun_alt_addr()
-            .or_else(|| backup_node.as_ref().map(|b| b.addr));
-        let (nat_profile, udp_rtt) =
-            probe_nat_profile(&socket, node.addr, stun_alt, local_port).await;
-        *nat_kind_shared.write() = format!("{:?}", nat_profile.mapping);
-
-        let mut ws_bridge: Option<Arc<LocalWsUdpBridge>> = None;
-        let mut effective_server_addr = node.addr;
-
-        let udp_reg_res = if udp_rtt.is_some() {
-            register_with_signal_server_with_options(
-                &socket,
-                node.addr,
-                &sk,
-                &device_id,
-                group_hash,
-                Some(nat_profile.clone()),
-                peer_relay.is_some(),
-            )
-            .await
-        } else {
-            Err(format!("UDP STUN unreachable to {}", node.addr))
-        };
-
-        let (obs_addr, host_cert) = match udp_reg_res {
-            Ok(v) => v,
-            Err(udp_err) => {
-                let ws_url = node.ws_session_url();
-                tracing::warn!(
-                    device_id = %device_id,
-                    server = %node.addr,
-                    ws_url = %ws_url,
-                    error = %udp_err,
-                    "Host UDP registration failed; falling back to TCP WebSocket /ws/session bridge"
-                );
-                match LocalWsUdpBridge::connect(ws_url).await {
-                    Ok(bridge) => {
-                        effective_server_addr = bridge.local_server_addr;
-                        match register_with_signal_server_with_options(
-                            &socket,
-                            effective_server_addr,
-                            &sk,
-                            &device_id,
-                            group_hash,
-                            Some(nat_profile.clone()),
-                            false,
-                        )
-                        .await
-                        {
-                            Ok(v) => {
-                                ws_bridge = Some(bridge);
-                                v
-                            }
-                            Err(ws_reg_err) => {
-                                tracing::warn!(
-                                    device_id = %device_id,
-                                    error = %ws_reg_err,
-                                    "Host WebSocket RegisterPeer failed; retrying in 3s"
-                                );
-                                tokio::time::sleep(Duration::from_secs(3)).await;
-                                continue;
-                            }
-                        }
-                    }
-                    Err(ws_err) => {
-                        tracing::warn!(
-                            device_id = %device_id,
-                            error = %ws_err,
-                            "Host WebSocket fallback connect failed; retrying in 3s"
-                        );
-                        tokio::time::sleep(Duration::from_secs(3)).await;
-                        continue;
-                    }
-                }
-            }
-        };
-
-        *runtime.observed_public_addr.write() = Some(obs_addr.to_string());
-        tracing::info!(
-            device_id = %device_id,
-            observed_public_addr = %obs_addr,
-            signal_addr = %node.addr,
-            via_ws_bridge = ws_bridge.is_some(),
-            "Host registered and ready for incoming authenticated P2P sessions"
-        );
-        println!(
-            "OMNIDESK_HOST_READY device_id={device_id} public_addr={obs_addr} server={} auth=required ws_fallback={}",
-            node.addr,
-            ws_bridge.is_some()
-        );
-
+        let enable_peer_relay = runtime.policy.read().peer_relay_assist;
         let accept_res = tokio::select! {
             changed = reload_rx.changed() => {
                 if changed.is_ok() {
@@ -1410,24 +1319,19 @@ pub async fn run_host_daemon_with_reload(
                 }
                 continue;
             }
-            res = accept_incoming_p2p_session_with_keepalive(
-                Arc::clone(&socket),
-                effective_server_addr,
+            res = accept_incoming_p2p_session_multi_node(
+                &healthy_host_nodes,
                 &sk,
                 &device_id,
-                host_cert,
-                if ws_bridge.is_none() {
-                    peer_relay.clone()
-                } else {
-                    None
-                },
-                Some(nat_profile),
                 group_hash,
-                ws_bridge,
+                enable_peer_relay,
+                Arc::clone(&nat_kind_shared),
+                Arc::clone(&runtime.observed_public_addr),
             ) => res,
         };
         match accept_res {
-            Ok(mut session) => {
+            Ok((mut session, active_node, obs_addr)) => {
+                *runtime.signal_server.write() = active_node.addr.to_string();
                 // Enforce per-peer failed authentication cooldown (5 failures -> 60s block)
                 if let Some((fails, last_at)) = failed_auth.get(&session.peer_device_id) {
                     if *fails >= 5 && last_at.elapsed() < Duration::from_secs(60) {
@@ -1941,6 +1845,7 @@ pub async fn run_host_daemon_with_reload(
                                     }
                                     Err(e) => {
                                         tracing::warn!(error = %e, "RGBA frame capture failed; attempting to re-open capture source");
+                                        let mut recovered = false;
                                         #[cfg(target_os = "windows")]
                                         if let Ok(fresh_win) =
                                             omnidesk_media::WindowsFrameSource::open()
@@ -1953,6 +1858,41 @@ pub async fn run_host_daemon_with_reload(
                                                         &rrgba,
                                                         rw,
                                                         rh,
+                                                        active_chroma,
+                                                        true,
+                                                    )
+                                            {
+                                                let msg = SessionMessage::VideoFrame {
+                                                    seq: frame_seq,
+                                                    pts_us: frame_seq * 33_333,
+                                                    display_id: active_display_id,
+                                                    width: pkt.width,
+                                                    height: pkt.height,
+                                                    codec: pkt.codec,
+                                                    chroma: active_chroma,
+                                                    keyframe: pkt.keyframe,
+                                                    tiles: Vec::new(),
+                                                    bitstream: pkt.bitstream,
+                                                };
+                                                frame_seq += 1;
+                                                let _ = session.send_message(&msg).await;
+                                                recovered = true;
+                                            }
+                                        }
+                                        if !recovered {
+                                            // Keep session alive when host is at a locked/sleeping
+                                            // secure desktop (Winlogon/UAC without SYSTEM privilege)
+                                            // so the controller can send wake/unlock input instead
+                                            // of hitting an infinite VideoFrame timeout loop.
+                                            let mut fallback_src =
+                                                SyntheticFrameSource::new(1280, 720);
+                                            if let Ok((fw, fh, frgba)) =
+                                                fallback_src.capture_rgba(0)
+                                                && let Ok(pkt) = video_encoder
+                                                    .encode_rgba_with_chroma(
+                                                        &frgba,
+                                                        fw,
+                                                        fh,
                                                         active_chroma,
                                                         true,
                                                     )

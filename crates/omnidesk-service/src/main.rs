@@ -4,9 +4,9 @@ use clap::Parser;
 use omnidesk_media::TileDeltaDecoder;
 use omnidesk_net::{
     ConsoleNetClient, DEFAULT_CONSOLE_URL, P2pTransportPath, authenticate_client_session,
-    connect_to_remote_host, load_or_generate_device_identity,
+    connect_to_remote_host_across_nodes, load_or_generate_device_identity,
 };
-use omnidesk_proto::SessionMessage;
+use omnidesk_proto::{ConnectionMode, SessionMessage};
 use omnidesk_service::host_runtime::{
     HostDaemonConfig, bridge_tcp_over_session, resolve_console_node, run_host_daemon,
 };
@@ -186,7 +186,20 @@ async fn run_connect(cli: &Cli, target_device_id: &str) -> Result<(), String> {
         cli.console_url, node.node_id, node.addr
     );
 
-    let mut session = connect_to_remote_host(&node, &sk, target_device_id, group_hash).await?;
+    let (mut session, used_node) = connect_to_remote_host_across_nodes(
+        &resolved.candidate_nodes,
+        &sk,
+        target_device_id,
+        group_hash,
+        ConnectionMode::Auto,
+    )
+    .await?;
+    if used_node.node_id != node.node_id {
+        println!(
+            "[CTRL] Failover routed session via signal node {} ({})",
+            used_node.node_id, used_node.addr
+        );
+    }
     let _displays =
         authenticate_client_session(&mut session, cli.access_password.as_deref(), group_hash)
             .await?;
@@ -319,7 +332,6 @@ async fn run_rdp_tunnel(cli: &Cli, target_device_id: &str) -> Result<(), String>
     let (sk, _vk, my_id) = load_or_generate_device_identity(&cli.data_dir)?;
     let resolved =
         resolve_console_node(&cli.to_host_config(), &format!("omnidesk-rdp-{my_id}")).await?;
-    let node = resolved.node;
     let group_hash = resolved.group_hash;
     let listener = TcpListener::bind(("127.0.0.1", cli.local_port))
         .await
@@ -335,7 +347,14 @@ async fn run_rdp_tunnel(cli: &Cli, target_device_id: &str) -> Result<(), String>
         println!(
             "[RDP-TUNNEL] Accepted local RDP client {peer} -> punching E2EE P2P UDP to {target_device_id}..."
         );
-        let mut session = connect_to_remote_host(&node, &sk, target_device_id, group_hash).await?;
+        let (mut session, _) = connect_to_remote_host_across_nodes(
+            &resolved.candidate_nodes,
+            &sk,
+            target_device_id,
+            group_hash,
+            ConnectionMode::Auto,
+        )
+        .await?;
         let _displays =
             authenticate_client_session(&mut session, cli.access_password.as_deref(), group_hash)
                 .await?;

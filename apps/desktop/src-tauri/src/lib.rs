@@ -24,7 +24,7 @@ use omnidesk_media::{
 use omnidesk_net::{
     BulkBurstPacer, BulkUdpLane, BulkUdpRouteKind, ConsoleNetClient, DaemonIpcRequest,
     DaemonIpcResponse, EncryptedUdpPeerSession, NodeScheduler, P2pTransportPath,
-    authenticate_client_session, connect_to_remote_host_with_mode, load_or_generate_access_code,
+    authenticate_client_session, connect_to_remote_host_across_nodes, load_or_generate_access_code,
     load_or_generate_device_identity, local_ip_facing_peer, plan_dual_plane_routes,
     probe_nat_profile, resolve_peer_bulk_addr, send_daemon_ipc_request,
 };
@@ -110,6 +110,14 @@ pub struct LiveP2pGuiSession {
     pub seq: u64,
     pub force_keyframe: bool,
     pub inflight_frame_requests: u8,
+    pub consecutive_frame_timeouts: u32,
+    pub consecutive_decode_errors: u32,
+    /// After a decode failure, discard stale in-flight inter frames until a fresh keyframe arrives.
+    pub awaiting_keyframe: bool,
+    /// Codec recovery ladder stage: 0 = H.264 header reset, 1 = H.265, 2 = VP9, 3 = TileLz4 (terminal).
+    pub codec_fallback_stage: u8,
+    /// Throttles keyframe requests so stale-frame draining never triggers a keyframe storm.
+    pub keyframe_requested_at: Option<Instant>,
     pub net_rtt_ms: f64,
     pub last_probe_at: Option<Instant>,
     pub last_frame_at: Instant,
@@ -133,6 +141,27 @@ pub struct LiveP2pGuiSession {
 }
 
 impl LiveP2pGuiSession {
+    /// Forces remote hosts (including older v0.2.0 Windows MFT encoders that only emit H.264
+    /// SPS/PPS on encoder creation) to recreate their H.264 encoder and emit inline SPS+PPS+IDR.
+    pub async fn force_remote_h264_header_reset(&mut self, target_bitrate_kbps: u32) {
+        let _ = self
+            .session
+            .send_message(&SessionMessage::SetVideoCodec {
+                codec: CodecFormat::Vp9,
+                chroma: self.chroma,
+                target_bitrate_kbps,
+            })
+            .await;
+        let _ = self
+            .session
+            .send_message(&SessionMessage::SetVideoCodec {
+                codec: CodecFormat::H264,
+                chroma: self.chroma,
+                target_bitrate_kbps,
+            })
+            .await;
+    }
+
     /// Demultiplexes interleaved Opus audio, remote PTY output, PortForwardMux TCP tunnel data,
     /// Dual-Plane control, and chat frames while waiting for a message matching `pred`.
     pub async fn recv_matching<F>(
@@ -1076,6 +1105,7 @@ fn cleanup_session_resources(state: &Arc<AppState>, session_id: &str) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn establish_remote_session_internal(
     state: &Arc<AppState>,
     target_id: &str,
@@ -1084,6 +1114,7 @@ async fn establish_remote_session_internal(
     access_token: Option<String>,
     group_hash_hex: Option<String>,
     connection_mode: Option<omnidesk_proto::ConnectionMode>,
+    preferred_node_id: Option<String>,
 ) -> Result<String, String> {
     let trimmed = target_id.trim();
     let session_id = Uuid::new_v4().to_string();
@@ -1177,7 +1208,7 @@ async fn establish_remote_session_internal(
     }
 
     let mut sched = state.scheduler.lock().clone();
-    let (node, _, _) = ConsoleNetClient::probe_and_select_nodes(
+    let (primary_node, backup_node, probes) = ConsoleNetClient::probe_and_select_nodes(
         &netmap,
         root_vk.as_ref(),
         Some(&cache_path),
@@ -1185,16 +1216,60 @@ async fn establish_remote_session_internal(
     )
     .await?;
     *state.scheduler.lock() = sched;
+    let candidate_nodes = ConsoleNetClient::rank_candidate_nodes(
+        &netmap,
+        &primary_node,
+        backup_node.as_ref(),
+        &probes,
+        preferred_node_id.as_deref(),
+    );
     let preferred_mode =
         connection_mode.unwrap_or_else(|| state.settings.read().network.connection_mode);
-    let mut p2p =
-        connect_to_remote_host_with_mode(&node, &sk, &clean_target, group_hash, preferred_mode)
+    let (mut p2p, node) = connect_to_remote_host_across_nodes(
+        &candidate_nodes,
+        &sk,
+        &clean_target,
+        group_hash,
+        preferred_mode,
+    )
+    .await?;
+    let displays = match authenticate_client_session(&mut p2p, code_opt.as_deref(), group_hash)
+        .await
+    {
+        Ok(d) => d,
+        Err(auth_err)
+            if !p2p.is_ws_bridged()
+                && preferred_mode != omnidesk_proto::ConnectionMode::ForceDirect
+                && (auth_err.contains("超时") || auth_err.contains("timed out")) =>
+        {
+            tracing::warn!(
+                target = %clean_target,
+                node_id = %node.node_id,
+                error = %auth_err,
+                "UDP post-handshake authentication timed out; retrying over TCP WebSocket /ws/session relay"
+            );
+            // Tell the host to abort its pending auth wait immediately (older v0.2.0 hosts
+            // honor SessionClose too) so it re-registers before our TCP retry arrives.
+            let _ = p2p.send_message(&SessionMessage::SessionClose).await;
+            let _ = p2p.send_message(&SessionMessage::SessionClose).await;
+            drop(p2p);
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            p2p = omnidesk_net::connect_to_remote_host_via_tcp_ws(
+                &node,
+                &sk,
+                &clean_target,
+                group_hash,
+            )
             .await?;
-    let displays = authenticate_client_session(&mut p2p, code_opt.as_deref(), group_hash).await?;
+            authenticate_client_session(&mut p2p, code_opt.as_deref(), group_hash).await?
+        }
+        Err(auth_err) => return Err(auth_err),
+    };
     if let Some(tok) = audit_token {
-        let transport_str = match &p2p.path {
-            P2pTransportPath::DirectUdp(_) => "direct_udp",
-            P2pTransportPath::BlindRelay { .. } => "blind_relay",
+        let transport_str = match (&p2p.path, p2p.is_ws_bridged()) {
+            (P2pTransportPath::DirectUdp(_), _) => "direct_udp",
+            (P2pTransportPath::BlindRelay { .. }, true) => "tcp_ws_relay",
+            (P2pTransportPath::BlindRelay { .. }, false) => "blind_relay",
         };
         let _ = client
             .report_session_event(
@@ -1209,7 +1284,11 @@ async fn establish_remote_session_internal(
     let (init_w, init_h) = displays
         .first()
         .map_or((1280, 720), |d| (d.width.max(320), d.height.max(200)));
-    let path_desc = format!("{:?}", p2p.path);
+    let path_desc = if p2p.is_ws_bridged() {
+        format!("{:?} (TCP-WS)", p2p.path)
+    } else {
+        format!("{:?}", p2p.path)
+    };
     let handshake_rtt = p2p.handshake_rtt_ms as f64;
 
     // Negotiate Dual-Plane Bulk-UDP socket on DirectUdp sessions so file transfers never block RT-Plane video/input/PTY!
@@ -1320,6 +1399,11 @@ async fn establish_remote_session_internal(
                 seq: 0,
                 force_keyframe: true,
                 inflight_frame_requests: 0,
+                consecutive_frame_timeouts: 0,
+                consecutive_decode_errors: 0,
+                awaiting_keyframe: false,
+                codec_fallback_stage: 0,
+                keyframe_requested_at: None,
                 net_rtt_ms: handshake_rtt,
                 last_probe_at: None,
                 last_frame_at: Instant::now(),
@@ -1363,6 +1447,7 @@ async fn establish_remote_session_internal(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn open_remote_session(
     state: State<'_, Arc<AppState>>,
     target_id: String,
@@ -1371,6 +1456,7 @@ async fn open_remote_session(
     access_token: Option<String>,
     group_hash_hex: Option<String>,
     connection_mode: Option<omnidesk_proto::ConnectionMode>,
+    preferred_node_id: Option<String>,
 ) -> Result<String, String> {
     establish_remote_session_internal(
         state.inner(),
@@ -1380,6 +1466,7 @@ async fn open_remote_session(
         access_token,
         group_hash_hex,
         connection_mode,
+        preferred_node_id,
     )
     .await
 }
@@ -1929,6 +2016,11 @@ async fn request_session_keyframe(
     let mut guard = handle.lock().await;
     if let ActiveRemoteSession::P2p(live) = &mut *guard {
         live.force_keyframe = true;
+        live.keyframe_requested_at = None;
+        if live.negotiated_codec == CodecFormat::H264 && !live.video_decoder.has_h264_param_sets() {
+            let kbps = live.last_target_bitrate_kbps.clamp(350, 2_500);
+            live.force_remote_h264_header_reset(kbps).await;
+        }
     }
     Ok(())
 }
@@ -2153,7 +2245,7 @@ async fn poll_session_frame_native(
             }
 
             let t0 = Instant::now();
-            let is_kf = live.seq == 0 || live.force_keyframe;
+            let is_kf = live.seq == 0 || live.force_keyframe || live.awaiting_keyframe;
             let is_relay = matches!(live.session.path, P2pTransportPath::BlindRelay { .. });
             let desired_pipeline: u8 = if is_kf {
                 1
@@ -2163,10 +2255,18 @@ async fn poll_session_frame_native(
                 1
             };
             if is_kf {
-                live.session
-                    .send_message(&SessionMessage::RequestFrame { keyframe: true })
-                    .await?;
-                live.inflight_frame_requests = live.inflight_frame_requests.saturating_add(1);
+                // Throttle: while draining stale in-flight frames, at most one keyframe request
+                // per 1.5s so a bad link never gets flooded with 100-300KB IDR frames.
+                if live
+                    .keyframe_requested_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(1500))
+                {
+                    live.session
+                        .send_message(&SessionMessage::RequestFrame { keyframe: true })
+                        .await?;
+                    live.inflight_frame_requests = live.inflight_frame_requests.saturating_add(1);
+                    live.keyframe_requested_at = Some(Instant::now());
+                }
             } else {
                 while live.inflight_frame_requests < desired_pipeline {
                     live.session
@@ -2198,6 +2298,14 @@ async fn poll_session_frame_native(
                     ..
                 }) => {
                     live.inflight_frame_requests = live.inflight_frame_requests.saturating_sub(1);
+                    live.consecutive_frame_timeouts = 0;
+                    let is_bitstream = !bitstream.is_empty() && codec != CodecFormat::TileLz4;
+                    if live.awaiting_keyframe && is_bitstream && !keyframe {
+                        // Stale inter frame requested before the decoder reset: drop it silently
+                        // without counting it as a decode failure.
+                        live.force_keyframe = true;
+                        return Err("正在等待远端关键帧...".to_owned());
+                    }
                     live.force_keyframe = false;
                     live.negotiated_codec = codec;
                     if live.width != width || live.height != height {
@@ -2219,25 +2327,87 @@ async fn poll_session_frame_native(
                             .video_decoder
                             .decode_native(codec, width, height, keyframe, &bitstream)
                         {
-                            Ok(d) => d,
+                            Ok(d) => {
+                                live.consecutive_decode_errors = 0;
+                                live.awaiting_keyframe = false;
+                                if keyframe {
+                                    live.keyframe_requested_at = None;
+                                }
+                                d
+                            }
                             Err(err) => {
-                                tracing::warn!(
-                                    session_id,
-                                    ?codec,
-                                    width,
-                                    height,
-                                    keyframe,
-                                    bytes = bitstream.len(),
-                                    error = %err,
-                                    "Video frame decode failed; resetting decoder and requesting fresh keyframe"
-                                );
+                                live.consecutive_decode_errors =
+                                    live.consecutive_decode_errors.saturating_add(1);
+                                live.inflight_frame_requests = 0;
                                 live.video_decoder.reset();
+                                live.awaiting_keyframe = true;
                                 live.force_keyframe = true;
-                                return Err(err);
+                                live.keyframe_requested_at = None;
+                                let fallback_kbps = live.last_target_bitrate_kbps.clamp(400, 1_200);
+                                live.last_target_bitrate_kbps = fallback_kbps;
+
+                                // Only true keyframe failures reach here (stale inter frames are
+                                // discarded above), so each step is a real escalation signal.
+                                // Stage 0 retries H.264 once with a remote encoder header reset;
+                                // later stages walk H.265 -> VP9 -> TileLz4 exactly once each.
+                                let next = if codec == CodecFormat::H264
+                                    && live.codec_fallback_stage == 0
+                                    && live.consecutive_decode_errors == 1
+                                {
+                                    None
+                                } else {
+                                    live.codec_fallback_stage =
+                                        live.codec_fallback_stage.saturating_add(1).min(3);
+                                    Some(match live.codec_fallback_stage {
+                                        1 => CodecFormat::H265,
+                                        2 => CodecFormat::Vp9,
+                                        _ => CodecFormat::TileLz4,
+                                    })
+                                };
+                                match next {
+                                    None => {
+                                        tracing::warn!(
+                                            session_id,
+                                            ?codec,
+                                            width,
+                                            height,
+                                            keyframe,
+                                            bytes = bitstream.len(),
+                                            error = %err,
+                                            "H.264 keyframe decode failed; resetting remote H.264 encoder headers"
+                                        );
+                                        live.force_remote_h264_header_reset(fallback_kbps).await;
+                                    }
+                                    Some(target) if target != codec => {
+                                        tracing::warn!(
+                                            session_id,
+                                            from_codec = ?codec,
+                                            to_codec = ?target,
+                                            stage = live.codec_fallback_stage,
+                                            error = %err,
+                                            "Keyframe decode failed; escalating remote codec fallback"
+                                        );
+                                        live.negotiated_codec = target;
+                                        let _ = live
+                                            .session
+                                            .send_message(&SessionMessage::SetVideoCodec {
+                                                codec: target,
+                                                chroma: live.chroma,
+                                                target_bitrate_kbps: fallback_kbps,
+                                            })
+                                            .await;
+                                    }
+                                    Some(_) => {}
+                                }
+                                return Err(format!(
+                                    "远端视频流自动恢复中 (第 {} 次, 当前编码 {:?})...",
+                                    live.consecutive_decode_errors, live.negotiated_codec
+                                ));
                             }
                         };
                         (NativeFramePixels::Decoded(decoded), 1usize, bitstream.len())
                     } else {
+                        live.awaiting_keyframe = false;
                         let dt = tiles.len();
                         let wb: usize = tiles.iter().map(|t| t.lz4_rgba.len()).sum();
                         let dec_tiles = TileDeltaDecoder::decode_dirty_tiles(&tiles)
@@ -2315,13 +2485,70 @@ async fn poll_session_frame_native(
                 _ => {
                     live.inflight_frame_requests = 0;
                     live.force_keyframe = true;
+                    live.consecutive_frame_timeouts =
+                        live.consecutive_frame_timeouts.saturating_add(1);
+                    let partial = live.session.take_partial_reassembly_diagnostic();
+                    let next_bitrate = match live.consecutive_frame_timeouts {
+                        1 => live.last_target_bitrate_kbps.min(1_200),
+                        2 => 600,
+                        _ => 350,
+                    };
+                    live.last_target_bitrate_kbps = next_bitrate;
+                    live.keyframe_requested_at = None;
+                    // Only recreate the remote hardware encoder when we never received SPS/PPS or
+                    // after repeated timeouts; a plain keyframe request is enough otherwise.
+                    if live.negotiated_codec == CodecFormat::H264
+                        && (!live.video_decoder.has_h264_param_sets()
+                            || live.consecutive_frame_timeouts >= 2)
+                    {
+                        live.force_remote_h264_header_reset(next_bitrate).await;
+                    } else {
+                        let _ = live
+                            .session
+                            .send_message(&SessionMessage::SetVideoCodec {
+                                codec: live.negotiated_codec,
+                                chroma: live.chroma,
+                                target_bitrate_kbps: next_bitrate,
+                            })
+                            .await;
+                    }
+                    if live.consecutive_frame_timeouts == 3 && live.width > 1280 {
+                        let _ = live
+                            .session
+                            .send_message(&SessionMessage::SetDisplayResolution {
+                                width: 1280,
+                                height: 720,
+                                scale: 1.0,
+                            })
+                            .await;
+                    }
+                    let path_kind = match live.session.path {
+                        P2pTransportPath::DirectUdp(_) => "DirectUdp",
+                        P2pTransportPath::BlindRelay { .. } => "BlindRelay",
+                    };
+                    let detail = if let Some((_mid, got, total)) = partial {
+                        format!(
+                            "UDP 分片丢包 ({got}/{total}, {path_kind}, RTT {:.0}ms)，已自动降码率至 {next_bitrate} kbps 重试；如持续丢包请右键目标选择「仅中转」",
+                            live.net_rtt_ms
+                        )
+                    } else {
+                        format!(
+                            "未收到远端画面分片 ({path_kind}, RTT {:.0}ms, 第 {} 次重试，码率 {next_bitrate} kbps)；对方可能处于锁屏/息屏状态，或可右键选择「仅中转」",
+                            live.net_rtt_ms, live.consecutive_frame_timeouts
+                        )
+                    };
                     tracing::warn!(
                         session_id,
                         seq = live.seq,
                         is_kf,
-                        "Timed out waiting for VideoFrame; requesting fresh keyframe"
+                        path = path_kind,
+                        rtt_ms = live.net_rtt_ms,
+                        ?partial,
+                        next_bitrate,
+                        timeouts = live.consecutive_frame_timeouts,
+                        "Timed out waiting for VideoFrame; stepping down bitrate and requesting fresh keyframe"
                     );
-                    Err("timed out waiting for VideoFrame; requesting fresh keyframe".to_owned())
+                    Err(detail)
                 }
             }
         }
@@ -3975,6 +4202,7 @@ async fn launch_rdp_session(
                 access_token,
                 group_hash_hex,
                 connection_mode,
+                None,
             )
             .await?;
             auto_opened_p2p_sid = Some(new_sid.clone());

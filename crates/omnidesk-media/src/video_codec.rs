@@ -672,6 +672,7 @@ impl UnifiedVideoEncoder {
         })
     }
 
+    #[allow(unused_variables)]
     fn encode_h265(
         &mut self,
         rgba: &[u8],
@@ -1102,7 +1103,11 @@ enum ActiveDecoder {
 /// with Windows Media Foundation GPU hardware decode + true `YUV444` (`I444`) output.
 pub struct UnifiedVideoDecoder {
     prefer_hardware: bool,
+    #[allow(dead_code)]
     hw_disabled: bool,
+    cached_h264_sps: Vec<u8>,
+    cached_h264_pps: Vec<u8>,
+    cached_h264_dims: (u32, u32),
     inner: Option<ActiveDecoder>,
 }
 
@@ -1112,11 +1117,101 @@ impl Default for UnifiedVideoDecoder {
     }
 }
 
+pub(crate) fn scan_h264_annexb_nalus(data: &[u8]) -> Vec<&[u8]> {
+    let mut nalus = Vec::new();
+    let len = data.len();
+    let mut cur_start: Option<usize> = None;
+    let mut i = 0;
+    while i + 3 <= len {
+        let sc_len = if i + 4 <= len
+            && data[i] == 0
+            && data[i + 1] == 0
+            && data[i + 2] == 0
+            && data[i + 3] == 1
+        {
+            4
+        } else if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            3
+        } else {
+            0
+        };
+        if sc_len > 0 {
+            if let Some(s) = cur_start
+                && i > s
+            {
+                nalus.push(&data[s..i]);
+            }
+            i += sc_len;
+            cur_start = Some(i);
+        } else {
+            i += 1;
+        }
+    }
+    if let Some(s) = cur_start
+        && s < len
+    {
+        nalus.push(&data[s..len]);
+    }
+    nalus
+}
+
+/// Caches H.264 `SPS` (`NAL 7`) and `PPS` (`NAL 8`) from Annex-B access units and prepends them
+/// whenever a keyframe / fresh-decoder access unit omits inline parameter sets (preventing
+/// OpenH264 `dsNoParamSets` / `Native:16` errors on Windows GPU MFT forced IDR frames).
+pub(crate) fn normalize_h264_annexb_with_param_sets(
+    annexb: &[u8],
+    force_param_sets: bool,
+    cached_sps: &mut Vec<u8>,
+    cached_pps: &mut Vec<u8>,
+) -> (Vec<u8>, bool) {
+    let mut has_sps = false;
+    let mut has_pps = false;
+    let mut has_idr = false;
+    for nalu in scan_h264_annexb_nalus(annexb) {
+        let Some(&hdr) = nalu.first() else {
+            continue;
+        };
+        match hdr & 0x1F {
+            7 => {
+                *cached_sps = nalu.to_vec();
+                has_sps = true;
+            }
+            8 => {
+                *cached_pps = nalu.to_vec();
+                has_pps = true;
+            }
+            5 => {
+                has_idr = true;
+            }
+            _ => {}
+        }
+    }
+    let is_kf = has_idr || force_param_sets;
+    if is_kf && (!has_sps || !has_pps) && !cached_sps.is_empty() && !cached_pps.is_empty() {
+        let mut out = Vec::with_capacity(8 + cached_sps.len() + cached_pps.len() + annexb.len());
+        if !has_sps {
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(cached_sps);
+        }
+        if !has_pps {
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(cached_pps);
+        }
+        out.extend_from_slice(annexb);
+        (out, true)
+    } else {
+        (annexb.to_vec(), is_kf)
+    }
+}
+
 impl UnifiedVideoDecoder {
     pub fn new() -> Self {
         Self {
             prefer_hardware: default_prefer_hardware_mft(),
             hw_disabled: false,
+            cached_h264_sps: Vec::new(),
+            cached_h264_pps: Vec::new(),
+            cached_h264_dims: (0, 0),
             inner: None,
         }
     }
@@ -1126,7 +1221,12 @@ impl UnifiedVideoDecoder {
         self
     }
 
-    /// Resets active decoder state (e.g., on codec switch or session reconnect).
+    /// Returns `true` if this decoder has already observed and cached H.264 `SPS` + `PPS` parameter sets.
+    pub fn has_h264_param_sets(&self) -> bool {
+        !self.cached_h264_sps.is_empty() && !self.cached_h264_pps.is_empty()
+    }
+
+    /// Resets active decoder state (preserving cached H.264 SPS/PPS across mid-stream keyframe recovery).
     pub fn reset(&mut self) {
         self.inner = None;
     }
@@ -1201,7 +1301,7 @@ impl UnifiedVideoDecoder {
             CodecFormat::H265 => self
                 .decode_h265(width, height, keyframe, bitstream)
                 .map(DecodedVideoOutput::Rgba),
-            CodecFormat::H264 => self.decode_h264_i420(width, height, bitstream),
+            CodecFormat::H264 => self.decode_h264_i420(width, height, keyframe, bitstream),
             CodecFormat::Av1 => self
                 .decode_av1(width, height, keyframe, bitstream)
                 .map(DecodedVideoOutput::Rgba),
@@ -1341,8 +1441,23 @@ impl UnifiedVideoDecoder {
         &mut self,
         width: u32,
         height: u32,
+        keyframe: bool,
         bitstream: &[u8],
     ) -> Result<DecodedVideoOutput, String> {
+        if self.cached_h264_dims != (0, 0) && self.cached_h264_dims != (width, height) {
+            self.cached_h264_sps.clear();
+            self.cached_h264_pps.clear();
+        }
+        self.cached_h264_dims = (width, height);
+        let need_fresh_params = keyframe || self.inner.is_none();
+        let (effective_bs, _) = normalize_h264_annexb_with_param_sets(
+            bitstream,
+            need_fresh_params,
+            &mut self.cached_h264_sps,
+            &mut self.cached_h264_pps,
+        );
+        let bitstream = effective_bs.as_slice();
+
         #[cfg(target_os = "windows")]
         if self.prefer_hardware && !self.hw_disabled {
             let coded_w = width.div_ceil(16) * 16;
@@ -1401,9 +1516,36 @@ impl UnifiedVideoDecoder {
         let Some(ActiveDecoder::H264(decoder)) = &mut self.inner else {
             unreachable!();
         };
-        let maybe_yuv = decoder
-            .decode(bitstream)
-            .map_err(|e| format!("openh264 decode: {e}"))?;
+        let maybe_yuv = match decoder.decode(bitstream) {
+            Ok(v) => v,
+            Err(sw_err) => {
+                // On Windows, if the stream carries SPS+PPS in Main/High CABAC profile (rejected
+                // by OpenH264's Constrained-Baseline decoder), fall back to Media Foundation H.264 MFT.
+                #[cfg(target_os = "windows")]
+                if self.has_h264_param_sets() && !self.hw_disabled {
+                    let coded_w = width.div_ceil(16) * 16;
+                    let coded_h = height.div_ceil(16) * 16;
+                    if let Ok(hw) = crate::win_mft::MftHardwareDecoder::try_new(
+                        CodecFormat::H264,
+                        coded_w,
+                        coded_h,
+                    ) {
+                        if let Ok(frame) = hw.decode_i420(bitstream, width, height) {
+                            self.prefer_hardware = true;
+                            self.inner = Some(ActiveDecoder::MftHw(hw));
+                            return Ok(DecodedVideoOutput::I420 {
+                                display_width: width,
+                                display_height: height,
+                                frame,
+                            });
+                        }
+                    } else {
+                        self.hw_disabled = true;
+                    }
+                }
+                return Err(format!("openh264 decode: {sw_err}"));
+            }
+        };
         let yuv = maybe_yuv.ok_or_else(|| "openh264 decoded no picture yet".to_owned())?;
         let (dw, dh) = yuv.dimensions();
         let (ys, us, vs) = yuv.strides();

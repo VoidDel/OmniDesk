@@ -418,6 +418,7 @@ export const api = {
       accessToken?: string;
       groupHashHex?: string;
       connectionMode?: ConnectionMode;
+      preferredNodeId?: string;
     },
   ): Promise<string> {
     if (!isTauri()) {
@@ -430,6 +431,7 @@ export const api = {
       accessToken: opts?.accessToken ?? null,
       groupHashHex: opts?.groupHashHex ?? null,
       connectionMode: opts?.connectionMode ?? null,
+      preferredNodeId: opts?.preferredNodeId ?? null,
     });
   },
 

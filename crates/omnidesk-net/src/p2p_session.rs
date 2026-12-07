@@ -13,6 +13,7 @@ use omnidesk_proto::{
     NatProfile, NodeLifecycle, PEER_RELAY_MAGIC, SessionMessage, SignalEnvelope, SignedNetMap,
     decode_blind_relay_packet, decode_frame, encode_blind_relay_packet, encode_frame,
 };
+use parking_lot::RwLock;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
@@ -369,6 +370,100 @@ impl LocalWsUdpBridge {
 impl Drop for LocalWsUdpBridge {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+/// Returns `true` when the OS routes traffic toward `peer` through a local Fake-IP / TUN proxy
+/// virtual adapter in `198.18.0.0/15` (such as Mihomo / Clash / Surge / Sing-box TUN `198.18.0.1`).
+///
+/// Raw UDP over user-space TUN UDP-Associate proxies passes tiny 64-byte STUN probes yet chokes
+/// under multi-port hole-punching bursts and drops multi-fragment keyframes, so signaling and
+/// relay to TUN-routed endpoints should prefer lossless TCP WebSocket (`/ws/session`).
+pub fn is_routed_via_tun_proxy(peer: SocketAddr) -> bool {
+    if peer.ip().is_loopback() {
+        return false;
+    }
+    match crate::dual_plane::local_ip_facing_peer(peer) {
+        Some(std::net::IpAddr::V4(v4)) => {
+            let oct = v4.octets();
+            oct[0] == 198 && (oct[1] & 0xFE) == 18
+        }
+        _ => false,
+    }
+}
+
+fn filter_direct_punch_candidates(candidates: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    candidates
+        .into_iter()
+        .filter(|&cand| !is_routed_via_tun_proxy(cand))
+        .collect()
+}
+
+/// Probes one signal node: native UDP STUN echo first (skipped when routed via a local TUN
+/// proxy), falling back to a WebSocket `/ws/session` echo that measures real application RTT.
+async fn probe_single_signal_node(addr: SocketAddr, ws_port_hint: u16) -> ClientProbeSample {
+    let tun_routed = is_routed_via_tun_proxy(addr);
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
+        return ClientProbeSample::default();
+    };
+    let mut rtts = Vec::with_capacity(2);
+    if !tun_routed {
+        for _ in 0..2 {
+            if let Some((_, rtt)) = probe_stun_echo(&sock, addr, Duration::from_millis(350)).await {
+                rtts.push(rtt);
+            }
+        }
+    }
+    if !rtts.is_empty() {
+        let avg = rtts.iter().sum::<f64>() / rtts.len() as f64;
+        let jitter = if rtts.len() == 2 {
+            (rtts[1] - rtts[0]).abs()
+        } else {
+            1.0
+        };
+        let loss = (2 - rtts.len()) as f64 / 2.0;
+        return ClientProbeSample {
+            rtt_ewma_ms: avg,
+            jitter_ewma_ms: jitter,
+            loss_ratio: loss,
+            estimated_downlink_mbps: 100.0,
+        };
+    }
+    // WebSocket `/ws/session` echo fallback (UDP blocked by firewall or local TUN proxy). Measures
+    // real end-to-end application RTT so TUN SYN-ACK spoofing (`<1ms` fake TCP connect) never
+    // misroutes domestic users to distant overseas nodes.
+    let ws_port = if ws_port_hint > 0 {
+        ws_port_hint
+    } else {
+        addr.port()
+    };
+    let ws_url = match addr.ip() {
+        std::net::IpAddr::V4(v4) => format!("ws://{v4}:{ws_port}/ws/session"),
+        std::net::IpAddr::V6(v6) => format!("ws://[{v6}]:{ws_port}/ws/session"),
+    };
+    if let Ok(Ok(bridge)) = tokio::time::timeout(
+        Duration::from_millis(1500),
+        LocalWsUdpBridge::connect(ws_url),
+    )
+    .await
+        && let Some((_, ws_rtt)) =
+            probe_stun_echo(&sock, bridge.local_server_addr, Duration::from_millis(900)).await
+    {
+        // Prefer direct physical nodes over TUN-proxied ones; WebSocket/TCP is lossless.
+        let penalty_ms = if tun_routed { 20.0 } else { 8.0 };
+        ClientProbeSample {
+            rtt_ewma_ms: ws_rtt + penalty_ms,
+            jitter_ewma_ms: 2.0,
+            loss_ratio: 0.0,
+            estimated_downlink_mbps: 80.0,
+        }
+    } else {
+        ClientProbeSample {
+            rtt_ewma_ms: 999.0,
+            jitter_ewma_ms: 50.0,
+            loss_ratio: 1.0,
+            estimated_downlink_mbps: 1.0,
+        }
     }
 }
 
@@ -863,88 +958,21 @@ impl ConsoleNetClient {
             let _ = fs::write(cp, bytes);
         }
 
-        let mut probes = HashMap::new();
-        for n in &netmap.payload.signal_nodes {
-            let Some(addr) = n
+        // Probe every signal node concurrently (was sequential: N nodes x up to ~2.4s each).
+        let probe_futs = netmap.payload.signal_nodes.iter().filter_map(|n| {
+            let addr = n
                 .ipv4_addrs
                 .first()
                 .or_else(|| n.ipv6_addrs.first())
-                .copied()
-            else {
-                continue;
-            };
-            let sample = if let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await {
-                let mut rtts = Vec::with_capacity(2);
-                for _ in 0..2 {
-                    if let Some((_, rtt)) =
-                        probe_stun_echo(&sock, addr, Duration::from_millis(350)).await
-                    {
-                        rtts.push(rtt);
-                    }
-                }
-                if !rtts.is_empty() {
-                    let avg = rtts.iter().sum::<f64>() / rtts.len() as f64;
-                    let jitter = if rtts.len() == 2 {
-                        (rtts[1] - rtts[0]).abs()
-                    } else {
-                        1.0
-                    };
-                    let loss = (2 - rtts.len()) as f64 / 2.0;
-                    ClientProbeSample {
-                        rtt_ewma_ms: avg,
-                        jitter_ewma_ms: jitter,
-                        loss_ratio: loss,
-                        estimated_downlink_mbps: 100.0,
-                    }
-                } else {
-                    // Fallback WebSocket `/ws/session` STUN echo probe if direct UDP echo is blocked
-                    // (e.g., enterprise edge firewall blocking WAN high-port UDP, or local TUN proxy).
-                    // Measures real end-to-end server application RTT so local TUN SYN-ACK spoofing
-                    // (`<1ms` fake TCP connect) and synthetic packet-loss penalties never misroute
-                    // domestic users to distant overseas nodes.
-                    let ws_port = if n.ws_port > 0 {
-                        n.ws_port
-                    } else {
-                        addr.port()
-                    };
-                    let ws_url = match addr.ip() {
-                        std::net::IpAddr::V4(v4) => format!("ws://{v4}:{ws_port}/ws/session"),
-                        std::net::IpAddr::V6(v6) => format!("ws://[{v6}]:{ws_port}/ws/session"),
-                    };
-                    if let Ok(Ok(bridge)) = tokio::time::timeout(
-                        Duration::from_millis(1200),
-                        LocalWsUdpBridge::connect(ws_url),
-                    )
-                    .await
-                        && let Some((_, ws_rtt)) = probe_stun_echo(
-                            &sock,
-                            bridge.local_server_addr,
-                            Duration::from_millis(750),
-                        )
-                        .await
-                    {
-                        ClientProbeSample {
-                            // Add mild +8ms preference for native UDP when RTTs are comparable,
-                            // while keeping loss_ratio=0.0 since WebSocket/TCP is lossless.
-                            rtt_ewma_ms: ws_rtt + 8.0,
-                            jitter_ewma_ms: 2.0,
-                            loss_ratio: 0.0,
-                            estimated_downlink_mbps: 80.0,
-                        }
-                    } else {
-                        ClientProbeSample {
-                            rtt_ewma_ms: 999.0,
-                            jitter_ewma_ms: 50.0,
-                            loss_ratio: 1.0,
-                            estimated_downlink_mbps: 1.0,
-                        }
-                    }
-                }
-            } else {
-                ClientProbeSample::default()
-            };
-            probes.insert(n.node_id.clone(), sample);
-        }
+                .copied()?;
+            let node_id = n.node_id.clone();
+            let ws_port = n.ws_port;
+            Some(async move { (node_id, probe_single_signal_node(addr, ws_port).await) })
+        });
+        let probes: HashMap<String, ClientProbeSample> = futures_util::future::join_all(probe_futs)
+            .await
+            .into_iter()
+            .collect();
 
         let to_discovered = |node_id: &str| -> Option<DiscoveredSignalNode> {
             let n = netmap
@@ -976,6 +1004,104 @@ impl ConsoleNetClient {
         let fallback = Self::select_online_node(netmap)?;
         Ok((fallback, None, probes))
     }
+
+    /// Orders all reachable signal nodes from `SignedNetMap` for outgoing `ConnectIntent` attempts:
+    /// 1. `preferred_node_id` (e.g. `targetDevice.connectedNodeId` from Console presence), if reachable;
+    /// 2. `primary` (`NodeScheduler` home node);
+    /// 3. `backup` (`NodeScheduler` backup node);
+    /// 4. Any remaining non-offline nodes in `SignedNetMap` ordered by ascending probed RTT.
+    pub fn rank_candidate_nodes(
+        netmap: &SignedNetMap,
+        primary: &DiscoveredSignalNode,
+        backup: Option<&DiscoveredSignalNode>,
+        probes: &HashMap<String, ClientProbeSample>,
+        preferred_node_id: Option<&str>,
+    ) -> Vec<DiscoveredSignalNode> {
+        let to_discovered = |node_id: &str| -> Option<DiscoveredSignalNode> {
+            let n = netmap
+                .payload
+                .signal_nodes
+                .iter()
+                .find(|s| s.node_id == node_id && s.status != NodeLifecycle::Offline)?;
+            let addr = n
+                .ipv4_addrs
+                .first()
+                .or_else(|| n.ipv6_addrs.first())
+                .copied()?;
+            Some(DiscoveredSignalNode {
+                node_id: n.node_id.clone(),
+                addr,
+                stun_alt_port: n.stun_alt_port,
+                ws_port: n.ws_port,
+                node_pubkey: n.node_pubkey,
+            })
+        };
+
+        let mut out: Vec<DiscoveredSignalNode> = Vec::new();
+        let mut push_unique = |cand: DiscoveredSignalNode| {
+            if !out.iter().any(|x| x.node_id == cand.node_id) {
+                out.push(cand);
+            }
+        };
+
+        if let Some(pref_id) = preferred_node_id.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(pref_node) = to_discovered(pref_id)
+            && probes
+                .get(pref_id)
+                .is_none_or(|p| p.rtt_ewma_ms < 990.0 || p.loss_ratio < 1.0)
+        {
+            push_unique(pref_node);
+        }
+
+        push_unique(primary.clone());
+        if let Some(b) = backup {
+            push_unique(b.clone());
+        }
+
+        let mut extras: Vec<(f64, DiscoveredSignalNode)> = netmap
+            .payload
+            .signal_nodes
+            .iter()
+            .filter(|n| n.status != NodeLifecycle::Offline)
+            .filter_map(|n| {
+                let d = to_discovered(&n.node_id)?;
+                let rtt = probes.get(&n.node_id).map_or(500.0, |p| p.rtt_ewma_ms);
+                Some((rtt, d))
+            })
+            .collect();
+        extras.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, d) in extras {
+            push_unique(d);
+        }
+        out
+    }
+
+    /// Selects up to `max_nodes` healthy signal nodes (`rtt_ewma_ms < 900 ms`) so an unattended
+    /// host can stay registered simultaneously across multi-region signal servers (eliminating
+    /// cross-node `PEER_OFFLINE` even when older single-node controllers connect).
+    pub fn healthy_host_nodes(
+        netmap: &SignedNetMap,
+        primary: &DiscoveredSignalNode,
+        backup: Option<&DiscoveredSignalNode>,
+        probes: &HashMap<String, ClientProbeSample>,
+        max_nodes: usize,
+    ) -> Vec<DiscoveredSignalNode> {
+        let ranked = Self::rank_candidate_nodes(netmap, primary, backup, probes, None);
+        let mut healthy: Vec<DiscoveredSignalNode> = ranked
+            .into_iter()
+            .filter(|n| {
+                n.node_id == primary.node_id
+                    || probes
+                        .get(&n.node_id)
+                        .is_some_and(|p| p.rtt_ewma_ms < 900.0 && p.loss_ratio < 1.0)
+            })
+            .take(max_nodes.max(1))
+            .collect();
+        if healthy.is_empty() {
+            healthy.push(primary.clone());
+        }
+        healthy
+    }
 }
 
 /// Active transport path for an established E2EE UDP peer session.
@@ -1003,6 +1129,7 @@ pub struct EncryptedUdpPeerSession {
     bulk_cipher: Option<AeadSessionCipher>,
     next_msg_id: u32,
     reassembly: FragmentReassemblyMap,
+    pending_kx_reply: Option<SessionMessage>,
     _ws_bridge: Option<Arc<LocalWsUdpBridge>>,
 }
 
@@ -1034,6 +1161,19 @@ impl EncryptedUdpPeerSession {
     pub fn local_socket_addr(&self) -> Option<SocketAddr> {
         self.socket.local_addr().ok()
     }
+
+    /// Returns the most-complete partial multi-chunk message currently stuck in `reassembly`
+    /// as `(msg_id, received_chunks, total_chunks)` and clears stale incomplete entries.
+    pub fn take_partial_reassembly_diagnostic(&mut self) -> Option<(u32, u16, usize)> {
+        let best = self
+            .reassembly
+            .iter()
+            .map(|(&id, (got, slots))| (id, *got, slots.len()))
+            .max_by_key(|&(_, got, _)| got);
+        self.reassembly.clear();
+        best
+    }
+
     pub async fn send_message(&mut self, msg: &SessionMessage) -> Result<usize, String> {
         let framed = encode_frame(msg).map_err(|e| e.to_string())?;
         let msg_id = self.next_msg_id;
@@ -1046,6 +1186,13 @@ impl EncryptedUdpPeerSession {
         };
         let total_chunks = u16::try_from(chunks.len())
             .map_err(|_| "message too large for UDP chunking".to_owned())?;
+
+        // Smooth sub-millisecond burst pacing on raw UDP multi-chunk frames (>12 chunks)
+        // using wall-clock yield (never tokio::time::sleep which snaps to 15.625ms on Windows).
+        // Prevents WAN ISP/NAT routers from dropping 60..250-packet I-frame micro-bursts while
+        // skipping pacing on lossless loopback TCP WebSocket bridges (`is_ws_bridged()`).
+        let pace_direct_burst = total_chunks > 12 && !self.is_ws_bridged();
+        let mut burst_start = Instant::now();
 
         let mut total_wire_bytes = 0usize;
         for (idx, chunk) in chunks.into_iter().enumerate() {
@@ -1079,6 +1226,13 @@ impl EncryptedUdpPeerSession {
                     total_wire_bytes += wire.len();
                 }
             }
+            if pace_direct_burst && (idx + 1) % 8 == 0 {
+                let target_elapsed = Duration::from_micros(220);
+                while burst_start.elapsed() < target_elapsed {
+                    tokio::task::yield_now().await;
+                }
+                burst_start = Instant::now();
+            }
         }
         Ok(total_wire_bytes)
     }
@@ -1105,6 +1259,16 @@ impl EncryptedUdpPeerSession {
                     if pkt.first() == Some(&DIRECT_E2EE_MAGIC) {
                         &pkt[1..]
                     } else {
+                        // If the host retransmits `SignedHello`, our `ClientKeyExchange` was
+                        // dropped in transit; immediately retransmit it so the host finishes handshake!
+                        if let Some(ref kx) = self.pending_kx_reply
+                            && matches!(
+                                decode_frame::<SessionMessage>(pkt),
+                                Ok((SessionMessage::SignedHello { .. }, _))
+                            )
+                        {
+                            let _ = send_framed_on_path(&self.socket, &self.path, kx).await;
+                        }
                         continue;
                     }
                 }
@@ -1122,8 +1286,17 @@ impl EncryptedUdpPeerSession {
             // Silently ignore stray, replayed, or unauthenticated UDP datagrams (WireGuard/DTLS rule)
             // so a single stale/duplicate packet never aborts reassembly or terminates an active session.
             let Ok(plain) = self.cipher.open_packet(ciphertext) else {
+                if let Some(ref kx) = self.pending_kx_reply
+                    && matches!(
+                        decode_frame::<SessionMessage>(ciphertext),
+                        Ok((SessionMessage::SignedHello { .. }, _))
+                    )
+                {
+                    let _ = send_framed_on_path(&self.socket, &self.path, kx).await;
+                }
                 continue;
             };
+            self.pending_kx_reply = None;
             if plain.len() < 8 {
                 continue;
             }
@@ -1410,8 +1583,36 @@ async fn request_blind_relay_path(
     })
 }
 
+fn should_retry_over_tcp_ws(err: &str) -> bool {
+    !err.contains("PEER_OFFLINE")
+        && !err.contains("NODE_DRAINING")
+        && !err.contains("E2EE handshake verification failed")
+        && !err.contains("invalid server node_pubkey")
+}
+
+/// Controller-side explicit TCP WebSocket (`/ws/session`) relay connector: establishes signaling
+/// and E2EE `BlindRelay` strictly over lossless TCP WebSocket (`LocalWsUdpBridge`).
+pub async fn connect_to_remote_host_via_tcp_ws(
+    server_node: &DiscoveredSignalNode,
+    client_sk: &SigningKey,
+    target_device_id: &str,
+    group_hash: Option<[u8; 32]>,
+) -> Result<EncryptedUdpPeerSession, String> {
+    connect_to_remote_host_inner(
+        server_node,
+        client_sk,
+        target_device_id,
+        group_hash,
+        ConnectionMode::PeerRelay,
+        true,
+    )
+    .await
+}
+
 /// Controller-side: connects to a remote `target_device_id` via `server_node` honoring `mode`
-/// (`Auto`, `ForceDirect`, or `PeerRelay`), probing local NAT behavior via STUN echo first.
+/// (`Auto`, `ForceDirect`, or `PeerRelay`), probing local NAT behavior via STUN echo first and
+/// automatically falling back to TCP WebSocket (`/ws/session`) relay whenever UDP signaling,
+/// hole punching, UDP relay, or E2EE handshake fails.
 pub async fn connect_to_remote_host_with_mode(
     server_node: &DiscoveredSignalNode,
     client_sk: &SigningKey,
@@ -1419,25 +1620,85 @@ pub async fn connect_to_remote_host_with_mode(
     group_hash: Option<[u8; 32]>,
     mode: ConnectionMode,
 ) -> Result<EncryptedUdpPeerSession, String> {
+    let prefer_tcp_ws =
+        mode != ConnectionMode::ForceDirect && is_routed_via_tun_proxy(server_node.addr);
+    match connect_to_remote_host_inner(
+        server_node,
+        client_sk,
+        target_device_id,
+        group_hash,
+        mode,
+        prefer_tcp_ws,
+    )
+    .await
+    {
+        Ok(sess) => Ok(sess),
+        Err(udp_err)
+            if !prefer_tcp_ws
+                && mode != ConnectionMode::ForceDirect
+                && should_retry_over_tcp_ws(&udp_err) =>
+        {
+            tracing::warn!(
+                target = %target_device_id,
+                server = %server_node.addr,
+                error = %udp_err,
+                "UDP P2P/relay session setup failed; automatically falling back to TCP WebSocket /ws/session relay"
+            );
+            connect_to_remote_host_inner(
+                server_node,
+                client_sk,
+                target_device_id,
+                group_hash,
+                ConnectionMode::PeerRelay,
+                true,
+            )
+            .await
+            .map_err(|ws_err| format!("{udp_err} (TCP WebSocket fallback also failed: {ws_err})"))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn connect_to_remote_host_inner(
+    server_node: &DiscoveredSignalNode,
+    client_sk: &SigningKey,
+    target_device_id: &str,
+    group_hash: Option<[u8; 32]>,
+    mode: ConnectionMode,
+    force_tcp_ws: bool,
+) -> Result<EncryptedUdpPeerSession, String> {
     let client_vk = client_sk.verifying_key();
     let my_device_id = derive_device_id(client_vk.as_bytes());
     let socket = Arc::new(bind_tuned_udp_socket("0.0.0.0:0")?);
     let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
-    let (mut my_nat_profile, udp_rtt) = probe_nat_profile(
-        &socket,
-        server_node.addr,
-        server_node.stun_alt_addr(),
-        local_port,
-    )
-    .await;
+    let (mut my_nat_profile, udp_rtt) = if force_tcp_ws {
+        (
+            NatProfile {
+                mapping: NatMappingKind::Unknown,
+                public_v4: None,
+                public_v6: None,
+                upnp_mapped_v4: None,
+                lan_addrs: gather_lan_candidates(local_port),
+            },
+            None,
+        )
+    } else {
+        probe_nat_profile(
+            &socket,
+            server_node.addr,
+            server_node.stun_alt_addr(),
+            local_port,
+        )
+        .await
+    };
 
     let mut ws_bridge: Option<Arc<LocalWsUdpBridge>> = None;
     let mut effective_server_addr = server_node.addr;
     let effective_mode = mode;
 
-    // Fast-path: if UDP STUN echo succeeded, register directly over UDP; if UDP is blocked
-    // (e.g. TCP-only proxy/TUN or strict firewall), transparently fall back to `/ws/session`.
-    let udp_reg_res = if udp_rtt.is_some() {
+    // Fast-path: if UDP STUN echo succeeded (and not routed via TUN / forced TCP), register directly
+    // over UDP; otherwise transparently use TCP WebSocket `/ws/session`.
+    let udp_reg_res = if !force_tcp_ws && udp_rtt.is_some() {
         register_with_signal_server_with_options(
             &socket,
             server_node.addr,
@@ -1448,6 +1709,11 @@ pub async fn connect_to_remote_host_with_mode(
             false,
         )
         .await
+    } else if force_tcp_ws {
+        Err(format!(
+            "TCP WebSocket /ws/session preferred for {}",
+            server_node.addr
+        ))
     } else {
         Err(format!("UDP STUN unreachable to {}", server_node.addr))
     };
@@ -1558,7 +1824,8 @@ pub async fn connect_to_remote_host_with_mode(
             .await?
         }
         ConnectionMode::ForceDirect => {
-            let candidates = build_punch_candidates(&host_profile, 64, 42);
+            let candidates =
+                filter_direct_punch_candidates(build_punch_candidates(&host_profile, 64, 42));
             match punch_udp_pair(
                 Arc::clone(&socket),
                 session_id,
@@ -1578,7 +1845,8 @@ pub async fn connect_to_remote_host_with_mode(
             }
         }
         ConnectionMode::Auto => {
-            let candidates = build_punch_candidates(&host_profile, 64, 42);
+            let candidates =
+                filter_direct_punch_candidates(build_punch_candidates(&host_profile, 64, 42));
             let punch_budget = if ws_bridge.is_some() || host_profile.public_v4.is_none() {
                 Duration::from_millis(850)
             } else {
@@ -1634,6 +1902,10 @@ pub async fn connect_to_remote_host_with_mode(
     )
     .map_err(|e| format!("E2EE handshake verification failed: {e}"))?;
     send_framed_on_path(&socket, &path, &kx_reply).await?;
+    // Send a quick redundant copy of `ClientKeyExchange` after 25ms to survive single-packet UDP loss
+    // across cross-border links, and retain it in `pending_kx_reply` for automatic retransmission on duplicate `SignedHello`.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let _ = send_framed_on_path(&socket, &path, &kx_reply).await;
 
     let handshake_rtt_ms = punch_start.elapsed().as_millis() as u64;
     let keep_ws_bridge = if matches!(path, P2pTransportPath::DirectUdp(_)) {
@@ -1657,8 +1929,86 @@ pub async fn connect_to_remote_host_with_mode(
         )),
         next_msg_id: 1,
         reassembly: HashMap::new(),
+        pending_kx_reply: Some(kx_reply),
         _ws_bridge: keep_ws_bridge,
     })
+}
+
+/// Returns `true` when an outgoing signaling attempt failed because the target device is registered
+/// on a different signal node in `SignedNetMap` or the queried signal node itself was unreachable.
+pub fn should_failover_signal_node(err: &str) -> bool {
+    err.contains("PEER_OFFLINE")
+        || err.contains("NODE_DRAINING")
+        || err.contains("ConnectIntent timed out")
+        || err.contains("PeerRelayRequest timed out")
+        || err.contains("RegisterPeer timed out")
+        || err.contains("WebSocket fallback failed")
+        || err.contains("WebSocket fallback timed out")
+        || err.contains("UDP STUN unreachable")
+        || err.contains("E2EE handshake timed out")
+        || err.contains("Timed out waiting for SignedHello")
+        || err.contains("Host relay fallback timed out")
+}
+
+/// Controller-side multi-node connector: attempts `candidate_nodes` in priority order
+/// (starting with `targetDevice.connectedNodeId` when known) and automatically fails over across
+/// all remaining signal nodes in `SignedNetMap` whenever a node reports `PEER_OFFLINE` or times out.
+pub async fn connect_to_remote_host_across_nodes(
+    candidate_nodes: &[DiscoveredSignalNode],
+    client_sk: &SigningKey,
+    target_device_id: &str,
+    group_hash: Option<[u8; 32]>,
+    mode: ConnectionMode,
+) -> Result<(EncryptedUdpPeerSession, DiscoveredSignalNode), String> {
+    let Some(first) = candidate_nodes.first() else {
+        return Err("SignedNetMap contains no candidate signal nodes".to_owned());
+    };
+    if candidate_nodes.len() == 1 {
+        let sess =
+            connect_to_remote_host_with_mode(first, client_sk, target_device_id, group_hash, mode)
+                .await?;
+        return Ok((sess, first.clone()));
+    }
+
+    let mut preferred_err: Option<String> = None;
+    for (idx, node) in candidate_nodes.iter().enumerate() {
+        match connect_to_remote_host_with_mode(node, client_sk, target_device_id, group_hash, mode)
+            .await
+        {
+            Ok(sess) => {
+                if idx > 0 {
+                    tracing::info!(
+                        target = %target_device_id,
+                        node_id = %node.node_id,
+                        attempt = idx + 1,
+                        "Connected to target host via multi-node signal failover"
+                    );
+                }
+                return Ok((sess, node.clone()));
+            }
+            Err(err) => {
+                let can_failover =
+                    idx + 1 < candidate_nodes.len() && should_failover_signal_node(&err);
+                if err.contains("PEER_OFFLINE") && preferred_err.is_none() {
+                    preferred_err = Some(err.clone());
+                }
+                if can_failover {
+                    tracing::info!(
+                        target = %target_device_id,
+                        failed_node = %node.node_id,
+                        next_node = %candidate_nodes[idx + 1].node_id,
+                        reason = %err,
+                        "Target not reachable via signal node; failing over to next node in SignedNetMap"
+                    );
+                    continue;
+                }
+                return Err(preferred_err.unwrap_or(err));
+            }
+        }
+    }
+    Err(preferred_err.unwrap_or_else(|| {
+        "ConnectIntent rejected (PEER_OFFLINE): Target device is offline".to_owned()
+    }))
 }
 
 /// Controller-side convenience wrapper using `ConnectionMode::Auto`.
@@ -1823,6 +2173,212 @@ async fn wait_for_host_relay(
     })
 }
 
+/// Host-side multi-node listener: keeps this host registered concurrently across all healthy
+/// signal nodes in `SignedNetMap` (e.g. domestic + overseas nodes) and returns as soon as an
+/// authenticated E2EE P2P handshake arrives on any node.
+#[allow(clippy::too_many_arguments)]
+pub async fn accept_incoming_p2p_session_multi_node(
+    nodes: &[DiscoveredSignalNode],
+    host_sk: &SigningKey,
+    host_device_id: &str,
+    group_hash: Option<[u8; 32]>,
+    enable_peer_relay: bool,
+    nat_kind_shared: Arc<RwLock<String>>,
+    observed_public_addr: Arc<RwLock<Option<String>>>,
+) -> Result<(EncryptedUdpPeerSession, DiscoveredSignalNode, SocketAddr), String> {
+    if nodes.is_empty() {
+        return Err("no signal nodes provided for host registration".to_owned());
+    }
+    let mut set = tokio::task::JoinSet::new();
+    let primary_alt = nodes.get(1).map(|b| b.addr);
+
+    for (idx, node) in nodes.iter().cloned().enumerate() {
+        let sk = host_sk.clone();
+        let dev_id = host_device_id.to_owned();
+        let nat_out = Arc::clone(&nat_kind_shared);
+        let pub_out = Arc::clone(&observed_public_addr);
+        let backup_addr = if idx == 0 {
+            primary_alt
+        } else {
+            nodes.first().map(|p| p.addr)
+        };
+
+        set.spawn(async move {
+            let peer_relay = if enable_peer_relay {
+                BlindPeerRelayNode::from_pubkey_bytes(&node.node_pubkey, 8)
+                    .ok()
+                    .map(Arc::new)
+            } else {
+                None
+            };
+            loop {
+                let socket = match bind_tuned_udp_socket("0.0.0.0:0") {
+                    Ok(s) => Arc::new(s),
+                    Err(e) => {
+                        tracing::warn!(node_id = %node.node_id, error = %e, "Host UDP bind failed; retrying in 3s");
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        continue;
+                    }
+                };
+                let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
+                let tun_routed = is_routed_via_tun_proxy(node.addr);
+                let stun_alt = node.stun_alt_addr().or(backup_addr);
+                let (nat_profile, udp_rtt) = if tun_routed {
+                    (
+                        NatProfile {
+                            mapping: NatMappingKind::Unknown,
+                            public_v4: None,
+                            public_v6: None,
+                            upnp_mapped_v4: None,
+                            lan_addrs: gather_lan_candidates(local_port),
+                        },
+                        None,
+                    )
+                } else {
+                    probe_nat_profile(&socket, node.addr, stun_alt, local_port).await
+                };
+                if idx == 0 {
+                    *nat_out.write() = format!("{:?}", nat_profile.mapping);
+                }
+
+                let mut ws_bridge: Option<Arc<LocalWsUdpBridge>> = None;
+                let mut effective_server_addr = node.addr;
+                let udp_reg_res = if !tun_routed && udp_rtt.is_some() {
+                    register_with_signal_server_with_options(
+                        &socket,
+                        node.addr,
+                        &sk,
+                        &dev_id,
+                        group_hash,
+                        Some(nat_profile.clone()),
+                        peer_relay.is_some(),
+                    )
+                    .await
+                } else if tun_routed {
+                    Err(format!(
+                        "TUN virtual route detected for {}; preferring TCP WebSocket /ws/session",
+                        node.addr
+                    ))
+                } else {
+                    Err(format!("UDP STUN unreachable to {}", node.addr))
+                };
+
+                let (obs_addr, host_cert) = match udp_reg_res {
+                    Ok(v) => v,
+                    Err(udp_err) => {
+                        let ws_url = node.ws_session_url();
+                        tracing::debug!(
+                            device_id = %dev_id,
+                            node_id = %node.node_id,
+                            server = %node.addr,
+                            error = %udp_err,
+                            "Host UDP registration unavailable; using TCP WebSocket /ws/session bridge"
+                        );
+                        match LocalWsUdpBridge::connect(ws_url).await {
+                            Ok(bridge) => {
+                                effective_server_addr = bridge.local_server_addr;
+                                match register_with_signal_server_with_options(
+                                    &socket,
+                                    effective_server_addr,
+                                    &sk,
+                                    &dev_id,
+                                    group_hash,
+                                    Some(nat_profile.clone()),
+                                    false,
+                                )
+                                .await
+                                {
+                                    Ok(v) => {
+                                        ws_bridge = Some(bridge);
+                                        v
+                                    }
+                                    Err(ws_reg_err) => {
+                                        tracing::warn!(
+                                            device_id = %dev_id,
+                                            node_id = %node.node_id,
+                                            error = %ws_reg_err,
+                                            "Host WebSocket RegisterPeer failed; retrying in 5s"
+                                        );
+                                        tokio::time::sleep(Duration::from_secs(5)).await;
+                                        continue;
+                                    }
+                                }
+                            }
+                            Err(ws_err) => {
+                                tracing::warn!(
+                                    device_id = %dev_id,
+                                    node_id = %node.node_id,
+                                    error = %ws_err,
+                                    "Host WebSocket fallback connect failed; retrying in 5s"
+                                );
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                                continue;
+                            }
+                        }
+                    }
+                };
+
+                if (idx == 0 || pub_out.read().is_none())
+                    && (!obs_addr.ip().is_loopback() || pub_out.read().is_none())
+                {
+                    *pub_out.write() = Some(obs_addr.to_string());
+                }
+                tracing::info!(
+                    device_id = %dev_id,
+                    node_id = %node.node_id,
+                    signal_addr = %node.addr,
+                    observed_public_addr = %obs_addr,
+                    primary = (idx == 0),
+                    via_ws_bridge = ws_bridge.is_some(),
+                    "Host registered and listening for incoming P2P sessions"
+                );
+                if idx == 0 {
+                    println!(
+                        "OMNIDESK_HOST_READY device_id={dev_id} public_addr={obs_addr} server={} auth=required ws_fallback={}",
+                        node.addr,
+                        ws_bridge.is_some()
+                    );
+                }
+
+                match accept_incoming_p2p_session_with_keepalive(
+                    Arc::clone(&socket),
+                    effective_server_addr,
+                    &sk,
+                    &dev_id,
+                    host_cert,
+                    if ws_bridge.is_none() {
+                        peer_relay.clone()
+                    } else {
+                        None
+                    },
+                    Some(nat_profile),
+                    group_hash,
+                    ws_bridge,
+                )
+                .await
+                {
+                    Ok(session) => return (session, node, obs_addr),
+                    Err(err) => {
+                        tracing::warn!(
+                            device_id = %dev_id,
+                            node_id = %node.node_id,
+                            error = %err,
+                            "Incoming session handshake failed on node; re-registering"
+                        );
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                    }
+                }
+            }
+        });
+    }
+
+    match set.join_next().await {
+        Some(Ok(res)) => Ok(res),
+        Some(Err(join_err)) => Err(format!("host listener task panicked: {join_err}")),
+        None => Err("all host listener tasks exited unexpectedly".to_owned()),
+    }
+}
+
 /// Host-side: accepts one incoming `WakeAndPunch` (or `PeerRelayReady`) on a registered UDP socket,
 /// periodically refreshing `RegisterPeer` every 30s to prevent server TTL eviction and optionally
 /// servicing blind `PeerRelay` slots (`PeerRelaySlotPrepare` + `0x52` packets) while idle.
@@ -1928,7 +2484,8 @@ pub async fn accept_incoming_p2p_session_with_keepalive(
     let path = match requested_mode {
         ConnectionMode::PeerRelay => wait_for_host_relay(&socket, server_addr, session_id).await?,
         ConnectionMode::ForceDirect => {
-            let candidates = build_punch_candidates(&controller_profile, 64, 42);
+            let candidates =
+                filter_direct_punch_candidates(build_punch_candidates(&controller_profile, 64, 42));
             let peer_addr = punch_udp_pair(
                 Arc::clone(&socket),
                 session_id,
@@ -1940,7 +2497,8 @@ pub async fn accept_incoming_p2p_session_with_keepalive(
             P2pTransportPath::DirectUdp(peer_addr)
         }
         ConnectionMode::Auto => {
-            let candidates = build_punch_candidates(&controller_profile, 64, 42);
+            let candidates =
+                filter_direct_punch_candidates(build_punch_candidates(&controller_profile, 64, 42));
             let punch_budget = if ws_bridge.is_some() || controller_profile.public_v4.is_none() {
                 Duration::from_millis(850)
             } else {
@@ -1994,6 +2552,7 @@ pub async fn accept_incoming_p2p_session_with_keepalive(
                 )),
                 next_msg_id: 1,
                 reassembly: HashMap::new(),
+                pending_kx_reply: None,
                 _ws_bridge: keep_ws_bridge,
             });
         }
@@ -2097,18 +2656,28 @@ pub async fn authenticate_host_session(
     OsRng.fill_bytes(&mut challenge);
 
     let enforce_2fa = policy.require_2fa && policy.totp_secret.is_some();
-    session
-        .send_message(&SessionMessage::AuthChallenge {
-            salt,
-            challenge,
-            require_2fa: enforce_2fa,
-        })
-        .await?;
-
-    let resp = session
-        .recv_message(Duration::from_secs(12))
-        .await
-        .map_err(|e| format!("waiting for AuthResponse failed: {e}"))?;
+    let challenge_pkt = SessionMessage::AuthChallenge {
+        salt,
+        challenge,
+        require_2fa: enforce_2fa,
+    };
+    let auth_deadline = Instant::now() + Duration::from_secs(12);
+    let resp = loop {
+        session.send_message(&challenge_pkt).await?;
+        let rem = auth_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(
+                "waiting for AuthResponse failed: timed out waiting for encrypted peer message"
+                    .to_owned(),
+            );
+        }
+        let step = rem.min(Duration::from_millis(1500));
+        match session.recv_message(step).await {
+            Ok(msg) => break msg,
+            Err(_) if Instant::now() < auth_deadline => continue,
+            Err(e) => return Err(format!("waiting for AuthResponse failed: {e}")),
+        }
+    };
 
     let (proof, totp_code, trusted_device_token) = match resp {
         SessionMessage::AuthResponse {
@@ -2284,7 +2853,7 @@ pub async fn authenticate_client_session(
     }
 
     let challenge_msg = session
-        .recv_message(Duration::from_secs(8))
+        .recv_message(Duration::from_secs(12))
         .await
         .map_err(|e| format!("等待被控端安全验证挑战超时: {e}"))?;
 
@@ -2332,19 +2901,39 @@ pub async fn authenticate_client_session(
     let trusted_device_token = client_group_hash
         .map(|gh| compute_auth_proof(&gh, &challenge, &session.transcript_hash).to_vec());
 
-    session
-        .send_message(&SessionMessage::AuthResponse {
-            proof,
-            use_permanent_password: false,
-            totp_code: parsed_totp,
-            trusted_device_token,
-        })
-        .await?;
-
-    let result_msg = session
-        .recv_message(Duration::from_secs(12))
-        .await
-        .map_err(|e| format!("等待被控端验证结果超时: {e}"))?;
+    let auth_resp_pkt = SessionMessage::AuthResponse {
+        proof,
+        use_permanent_password: false,
+        totp_code: parsed_totp,
+        trusted_device_token,
+    };
+    let result_deadline = Instant::now() + Duration::from_secs(12);
+    let mut need_send = true;
+    let result_msg = loop {
+        if need_send {
+            session.send_message(&auth_resp_pkt).await?;
+        }
+        let rem = result_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(
+                "等待被控端验证结果超时: timed out waiting for encrypted peer message".to_owned(),
+            );
+        }
+        let step = rem.min(Duration::from_millis(1500));
+        match session.recv_message(step).await {
+            Ok(SessionMessage::AuthChallenge { .. }) => {
+                // Ignore duplicate retransmitted AuthChallenge while waiting for AuthResult
+                need_send = false;
+                continue;
+            }
+            Ok(msg) => break msg,
+            Err(_) if Instant::now() < result_deadline => {
+                need_send = true;
+                continue;
+            }
+            Err(e) => return Err(format!("等待被控端验证结果超时: {e}")),
+        }
+    };
 
     match result_msg {
         SessionMessage::AuthResult {
@@ -2416,6 +3005,7 @@ mod auth_tests {
             handshake_rtt_ms: 1,
             next_msg_id: 1,
             reassembly: HashMap::new(),
+            pending_kx_reply: None,
             _ws_bridge: None,
         };
         let mut client = EncryptedUdpPeerSession {
@@ -2431,6 +3021,7 @@ mod auth_tests {
             handshake_rtt_ms: 1,
             next_msg_id: 1,
             reassembly: HashMap::new(),
+            pending_kx_reply: None,
             _ws_bridge: None,
         };
 
@@ -2506,6 +3097,7 @@ mod auth_tests {
             handshake_rtt_ms: 1,
             next_msg_id: 1,
             reassembly: HashMap::new(),
+            pending_kx_reply: None,
             _ws_bridge: None,
         };
         let client = EncryptedUdpPeerSession {
@@ -2521,6 +3113,7 @@ mod auth_tests {
             handshake_rtt_ms: 1,
             next_msg_id: 1,
             reassembly: HashMap::new(),
+            pending_kx_reply: None,
             _ws_bridge: None,
         };
         (host, client)
@@ -2613,5 +3206,110 @@ mod auth_tests {
             );
             assert!(host_task.await.expect("join").is_err());
         }
+    }
+
+    #[test]
+    fn multi_node_ranking_prioritizes_target_node_and_failover_classifies_peer_offline() {
+        use omnidesk_proto::{NetMapPayload, NodeTelemetry, SignalNodeInfo};
+
+        let mk_node = |id: &str, ip: &str, status: NodeLifecycle| SignalNodeInfo {
+            node_id: id.to_owned(),
+            region_id: "test".to_owned(),
+            host_domain: String::new(),
+            ipv4_addrs: vec![ip.parse().unwrap()],
+            ipv6_addrs: vec![],
+            stun_alt_port: 0,
+            ws_port: 36580,
+            node_pubkey: [0x11u8; 32],
+            status,
+            weight: 100,
+            telemetry: NodeTelemetry::default(),
+        };
+
+        let nm = SignedNetMap {
+            payload: NetMapPayload {
+                revision: 3,
+                issued_at_unix: 100,
+                expires_at_unix: 9_999_999_999,
+                signal_nodes: vec![
+                    mk_node(
+                        "sig-cn-shanghai-01",
+                        "124.220.66.4:36580",
+                        NodeLifecycle::Online,
+                    ),
+                    mk_node(
+                        "sig-oracle-01",
+                        "168.138.10.196:36580",
+                        NodeLifecycle::Online,
+                    ),
+                    mk_node("sig-dead-01", "203.0.113.9:36580", NodeLifecycle::Online),
+                    mk_node("sig-off-01", "203.0.113.10:36580", NodeLifecycle::Offline),
+                ],
+            },
+            signature: vec![],
+        };
+
+        let primary = DiscoveredSignalNode {
+            node_id: "sig-cn-shanghai-01".to_owned(),
+            addr: "124.220.66.4:36580".parse().unwrap(),
+            stun_alt_port: 0,
+            ws_port: 36580,
+            node_pubkey: [0x11u8; 32],
+        };
+        let mut probes = HashMap::new();
+        probes.insert(
+            "sig-cn-shanghai-01".to_owned(),
+            ClientProbeSample {
+                rtt_ewma_ms: 45.0,
+                jitter_ewma_ms: 1.0,
+                loss_ratio: 0.0,
+                estimated_downlink_mbps: 100.0,
+            },
+        );
+        probes.insert(
+            "sig-oracle-01".to_owned(),
+            ClientProbeSample {
+                rtt_ewma_ms: 185.0,
+                jitter_ewma_ms: 2.0,
+                loss_ratio: 0.0,
+                estimated_downlink_mbps: 100.0,
+            },
+        );
+        probes.insert(
+            "sig-dead-01".to_owned(),
+            ClientProbeSample {
+                rtt_ewma_ms: 999.0,
+                jitter_ewma_ms: 50.0,
+                loss_ratio: 1.0,
+                estimated_downlink_mbps: 1.0,
+            },
+        );
+
+        // When target device reports connectedNodeId = sig-oracle-01, route directly to sig-oracle-01 first!
+        let ranked = ConsoleNetClient::rank_candidate_nodes(
+            &nm,
+            &primary,
+            None,
+            &probes,
+            Some("sig-oracle-01"),
+        );
+        let ids: Vec<&str> = ranked.iter().map(|n| n.node_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["sig-oracle-01", "sig-cn-shanghai-01", "sig-dead-01"]
+        );
+
+        // Healthy host multi-homing selects reachable online nodes (<900ms) and skips dead/offline nodes.
+        let healthy = ConsoleNetClient::healthy_host_nodes(&nm, &primary, None, &probes, 4);
+        let healthy_ids: Vec<&str> = healthy.iter().map(|n| n.node_id.as_str()).collect();
+        assert_eq!(healthy_ids, vec!["sig-cn-shanghai-01", "sig-oracle-01"]);
+
+        assert!(should_failover_signal_node(
+            "ConnectIntent rejected (PEER_OFFLINE): Target device is offline"
+        ));
+        assert!(!should_failover_signal_node("AUTH_REJECTED:bad password"));
+        assert!(!should_failover_signal_node(
+            "ERR_NAT_TRAVERSAL_FAILED: direct punch failed"
+        ));
     }
 }
