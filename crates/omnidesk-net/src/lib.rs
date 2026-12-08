@@ -38,8 +38,10 @@ pub use p2p_session::{
 };
 pub use peer_relay::{BlindPeerRelayNode, RelayProvider};
 pub use punch::{
+    BIRTHDAY_HARD_SOCKETS, BIRTHDAY_TARGET_PROBABILITY, HardSideGuard, bind_hard_sockets,
     birthday_collision_probability, build_punch_candidates, classify_nat_mapping,
-    gather_lan_candidates, punch_udp_pair,
+    gather_lan_candidates, probe_budget_for_mapping, probes_for_birthday_target, punch_udp_pair,
+    serve_hard_sockets,
 };
 pub use quic_transport::{QuicDualPlaneEndpoint, QuicPeerSession};
 pub use scheduler::{

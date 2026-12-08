@@ -1199,4 +1199,87 @@ mod tests {
         assert!(out_444[4].abs_diff(25) <= 6, "I444 px1 R={}", out_444[4]);
         assert!(out_444[6].abs_diff(230) <= 6, "I444 px1 B={}", out_444[6]);
     }
+
+    fn is_software_adapter(name: &str) -> bool {
+        let n = name.to_ascii_lowercase();
+        n.contains("llvmpipe")
+            || n.contains("lavapipe")
+            || n.contains("softpipe")
+            || n.contains("swiftshader")
+            || n.contains("basic render")
+            || n.contains("microsoft basic")
+    }
+
+    /// M0-2: once a 4K frame is on the GPU, the present itself stays under 2ms.
+    /// Software adapters (CI without a GPU) only have to prove the pass runs.
+    #[tokio::test]
+    async fn m0_4k_present_under_2ms_on_real_gpu() {
+        let Some(mut core) = create_headless_core().await else {
+            eprintln!("M0-2 skipped: no wgpu adapter");
+            return;
+        };
+        let max_dim = core.device.limits().max_texture_dimension_2d;
+        if max_dim < 3840 {
+            eprintln!("M0-2 skipped: max texture dimension {max_dim}");
+            return;
+        }
+        let (w, h) = (3840u32, 2160u32);
+        let frame = vec![0u8; (w as usize) * (h as usize) * 4];
+        core.upload_full_rgba(w, h, &frame);
+        let target = core.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("m0-4k-target"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let viewport = ViewportRect {
+            x: 0.0,
+            y: 0.0,
+            width: w as f32,
+            height: h as f32,
+            surface_width: w,
+            surface_height: h,
+            fullscreen: true,
+        };
+        for _ in 0..3 {
+            core.render_to_view(&view, w, h, viewport);
+            let _ = core.device.poll(wgpu::Maintain::Wait);
+        }
+        let mut samples_ms = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let started = std::time::Instant::now();
+            core.render_to_view(&view, w, h, viewport);
+            let _ = core.device.poll(wgpu::Maintain::Wait);
+            samples_ms.push(started.elapsed().as_secs_f64() * 1_000.0);
+        }
+        samples_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let median = samples_ms[samples_ms.len() / 2];
+        let software = is_software_adapter(&core.adapter_name);
+        eprintln!(
+            "M0-2 4K present median {median:.3} ms on '{}' (software={software})",
+            core.adapter_name
+        );
+        if software {
+            assert!(
+                median < 50.0,
+                "software adapter '{}' median {median:.2} ms",
+                core.adapter_name
+            );
+        } else {
+            assert!(
+                median < 2.0,
+                "4K present median {median:.3} ms on '{}'",
+                core.adapter_name
+            );
+        }
+    }
 }
