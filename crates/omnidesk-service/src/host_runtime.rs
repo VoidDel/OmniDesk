@@ -33,6 +33,7 @@ use omnidesk_ssh::PersistentPtyManager;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -320,8 +321,12 @@ fn spawn_console_device_agent(
 
         let mut last_refresh = Instant::now();
         let mut tick = tokio::time::interval(Duration::from_secs(30));
+        let presence_bump = Arc::clone(&runtime.presence_bump);
         loop {
-            tick.tick().await;
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = presence_bump.notified() => {}
+            }
             if let Some(rt) = refresh_tok.clone()
                 && last_refresh.elapsed() >= Duration::from_secs(10 * 60)
                 && let Ok(refreshed) = client.refresh_session(&rt).await
@@ -830,6 +835,9 @@ struct HostRuntimeState {
     consent_responder: RwLock<Option<(String, tokio::sync::oneshot::Sender<ConsentDecision>)>>,
     pty_manager: PersistentPtyManager,
     disconnect_tx: watch::Sender<u64>,
+    /// Wakes the Console heartbeat immediately when a session starts or ends,
+    /// so presence does not stay `in_session` for a full 30s tick.
+    presence_bump: Arc<tokio::sync::Notify>,
 }
 
 impl HostRuntimeState {
@@ -1158,6 +1166,38 @@ impl Drop for AbortTasksOnDrop {
     }
 }
 
+type IncomingSession = (
+    EncryptedUdpPeerSession,
+    omnidesk_net::DiscoveredSignalNode,
+    std::net::SocketAddr,
+);
+
+/// Keeps this host registered on the signal nodes while a session is already running.
+/// RustDesk leaves the rendezvous registration up for the life of the service; a new
+/// connect then replaces the previous session instead of finding the peer evicted.
+fn spawn_signal_listen(
+    nodes: Vec<omnidesk_net::DiscoveredSignalNode>,
+    sk: ed25519_dalek::SigningKey,
+    device_id: String,
+    group_hash: Option<[u8; 32]>,
+    enable_peer_relay: bool,
+    nat_kind_shared: Arc<RwLock<String>>,
+    observed_public_addr: Arc<RwLock<Option<String>>>,
+) -> tokio::task::JoinHandle<Result<IncomingSession, String>> {
+    tokio::spawn(async move {
+        accept_incoming_p2p_session_multi_node(
+            &nodes,
+            &sk,
+            &device_id,
+            group_hash,
+            enable_peer_relay,
+            nat_kind_shared,
+            observed_public_addr,
+        )
+        .await
+    })
+}
+
 pub async fn run_host_daemon(cfg: &HostDaemonConfig) -> Result<(), String> {
     let (_tx, rx) = watch::channel(0u64);
     run_host_daemon_with_reload(cfg, rx).await
@@ -1209,6 +1249,7 @@ pub async fn run_host_daemon_with_reload(
         consent_responder: RwLock::new(None),
         pty_manager: PersistentPtyManager::new(),
         disconnect_tx,
+        presence_bump: Arc::new(tokio::sync::Notify::new()),
     });
     // Start local daemon IPC immediately so GUI controls work even before network comes online.
     let mut bg_tasks = AbortTasksOnDrop(Vec::new());
@@ -1335,10 +1376,28 @@ pub async fn run_host_daemon_with_reload(
     );
 
     let mut failed_auth: HashMap<String, (u32, Instant)> = HashMap::new();
+    let mut carried_listen: Option<tokio::task::JoinHandle<Result<IncomingSession, String>>> =
+        None;
+    let mut queued_session: Option<Result<IncomingSession, String>> = None;
 
     loop {
         let enable_peer_relay = runtime.policy.read().peer_relay_assist;
-        let accept_res = tokio::select! {
+        let accept_res = if let Some(ready) = queued_session.take() {
+            ready
+        } else if let Some(mut handle) = carried_listen.take() {
+            tokio::select! {
+                changed = reload_rx.changed() => {
+                    handle.abort();
+                    if changed.is_ok() {
+                        tracing::info!(device_id = %device_id, "Embedded host reloading due to account session change");
+                        return Ok(());
+                    }
+                    continue;
+                }
+                joined = &mut handle => joined.unwrap_or_else(|err| Err(format!("host listener task panicked: {err}"))),
+            }
+        } else {
+            tokio::select! {
             changed = reload_rx.changed() => {
                 if changed.is_ok() {
                     tracing::info!(device_id = %device_id, "Embedded host reloading due to account session change");
@@ -1355,6 +1414,7 @@ pub async fn run_host_daemon_with_reload(
                 Arc::clone(&nat_kind_shared),
                 Arc::clone(&runtime.observed_public_addr),
             ) => res,
+            }
         };
         match accept_res {
             Ok((mut session, active_node, obs_addr)) => {
@@ -1545,6 +1605,7 @@ pub async fn run_host_daemon_with_reload(
                     connected_at_ms: now_epoch_ms(),
                     privacy_active: false,
                 });
+                runtime.presence_bump.notify_one();
                 // Clear any pending disconnect trigger before entering active session loop.
                 let _ = disconnect_rx.borrow_and_update();
                 let mut active_receivers: HashMap<String, ResumableReceiver> = HashMap::new();
@@ -1584,6 +1645,24 @@ pub async fn run_host_daemon_with_reload(
                 // Liveness: the select! below recreates the recv future every watchdog tick, so a
                 // per-call recv timeout never elapses. Track the last inbound message explicitly.
                 let mut last_peer_rx = Instant::now();
+                let listen_nodes = healthy_host_nodes.clone();
+                let listen_sk = sk.clone();
+                let listen_id = device_id.clone();
+                let listen_nat = Arc::clone(&nat_kind_shared);
+                let listen_pub = Arc::clone(&runtime.observed_public_addr);
+                let spawn_listen = || {
+                    spawn_signal_listen(
+                        listen_nodes.clone(),
+                        listen_sk.clone(),
+                        listen_id.clone(),
+                        group_hash,
+                        enable_peer_relay,
+                        Arc::clone(&listen_nat),
+                        Arc::clone(&listen_pub),
+                    )
+                };
+                let mut next_listen = Some(spawn_listen());
+                let mut replaced: Option<Result<IncomingSession, String>> = None;
 
                 loop {
                     let msg_res = tokio::select! {
@@ -1638,6 +1717,34 @@ pub async fn run_host_daemon_with_reload(
                         }
                         Ok(bulk_msg) = recv_bulk_lane_opt(bulk_lane.as_ref()) => Ok(bulk_msg),
                         res = session.recv_message(Duration::from_secs(60)) => res,
+                        joined = std::future::poll_fn(|cx| match next_listen.as_mut() {
+                            Some(handle) => std::pin::Pin::new(handle).poll(cx),
+                            None => std::task::Poll::Pending,
+                        }), if next_listen.is_some() => {
+                            let _done = next_listen.take();
+                            match joined {
+                                Ok(Ok(next)) => {
+                                    tracing::info!(
+                                        session_id = %session.session_id,
+                                        new_peer = %next.0.peer_device_id,
+                                        "Replacing the active session with a new signal connection"
+                                    );
+                                    let _ = session.send_message(&SessionMessage::SessionClose).await;
+                                    replaced = Some(Ok(next));
+                                    break;
+                                }
+                                Ok(Err(err)) => {
+                                    tracing::warn!(error = %err, "Background signal registration failed; restarting it");
+                                    next_listen = Some(spawn_listen());
+                                    continue;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "Background signal registration task panicked; restarting it");
+                                    next_listen = Some(spawn_listen());
+                                    continue;
+                                }
+                            }
+                        }
                     };
                     if msg_res.is_ok() {
                         last_peer_rx = Instant::now();
@@ -2773,12 +2880,14 @@ pub async fn run_host_daemon_with_reload(
                     let _ = source.set_target_resolution(0, 0);
                 }
                 let _ = privacy.deactivate(privacy_session_tag);
-                if runtime.policy.read().auto_lock_on_disconnect
-                    && let Err(e) = omnidesk_privacy::lock_local_workstation()
-                {
-                    tracing::warn!(error = %e, "Auto-lock on disconnect failed");
-                }
-                {
+                // A replacement is not a disconnect: locking or rotating the code here would
+                // kick the controller that just took over the session.
+                if replaced.is_none() {
+                    if runtime.policy.read().auto_lock_on_disconnect
+                        && let Err(e) = omnidesk_privacy::lock_local_workstation()
+                    {
+                        tracing::warn!(error = %e, "Auto-lock on disconnect failed");
+                    }
                     let pol = runtime.policy.read().clone();
                     if pol.access_code_mode != "fixed_only"
                         && pol.temp_code_rotation == "after_session"
@@ -2790,6 +2899,12 @@ pub async fn run_host_daemon_with_reload(
                     .controllers
                     .write()
                     .retain(|c| c.session_id != session_id_str);
+                runtime.presence_bump.notify_one();
+                if let Some(ready) = replaced.take() {
+                    queued_session = Some(ready);
+                } else if let Some(handle) = next_listen.take() {
+                    carried_listen = Some(handle);
+                }
                 if let Some(tok_arc) = &shared_console_token
                     && let Ok(c) = ConsoleNetClient::new(&cfg.console_url)
                 {
