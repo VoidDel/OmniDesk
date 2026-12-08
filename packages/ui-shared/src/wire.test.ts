@@ -40,6 +40,33 @@ describe('OmniDesk Bincode Wire Codec, Argon2id Proof & LZ4/ODHV Helpers', () =>
       expect(ptyOut.nextCursor).toBe(3);
       expect(ptyOut.active).toBe(true);
     }
+
+    const select = encodeSessionMessageFrame({ type: 'SelectWindowsSession', sessionId: 2 });
+    const selectView = new DataView(select.buffer, select.byteOffset, select.byteLength);
+    expect(selectView.getUint32(7, true)).toBe(48);
+    expect(selectView.getUint32(11, true)).toBe(2);
+
+    const sessions = new BincodeWriter();
+    sessions.u32(47);
+    sessions.u64(1);
+    sessions.u32(1);
+    sessions.str('RDP-Tcp#0');
+    sessions.str('Administrator');
+    sessions.str('active');
+    sessions.bool(true);
+    const listed = decodeSessionMessageFrame(encodeWireFrame(sessions.finish()));
+    expect(listed).toEqual({
+      type: 'WindowsSessions',
+      sessions: [
+        {
+          sessionId: 1,
+          station: 'RDP-Tcp#0',
+          username: 'Administrator',
+          state: 'active',
+          isCurrent: true,
+        },
+      ],
+    });
   });
 
   it('decompresses lz4_flex prepend-size blocks and unwraps ODHV HEVC headers', () => {

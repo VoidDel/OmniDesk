@@ -164,16 +164,17 @@ export function TerminalView({
 
       const cols = term.cols || 80;
       const rows = term.rows || 24;
+      const cleanDigits = sshHost.replace(/\s+/g, '');
+      const deviceHost = /^\d{9}$/.test(cleanDigits);
 
       if (mode === 'ssh' && sshConnectTrigger === 0) {
         term.writeln('\x1b[36m[OmniDesk Pure-Rust russh SSHv2 Engine]\x1b[0m');
-        const cleanDigits = sshHost.replace(/\s+/g, '');
-        if (/^\d{9}$/.test(cleanDigits) && !sshViaP2p) {
+        if (deviceHost) {
           term.writeln(
-            `\x1b[33m[提示] ${formatDeviceId(cleanDigits)} 看起来是 OmniDesk 设备 ID，而非 SSH 服务器地址。\x1b[0m`,
+            `\x1b[33m[提示] ${formatDeviceId(cleanDigits)} 是 OmniDesk 设备号。点击「建立 SSHv2 会话」会自动经 E2EE P2P 隧道连接对方本机 ${Number(sshPort) || 22} 端口，不用填 IP。\x1b[0m`,
           );
           term.writeln(
-            '若需免 22 端口直达该设备终端，请先建立远程控制后再打开「P2P 远端终端」；直连 SSH 请在上方填写目标 IP 或域名。',
+            '对方需要已开启 SSH 服务。若只要免端口的远端 Shell、不走 sshd，请先建立远程控制，再打开「P2P 远端终端」。',
           );
         } else {
           term.writeln('请在上方填写 SSH 主机、认证凭据后点击「建立 SSHv2 会话」...');
@@ -182,8 +183,10 @@ export function TerminalView({
       }
 
       if (mode === 'ssh') {
+        const shownHost = deviceHost ? formatDeviceId(cleanDigits) : sshHost.trim();
+        const via = deviceHost ? '经 P2P 隧道' : '';
         term.writeln(
-          `\x1b[36m[正在连接 ${sshUser.trim() || 'root'}@${sshHost.trim()}:${Number(sshPort) || 22}...]\x1b[0m`,
+          `\x1b[36m[正在${via}连接 ${sshUser.trim() || 'root'}@${shownHost}:${Number(sshPort) || 22}...]\x1b[0m`,
         );
       }
       setConnecting(true);
@@ -380,7 +383,7 @@ export function TerminalView({
                 className="inp mono"
                 value={sshHost}
                 onChange={(e) => setSshHost(e.target.value)}
-                placeholder="192.168.1.10"
+                placeholder="设备号 / IP / 域名"
                 spellCheck={false}
               />
             </Field>

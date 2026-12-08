@@ -525,7 +525,8 @@ export type OutgoingSessionMessage =
   | { type: 'PtyRead'; terminalId: string; cursor: number }
   | { type: 'PtyResize'; terminalId: string; cols: number; rows: number }
   | { type: 'PtyClose'; terminalId: string }
-  | { type: 'SessionClose' };
+  | { type: 'SessionClose' }
+  | { type: 'SelectWindowsSession'; sessionId: number };
 
 export function encodeSessionMessageFrame(msg: OutgoingSessionMessage): Uint8Array {
   const w = new BincodeWriter();
@@ -673,6 +674,10 @@ export function encodeSessionMessageFrame(msg: OutgoingSessionMessage): Uint8Arr
     case 'SessionClose':
       w.u32(46);
       break;
+    case 'SelectWindowsSession':
+      w.u32(48);
+      w.u32(msg.sessionId);
+      break;
   }
   return encodeWireFrame(w.finish());
 }
@@ -743,7 +748,24 @@ export type IncomingSessionMessage =
   | { type: 'PtyOpened'; terminalId: string; shell: string; error?: string }
   | { type: 'PtyOutput'; terminalId: string; data: Uint8Array; nextCursor: number; active: boolean }
   | { type: 'SessionClose' }
+  | { type: 'WindowsSessions'; sessions: WindowsSessionWireDto[] }
+  | {
+      type: 'WindowsSessionStatus';
+      sessionId: number;
+      ok: boolean;
+      detail: string;
+      displays: DisplayInfoWireDto[];
+    }
   | { type: 'Unhandled'; variant: number };
+
+/** One Windows logon session. Field order matches Rust `WindowsSessionWire` bincode. */
+export interface WindowsSessionWireDto {
+  sessionId: number;
+  station: string;
+  username: string;
+  state: string;
+  isCurrent: boolean;
+}
 
 export function decodeSessionMessageFrame(frame: Uint8Array): IncomingSessionMessage {
   const r = new BincodeReader(decodeWireFrame(frame));
@@ -931,6 +953,40 @@ export function decodeSessionMessageFrame(frame: Uint8Array): IncomingSessionMes
       };
     case 46:
       return { type: 'SessionClose' };
+    case 47: {
+      const count = Number(r.u64());
+      const sessions: WindowsSessionWireDto[] = [];
+      for (let i = 0; i < count; i++) {
+        sessions.push({
+          sessionId: r.u32(),
+          station: r.str(),
+          username: r.str(),
+          state: r.str(),
+          isCurrent: r.bool(),
+        });
+      }
+      return { type: 'WindowsSessions', sessions };
+    }
+    case 49: {
+      const sessionId = r.u32();
+      const ok = r.bool();
+      const detail = r.str();
+      const dispCount = Number(r.u64());
+      const displays: DisplayInfoWireDto[] = [];
+      for (let i = 0; i < dispCount; i++) {
+        displays.push({
+          id: r.u32(),
+          name: r.str(),
+          x: r.i32(),
+          y: r.i32(),
+          width: r.u32(),
+          height: r.u32(),
+          scale: r.f32(),
+          primary: r.bool(),
+        });
+      }
+      return { type: 'WindowsSessionStatus', sessionId, ok, detail, displays };
+    }
     default:
       return { type: 'Unhandled', variant };
   }

@@ -67,6 +67,14 @@ export interface RemoteCursorSnapshot {
   pngDataUrl: string | null;
 }
 
+export interface WindowsSessionInfo {
+  sessionId: number;
+  station: string;
+  username: string;
+  state: string;
+  isCurrent: boolean;
+}
+
 export interface SessionHudSnapshot {
   rendererBackend: string;
   netRttMs: number;
@@ -76,6 +84,10 @@ export interface SessionHudSnapshot {
   displays: DisplayInfoWire[];
   messages: ChatMessage[];
   remoteCursor?: RemoteCursorSnapshot | null;
+  windowsSessions?: WindowsSessionInfo[];
+  windowsSessionId?: number;
+  windowsSessionOk?: boolean;
+  windowsSessionDetail?: string | null;
 }
 
 export interface KeyInputPayload {
@@ -305,6 +317,10 @@ export interface BinarySessionFramePayload {
   displays: DisplayInfoWire[];
   messages: ChatMessage[];
   remoteCursor?: RemoteCursorSnapshot | null;
+  windowsSessions?: WindowsSessionInfo[];
+  windowsSessionId?: number;
+  windowsSessionOk?: boolean;
+  windowsSessionDetail?: string | null;
 }
 
 export function decodeBinarySessionFrame(buffer: ArrayBuffer): BinarySessionFramePayload {
@@ -601,9 +617,18 @@ export const api = {
         displays: [],
         messages: [],
         remoteCursor: null,
+        windowsSessions: [],
+        windowsSessionId: 0,
+        windowsSessionOk: true,
+        windowsSessionDetail: null,
       };
     }
     return invoke<SessionHudSnapshot>('get_session_hud_snapshot', { sessionId });
+  },
+
+  async selectWindowsSession(sessionId: string, windowsSessionId: number): Promise<void> {
+    if (!isTauri()) return;
+    return invoke<void>('select_windows_session', { sessionId, windowsSessionId });
   },
 
   async captureSessionScreenshotPng(sessionId: string): Promise<Uint8Array> {

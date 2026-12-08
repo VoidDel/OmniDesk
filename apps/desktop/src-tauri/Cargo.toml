@@ -58,5 +58,10 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 wgpu.workspace = true
 
+[features]
+# `tauri build` is supposed to turn this on. Workspace inheritance blocks that rewrite,
+# so a plain `cargo build --release` leaves the window pointed at http://localhost:1440.
+custom-protocol = ["tauri/custom-protocol"]
+
 [dev-dependencies]
 tempfile.workspace = true

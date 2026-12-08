@@ -45,6 +45,9 @@ pub const CLIENT_USER_AGENT: &str = concat!("OmniDesk-Client/", env!("CARGO_PKG_
 pub const DIRECT_E2EE_MAGIC: u8 = 0x45;
 /// Safe per-datagram chunk payload size to avoid IPv4/IPv6 UDP fragmentation across the internet.
 const MAX_UDP_CHUNK_PAYLOAD: usize = 1100;
+/// `LocalWsUdpBridge` only hops across loopback UDP into one WebSocket binary frame.
+/// MTU-sized chunks there multiply syscalls and overflow a small bridge socket.
+const WS_BRIDGE_CHUNK_PAYLOAD: usize = 32 * 1024;
 
 /// Binds a non-blocking UDP socket with enlarged OS socket buffers (4 MiB -> 1 MiB fallback)
 /// so multi-chunk 1080p/4K video keyframes never overflow Windows' 64 KiB default `SO_RCVBUF`.
@@ -266,17 +269,32 @@ pub struct LocalWsUdpBridge {
 
 impl LocalWsUdpBridge {
     pub async fn connect(ws_url: String) -> Result<Arc<Self>, String> {
-        let (ws_stream, _) = tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio_tungstenite::connect_async(&ws_url),
-        )
+        let ws_stream = tokio::time::timeout(Duration::from_secs(5), async {
+            let parsed = url::Url::parse(&ws_url)
+                .map_err(|e| format!("WebSocket fallback bad url ({ws_url}): {e}"))?;
+            let host = parsed
+                .host_str()
+                .ok_or_else(|| format!("WebSocket fallback url has no host ({ws_url})"))?;
+            let port = parsed
+                .port_or_known_default()
+                .ok_or_else(|| format!("WebSocket fallback url has no port ({ws_url})"))?;
+            let stream = tokio::net::TcpStream::connect((host, port))
+                .await
+                .map_err(|e| format!("WebSocket fallback connect failed ({ws_url}): {e}"))?;
+            // Mouse and keyboard frames are far below the MSS. Nagle plus delayed ACK
+            // otherwise holds them for tens of milliseconds whenever video is idle.
+            stream
+                .set_nodelay(true)
+                .map_err(|e| format!("WebSocket fallback TCP_NODELAY failed: {e}"))?;
+            let (ws_stream, _) = tokio_tungstenite::client_async(&ws_url, stream)
+                .await
+                .map_err(|e| format!("WebSocket fallback handshake failed ({ws_url}): {e}"))?;
+            Ok::<_, String>(ws_stream)
+        })
         .await
-        .map_err(|_| format!("WebSocket fallback timed out connecting to {ws_url}"))?
-        .map_err(|e| format!("WebSocket fallback connect failed ({ws_url}): {e}"))?;
+        .map_err(|_| format!("WebSocket fallback timed out connecting to {ws_url}"))??;
 
-        let bridge_udp = UdpSocket::bind("127.0.0.1:0")
-            .await
-            .map_err(|e| format!("LocalWsUdpBridge bind failed: {e}"))?;
+        let bridge_udp = bind_tuned_udp_socket("127.0.0.1:0")?;
         let local_server_addr = bridge_udp
             .local_addr()
             .map_err(|e| format!("LocalWsUdpBridge local_addr failed: {e}"))?;
@@ -1300,10 +1318,15 @@ impl EncryptedUdpPeerSession {
         let msg_id = self.next_msg_id;
         self.next_msg_id = self.next_msg_id.wrapping_add(1);
 
+        let max_chunk = if self.is_ws_bridged() {
+            WS_BRIDGE_CHUNK_PAYLOAD
+        } else {
+            MAX_UDP_CHUNK_PAYLOAD
+        };
         let chunks: Vec<&[u8]> = if framed.is_empty() {
             vec![&[][..]]
         } else {
-            framed.chunks(MAX_UDP_CHUNK_PAYLOAD).collect()
+            framed.chunks(max_chunk).collect()
         };
         let total_chunks = u16::try_from(chunks.len())
             .map_err(|_| "message too large for UDP chunking".to_owned())?;
@@ -2673,48 +2696,414 @@ pub async fn accept_incoming_p2p_session_with_keepalive(
             break;
         }
         send_framed_on_path(&socket, &path, &hello).await?;
-        let slice = Duration::from_millis(400).min(hello_deadline.saturating_duration_since(Instant::now()));
+        let slice = Duration::from_millis(400)
+            .min(hello_deadline.saturating_duration_since(Instant::now()));
         match recv_host_handshake_step(&socket, &path, server_addr, session_id, slice).await {
             Ok(HostHandshakeStep::KeyExchange(reply)) => {
-            let (host_keys, verified_client_id) =
-                responder.finish(&reply).map_err(|e| e.to_string())?;
-            let keep_ws_bridge = if matches!(path, P2pTransportPath::DirectUdp(_)) {
-                None
-            } else {
-                ws_bridge
-            };
-            return Ok(EncryptedUdpPeerSession {
-                session_id,
-                local_device_id: host_device_id.to_owned(),
-                peer_device_id: if verified_client_id.is_empty() {
-                    peer_device_id
+                let (host_keys, verified_client_id) =
+                    responder.finish(&reply).map_err(|e| e.to_string())?;
+                let keep_ws_bridge = if matches!(path, P2pTransportPath::DirectUdp(_)) {
+                    None
                 } else {
-                    verified_client_id
-                },
-                path,
-                handshake_rtt_ms: punch_start.elapsed().as_millis() as u64,
-                transcript_hash: host_keys.transcript_hash,
-                bulk_channel_token: host_keys.bulk_channel_token,
-                socket,
-                cipher: AeadSessionCipher::new(&host_keys.tx_rt_key, &host_keys.rx_rt_key),
-                bulk_cipher: Some(AeadSessionCipher::new(
-                    &host_keys.tx_bulk_key,
-                    &host_keys.rx_bulk_key,
-                )),
-                next_msg_id: 1,
-                reassembly: HashMap::new(),
-                pending_kx_reply: None,
-                _ws_bridge: keep_ws_bridge,
-            });
+                    ws_bridge
+                };
+                return Ok(EncryptedUdpPeerSession {
+                    session_id,
+                    local_device_id: host_device_id.to_owned(),
+                    peer_device_id: if verified_client_id.is_empty() {
+                        peer_device_id
+                    } else {
+                        verified_client_id
+                    },
+                    path,
+                    handshake_rtt_ms: punch_start.elapsed().as_millis() as u64,
+                    transcript_hash: host_keys.transcript_hash,
+                    bulk_channel_token: host_keys.bulk_channel_token,
+                    socket,
+                    cipher: AeadSessionCipher::new(&host_keys.tx_rt_key, &host_keys.rx_rt_key),
+                    bulk_cipher: Some(AeadSessionCipher::new(
+                        &host_keys.tx_bulk_key,
+                        &host_keys.rx_bulk_key,
+                    )),
+                    next_msg_id: 1,
+                    reassembly: HashMap::new(),
+                    pending_kx_reply: None,
+                    _ws_bridge: keep_ws_bridge,
+                });
             }
             Ok(HostHandshakeStep::SwitchedToRelay(relay_path)) => {
-                tracing::info!("Controller left the direct path; sending SignedHello via blind relay");
+                tracing::info!(
+                    "Controller left the direct path; sending SignedHello via blind relay"
+                );
                 path = relay_path;
             }
             Ok(HostHandshakeStep::Ignored) | Err(_) => {}
         }
     }
     Err("Host E2EE handshake timed out waiting for ClientKeyExchange".into())
+}
+
+#[cfg(test)]
+mod transport_bench {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use omnidesk_proto::{
+        ChromaSubsampling, CodecFormat, SessionMessage, encode_blind_relay_packet, encode_frame,
+    };
+    use tokio::net::{TcpListener, TcpStream};
+
+    fn video(seq: u64, payload: usize) -> SessionMessage {
+        SessionMessage::VideoFrame {
+            seq,
+            pts_us: 0,
+            display_id: 0,
+            width: 1920,
+            height: 1080,
+            codec: CodecFormat::H264,
+            chroma: ChromaSubsampling::Yuv420,
+            keyframe: payload >= 100_000,
+            tiles: Vec::new(),
+            bitstream: vec![0xAB; payload],
+        }
+    }
+
+    async fn send_chunked(
+        session: &mut EncryptedUdpPeerSession,
+        msg: &SessionMessage,
+        max_chunk: usize,
+    ) -> Result<(), String> {
+        let framed = encode_frame(msg).map_err(|e| e.to_string())?;
+        let msg_id = session.next_msg_id;
+        session.next_msg_id = session.next_msg_id.wrapping_add(1);
+        let chunks: Vec<&[u8]> = if framed.is_empty() {
+            vec![&[][..]]
+        } else {
+            framed.chunks(max_chunk.max(1)).collect()
+        };
+        let total_chunks = u16::try_from(chunks.len()).map_err(|_| "too many chunks".to_owned())?;
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            let mut plain = Vec::with_capacity(8 + chunk.len());
+            plain.extend_from_slice(&msg_id.to_be_bytes());
+            plain.extend_from_slice(&(idx as u16).to_be_bytes());
+            plain.extend_from_slice(&total_chunks.to_be_bytes());
+            plain.extend_from_slice(chunk);
+            let sealed = session
+                .cipher
+                .seal_packet(&plain)
+                .map_err(|e| e.to_string())?;
+            match session.path {
+                P2pTransportPath::DirectUdp(peer) => {
+                    let mut pkt = Vec::with_capacity(1 + sealed.len());
+                    pkt.push(DIRECT_E2EE_MAGIC);
+                    pkt.extend_from_slice(&sealed);
+                    session
+                        .socket
+                        .send_to(&pkt, peer)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                P2pTransportPath::BlindRelay {
+                    relay_addr,
+                    session_tag,
+                } => {
+                    let wire = encode_blind_relay_packet(&session_tag, &sealed);
+                    session
+                        .socket
+                        .send_to(&wire, relay_addr)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn splice(left: TcpStream, right: TcpStream) {
+        let left = match tokio_tungstenite::accept_async(left).await {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let right = match tokio_tungstenite::accept_async(right).await {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let (mut left_tx, mut left_rx) = left.split();
+        let (mut right_tx, mut right_rx) = right.split();
+        loop {
+            tokio::select! {
+                msg = left_rx.next() => {
+                    if !forward(&mut right_tx, &mut left_tx, msg).await { break; }
+                }
+                msg = right_rx.next() => {
+                    if !forward(&mut left_tx, &mut right_tx, msg).await { break; }
+                }
+            }
+        }
+    }
+
+    async fn forward<T, U>(
+        dst: &mut T,
+        src: &mut U,
+        msg: Option<Result<WsMessage, tokio_tungstenite::tungstenite::Error>>,
+    ) -> bool
+    where
+        T: SinkExt<WsMessage> + Unpin,
+        U: SinkExt<WsMessage> + Unpin,
+    {
+        match msg {
+            Some(Ok(WsMessage::Binary(bin))) => dst.send(WsMessage::Binary(bin)).await.is_ok(),
+            Some(Ok(WsMessage::Ping(p))) => src.send(WsMessage::Pong(p)).await.is_ok(),
+            Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => false,
+            _ => true,
+        }
+    }
+
+    async fn ws_relay_url() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            let (left, _) = listener.accept().await.expect("accept left");
+            let (right, _) = listener.accept().await.expect("accept right");
+            let _ = left.set_nodelay(true);
+            let _ = right.set_nodelay(true);
+            splice(left, right).await;
+        });
+        format!("ws://127.0.0.1:{port}/ws/session")
+    }
+
+    async fn tcp_pair() -> (
+        EncryptedUdpPeerSession,
+        EncryptedUdpPeerSession,
+        Arc<LocalWsUdpBridge>,
+        Arc<LocalWsUdpBridge>,
+    ) {
+        let url = ws_relay_url().await;
+        let url_b = url.clone();
+        // Both clients must be connecting before the relay finishes either WebSocket
+        // handshake: the relay accepts both TCP sockets first, then upgrades them.
+        let bridge_a_task = tokio::spawn(async move { LocalWsUdpBridge::connect(url).await });
+        let bridge_b = LocalWsUdpBridge::connect(url_b).await.expect("bridge b");
+        let bridge_a = bridge_a_task
+            .await
+            .expect("bridge a task")
+            .expect("bridge a");
+        let (mut host, mut client) = EncryptedUdpPeerSession::establish_loopback_pair()
+            .await
+            .expect("keys");
+        let tag = [9u8; 16];
+        host.path = P2pTransportPath::BlindRelay {
+            relay_addr: bridge_a.local_server_addr,
+            session_tag: tag,
+        };
+        client.path = P2pTransportPath::BlindRelay {
+            relay_addr: bridge_b.local_server_addr,
+            session_tag: tag,
+        };
+        host._ws_bridge = Some(Arc::clone(&bridge_a));
+        client._ws_bridge = Some(Arc::clone(&bridge_b));
+        let _ = host
+            .socket
+            .send_to(&[1u8], bridge_a.local_server_addr)
+            .await;
+        let _ = client
+            .socket
+            .send_to(&[1u8], bridge_b.local_server_addr)
+            .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        (host, client, bridge_a, bridge_b)
+    }
+
+    fn spawn_echo(mut peer: EncryptedUdpPeerSession) {
+        tokio::spawn(async move {
+            loop {
+                let msg = match peer.recv_message(Duration::from_secs(2)).await {
+                    Ok(msg) => msg,
+                    Err(_) => break,
+                };
+                let (id, stop) = match &msg {
+                    SessionMessage::FrameTimingProbe { probe_id, .. } => {
+                        (*probe_id, *probe_id == u64::MAX)
+                    }
+                    SessionMessage::VideoFrame { seq, .. } => (*seq, false),
+                    _ => continue,
+                };
+                if peer
+                    .send_message(&SessionMessage::FrameTimingAck {
+                        probe_id: id,
+                        sent_at_us: 0,
+                        host_to_client_oneway_us: 0,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                if stop {
+                    break;
+                }
+            }
+        });
+    }
+
+    async fn roundtrip(
+        client: &mut EncryptedUdpPeerSession,
+        msg: SessionMessage,
+        id: u64,
+        coalesced: bool,
+    ) -> Option<u128> {
+        let started = Instant::now();
+        let sent = if coalesced {
+            send_chunked(client, &msg, 32 * 1024).await
+        } else {
+            client.send_message(&msg).await.map(|_| ())
+        };
+        if sent.is_err() {
+            return None;
+        }
+        let deadline = Instant::now() + Duration::from_millis(800);
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            match client.recv_message(rem).await {
+                Ok(SessionMessage::FrameTimingAck { probe_id, .. }) if probe_id == id => {
+                    return Some(started.elapsed().as_micros());
+                }
+                Ok(_) => continue,
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    fn report(path: &str, kind: &str, samples: &[u128]) {
+        if samples.is_empty() {
+            eprintln!("BENCH path={path} kind={kind} n=0");
+            return;
+        }
+        let mut v = samples.to_vec();
+        v.sort_unstable();
+        let pick = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
+        let avg = v.iter().copied().sum::<u128>() / v.len() as u128;
+        eprintln!(
+            "BENCH path={path} kind={kind} n={} min_us={} p50_us={} p99_us={} avg_us={}",
+            v.len(),
+            v[0],
+            pick(0.50),
+            pick(0.99),
+            avg
+        );
+    }
+
+    async fn measure(path: &str, mut client: EncryptedUdpPeerSession, coalesced: bool) {
+        let mut small = Vec::new();
+        for id in 0..48u64 {
+            if let Some(us) = roundtrip(
+                &mut client,
+                SessionMessage::FrameTimingProbe {
+                    probe_id: id,
+                    sent_at_us: 0,
+                    target_bitrate_kbps: 0,
+                },
+                id,
+                coalesced,
+            )
+            .await
+            {
+                if id >= 8 {
+                    small.push(us);
+                }
+            }
+        }
+        report(path, "input_rtt", &small);
+
+        let mut pframe = Vec::new();
+        for seq in 1_000..1_012u64 {
+            if let Some(us) = roundtrip(&mut client, video(seq, 16 * 1024), seq, coalesced).await {
+                pframe.push(us);
+            }
+        }
+        report(path, "pframe_16kib_rtt", &pframe);
+
+        let mut key = Vec::new();
+        for seq in 2_000..2_006u64 {
+            if let Some(us) = roundtrip(&mut client, video(seq, 160 * 1024), seq, coalesced).await {
+                key.push(us);
+            }
+        }
+        report(path, "keyframe_160kib_rtt", &key);
+        if path == "tcp" {
+            assert_eq!(key.len(), 6, "TCP relay dropped a 160 KiB keyframe");
+            let mut sorted = key.clone();
+            sorted.sort_unstable();
+            assert!(
+                sorted[sorted.len() / 2] < 20_000,
+                "TCP relay keyframe p50 {} us",
+                sorted[sorted.len() / 2]
+            );
+        }
+
+        let burst_started = Instant::now();
+        let mut queued = 0u64;
+        for seq in 3_000..3_008u64 {
+            let msg = video(seq, 160 * 1024);
+            let ok = if coalesced {
+                send_chunked(&mut client, &msg, 32 * 1024).await.is_ok()
+            } else {
+                client.send_message(&msg).await.is_ok()
+            };
+            if ok {
+                queued += 1;
+            }
+        }
+        let ack = roundtrip(
+            &mut client,
+            SessionMessage::FrameTimingProbe {
+                probe_id: 3_100,
+                sent_at_us: 0,
+                target_bitrate_kbps: 0,
+            },
+            3_100,
+            coalesced,
+        )
+        .await;
+        if let Some(_) = ack {
+            let us = burst_started.elapsed().as_micros().max(1);
+            let bytes = queued * 160 * 1024;
+            let mbps = (bytes as f64 * 8.0) / (us as f64);
+            eprintln!(
+                "BENCH path={path} kind=keyframe_burst frames={queued} wall_us={us} payload_mbps={mbps:.1}"
+            );
+        } else {
+            eprintln!("BENCH path={path} kind=keyframe_burst frames={queued} wall_us=timeout");
+        }
+        let _ = client
+            .send_message(&SessionMessage::FrameTimingProbe {
+                probe_id: u64::MAX,
+                sent_at_us: 0,
+                target_bitrate_kbps: 0,
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn transport_direct_vs_tcp_bench() {
+        let (host, client) = EncryptedUdpPeerSession::establish_loopback_pair()
+            .await
+            .expect("direct pair");
+        spawn_echo(host);
+        measure("direct", client, false).await;
+
+        let (host, client, bridge_a, bridge_b) = tcp_pair().await;
+        spawn_echo(host);
+        measure("tcp", client, false).await;
+        drop(bridge_a);
+        drop(bridge_b);
+
+        let (host, client, bridge_a, bridge_b) = tcp_pair().await;
+        spawn_echo(host);
+        measure("tcp_coalesced", client, true).await;
+        drop(bridge_a);
+        drop(bridge_b);
+    }
 }
 
 enum HostHandshakeStep {

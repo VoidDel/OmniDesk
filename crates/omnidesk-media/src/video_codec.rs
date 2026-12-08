@@ -842,31 +842,29 @@ impl UnifiedVideoEncoder {
             if init_ok && let Some(ActiveEncoder::MftHw(hw)) = &self.inner {
                 match hw.encode_rgba(rgba, width, height, force_keyframe) {
                     Ok((bitstream, keyframe)) => {
-                        let compat_ok = if !self.hw_verified {
-                            OpenH264Decoder::new().is_ok_and(|mut d| {
-                                d.decode(&bitstream).is_ok_and(|opt| opt.is_some())
-                            })
-                        } else {
-                            true
-                        };
-                        if compat_ok {
-                            self.hw_verified = true;
-                            return Ok(EncodedVideoPacket {
-                                codec: CodecFormat::H264,
+                        // NVENC/QuickSync often emit Main/High even when Baseline was requested.
+                        // OpenH264 cannot decode that, but the desktop decoder uses Media Foundation
+                        // and a decode failure already walks the client codec ladder. Dropping
+                        // hardware here forced a software 4K encode (hundreds of ms, and the delay
+                        // was then read as congestion).
+                        if !self.hw_verified {
+                            tracing::info!(
                                 width,
                                 height,
-                                keyframe,
-                                bitstream,
-                            });
+                                "H.264 hardware encoder active"
+                            );
                         }
-                        tracing::debug!(
-                            "MFT H.264 hardware stream used non-Baseline syntax; falling back to OpenH264"
-                        );
-                        self.hw_disabled = true;
-                        self.inner = None;
+                        self.hw_verified = true;
+                        return Ok(EncodedVideoPacket {
+                            codec: CodecFormat::H264,
+                            width,
+                            height,
+                            keyframe,
+                            bitstream,
+                        });
                     }
                     Err(e) => {
-                        tracing::debug!("MFT H.264 hardware encode fallback to OpenH264: {e}");
+                        tracing::info!("MFT H.264 hardware encode fallback to OpenH264: {e}");
                         self.hw_disabled = true;
                         self.inner = None;
                     }

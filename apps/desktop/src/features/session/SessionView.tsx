@@ -17,6 +17,7 @@ import {
   type RemoteCursorSnapshot,
   type SessionTelemetry,
   type ViewportRect,
+  type WindowsSessionInfo,
 } from '../../lib/api';
 import { useApp } from '../../store/app';
 import { WebGlTileRenderer } from './WebGlCanvasRenderer';
@@ -165,6 +166,10 @@ export function SessionView({
   const [frameMs, setFrameMs] = useState<number | null>(null);
   const [displays, setDisplays] = useState<DisplayInfoWire[]>([]);
   const [selectedDisplay, setSelectedDisplay] = useState('0');
+  const [osSessions, setOsSessions] = useState<WindowsSessionInfo[]>([]);
+  const [osSessionDetail, setOsSessionDetail] = useState<string | null>(null);
+  const [osSessionOk, setOsSessionOk] = useState(true);
+  const [chosenOs, setChosenOs] = useState<string | null>(null);
   const [codec, setCodec] = useState<CodecFormat>('h264');
   const [chroma, setChroma] = useState<ChromaSubsampling>('yuv420');
   const [audioMuted, setAudioMuted] = useState(false);
@@ -282,6 +287,47 @@ export function SessionView({
   ]);
 
   useEffect(() => {
+    if (chosenOs == null && osSessions.length > 0) {
+      const cur = osSessions.find((s) => s.isCurrent) ?? osSessions[0];
+      setChosenOs(String(cur.sessionId));
+    }
+  }, [osSessions, chosenOs]);
+
+  const applyOsSessions = (src: {
+    windowsSessions?: WindowsSessionInfo[];
+    windowsSessionDetail?: string | null;
+    windowsSessionOk?: boolean;
+  }) => {
+    if (src.windowsSessions && src.windowsSessions.length > 0) {
+      setOsSessions(src.windowsSessions);
+    }
+    if (src.windowsSessionDetail !== undefined) {
+      setOsSessionDetail(src.windowsSessionDetail ?? null);
+    }
+    if (typeof src.windowsSessionOk === 'boolean') {
+      setOsSessionOk(src.windowsSessionOk);
+    }
+  };
+
+  const osSessionLabel = (s: WindowsSessionInfo) => {
+    const station = s.station.toLowerCase().includes('console')
+      ? '控制台'
+      : s.station.toLowerCase().includes('rdp')
+        ? 'RDP'
+        : s.station || '会话';
+    const state =
+      s.state === 'active'
+        ? '活动'
+        : s.state === 'connected'
+          ? '已连接'
+          : s.state === 'disconnected'
+            ? '已断开'
+            : s.state;
+    const user = s.username || '无用户';
+    return `${station} · ${user} · ${state}${s.isCurrent ? ' · 当前' : ''}`;
+  };
+
+  useEffect(() => {
     let active = true;
     let renderer: WebGlTileRenderer | null = null;
     let attachedWgpu = false;
@@ -317,6 +363,7 @@ export function SessionView({
               if (hud.displays.length > 0) {
                 setDisplays(hud.displays);
               }
+              applyOsSessions(hud);
               setMessages((prev) =>
                 hud.messages.length !== prev.length ? hud.messages : prev,
               );
@@ -374,6 +421,7 @@ export function SessionView({
           if (frame.displays.length > 0) {
             setDisplays(frame.displays);
           }
+          applyOsSessions(frame);
           setMessages((prev) =>
             frame.messages.length !== prev.length ? frame.messages : prev,
           );
@@ -689,6 +737,17 @@ export function SessionView({
         </div>
 
         <div className="hud-group">
+          {osSessions.length > 0 && (
+            <Select<string>
+              label="会话"
+              value={chosenOs ?? String(osSessions.find((s) => s.isCurrent)?.sessionId ?? osSessions[0].sessionId)}
+              onChange={(v) => {
+                setChosenOs(v);
+                void api.selectWindowsSession(sessionId, Number(v));
+              }}
+              options={osSessions.map((s): [string, string] => [String(s.sessionId), osSessionLabel(s)])}
+            />
+          )}
           {displays.length > 1 && (
             <Select<string>
               label={t('session.display')}
@@ -949,6 +1008,22 @@ export function SessionView({
           </button>
         </div>
       </div>
+
+      {osSessionDetail && !osSessionOk && (
+        <div
+          role="status"
+          style={{
+            margin: '0 16px 8px',
+            padding: '8px 12px',
+            borderRadius: 8,
+            background: 'color-mix(in srgb, #c47b00 18%, transparent)',
+            fontSize: 13,
+            lineHeight: 1.45,
+          }}
+        >
+          {osSessionDetail}
+        </div>
+      )}
 
       <div className="stage">
         <div

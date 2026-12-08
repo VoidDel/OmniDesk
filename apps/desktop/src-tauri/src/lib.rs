@@ -31,6 +31,7 @@ use omnidesk_net::{
 use omnidesk_privacy::{PrivacyManager, PrivacyState};
 use omnidesk_proto::{
     ChromaSubsampling, CodecFormat, DisplayInfoWire, MouseButtonWire, SessionMessage,
+    WindowsSessionWire,
 };
 use omnidesk_rdp::{
     INITIAL_CHANNEL_CREDITS, IronRdpClientSession, IronRdpConnectOptions, MuxFrame, PortForwardMux,
@@ -43,7 +44,7 @@ use omnidesk_ssh::{
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use settings::Settings;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -136,14 +137,20 @@ pub struct LiveP2pGuiSession {
     pub chroma: ChromaSubsampling,
     pub keyboard_mode: KeyboardMode,
     pub mux: Arc<PortForwardMux>,
+    /// Commands (PTY input, reads, resizes) queued while the frame pump holds this session.
+    pub cmd_rx: mpsc::UnboundedReceiver<SessionMessage>,
     pub tunnel_inbound: HashMap<u32, mpsc::UnboundedSender<Vec<u8>>>,
     pub tunnel_open_acks: HashMap<u32, oneshot::Sender<Result<(), String>>>,
-    pub pty_buffers: HashMap<String, (RingScrollback, bool)>,
+    pub(crate) pty_buffers: HashMap<String, Arc<SharedPtyBuffer>>,
     pub bulk_lane: Option<Arc<BulkUdpLane>>,
     pub cursor_shapes: HashMap<u64, (u16, u16, u16, u16, String)>,
     pub cursor_state: Option<RemoteCursorSnapshot>,
     pub remote_privacy_active: Option<bool>,
     pub last_target_bitrate_kbps: u32,
+    pub windows_sessions: Vec<WindowsSessionWire>,
+    pub windows_session_id: u32,
+    pub windows_session_ok: bool,
+    pub windows_session_detail: Option<String>,
     pub recorder: Option<(
         omnidesk_core::SessionRecorder<std::fs::File>,
         Instant,
@@ -187,11 +194,20 @@ impl LiveP2pGuiSession {
     {
         let deadline = Instant::now() + timeout;
         loop {
+            while let Ok(cmd) = self.cmd_rx.try_recv() {
+                let _ = self.session.send_message(&cmd).await;
+            }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 return Err("timed out waiting for expected P2P session message".to_owned());
             }
-            let msg = self.session.recv_message(rem).await?;
+            // Short slices so queued PTY input is sent while a frame wait still holds the lock.
+            let slice = rem.min(Duration::from_millis(15));
+            let msg = match self.session.recv_message(slice).await {
+                Ok(msg) => msg,
+                Err(err) if err.contains("timed out") => continue,
+                Err(err) => return Err(err),
+            };
             self.last_rx_at = Instant::now();
             if matches!(msg, SessionMessage::SessionClose) {
                 self.remote_closed = true;
@@ -212,17 +228,16 @@ impl LiveP2pGuiSession {
                 SessionMessage::PtyOutput {
                     terminal_id,
                     data,
-                    active,
                     ..
                 } => {
                     let entry = self
                         .pty_buffers
                         .entry(terminal_id.clone())
-                        .or_insert_with(|| (RingScrollback::new(DEFAULT_PTY_RING_BYTES), true));
+                        .or_insert_with(|| Arc::new(SharedPtyBuffer::new()));
                     if !data.is_empty() {
-                        entry.0.push_bytes(data);
+                        entry.ring.lock().push_bytes(data);
                     }
-                    entry.1 = *active;
+                    *entry.read_sent_at.lock() = None;
                 }
                 SessionMessage::TunnelOpenAck {
                     channel_id,
@@ -334,6 +349,30 @@ impl LiveP2pGuiSession {
                 SessionMessage::PrivacyModeStatus { enabled, .. } => {
                     self.remote_privacy_active = Some(*enabled);
                 }
+                SessionMessage::WindowsSessions { sessions } => {
+                    self.windows_sessions = sessions.clone();
+                }
+                SessionMessage::WindowsSessionStatus {
+                    session_id,
+                    ok,
+                    detail,
+                    displays,
+                } => {
+                    self.windows_session_id = *session_id;
+                    self.windows_session_ok = *ok;
+                    self.windows_session_detail = Some(detail.clone());
+                    if !displays.is_empty() {
+                        self.displays = displays.clone();
+                        if let Some(d) = displays
+                            .iter()
+                            .find(|d| d.id == self.active_display_id)
+                            .or_else(|| displays.first())
+                        {
+                            self.width = d.width;
+                            self.height = d.height;
+                        }
+                    }
+                }
                 SessionMessage::ClipboardText { text } => {
                     let _ = omnidesk_fs::set_system_clipboard_text(text);
                 }
@@ -420,6 +459,12 @@ pub struct SshMonitorEntry {
     pub started_at_ms: u64,
 }
 
+/// Local listener opened so one russh session can ride an E2EE P2P tunnel.
+struct SshTunnelLease {
+    local_port: u16,
+    p2p_session_id: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ControlledMonitorSnapshot {
@@ -438,6 +483,37 @@ pub struct ControlledMonitorSnapshot {
     pub pending_consent: Option<omnidesk_net::DaemonPendingConsent>,
     pub has_permanent_password: bool,
     pub require_2fa: bool,
+}
+
+/// Remote PTY scrollback shared by the frame pump and the terminal view.
+/// The frame pump can hold the session lock for seconds; the terminal must not.
+struct SharedPtyBuffer {
+    ring: Mutex<RingScrollback>,
+    read_sent_at: Mutex<Option<Instant>>,
+}
+
+impl SharedPtyBuffer {
+    fn new() -> Self {
+        Self {
+            ring: Mutex::new(RingScrollback::new(DEFAULT_PTY_RING_BYTES)),
+            read_sent_at: Mutex::new(None),
+        }
+    }
+}
+
+fn enqueue_session_cmd(
+    state: &AppState,
+    p2p_sid: &str,
+    msg: SessionMessage,
+) -> Result<(), String> {
+    let tx = state
+        .session_cmd_tx
+        .lock()
+        .get(p2p_sid)
+        .cloned()
+        .ok_or_else(|| "P2P session is not accepting terminal input".to_owned())?;
+    tx.send(msg)
+        .map_err(|_| "P2P session command queue closed".to_owned())
 }
 
 pub struct WgpuSessionController {
@@ -467,6 +543,15 @@ pub struct AppState {
     pub pty_manager: PersistentPtyManager,
     pub ssh_manager: SshSessionManager,
     pub remote_pty_map: Mutex<HashMap<String, (String, String)>>,
+    pub(crate) remote_pty_rings: Mutex<HashMap<String, Arc<SharedPtyBuffer>>>,
+    /// Cloned senders so terminal input can be queued without the session lock.
+    pub(crate) session_cmd_tx: Mutex<HashMap<String, mpsc::UnboundedSender<SessionMessage>>>,
+    pub(crate) ssh_tunnel_leases: Mutex<HashMap<String, SshTunnelLease>>,
+    /// P2P sessions opened only to carry SSH. Closed when the last SSH lease
+    /// using them ends. Remote-control sessions are not in this set.
+    pub(crate) ssh_created_p2p: Mutex<HashSet<String>>,
+    /// Serializes device-id SSH dials so two clicks cannot each open a session.
+    pub(crate) ssh_dial: tokio::sync::Mutex<()>,
     pub tunnel_listeners: Mutex<HashMap<u16, tauri::async_runtime::JoinHandle<()>>>,
     pub pacer: Mutex<ScavengerPacer>,
     pub host_reload_tx: tokio::sync::watch::Sender<u64>,
@@ -618,6 +703,11 @@ impl AppState {
             pty_manager: PersistentPtyManager::new(),
             ssh_manager: SshSessionManager::new(load_known_hosts_store()),
             remote_pty_map: Mutex::new(HashMap::new()),
+            remote_pty_rings: Mutex::new(HashMap::new()),
+            session_cmd_tx: Mutex::new(HashMap::new()),
+            ssh_tunnel_leases: Mutex::new(HashMap::new()),
+            ssh_created_p2p: Mutex::new(HashSet::new()),
+            ssh_dial: tokio::sync::Mutex::new(()),
             tunnel_listeners: Mutex::new(HashMap::new()),
             pacer: Mutex::new(ScavengerPacer::new(
                 PacerMode::AutoScavenger,
@@ -664,6 +754,10 @@ pub struct SessionHudSnapshot {
     pub displays: Vec<DisplayInfoWire>,
     pub messages: Vec<ChatMessage>,
     pub remote_cursor: Option<RemoteCursorSnapshot>,
+    pub windows_sessions: Vec<WindowsSessionWire>,
+    pub windows_session_id: u32,
+    pub windows_session_ok: bool,
+    pub windows_session_detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1151,6 +1245,18 @@ fn cleanup_session_resources(state: &Arc<AppState>, session_id: &str) {
         ctrl.stop.store(true, Ordering::Relaxed);
     }
     state.hud_snapshots.lock().remove(session_id);
+    state.session_cmd_tx.lock().remove(session_id);
+    let stale_ptys: Vec<String> = state
+        .remote_pty_map
+        .lock()
+        .iter()
+        .filter(|(_, (sid, _))| sid == session_id)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for pty_id in stale_ptys {
+        state.remote_pty_map.lock().remove(&pty_id);
+        state.remote_pty_rings.lock().remove(&pty_id);
+    }
     let tag = session_numeric_tag(session_id);
     let _ = state.privacy.deactivate(tag);
     let mut owned_p2p: Option<String> = None;
@@ -1177,6 +1283,32 @@ fn cleanup_session_resources(state: &Arc<AppState>, session_id: &str) {
         }
         state.session_meta.lock().remove(&p2p_sid);
         state.session_chats.lock().remove(&p2p_sid);
+    }
+}
+
+fn release_ssh_tunnel_lease(state: &Arc<AppState>, ssh_session_id: &str) {
+    let Some(lease) = state.ssh_tunnel_leases.lock().remove(ssh_session_id) else {
+        return;
+    };
+    if let Some(abort) = state.tunnel_listeners.lock().remove(&lease.local_port) {
+        abort.abort();
+    }
+    let still_used = state
+        .ssh_tunnel_leases
+        .lock()
+        .values()
+        .any(|other| other.p2p_session_id == lease.p2p_session_id);
+    if !still_used && state.ssh_created_p2p.lock().remove(&lease.p2p_session_id) {
+        cleanup_session_resources(state, &lease.p2p_session_id);
+    }
+}
+
+fn abort_ssh_tunnel_attempt(state: &Arc<AppState>, local_port: u16, owned_p2p: &Option<String>) {
+    if let Some(abort) = state.tunnel_listeners.lock().remove(&local_port) {
+        abort.abort();
+    }
+    if let Some(p2p_sid) = owned_p2p {
+        cleanup_session_resources(state, p2p_sid);
     }
 }
 
@@ -1477,6 +1609,11 @@ async fn establish_remote_session_internal(
         }
     }
 
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    state
+        .session_cmd_tx
+        .lock()
+        .insert(session_id.clone(), cmd_tx);
     state.sessions.lock().insert(
         session_id.clone(),
         Arc::new(tokio::sync::Mutex::new(ActiveRemoteSession::P2p(Box::new(
@@ -1512,6 +1649,7 @@ async fn establish_remote_session_internal(
                 chroma: ChromaSubsampling::Yuv420,
                 keyboard_mode: KeyboardMode::Auto,
                 mux: Arc::new(PortForwardMux::new()),
+                cmd_rx,
                 tunnel_inbound: HashMap::new(),
                 tunnel_open_acks: HashMap::new(),
                 pty_buffers: HashMap::new(),
@@ -1521,6 +1659,10 @@ async fn establish_remote_session_internal(
                 remote_privacy_active: None,
                 last_target_bitrate_kbps: VideoQosController::new(init_w, init_h, 60)
                     .base_bitrate_kbps(),
+                windows_sessions: Vec::new(),
+                windows_session_id: 0,
+                windows_session_ok: true,
+                windows_session_detail: None,
                 recorder: None,
             },
         )))),
@@ -2160,6 +2302,21 @@ async fn request_session_keyframe(
 }
 
 #[tauri::command]
+async fn select_windows_session(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    windows_session_id: u32,
+) -> Result<(), String> {
+    enqueue_session_cmd(
+        &state,
+        &session_id,
+        SessionMessage::SelectWindowsSession {
+            session_id: windows_session_id,
+        },
+    )
+}
+
+#[tauri::command]
 async fn send_session_clipboard(
     state: State<'_, Arc<AppState>>,
     session_id: String,
@@ -2195,6 +2352,10 @@ struct NativeFrameResult {
     displays: Vec<DisplayInfoWire>,
     messages: Vec<ChatMessage>,
     remote_cursor: Option<RemoteCursorSnapshot>,
+    windows_sessions: Vec<WindowsSessionWire>,
+    windows_session_id: u32,
+    windows_session_ok: bool,
+    windows_session_detail: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2218,6 +2379,10 @@ struct BinaryFrameHeader {
     displays: Vec<DisplayInfoWire>,
     messages: Vec<ChatMessage>,
     remote_cursor: Option<RemoteCursorSnapshot>,
+    windows_sessions: Vec<WindowsSessionWire>,
+    windows_session_id: u32,
+    windows_session_ok: bool,
+    windows_session_detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     i420: Option<BinaryPlanarYuvMeta>,
 }
@@ -2270,6 +2435,10 @@ async fn poll_session_frame_native(
                 displays,
                 messages,
                 remote_cursor: None,
+                windows_sessions: Vec::new(),
+                windows_session_id: 0,
+                windows_session_ok: true,
+                windows_session_detail: None,
             })
         }
         ActiveRemoteSession::Rdp(rdp) => {
@@ -2346,15 +2515,23 @@ async fn poll_session_frame_native(
                 displays,
                 messages,
                 remote_cursor: None,
+                windows_sessions: Vec::new(),
+                windows_session_id: 0,
+                windows_session_ok: true,
+                windows_session_detail: None,
             })
         }
         ActiveRemoteSession::P2p(live) => {
             if live.remote_closed {
                 return Err("SESSION_CLOSED:对方已断开连接".to_owned());
             }
-            let should_probe = live
-                .last_probe_at
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+            // The host acks this probe on the same loop that encodes. Measuring while a
+            // frame is in flight folds 4K encode time into "ping" and then into the pipeline
+            // depth, so a LAN path stays pinned at the relay-sized RTT.
+            let should_probe = live.inflight_frame_requests == 0
+                && live
+                    .last_probe_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
             if should_probe {
                 let probe_start = Instant::now();
                 if live
@@ -2611,8 +2788,10 @@ async fn poll_session_frame_native(
                     let frame_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     let elapsed_ms = live.last_frame_at.elapsed().as_millis() as u64;
                     live.last_frame_at = Instant::now();
+                    // frame_ms includes capture, encode and decode. Feeding it in here made a
+                    // slow 4K encode look like queuing delay and collapsed bitrate to the floor.
                     let qos_snap = live.qos.on_delay_sample(
-                        live.net_rtt_ms.max(frame_ms),
+                        live.net_rtt_ms,
                         dirty_tiles > 0,
                         elapsed_ms.max(1),
                     );
@@ -2673,6 +2852,10 @@ async fn poll_session_frame_native(
                         displays,
                         messages,
                         remote_cursor: live.cursor_state.clone(),
+                        windows_sessions: live.windows_sessions.clone(),
+                        windows_session_id: live.windows_session_id,
+                        windows_session_ok: live.windows_session_ok,
+                        windows_session_detail: live.windows_session_detail.clone(),
                     })
                 }
                 _ => {
@@ -2843,6 +3026,10 @@ fn spawn_wgpu_render_pump(
                             displays: frame.displays,
                             messages: frame.messages,
                             remote_cursor: frame.remote_cursor,
+                            windows_sessions: frame.windows_sessions,
+                            windows_session_id: frame.windows_session_id,
+                            windows_session_ok: frame.windows_session_ok,
+                            windows_session_detail: frame.windows_session_detail,
                         },
                     );
 
@@ -2970,6 +3157,10 @@ fn get_session_hud_snapshot(
         displays: Vec::new(),
         messages,
         remote_cursor: None,
+        windows_sessions: Vec::new(),
+        windows_session_id: 0,
+        windows_session_ok: true,
+        windows_session_detail: None,
     })
 }
 
@@ -3036,6 +3227,10 @@ async fn poll_session_frame_binary(
             displays: raw.displays.clone(),
             messages: raw.messages.clone(),
             remote_cursor: raw.remote_cursor.clone(),
+            windows_sessions: raw.windows_sessions.clone(),
+            windows_session_id: raw.windows_session_id,
+            windows_session_ok: raw.windows_session_ok,
+            windows_session_detail: raw.windows_session_detail.clone(),
         },
     );
 
@@ -3107,6 +3302,10 @@ async fn poll_session_frame_binary(
         displays: raw.displays,
         messages: raw.messages,
         remote_cursor: raw.remote_cursor,
+        windows_sessions: raw.windows_sessions,
+        windows_session_id: raw.windows_session_id,
+        windows_session_ok: raw.windows_session_ok,
+        windows_session_detail: raw.windows_session_detail,
         i420: planar_meta,
     };
     let header_bytes = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
@@ -4881,14 +5080,16 @@ async fn open_remote_pty_session(
         .unwrap_or_else(|| p2p_session_id.clone());
 
     let remote_term_id = format!("term-{p2p_session_id}");
-    let shell_name = {
+    let (shell_name, pty_buf) = {
         let mut guard = handle.lock().await;
         let ActiveRemoteSession::P2p(live) = &mut *guard else {
             return Err("Remote P2P PTY requires an active OmniDesk P2P session".to_owned());
         };
-        live.pty_buffers
+        let pty_buf = live
+            .pty_buffers
             .entry(remote_term_id.clone())
-            .or_insert_with(|| (RingScrollback::new(DEFAULT_PTY_RING_BYTES), true));
+            .or_insert_with(|| Arc::new(SharedPtyBuffer::new()))
+            .clone();
         live.session
             .send_message(&SessionMessage::PtyOpen {
                 terminal_id: remote_term_id.clone(),
@@ -4910,7 +5111,7 @@ async fn open_remote_pty_session(
                 },
             )
             .await?;
-        match resp {
+        let shell_name = match resp {
             SessionMessage::PtyOpened { shell, error, .. } => {
                 if let Some(err) = error {
                     return Err(err);
@@ -4918,7 +5119,8 @@ async fn open_remote_pty_session(
                 shell
             }
             _ => "remote-shell".to_owned(),
-        }
+        };
+        (shell_name, pty_buf)
     };
 
     let local_pty_handle_id = format!("p2p-pty-{}", Uuid::new_v4());
@@ -4926,6 +5128,10 @@ async fn open_remote_pty_session(
         local_pty_handle_id.clone(),
         (p2p_session_id, remote_term_id),
     );
+    state
+        .remote_pty_rings
+        .lock()
+        .insert(local_pty_handle_id.clone(), pty_buf);
     state.ssh_records.lock().insert(
         local_pty_handle_id.clone(),
         SshMonitorEntry {
@@ -4977,26 +5183,102 @@ async fn open_ssh_session(
         HostKeyPolicy::TrustOnFirstUse
     };
 
-    let (connect_host, connect_port, label_override) = if let Some(p2p_sid) =
-        via_session_id.as_deref().filter(|s| !s.trim().is_empty())
-    {
-        let remote_host = if parse_nine_digit_device_id(&host).is_some() {
-            "127.0.0.1".to_owned()
-        } else {
-            host.clone()
-        };
-        let local_port =
-            bind_local_p2p_tunnel_listener(state.inner(), p2p_sid, remote_host, port, 0).await?;
-        (
-            "127.0.0.1".to_owned(),
-            local_port,
-            Some(format!("p2p://{host}:{port}")),
-        )
+    let device_id_opt = parse_nine_digit_device_id(&host);
+    // A device id names a peer. Do not send it through whatever remote-control
+    // session happens to be open, and do not DNS-resolve the digits.
+    let explicit_via = if device_id_opt.is_some() {
+        None
     } else {
-        (host.clone(), port, None)
+        via_session_id.filter(|s| !s.trim().is_empty())
     };
+    if let Some(ref dev_id) = device_id_opt
+        && dev_id == &state.device_id
+    {
+        return Err(
+            "不能通过本机设备号发起 SSH。请填写 127.0.0.1，或其他远程设备的 9 位设备号。"
+                .to_owned(),
+        );
+    }
 
-    let ssh_sid = state
+    // Reuse a live session to that peer, or open one with the signed-in account,
+    // then SSH to its localhost over the tunnel.
+    let _dial_guard = if device_id_opt.is_some() {
+        Some(state.ssh_dial.lock().await)
+    } else {
+        None
+    };
+    let mut auto_opened_p2p_sid: Option<String> = None;
+    let matched_p2p_sid = if let Some(sid) = explicit_via {
+        Some(sid)
+    } else if let Some(ref dev_id) = device_id_opt {
+        if let Some(existing) = state
+            .session_meta
+            .lock()
+            .values()
+            .find(|m| m.peer_device_id == *dev_id)
+            .map(|m| m.session_id.clone())
+        {
+            Some(existing)
+        } else {
+            let (console_url, access_token, group_hash, _) =
+                read_persisted_account_session(state.inner());
+            let group_hash_hex = group_hash.map(|bytes| {
+                bytes.iter().fold(String::with_capacity(64), |mut acc, b| {
+                    use std::fmt::Write as _;
+                    let _ = write!(acc, "{b:02x}");
+                    acc
+                })
+            });
+            let new_sid = establish_remote_session_internal(
+                state.inner(),
+                dev_id,
+                None,
+                Some(console_url).filter(|u| !u.trim().is_empty()),
+                access_token,
+                group_hash_hex,
+                None,
+                None,
+            )
+            .await?;
+            auto_opened_p2p_sid = Some(new_sid.clone());
+            Some(new_sid)
+        }
+    } else {
+        None
+    };
+    drop(_dial_guard);
+
+    let (connect_host, connect_port, label_override, bound_tunnel_port) =
+        if let Some(p2p_sid) = matched_p2p_sid.as_deref() {
+            let remote_host = if device_id_opt.is_some() {
+                "127.0.0.1".to_owned()
+            } else {
+                host.clone()
+            };
+            let local_port =
+                match bind_local_p2p_tunnel_listener(state.inner(), p2p_sid, remote_host, port, 0)
+                    .await
+                {
+                    Ok(bound) => bound,
+                    Err(err) => {
+                        if let Some(ref auto_sid) = auto_opened_p2p_sid {
+                            cleanup_session_resources(state.inner(), auto_sid);
+                        }
+                        return Err(err);
+                    }
+                };
+            let label_host = device_id_opt.clone().unwrap_or_else(|| host.clone());
+            (
+                "127.0.0.1".to_owned(),
+                local_port,
+                Some(format!("p2p://{label_host}:{port}")),
+                Some(local_port),
+            )
+        } else {
+            (host.clone(), port, None, None)
+        };
+
+    let ssh_sid = match state
         .ssh_manager
         .connect_tcp(
             &connect_host,
@@ -5009,7 +5291,40 @@ async fn open_ssh_session(
             rows,
         )
         .await
-        .map_err(|e| e.to_string())?;
+    {
+        Ok(id) => id,
+        Err(err) => {
+            if let Some(local_port) = bound_tunnel_port {
+                abort_ssh_tunnel_attempt(state.inner(), local_port, &auto_opened_p2p_sid);
+            }
+            let msg = err.to_string();
+            let hint = if bound_tunnel_port.is_some()
+                && (msg.contains("TCP connect failed")
+                    || msg.contains("timed out")
+                    || msg.contains("Connection refused"))
+            {
+                format!(
+                    "（已通过设备号建立 E2EE P2P 隧道，但对方本机 {port} 没有接受 SSH 连接，请确认 sshd 已开启）"
+                )
+            } else {
+                String::new()
+            };
+            return Err(format!("{msg}{hint}"));
+        }
+    };
+
+    if let (Some(local_port), Some(p2p_sid)) = (bound_tunnel_port, matched_p2p_sid) {
+        if auto_opened_p2p_sid.is_some() {
+            state.ssh_created_p2p.lock().insert(p2p_sid.clone());
+        }
+        state.ssh_tunnel_leases.lock().insert(
+            ssh_sid.clone(),
+            SshTunnelLease {
+                local_port,
+                p2p_session_id: p2p_sid,
+            },
+        );
+    }
 
     persist_known_hosts_store(state.ssh_manager.known_hosts());
 
@@ -5052,23 +5367,14 @@ async fn write_pty_input(
         let Some((p2p_sid, term_id)) = mapping else {
             return Err("remote P2P PTY session not found".to_owned());
         };
-        let handle = state
-            .sessions
-            .lock()
-            .get(&p2p_sid)
-            .cloned()
-            .ok_or_else(|| "underlying P2P session closed".to_owned())?;
-        let mut guard = handle.lock().await;
-        if let ActiveRemoteSession::P2p(live) = &mut *guard {
-            live.session
-                .send_message(&SessionMessage::PtyInput {
-                    terminal_id: term_id,
-                    data: data.into_bytes(),
-                })
-                .await?;
-            return Ok(());
-        }
-        return Err("invalid session kind for P2P PTY".to_owned());
+        return enqueue_session_cmd(
+            state.inner(),
+            &p2p_sid,
+            SessionMessage::PtyInput {
+                terminal_id: term_id,
+                data: data.into_bytes(),
+            },
+        );
     }
 
     let trimmed = data.trim();
@@ -5104,52 +5410,55 @@ async fn read_pty_output(
     }
     if session_id.starts_with("p2p-pty-") {
         let mapping = state.remote_pty_map.lock().get(&session_id).cloned();
+        let ring = state.remote_pty_rings.lock().get(&session_id).cloned();
         let Some((p2p_sid, term_id)) = mapping else {
             return Err("remote P2P PTY session not found".to_owned());
         };
-        let handle = state
-            .sessions
-            .lock()
-            .get(&p2p_sid)
-            .cloned()
-            .ok_or_else(|| "underlying P2P session closed".to_owned())?;
-        let mut guard = handle.lock().await;
-        if let ActiveRemoteSession::P2p(live) = &mut *guard {
-            let host_cur = live
-                .pty_buffers
-                .get(&term_id)
-                .map_or(0, |(ring, _)| ring.read_since(u64::MAX).1);
-            let _ = live
-                .session
-                .send_message(&SessionMessage::PtyRead {
-                    terminal_id: term_id.clone(),
+        let Some(buf) = ring else {
+            return Ok(PtyChunkPayload {
+                text: String::new(),
+                next_cursor: cursor,
+            });
+        };
+        let host_cur = buf.ring.lock().read_since(u64::MAX).1;
+        let should_poll = {
+            let mut sent = buf.read_sent_at.lock();
+            let due = sent.is_none_or(|at| at.elapsed() >= Duration::from_millis(200));
+            if due {
+                *sent = Some(Instant::now());
+            }
+            due
+        };
+        if should_poll {
+            let _ = enqueue_session_cmd(
+                state.inner(),
+                &p2p_sid,
+                SessionMessage::PtyRead {
+                    terminal_id: term_id,
                     cursor: host_cur,
-                })
-                .await;
+                },
+            );
+        }
+        // If the frame pump isn't already receiving, drain the queue ourselves.
+        // Clone the handle first so the session map lock is not held across the await.
+        let handle = state.sessions.lock().get(&p2p_sid).cloned();
+        if let Some(handle) = handle
+            && let Ok(mut guard) = handle.try_lock()
+            && let ActiveRemoteSession::P2p(live) = &mut *guard
+        {
             let _ = live
                 .recv_matching(
                     &p2p_sid,
                     &state.session_chats,
-                    Duration::from_millis(25),
-                    |m| {
-                        matches!(
-                            m,
-                            SessionMessage::PtyOutput { terminal_id, .. } if *terminal_id == term_id
-                        )
-                    },
+                    Duration::from_millis(20),
+                    |_| false,
                 )
                 .await;
-            if let Some((ring, _)) = live.pty_buffers.get(&term_id) {
-                let (bytes, next_cursor) = ring.read_since(cursor);
-                return Ok(PtyChunkPayload {
-                    text: String::from_utf8_lossy(&bytes).into_owned(),
-                    next_cursor,
-                });
-            }
         }
+        let (bytes, next_cursor) = buf.ring.lock().read_since(cursor);
         return Ok(PtyChunkPayload {
-            text: String::new(),
-            next_cursor: cursor,
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+            next_cursor,
         });
     }
 
@@ -5183,20 +5492,15 @@ async fn resize_pty_session(
     if session_id.starts_with("p2p-pty-") {
         let mapping = state.remote_pty_map.lock().get(&session_id).cloned();
         if let Some((p2p_sid, term_id)) = mapping {
-            let handle_opt = state.sessions.lock().get(&p2p_sid).cloned();
-            if let Some(handle) = handle_opt {
-                let mut guard = handle.lock().await;
-                if let ActiveRemoteSession::P2p(live) = &mut *guard {
-                    let _ = live
-                        .session
-                        .send_message(&SessionMessage::PtyResize {
-                            terminal_id: term_id,
-                            cols,
-                            rows,
-                        })
-                        .await;
-                }
-            }
+            let _ = enqueue_session_cmd(
+                state.inner(),
+                &p2p_sid,
+                SessionMessage::PtyResize {
+                    terminal_id: term_id,
+                    cols,
+                    rows,
+                },
+            );
         }
         return Ok(());
     }
@@ -5215,24 +5519,19 @@ async fn close_pty_session(
         rec.active = false;
     }
     if session_id.starts_with("ssh-") {
-        return Ok(state.ssh_manager.close_session(&session_id).await);
+        let closed = state.ssh_manager.close_session(&session_id).await;
+        release_ssh_tunnel_lease(state.inner(), &session_id);
+        return Ok(closed);
     }
     if session_id.starts_with("p2p-pty-") {
+        state.remote_pty_rings.lock().remove(&session_id);
         let removed = state.remote_pty_map.lock().remove(&session_id);
         if let Some((p2p_sid, term_id)) = removed {
-            let handle_opt = state.sessions.lock().get(&p2p_sid).cloned();
-            if let Some(handle) = handle_opt {
-                let mut guard = handle.lock().await;
-                if let ActiveRemoteSession::P2p(live) = &mut *guard {
-                    live.pty_buffers.remove(&term_id);
-                    let _ = live
-                        .session
-                        .send_message(&SessionMessage::PtyClose {
-                            terminal_id: term_id,
-                        })
-                        .await;
-                }
-            }
+            let _ = enqueue_session_cmd(
+                state.inner(),
+                &p2p_sid,
+                SessionMessage::PtyClose { terminal_id: term_id },
+            );
             return Ok(true);
         }
         return Ok(false);
@@ -5759,6 +6058,7 @@ pub fn run() {
             set_session_resolution,
             request_session_keyframe,
             send_session_clipboard,
+            select_windows_session,
             attach_session_wgpu,
             set_session_viewport,
             detach_session_wgpu,

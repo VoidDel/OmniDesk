@@ -202,6 +202,12 @@ export interface BrowserSessionCallbacks {
   onChatMessage?: (sender: string, text: string, sentAtMs: number) => void;
   onPtyOpened?: (terminalId: string, shell: string, error?: string) => void;
   onPtyOutput?: (terminalId: string, data: Uint8Array, nextCursor: number, active: boolean) => void;
+  onWindowsSessions?: (
+    sessions: Extract<IncomingSessionMessage, { type: 'WindowsSessions' }>['sessions'],
+  ) => void;
+  onWindowsSessionStatus?: (
+    status: Extract<IncomingSessionMessage, { type: 'WindowsSessionStatus' }>,
+  ) => void;
   onDisconnect?: (reason: string) => void;
 }
 
@@ -683,6 +689,12 @@ export class BrowserRemoteSessionClient {
         this.callbacks.onDisconnect?.('Host closed remote session');
         this.close();
         break;
+      case 'WindowsSessions':
+        this.callbacks.onWindowsSessions?.(msg.sessions);
+        break;
+      case 'WindowsSessionStatus':
+        this.callbacks.onWindowsSessionStatus?.(msg);
+        break;
       default:
         break;
     }
@@ -714,6 +726,10 @@ export class BrowserRemoteSessionClient {
       const wire = encodeBlindRelayPacket(this.sessionTag, sealed);
       this.ws.send(wire);
     }
+  }
+
+  selectWindowsSession(sessionId: number): void {
+    this.sendSessionMessage({ type: 'SelectWindowsSession', sessionId });
   }
 
   requestFrame(keyframe = false): void {

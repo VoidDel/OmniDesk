@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStringExt;
 use std::sync::Once;
-use windows::Win32::Foundation::{LPARAM, RECT};
+use windows::Win32::Foundation::{GetLastError, HANDLE, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
@@ -21,14 +21,17 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CDS_UPDATEREGISTRY,
-    ChangeDisplaySettingsExW, CreateCompatibleBitmap, CreateCompatibleDC, CreateDCW, DEVMODEW,
+    ChangeDisplaySettingsExW, CreateCompatibleBitmap, CreateCompatibleDC, CreateDCW, CreateDIBSection,
+    DEVMODEW,
     DIB_RGB_COLORS, DISP_CHANGE_SUCCESSFUL, DM_PELSHEIGHT, DM_PELSWIDTH, DeleteDC, DeleteObject,
     ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW, GetDC, GetDIBits,
     GetMonitorInfoW, GetObjectW, HDC, HMONITOR, MONITORINFOEXW, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::System::StationsAndDesktops::{
-    CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, OpenInputDesktop, SetThreadDesktop,
+    CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, GetThreadDesktop,
+    GetUserObjectInformationW, HDESK, OpenInputDesktop, SetThreadDesktop, UOI_NAME,
 };
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -48,14 +51,35 @@ fn ensure_per_monitor_dpi_aware() {
     });
 }
 
+thread_local! {
+    // The desktop this thread switched to. Closing it makes later BitBlt calls
+    // fail with ERROR_INVALID_HANDLE, which is what the RDP display driver does.
+    static THREAD_INPUT_DESKTOP: std::cell::Cell<Option<HDESK>> = const { std::cell::Cell::new(None) };
+}
+
 fn sync_thread_to_active_input_desktop() {
+    // Already on the interactive desktop. Switching again invalidates GDI
+    // handles on some RDP display drivers (BitBlt then returns ERROR_INVALID_HANDLE).
+    if thread_desktop_name().eq_ignore_ascii_case("Default") {
+        return;
+    }
     unsafe {
-        if let Ok(hdesk) = OpenInputDesktop(
+        let Ok(hdesk) = OpenInputDesktop(
             DESKTOP_CONTROL_FLAGS(0),
             false,
             DESKTOP_ACCESS_FLAGS(0x01FF),
-        ) {
-            let _ = SetThreadDesktop(hdesk);
+        ) else {
+            return;
+        };
+        if SetThreadDesktop(hdesk).is_ok() {
+            THREAD_INPUT_DESKTOP.with(|slot| {
+                if let Some(prev) = slot.replace(Some(hdesk))
+                    && prev != hdesk
+                {
+                    let _ = CloseDesktop(prev);
+                }
+            });
+        } else {
             let _ = CloseDesktop(hdesk);
         }
     }
@@ -65,6 +89,9 @@ fn sync_thread_to_active_input_desktop() {
 struct WinMonitorRecord {
     info: DisplayInfoWire,
     device_name_wide: Vec<u16>,
+    /// `rcMonitor` size, in this process's GDI coordinate space (not DEVMODE physical pixels).
+    gdi_width: u32,
+    gdi_height: u32,
 }
 
 unsafe extern "system" fn enum_monitor_cb(
@@ -132,6 +159,8 @@ unsafe extern "system" fn enum_monitor_cb(
                 primary,
             },
             device_name_wide,
+            gdi_width: logical_w,
+            gdi_height: logical_h,
         });
     }
     BOOL(1)
@@ -169,17 +198,58 @@ struct DxgiDuplicator {
 // Safety: `WindowsFrameSource` is used exclusively by a single owning session thread (`&mut self`).
 unsafe impl Send for DxgiDuplicator {}
 
+/// True when this duplication has delivered a desktop present, not just pointer metadata.
+fn output_duplication_presented(duplication: &IDXGIOutputDuplication) -> bool {
+    for _ in 0..4 {
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut resource_opt = None;
+        match unsafe { duplication.AcquireNextFrame(40, &mut info, &mut resource_opt) } {
+            Ok(()) => {
+                let presented = info.AccumulatedFrames > 0 || info.LastPresentTime != 0;
+                let _ = unsafe { duplication.ReleaseFrame() };
+                if presented {
+                    return true;
+                }
+            }
+            Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 impl DxgiDuplicator {
     fn open(target_device_name: Option<&str>) -> Result<Self, String> {
         let factory: IDXGIFactory1 =
             unsafe { CreateDXGIFactory1() }.map_err(|e| format!("CreateDXGIFactory1: {e}"))?;
 
-        let mut selected: Option<(IDXGIAdapter1, IDXGIOutput1, u32, u32)> = None;
-        let mut fallback: Option<(IDXGIAdapter1, IDXGIOutput1, u32, u32)> = None;
+        struct Candidate {
+            adapter: IDXGIAdapter1,
+            output: IDXGIOutput1,
+            name: String,
+            adapter_name: String,
+            width: u32,
+            height: u32,
+            preferred: bool,
+        }
+        let mut candidates = Vec::new();
 
         let mut adapter_idx = 0u32;
         while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
             adapter_idx += 1;
+            let adapter_name = unsafe { adapter.GetDesc1() }.map_or_else(
+                |_| "unknown adapter".to_owned(),
+                |desc| {
+                    let n = desc
+                        .Description
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(desc.Description.len());
+                    OsString::from_wide(&desc.Description[..n])
+                        .to_string_lossy()
+                        .into_owned()
+                },
+            );
             let mut output_idx = 0u32;
             while let Ok(output) = unsafe { adapter.EnumOutputs(output_idx) } {
                 output_idx += 1;
@@ -194,80 +264,126 @@ impl DxgiDuplicator {
                 let name = OsString::from_wide(&desc.DeviceName[..nul_pos])
                     .to_string_lossy()
                     .into_owned();
-                let w =
+                let width =
                     (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(1) as u32;
-                let h =
+                let height =
                     (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(1) as u32;
                 let Ok(output1) = output.cast::<IDXGIOutput1>() else {
                     continue;
                 };
-                if fallback.is_none() {
-                    fallback = Some((adapter.clone(), output1.clone(), w, h));
-                }
-                if target_device_name.is_none_or(|wanted| wanted == name) {
-                    selected = Some((adapter.clone(), output1, w, h));
-                    break;
-                }
-            }
-            if selected.is_some() {
-                break;
+                let preferred = target_device_name.is_none_or(|wanted| wanted == name);
+                candidates.push(Candidate {
+                    adapter: adapter.clone(),
+                    output: output1,
+                    name,
+                    adapter_name: adapter_name.clone(),
+                    width,
+                    height,
+                    preferred,
+                });
             }
         }
-
-        let (adapter, output1, width, height) = selected
-            .or(fallback)
-            .ok_or_else(|| "no DXGI display outputs available".to_owned())?;
-
-        let feature_levels = [D3D_FEATURE_LEVEL_11_0];
-        let mut device_opt: Option<ID3D11Device> = None;
-        let mut context_opt: Option<ID3D11DeviceContext> = None;
-        unsafe {
-            D3D11CreateDevice(
-                &adapter,
-                D3D_DRIVER_TYPE_UNKNOWN,
-                Default::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&feature_levels),
-                D3D11_SDK_VERSION,
-                Some(&mut device_opt),
-                None,
-                Some(&mut context_opt),
-            )
+        candidates.sort_by_key(|c| !c.preferred);
+        if candidates.is_empty() {
+            return Err("no DXGI display outputs available".to_owned());
         }
-        .map_err(|e| format!("D3D11CreateDevice: {e}"))?;
 
-        let device = device_opt.ok_or_else(|| "D3D11 device null".to_owned())?;
-        let context = context_opt.ok_or_else(|| "D3D11 context null".to_owned())?;
-        let duplication = unsafe { output1.DuplicateOutput(&device) }
-            .map_err(|e| format!("DuplicateOutput: {e}"))?;
-
-        let staging_desc = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            MiscFlags: 0,
-        };
-        let mut staging_opt: Option<ID3D11Texture2D> = None;
-        unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging_opt)) }
-            .map_err(|e| format!("CreateTexture2D(staging): {e}"))?;
-        let staging = staging_opt.ok_or_else(|| "staging texture null".to_owned())?;
-
-        Ok(Self {
-            device,
-            context,
-            duplication,
-            staging,
-            width,
-            height,
+        let mut errors = Vec::new();
+        let mut fallback: Option<Self> = None;
+        for cand in candidates {
+            let feature_levels = [D3D_FEATURE_LEVEL_11_0];
+            let mut device_opt: Option<ID3D11Device> = None;
+            let mut context_opt: Option<ID3D11DeviceContext> = None;
+            if let Err(err) = unsafe {
+                D3D11CreateDevice(
+                    &cand.adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    Default::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&feature_levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device_opt),
+                    None,
+                    Some(&mut context_opt),
+                )
+            } {
+                errors.push(format!(
+                    "{} [{}]: D3D11CreateDevice: {err}",
+                    cand.name, cand.adapter_name
+                ));
+                continue;
+            }
+            let Some(device) = device_opt else { continue };
+            let Some(context) = context_opt else { continue };
+            match unsafe { cand.output.DuplicateOutput(&device) } {
+                Ok(duplication) => {
+                    let staging_desc = D3D11_TEXTURE2D_DESC {
+                        Width: cand.width,
+                        Height: cand.height,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_STAGING,
+                        BindFlags: 0,
+                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                        MiscFlags: 0,
+                    };
+                    let mut staging_opt: Option<ID3D11Texture2D> = None;
+                    if let Err(err) = unsafe {
+                        device.CreateTexture2D(&staging_desc, None, Some(&mut staging_opt))
+                    } {
+                        errors.push(format!(
+                            "{} [{}]: CreateTexture2D(staging): {err}",
+                            cand.name, cand.adapter_name
+                        ));
+                        continue;
+                    }
+                    let Some(staging) = staging_opt else {
+                        continue;
+                    };
+                    let built = Self {
+                        device,
+                        context,
+                        duplication,
+                        staging,
+                        width: cand.width,
+                        height: cand.height,
+                    };
+                    // A virtual output (GameViewer, a disconnected headless adapter) can
+                    // accept DuplicateOutput and then never present. The first output that
+                    // actually shows the desktop must win, or capture stays on a blank
+                    // texture and the session falls through to the 720p placeholder.
+                    if output_duplication_presented(&built.duplication) {
+                        return Ok(built);
+                    }
+                    errors.push(format!(
+                        "{} [{}] {}x{}: duplication produced no desktop present",
+                        cand.name, cand.adapter_name, cand.width, cand.height
+                    ));
+                    if fallback.is_none() {
+                        fallback = Some(built);
+                    }
+                }
+                Err(err) => errors.push(format!(
+                    "{} [{}] {}x{}: DuplicateOutput: {err}",
+                    cand.name, cand.adapter_name, cand.width, cand.height
+                )),
+            }
+        }
+        if let Some(dup) = fallback {
+            tracing::warn!(
+                "DXGI outputs accepted duplication but none presented a frame; using the first"
+            );
+            return Ok(dup);
+        }
+        Err(if errors.is_empty() {
+            "no DXGI display outputs available".to_owned()
+        } else {
+            errors.join(" | ")
         })
     }
 
@@ -334,6 +450,75 @@ impl DxgiDuplicator {
     }
 }
 
+fn thread_desktop_name() -> String {
+    unsafe {
+        let Ok(desk) = GetThreadDesktop(GetCurrentThreadId()) else {
+            return "none".to_owned();
+        };
+        let mut buf = [0u16; 64];
+        if GetUserObjectInformationW(
+            HANDLE(desk.0),
+            UOI_NAME,
+            Some(buf.as_mut_ptr().cast()),
+            (buf.len() * 2) as u32,
+            None,
+        )
+        .is_err()
+        {
+            return "unnamed".to_owned();
+        }
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        OsString::from_wide(&buf[..n]).to_string_lossy().into_owned()
+    }
+}
+
+fn blit_screen(
+    hdc_dst: HDC,
+    hdc_src: HDC,
+    width: u32,
+    height: u32,
+    src_x: i32,
+    src_y: i32,
+) -> Result<(), String> {
+    // Some virtual/RDP display drivers reject CAPTUREBLT, so fall back to plain SRCCOPY.
+    let copied = unsafe {
+        BitBlt(
+            hdc_dst,
+            0,
+            0,
+            width as i32,
+            height as i32,
+            Some(hdc_src),
+            src_x,
+            src_y,
+            SRCCOPY | CAPTUREBLT,
+        )
+    };
+    if copied.is_ok() {
+        return Ok(());
+    }
+    let plain = unsafe {
+        BitBlt(
+            hdc_dst,
+            0,
+            0,
+            width as i32,
+            height as i32,
+            Some(hdc_src),
+            src_x,
+            src_y,
+            SRCCOPY,
+        )
+    };
+    plain.map_err(|err| {
+        format!(
+            "BitBlt failed: {err} last={:?} desktop={}",
+            unsafe { GetLastError() },
+            thread_desktop_name()
+        )
+    })
+}
+
 fn capture_gdi_bgrx(
     x: i32,
     y: i32,
@@ -344,6 +529,74 @@ fn capture_gdi_bgrx(
 ) -> Result<(), String> {
     let capture_from_dc =
         |hdc_screen: HDC, src_x: i32, src_y: i32, out: &mut Vec<u8>| -> Result<(), String> {
+            let total = (width * height * 4) as usize;
+            if out.len() != total {
+                out.resize(total, 0);
+            }
+            let mut bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width as i32,
+                    biHeight: -(height as i32), // top-down BGRX
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    biSizeImage: total as u32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+
+            // The RDP display driver rejects GetDIBits while the bitmap is still selected,
+            // and often rejects it on a compatible bitmap entirely. Draw into a DIB section
+            // and read those bits instead.
+            let mut dib_bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let dib = unsafe {
+                CreateDIBSection(
+                    Some(hdc_screen),
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    &mut dib_bits,
+                    None,
+                    0,
+                )
+            };
+            if let Ok(hbm) = dib
+                && !dib_bits.is_null()
+            {
+                let hdc_mem = unsafe { CreateCompatibleDC(Some(hdc_screen)) };
+                if hdc_mem.is_invalid() {
+                    unsafe {
+                        let _ = DeleteObject(hbm.into());
+                    }
+                    return Err("CreateCompatibleDC failed".to_owned());
+                }
+                let old = unsafe { SelectObject(hdc_mem, hbm.into()) };
+                let blt_err = blit_screen(hdc_mem, hdc_screen, width, height, src_x, src_y);
+                unsafe {
+                    if !old.is_invalid() {
+                        let _ = SelectObject(hdc_mem, old);
+                    }
+                    let _ = DeleteDC(hdc_mem);
+                }
+                if blt_err.is_ok() {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            dib_bits.cast::<u8>(),
+                            out.as_mut_ptr(),
+                            total,
+                        );
+                    }
+                    unsafe {
+                        let _ = DeleteObject(hbm.into());
+                    }
+                    return Ok(());
+                }
+                unsafe {
+                    let _ = DeleteObject(hbm.into());
+                }
+            }
+
             let hdc_mem = unsafe { CreateCompatibleDC(Some(hdc_screen)) };
             if hdc_mem.is_invalid() {
                 return Err("CreateCompatibleDC failed".to_owned());
@@ -357,56 +610,14 @@ fn capture_gdi_bgrx(
             }
 
             let old = unsafe { SelectObject(hdc_mem, hbm.into()) };
-            // Try SRCCOPY | CAPTUREBLT first; some virtual/RDP display drivers reject CAPTUREBLT,
-            // so fall back to plain SRCCOPY automatically.
-            let mut blt_ok = unsafe {
-                BitBlt(
-                    hdc_mem,
-                    0,
-                    0,
-                    width as i32,
-                    height as i32,
-                    Some(hdc_screen),
-                    src_x,
-                    src_y,
-                    SRCCOPY | CAPTUREBLT,
-                )
-            };
-            if blt_ok.is_err() {
-                blt_ok = unsafe {
-                    BitBlt(
-                        hdc_mem,
-                        0,
-                        0,
-                        width as i32,
-                        height as i32,
-                        Some(hdc_screen),
-                        src_x,
-                        src_y,
-                        SRCCOPY,
-                    )
-                };
+            let blt_err = blit_screen(hdc_mem, hdc_screen, width, height, src_x, src_y);
+            // GetDIBits fails if `hbm` is still selected into a DC.
+            unsafe {
+                if !old.is_invalid() {
+                    let _ = SelectObject(hdc_mem, old);
+                }
             }
-
-            let mut bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: width as i32,
-                    biHeight: -(height as i32), // top-down BGRX
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-
-            let total = (width * height * 4) as usize;
-            if out.len() != total {
-                out.resize(total, 0);
-            }
-
-            let lines = if blt_ok.is_ok() {
+            let lines = if blt_err.is_ok() {
                 unsafe {
                     GetDIBits(
                         hdc_mem,
@@ -421,26 +632,30 @@ fn capture_gdi_bgrx(
             } else {
                 0
             };
-
             unsafe {
-                let _ = SelectObject(hdc_mem, old);
                 let _ = DeleteObject(hbm.into());
                 let _ = DeleteDC(hdc_mem);
             }
-
             if lines == 0 {
-                return Err("GDI BitBlt/GetDIBits captured 0 scanlines".to_owned());
+                return Err(match blt_err {
+                    Ok(()) => "GetDIBits captured 0 scanlines".to_owned(),
+                    Err(err) => err,
+                });
             }
             Ok(())
         };
 
+    let mut failure;
     let hdc_screen = unsafe { GetDC(None) };
     if !hdc_screen.is_invalid() {
         let res = capture_from_dc(hdc_screen, x, y, out);
         unsafe { ReleaseDC(None, hdc_screen) };
-        if res.is_ok() {
-            return Ok(());
+        match res {
+            Ok(()) => return Ok(()),
+            Err(err) => failure = format!("screen: {err}"),
         }
+    } else {
+        failure = "GetDC failed".to_owned();
     }
 
     // Fallback: open the specific display device DC (e.g. `\\.\DISPLAY1` or RDP display) directly.
@@ -458,13 +673,20 @@ fn capture_gdi_bgrx(
             unsafe {
                 let _ = DeleteDC(hdc_dev);
             }
-            if res.is_ok() {
-                return Ok(());
+            match res {
+                Ok(()) => return Ok(()),
+                Err(err) => failure = format!("{failure}; device: {err}"),
             }
+        } else {
+            failure = format!("{failure}; CreateDCW failed");
         }
     }
 
-    Err("GDI BitBlt/GetDIBits captured 0 scanlines".to_owned())
+    Err(if failure.is_empty() {
+        "GDI capture failed".to_owned()
+    } else {
+        failure
+    })
 }
 
 /// Real Windows display capturer using `DXGI Desktop Duplication` with automatic `GDI BitBlt` fallback.
@@ -472,6 +694,7 @@ pub struct WindowsFrameSource {
     monitors: Vec<WinMonitorRecord>,
     active_display: u32,
     duplicator: Option<DxgiDuplicator>,
+    dxgi_note: String,
     dxgi_retry_countdown: u32,
     bgrx_buf: Vec<u8>,
     has_frame: bool,
@@ -483,33 +706,61 @@ pub struct WindowsFrameSource {
 impl WindowsFrameSource {
     pub fn open() -> Result<Self, String> {
         ensure_per_monitor_dpi_aware();
-        let monitors = enumerate_monitor_records();
+        // An RDP or freshly resumed session often enumerates zero monitors until this
+        // thread is attached to the input desktop.
+        sync_thread_to_active_input_desktop();
+        let mut monitors = enumerate_monitor_records();
+        if monitors.is_empty() {
+            sync_thread_to_active_input_desktop();
+            monitors = enumerate_monitor_records();
+        }
+        if monitors.is_empty() {
+            // No cable and no leftover output. Plug the MIT Virtual Display Driver
+            // (Root\MttVDD) so this session still has a desktop to capture.
+            match crate::win_virtual_display::ensure_plugged() {
+                Ok(()) => monitors = enumerate_monitor_records(),
+                Err(err) => {
+                    tracing::warn!(error = %err, "Headless virtual display was not plugged");
+                    return Err(err);
+                }
+            }
+        }
         if monitors.is_empty() {
             return Err("no active Windows monitors detected".to_owned());
         }
         let target_name = monitors.first().map(|m| m.info.name.as_str());
-        let duplicator = match DxgiDuplicator::open(target_name) {
+        let (duplicator, dxgi_note) = match DxgiDuplicator::open(target_name) {
             Ok(d) => {
+                let note = format!("dxgi {}x{}", d.width, d.height);
                 tracing::info!(
                     width = d.width,
                     height = d.height,
                     "Opened Windows DXGI Desktop Duplication capture"
                 );
-                Some(d)
+                (Some(d), note)
             }
             Err(err) => {
                 tracing::warn!(
                     error = %err,
                     "DXGI Desktop Duplication unavailable; falling back to Win32 GDI BitBlt"
                 );
-                None
+                (None, format!("dxgi-open: {err}"))
             }
         };
+        if duplicator.is_none() {
+            // GDI BitBlt uses the monitor rect, not DEVMODE physical pixels. Mixing the two
+            // makes GetDIBits return 0 lines on a DPI-scaled RDP desktop.
+            for monitor in &mut monitors {
+                monitor.info.width = monitor.gdi_width.max(1);
+                monitor.info.height = monitor.gdi_height.max(1);
+            }
+        }
         let (w, h) = (monitors[0].info.width, monitors[0].info.height);
         Ok(Self {
             monitors,
             active_display: 0,
             duplicator,
+            dxgi_note,
             dxgi_retry_countdown: 0,
             bgrx_buf: vec![0u8; (w * h * 4) as usize],
             has_frame: false,
@@ -521,6 +772,10 @@ impl WindowsFrameSource {
 
     pub fn is_dxgi_active(&self) -> bool {
         self.duplicator.is_some()
+    }
+
+    pub fn dxgi_note(&self) -> &str {
+        &self.dxgi_note
     }
 
     fn active_monitor(&self, display_id: u32) -> &WinMonitorRecord {
@@ -546,41 +801,72 @@ impl WindowsFrameSource {
             }
         }
 
-        if let Some(dup) = &self.duplicator {
-            match dup.capture_into(&mut self.bgrx_buf) {
-                Ok(true) => {
-                    self.has_frame = true;
-                    return Ok((dup.width, dup.height));
-                }
-                Ok(false) if self.has_frame => {
-                    return Ok((dup.width, dup.height));
-                }
-                Ok(false) => {
-                    // Initial frame timed out; seed via GDI BitBlt once so first keyframe isn't blank
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "DXGI capture lost; syncing active input desktop (UAC/Winlogon) and switching to GDI fallback"
-                    );
-                    sync_thread_to_active_input_desktop();
-                    let fresh_monitors = enumerate_monitor_records();
-                    if !fresh_monitors.is_empty() {
-                        self.monitors = fresh_monitors;
+        let dxgi_pull: Option<Result<(u32, u32), String>> = if let Some(dup) = &self.duplicator {
+            let width = dup.width;
+            let height = dup.height;
+            let mut lost: Option<String> = None;
+            let mut produced = false;
+            // A metadata-only first frame (AccumulatedFrames == 0) is not a dead
+            // desktop. GDI BitBlt on this RDP display returns ERROR_INVALID_HANDLE,
+            // so treating that miss as fatal made every later frame a 720p placeholder
+            // and a full DXGI reopen (~400 ms).
+            for _ in 0..10 {
+                match dup.capture_into(&mut self.bgrx_buf) {
+                    Ok(true) => {
+                        produced = true;
+                        break;
                     }
-                    self.duplicator = None;
-                    self.dxgi_retry_countdown = 60;
+                    Ok(false) if self.has_frame => {
+                        produced = true;
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        lost = Some(err.to_string());
+                        break;
+                    }
                 }
             }
+            if produced {
+                Some(Ok((width, height)))
+            } else if let Some(err) = lost {
+                Some(Err(format!("dxgi-lost: {err}")))
+            } else {
+                Some(Err("dxgi-warmup".to_owned()))
+            }
+        } else {
+            None
+        };
+        match dxgi_pull {
+            Some(Ok((w, h))) => {
+                self.has_frame = true;
+                return Ok((w, h));
+            }
+            Some(Err(err)) if err == "dxgi-warmup" => return Err(err),
+            Some(Err(err)) => {
+                tracing::warn!(
+                    error = %err,
+                    "DXGI capture lost; syncing active input desktop (UAC/Winlogon) and switching to GDI fallback"
+                );
+                sync_thread_to_active_input_desktop();
+                let fresh_monitors = enumerate_monitor_records();
+                if !fresh_monitors.is_empty() {
+                    self.monitors = fresh_monitors;
+                }
+                self.duplicator = None;
+                self.dxgi_retry_countdown = 60;
+            }
+            None => {}
         }
 
         let mon_rec = self.active_monitor(self.active_display).clone();
-        let mon = &mon_rec.info;
+        let gdi_w = mon_rec.gdi_width.max(1);
+        let gdi_h = mon_rec.gdi_height.max(1);
         if let Err(first_err) = capture_gdi_bgrx(
-            mon.x,
-            mon.y,
-            mon.width,
-            mon.height,
+            mon_rec.info.x,
+            mon_rec.info.y,
+            gdi_w,
+            gdi_h,
             Some(&mon_rec.device_name_wide),
             &mut self.bgrx_buf,
         ) {
@@ -590,21 +876,31 @@ impl WindowsFrameSource {
                 self.monitors = fresh_monitors;
             }
             let retry_rec = self.active_monitor(self.active_display).clone();
-            let rmon = &retry_rec.info;
+            let rw = retry_rec.gdi_width.max(1);
+            let rh = retry_rec.gdi_height.max(1);
             capture_gdi_bgrx(
-                rmon.x,
-                rmon.y,
-                rmon.width,
-                rmon.height,
+                retry_rec.info.x,
+                retry_rec.info.y,
+                rw,
+                rh,
                 Some(&retry_rec.device_name_wide),
                 &mut self.bgrx_buf,
             )
             .map_err(|_| first_err)?;
+            self.note_gdi_size(rw, rh);
             self.has_frame = true;
-            return Ok((rmon.width, rmon.height));
+            return Ok((rw, rh));
         }
+        self.note_gdi_size(gdi_w, gdi_h);
         self.has_frame = true;
-        Ok((mon.width, mon.height))
+        Ok((gdi_w, gdi_h))
+    }
+
+    fn note_gdi_size(&mut self, width: u32, height: u32) {
+        if let Some(slot) = self.monitors.get_mut(self.active_display as usize) {
+            slot.info.width = width;
+            slot.info.height = height;
+        }
     }
 
     fn restore_original_mode(&mut self) {

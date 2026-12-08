@@ -10,6 +10,10 @@ pub mod wayland_capture;
 #[cfg(target_os = "windows")]
 pub mod win_capture;
 #[cfg(target_os = "windows")]
+pub mod win_sessions;
+#[cfg(target_os = "windows")]
+mod win_virtual_display;
+#[cfg(target_os = "windows")]
 pub mod win_mft;
 pub mod yuv;
 
@@ -37,6 +41,22 @@ pub use wayland_capture::WaylandFrameSource;
 pub use wayland_capture::is_wayland_session;
 #[cfg(target_os = "windows")]
 pub use win_capture::{WindowsFrameSource, enumerate_windows_displays};
+#[cfg(target_os = "windows")]
+pub use win_sessions::{
+    current_windows_session_id, session_switch_refusal, state_zh, station_zh, windows_session_report,
+};
+#[cfg(not(target_os = "windows"))]
+pub fn current_windows_session_id() -> u32 {
+    0
+}
+#[cfg(not(target_os = "windows"))]
+pub fn windows_session_report() -> (Vec<omnidesk_proto::WindowsSessionWire>, String) {
+    (Vec::new(), String::new())
+}
+#[cfg(not(target_os = "windows"))]
+pub fn session_switch_refusal(_target: u32) -> Option<String> {
+    Some("Windows 会话选择只在 Windows 主机上可用。".to_owned())
+}
 #[cfg(target_os = "windows")]
 pub use win_mft::{
     MftHardwareDecoder, MftHardwareEncoder, WindowsMftCapabilities, probe_windows_mft_codecs,
@@ -140,8 +160,8 @@ impl FrameSource for SyntheticFrameSource {
 
     fn set_target_resolution(&mut self, width: u32, height: u32) -> Result<(u32, u32), String> {
         if width == 0 || height == 0 {
-            self.width = 1280;
-            self.height = 720;
+            // (0, 0) means "back to native". This source has no display mode to restore;
+            // collapsing to 1280x720 made a failed capture look like a 720p desktop.
         } else {
             self.width = width.clamp(320, 3840);
             self.height = height.clamp(200, 2160);

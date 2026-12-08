@@ -308,6 +308,18 @@ pub enum ChromaSubsampling {
     Yuv444,
 }
 
+/// One Windows logon session the controller can pick (RustDesk-style).
+/// Field order is part of the bincode session protocol.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowsSessionWire {
+    pub session_id: u32,
+    pub station: String,
+    pub username: String,
+    pub state: String,
+    pub is_current: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DisplayInfoWire {
     pub id: u32,
@@ -592,6 +604,19 @@ pub enum SessionMessage {
         host_bulk_addr: SocketAddr,
     },
     SessionClose,
+    /// Appended at the end so older variant indexes stay valid.
+    WindowsSessions {
+        sessions: Vec<WindowsSessionWire>,
+    },
+    SelectWindowsSession {
+        session_id: u32,
+    },
+    WindowsSessionStatus {
+        session_id: u32,
+        ok: bool,
+        detail: String,
+        displays: Vec<DisplayInfoWire>,
+    },
 }
 
 /// Short-lived VIP relay admission ticket claims issued by the Control Plane (`doc/03 §4.2`).

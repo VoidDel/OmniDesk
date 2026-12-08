@@ -377,6 +377,21 @@ fn spawn_console_device_agent(
     })
 }
 
+fn note_capture_failure(err: &str) {
+    let Ok(dir) = std::env::var("LOCALAPPDATA") else {
+        return;
+    };
+    let path = PathBuf::from(dir).join("OmniDesk").join("capture.log");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        use std::io::Write;
+        let line: String = err.chars().take(500).collect();
+        let _ = writeln!(file, "{line}");
+    }
+}
+
 fn open_host_capture_and_input() -> (Box<dyn FrameSource>, Box<dyn InputSink>, u32, u32, bool) {
     #[cfg(target_os = "windows")]
     {
@@ -1441,7 +1456,7 @@ pub async fn run_host_daemon_with_reload(
                     }
                 }
 
-                let (mut source, input_sink, cap_w, cap_h, is_real_capture) =
+                let (mut source, mut input_sink, cap_w, cap_h, is_real_capture) =
                     open_host_capture_and_input();
                 let mut displays = source.displays();
                 if displays.is_empty() {
@@ -1571,6 +1586,9 @@ pub async fn run_host_daemon_with_reload(
                 let mut sas_alt_down = false;
                 let mut last_host_clipboard: Option<String> = get_system_clipboard_text().ok();
                 let mut last_clipboard_poll = Instant::now();
+                let mut capture_down = !is_real_capture;
+                let mut sessions_announced = false;
+                let mut last_capture_notice = Instant::now() - Duration::from_secs(30);
 
                 if let Some(tok_arc) = &shared_console_token
                     && let Ok(c) = ConsoleNetClient::new(&cfg.console_url)
@@ -1830,6 +1848,23 @@ pub async fn run_host_daemon_with_reload(
                             }
                         }
                         Ok(SessionMessage::RequestFrame { keyframe }) => {
+                            if !sessions_announced {
+                                sessions_announced = true;
+                                let (sessions, detail) = omnidesk_media::windows_session_report();
+                                let _ = session
+                                    .send_message(&SessionMessage::WindowsSessions { sessions })
+                                    .await;
+                                if capture_down && !detail.is_empty() {
+                                    let _ = session
+                                        .send_message(&SessionMessage::WindowsSessionStatus {
+                                            session_id: omnidesk_media::current_windows_session_id(),
+                                            ok: false,
+                                            detail,
+                                            displays: source.displays(),
+                                        })
+                                        .await;
+                                }
+                            }
                             // Bidirectional clipboard sync: push host clipboard updates to controller (~1s interval)
                             if runtime.policy.read().allow_clipboard_sync
                                 && last_clipboard_poll.elapsed() >= Duration::from_millis(1000)
@@ -2039,15 +2074,26 @@ pub async fn run_host_daemon_with_reload(
                                         }
                                     }
                                     Err(e) => {
-                                        tracing::warn!(error = %e, "RGBA frame capture failed; attempting to re-open capture source");
+                                        tracing::warn!(error = %e, "RGBA frame capture failed");
                                         let mut recovered = false;
                                         #[cfg(target_os = "windows")]
-                                        if let Ok(fresh_win) =
-                                            omnidesk_media::WindowsFrameSource::open()
                                         {
-                                            source = Box::new(fresh_win);
-                                            if let Ok((rw, rh, rrgba)) =
-                                                source.capture_rgba(active_display_id)
+                                            // "dxgi-warmup" means this source still owns the only
+                                            // Desktop Duplication on the live output. Opening a
+                                            // second one fails there and latches onto a virtual
+                                            // display that never presents, which is the 1280x720
+                                            // blue-bar placeholder.
+                                            let replace_source = !e.starts_with("dxgi-warmup");
+                                            if replace_source
+                                                && let Ok(fresh_win) =
+                                                    omnidesk_media::WindowsFrameSource::open()
+                                            {
+                                                source = Box::new(fresh_win);
+                                            }
+                                        }
+                                        #[cfg(target_os = "windows")]
+                                        if let Ok((rw, rh, rrgba)) =
+                                            source.capture_rgba(active_display_id)
                                                 && let Ok(pkt) = video_encoder
                                                     .encode_rgba_with_chroma(
                                                         &rrgba,
@@ -2072,9 +2118,59 @@ pub async fn run_host_daemon_with_reload(
                                                 frame_seq += 1;
                                                 let _ = session.send_message(&msg).await;
                                                 recovered = true;
+                                                if capture_down {
+                                                    capture_down = false;
+                                                    let (sessions, detail) =
+                                                        omnidesk_media::windows_session_report();
+                                                    let _ = session
+                                                        .send_message(
+                                                            &SessionMessage::WindowsSessions {
+                                                                sessions,
+                                                            },
+                                                        )
+                                                        .await;
+                                                    let _ = session
+                                                        .send_message(
+                                                            &SessionMessage::WindowsSessionStatus {
+                                                                session_id:
+                                                                    omnidesk_media::current_windows_session_id(
+                                                                    ),
+                                                                ok: true,
+                                                                detail,
+                                                                displays: source.displays(),
+                                                            },
+                                                        )
+                                                        .await;
+                                                }
                                             }
-                                        }
                                         if !recovered {
+                                            capture_down = true;
+                                            if last_capture_notice.elapsed() >= Duration::from_secs(3)
+                                            {
+                                                last_capture_notice = Instant::now();
+                                                note_capture_failure(&e);
+                                                let (sessions, detail) =
+                                                    omnidesk_media::windows_session_report();
+                                                let _ = session
+                                                    .send_message(&SessionMessage::WindowsSessions {
+                                                        sessions,
+                                                    })
+                                                    .await;
+                                                if !detail.is_empty() {
+                                                    let _ = session
+                                                        .send_message(
+                                                            &SessionMessage::WindowsSessionStatus {
+                                                                session_id:
+                                                                    omnidesk_media::current_windows_session_id(
+                                                                    ),
+                                                                ok: false,
+                                                                detail,
+                                                                displays: source.displays(),
+                                                            },
+                                                        )
+                                                        .await;
+                                                }
+                                            }
                                             // Keep session alive when host is at a locked/sleeping
                                             // secure desktop (Winlogon/UAC without SYSTEM privilege)
                                             // so the controller can send wake/unlock input instead
@@ -2859,6 +2955,82 @@ pub async fn run_host_daemon_with_reload(
                                         },
                                     )
                                     .await;
+                                }
+                            }
+                        }
+                        Ok(SessionMessage::SelectWindowsSession { session_id }) => {
+                            if let Some(detail) = omnidesk_media::session_switch_refusal(session_id)
+                            {
+                                let (sessions, _) = omnidesk_media::windows_session_report();
+                                let _ = session
+                                    .send_message(&SessionMessage::WindowsSessions { sessions })
+                                    .await;
+                                let _ = session
+                                    .send_message(&SessionMessage::WindowsSessionStatus {
+                                        session_id,
+                                        ok: false,
+                                        detail,
+                                        displays: source.displays(),
+                                    })
+                                    .await;
+                            } else {
+                                #[cfg(target_os = "windows")]
+                                {
+                                    match omnidesk_media::WindowsFrameSource::open() {
+                                        Ok(mut fresh) => {
+                                            let _ = fresh.capture_rgba(0);
+                                            let displays = fresh.displays();
+                                            if let Some(d) = displays.first() {
+                                                enc_w = d.width;
+                                                enc_h = d.height;
+                                                input_sink = Box::new(
+                                                    omnidesk_input::WindowsInputSink::open(
+                                                        enc_w, enc_h,
+                                                    ),
+                                                );
+                                                encoder = TileDeltaEncoder::new(enc_w, enc_h);
+                                                frame_seq = 0;
+                                            }
+                                            source = Box::new(fresh);
+                                            capture_down = false;
+                                            let (sessions, detail) =
+                                                omnidesk_media::windows_session_report();
+                                            let _ = session
+                                                .send_message(&SessionMessage::WindowsSessions {
+                                                    sessions,
+                                                })
+                                                .await;
+                                            let _ = session
+                                                .send_message(
+                                                    &SessionMessage::WindowsSessionStatus {
+                                                        session_id,
+                                                        ok: true,
+                                                        detail,
+                                                        displays,
+                                                    },
+                                                )
+                                                .await;
+                                        }
+                                        Err(err) => {
+                                            capture_down = true;
+                                            let (_, report) =
+                                                omnidesk_media::windows_session_report();
+                                            let _ = session
+                                                .send_message(
+                                                    &SessionMessage::WindowsSessionStatus {
+                                                        session_id,
+                                                        ok: false,
+                                                        detail: format!("{report} 重新打开采集失败：{err}"),
+                                                        displays: source.displays(),
+                                                    },
+                                                )
+                                                .await;
+                                        }
+                                    }
+                                }
+                                #[cfg(not(target_os = "windows"))]
+                                {
+                                    let _ = session_id;
                                 }
                             }
                         }
