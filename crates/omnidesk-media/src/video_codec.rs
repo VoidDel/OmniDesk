@@ -848,11 +848,7 @@ impl UnifiedVideoEncoder {
                         // hardware here forced a software 4K encode (hundreds of ms, and the delay
                         // was then read as congestion).
                         if !self.hw_verified {
-                            tracing::info!(
-                                width,
-                                height,
-                                "H.264 hardware encoder active"
-                            );
+                            tracing::info!(width, height, "H.264 hardware encoder active");
                         }
                         self.hw_verified = true;
                         return Ok(EncodedVideoPacket {

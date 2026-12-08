@@ -111,6 +111,14 @@ pub struct LiveP2pGuiSession {
     pub seq: u64,
     pub force_keyframe: bool,
     pub inflight_frame_requests: u8,
+    /// Send times of outstanding `RequestFrame`s (FIFO), for request-to-frame latency.
+    pub request_sent_at: std::collections::VecDeque<Instant>,
+    /// Most recent QoS frame-rate target and queuing delay (drive the credit window).
+    pub last_target_fps: u32,
+    pub last_queuing_delay_ms: f64,
+    /// Bitrate last pushed to the host and when (pipelined sessions rarely go idle for probes).
+    pub last_sent_bitrate_kbps: u32,
+    pub last_bitrate_push_at: Instant,
     pub consecutive_frame_timeouts: u32,
     pub consecutive_decode_errors: u32,
     /// After a decode failure, discard stale in-flight inter frames until a fresh keyframe arrives.
@@ -226,9 +234,7 @@ impl LiveP2pGuiSession {
                     }
                 }
                 SessionMessage::PtyOutput {
-                    terminal_id,
-                    data,
-                    ..
+                    terminal_id, data, ..
                 } => {
                     let entry = self
                         .pty_buffers
@@ -501,11 +507,7 @@ impl SharedPtyBuffer {
     }
 }
 
-fn enqueue_session_cmd(
-    state: &AppState,
-    p2p_sid: &str,
-    msg: SessionMessage,
-) -> Result<(), String> {
+fn enqueue_session_cmd(state: &AppState, p2p_sid: &str, msg: SessionMessage) -> Result<(), String> {
     let tx = state
         .session_cmd_tx
         .lock()
@@ -1019,8 +1021,8 @@ pub struct HostListenStatusPayload {
 async fn host_listen_status() -> HostListenStatusPayload {
     match send_daemon_ipc_request(&DaemonIpcRequest::GetStatus).await {
         Ok(DaemonIpcResponse::Status { snapshot }) => {
-            let registered = snapshot.observed_public_addr.is_some()
-                && snapshot.signal_server != "resolving";
+            let registered =
+                snapshot.observed_public_addr.is_some() && snapshot.signal_server != "resolving";
             HostListenStatusPayload {
                 registered,
                 signal_server: snapshot.signal_server,
@@ -1610,6 +1612,16 @@ async fn establish_remote_session_internal(
     }
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    // LAN keeps the resolution-based bitrate; relayed / public paths start at 1.5 Mbps so the
+    // first keyframe is ~3x smaller (fewer UDP chunks to lose) and are capped below link limits.
+    let qos = if p2p.is_lan_path() {
+        VideoQosController::new(init_w, init_h, 60)
+    } else if matches!(p2p.path, P2pTransportPath::BlindRelay { .. }) {
+        VideoQosController::new(init_w, init_h, 60).with_bitrate_limits(1_500, 4_000)
+    } else {
+        VideoQosController::new(init_w, init_h, 60).with_bitrate_limits(1_500, 8_000)
+    };
+    let initial_bitrate_kbps = qos.current_bitrate_kbps();
     state
         .session_cmd_tx
         .lock()
@@ -1624,7 +1636,7 @@ async fn establish_remote_session_internal(
                 audio_decoder: OpusAudioDecoder::new().ok(),
                 audio_player: SystemAudioPlayer::start().ok(),
                 audio_muted: false,
-                qos: VideoQosController::new(init_w, init_h, 60),
+                qos,
                 displays,
                 active_display_id: 0,
                 width: init_w,
@@ -1632,6 +1644,11 @@ async fn establish_remote_session_internal(
                 seq: 0,
                 force_keyframe: true,
                 inflight_frame_requests: 0,
+                request_sent_at: std::collections::VecDeque::new(),
+                last_target_fps: 30,
+                last_queuing_delay_ms: 0.0,
+                last_sent_bitrate_kbps: initial_bitrate_kbps,
+                last_bitrate_push_at: Instant::now(),
                 consecutive_frame_timeouts: 0,
                 consecutive_decode_errors: 0,
                 awaiting_keyframe: false,
@@ -1657,8 +1674,7 @@ async fn establish_remote_session_internal(
                 cursor_shapes: HashMap::new(),
                 cursor_state: None,
                 remote_privacy_active: None,
-                last_target_bitrate_kbps: VideoQosController::new(init_w, init_h, 60)
-                    .base_bitrate_kbps(),
+                last_target_bitrate_kbps: initial_bitrate_kbps,
                 windows_sessions: Vec::new(),
                 windows_session_id: 0,
                 windows_session_ok: true,
@@ -2555,19 +2571,56 @@ async fn poll_session_frame_native(
                 {
                     live.net_rtt_ms = probe_start.elapsed().as_secs_f64() * 1000.0;
                     live.last_probe_at = Some(Instant::now());
+                    live.last_sent_bitrate_kbps = live.last_target_bitrate_kbps;
+                    live.last_bitrate_push_at = Instant::now();
                 }
+            } else if live.inflight_frame_requests > 0
+                && live.last_bitrate_push_at.elapsed() >= Duration::from_secs(2)
+                && live
+                    .last_target_bitrate_kbps
+                    .abs_diff(live.last_sent_bitrate_kbps)
+                    >= 250
+            {
+                // A pipelined stream is rarely idle, so the idle RTT probe above stops carrying
+                // bitrate updates. Push the new target without waiting for the ack.
+                let _ = live
+                    .session
+                    .send_message(&SessionMessage::FrameTimingProbe {
+                        probe_id: live.seq,
+                        sent_at_us: 0,
+                        target_bitrate_kbps: live.last_target_bitrate_kbps,
+                    })
+                    .await;
+                live.last_sent_bitrate_kbps = live.last_target_bitrate_kbps;
+                live.last_bitrate_push_at = Instant::now();
             }
 
             let t0 = Instant::now();
             let is_kf = live.seq == 0 || live.force_keyframe || live.awaiting_keyframe;
-            let is_relay = matches!(live.session.path, P2pTransportPath::BlindRelay { .. });
-            let desired_pipeline: u8 = if is_kf {
-                1
-            } else if is_relay || live.net_rtt_ms >= 20.0 {
-                if live.net_rtt_ms >= 90.0 { 3 } else { 2 }
+            // Credit window: each RequestFrame is one credit. Keep enough requests in flight to
+            // cover the round trip at the target frame rate (~RTT / frame interval + 1), so the
+            // frame rate is no longer capped at pipeline/RTT (e.g. 15 fps at 200 ms). Shrink the
+            // window when frames start queuing so we never build a standing queue.
+            let interval_ms = 1000.0 / f64::from(live.last_target_fps.clamp(10, 60));
+            let rtt_est_ms = if live.session.is_lan_path() {
+                live.net_rtt_ms
             } else {
-                1
+                let min_latency = live.qos.min_rtt_ms();
+                if min_latency.is_finite() && min_latency < 1000.0 {
+                    min_latency
+                } else {
+                    live.net_rtt_ms
+                }
             };
+            let mut credits = ((rtt_est_ms / interval_ms).ceil() as u8)
+                .saturating_add(1)
+                .clamp(1, 8);
+            if live.last_queuing_delay_ms > 120.0 {
+                credits = (credits / 2).max(1);
+            } else if live.last_queuing_delay_ms > 45.0 {
+                credits = credits.saturating_sub(1).max(1);
+            }
+            let desired_pipeline: u8 = if is_kf { 1 } else { credits };
             if is_kf {
                 // Throttle: while draining stale in-flight frames, at most one keyframe request
                 // per 1.5s so a bad link never gets flooded with 100-300KB IDR frames.
@@ -2579,6 +2632,7 @@ async fn poll_session_frame_native(
                         .send_message(&SessionMessage::RequestFrame { keyframe: true })
                         .await?;
                     live.inflight_frame_requests = live.inflight_frame_requests.saturating_add(1);
+                    live.request_sent_at.push_back(Instant::now());
                     live.keyframe_requested_at = Some(Instant::now());
                 }
             } else {
@@ -2587,6 +2641,7 @@ async fn poll_session_frame_native(
                         .send_message(&SessionMessage::RequestFrame { keyframe: false })
                         .await?;
                     live.inflight_frame_requests += 1;
+                    live.request_sent_at.push_back(Instant::now());
                 }
             }
             let frame_timeout = if is_kf {
@@ -2612,6 +2667,14 @@ async fn poll_session_frame_native(
                     ..
                 }) => {
                     live.inflight_frame_requests = live.inflight_frame_requests.saturating_sub(1);
+                    let request_latency_ms = live
+                        .request_sent_at
+                        .pop_front()
+                        .map(|t| t.elapsed().as_secs_f64() * 1000.0);
+                    // Requests reset by timeouts/decode errors leave stale entries: trim to match.
+                    while live.request_sent_at.len() > usize::from(live.inflight_frame_requests) {
+                        live.request_sent_at.pop_front();
+                    }
                     live.consecutive_frame_timeouts = 0;
                     let is_bitstream = !bitstream.is_empty() && codec != CodecFormat::TileLz4;
                     if is_bitstream && codec != live.requested_codec && keyframe {
@@ -2703,6 +2766,7 @@ async fn poll_session_frame_native(
                                 live.consecutive_decode_errors =
                                     live.consecutive_decode_errors.saturating_add(1);
                                 live.inflight_frame_requests = 0;
+                                live.request_sent_at.clear();
                                 live.video_decoder.reset();
                                 live.awaiting_keyframe = true;
                                 live.force_keyframe = true;
@@ -2790,12 +2854,20 @@ async fn poll_session_frame_native(
                     live.last_frame_at = Instant::now();
                     // frame_ms includes capture, encode and decode. Feeding it in here made a
                     // slow 4K encode look like queuing delay and collapsed bitrate to the floor.
+                    // On relayed / public paths the request-to-frame latency is the real queuing
+                    // signal once requests are pipelined (idle RTT probes become rare).
+                    let delay_sample_ms = match request_latency_ms {
+                        Some(lat) if !live.session.is_lan_path() => lat,
+                        _ => live.net_rtt_ms,
+                    };
                     let qos_snap = live.qos.on_delay_sample(
-                        live.net_rtt_ms,
+                        delay_sample_ms,
                         dirty_tiles > 0,
                         elapsed_ms.max(1),
                     );
                     live.last_target_bitrate_kbps = qos_snap.target_bitrate_kbps;
+                    live.last_target_fps = qos_snap.target_fps;
+                    live.last_queuing_delay_ms = qos_snap.queuing_delay_ms;
                     if qos_snap.needs_quality_refresh {
                         live.force_keyframe = true;
                     }
@@ -2869,6 +2941,7 @@ async fn poll_session_frame_native(
                         );
                     }
                     live.inflight_frame_requests = 0;
+                    live.request_sent_at.clear();
                     live.force_keyframe = true;
                     live.consecutive_frame_timeouts =
                         live.consecutive_frame_timeouts.saturating_add(1);
@@ -3367,7 +3440,7 @@ async fn configure_session_media(
             let msg = SessionMessage::SetVideoCodec {
                 codec,
                 chroma,
-                target_bitrate_kbps: live.qos.base_bitrate_kbps(),
+                target_bitrate_kbps: live.qos.current_bitrate_kbps(),
             };
             live.session.send_message(&msg).await?;
         }
@@ -4857,6 +4930,17 @@ async fn set_session_privacy(
     Ok(enabled)
 }
 
+/// `true` when traffic to the public Internet is routed through a local Fake-IP / TUN proxy
+/// adapter (Mihomo / Clash / sing-box `198.18.0.0/15`). Such sessions fall back to the TCP relay
+/// and cannot punch a direct path unless OmniDesk is given a DIRECT rule.
+#[tauri::command]
+fn detect_tun_proxy() -> bool {
+    ["1.1.1.1:443", "223.5.5.5:443"]
+        .iter()
+        .filter_map(|a| a.parse::<std::net::SocketAddr>().ok())
+        .any(omnidesk_net::is_routed_via_tun_proxy)
+}
+
 #[tauri::command]
 fn close_remote_session(state: State<'_, Arc<AppState>>, session_id: String) {
     cleanup_session_resources(state.inner(), &session_id);
@@ -5530,7 +5614,9 @@ async fn close_pty_session(
             let _ = enqueue_session_cmd(
                 state.inner(),
                 &p2p_sid,
-                SessionMessage::PtyClose { terminal_id: term_id },
+                SessionMessage::PtyClose {
+                    terminal_id: term_id,
+                },
             );
             return Ok(true);
         }
@@ -5967,6 +6053,7 @@ fn setup_tray_icon(app: &AppHandle) -> tauri::Result<()> {
 }
 
 pub fn run() {
+    omnidesk_media::enable_high_resolution_timer();
     let state = Arc::new(AppState::new());
     let initial_settings = state.settings.read().clone();
     let setup_state = Arc::clone(&state);
@@ -6032,6 +6119,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
+            detect_tun_proxy,
             save_settings,
             rotate_one_time_code,
             get_network_status,

@@ -695,6 +695,12 @@ export const api = {
     return invoke<void>('close_remote_session', { sessionId });
   },
 
+  /** True when Internet traffic goes through a local TUN proxy (Mihomo/Clash Fake-IP). */
+  async detectTunProxy(): Promise<boolean> {
+    if (!isTauri()) return false;
+    return invoke<boolean>('detect_tun_proxy').catch(() => false);
+  },
+
   async listLanPeers(): Promise<LanPeerRecord[]> {
     if (!isTauri()) return [];
     return invoke<LanPeerRecord[]>('list_lan_peers');

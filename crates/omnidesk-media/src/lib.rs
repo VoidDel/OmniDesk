@@ -10,11 +10,11 @@ pub mod wayland_capture;
 #[cfg(target_os = "windows")]
 pub mod win_capture;
 #[cfg(target_os = "windows")]
+pub mod win_mft;
+#[cfg(target_os = "windows")]
 pub mod win_sessions;
 #[cfg(target_os = "windows")]
 mod win_virtual_display;
-#[cfg(target_os = "windows")]
-pub mod win_mft;
 pub mod yuv;
 
 use omnidesk_proto::{ChromaSubsampling, DisplayInfoWire, VideoTileWire};
@@ -32,6 +32,20 @@ pub use hw_probe::{HardwareAccelReport, probe_hardware_acceleration};
 #[cfg(target_os = "macos")]
 pub use mac_capture::{MacOsFrameSource, enumerate_macos_displays};
 pub use qos::{VideoQosController, VideoQosSnapshot};
+
+/// Raises the process timer resolution to 1 ms on Windows (default 15.6 ms) so the UDP frame
+/// pacer's short `tokio::time::sleep`s wake on time instead of stretching keyframe bursts.
+/// No-op on other platforms. Safe to call more than once.
+pub fn enable_high_resolution_timer() {
+    #[cfg(target_os = "windows")]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            // SAFETY: plain Win32 call with a constant argument; balanced by process exit.
+            let _ = unsafe { windows::Win32::Media::timeBeginPeriod(1) };
+        });
+    }
+}
 pub use video_codec::{
     DecodedRgbaFrame, DecodedVideoOutput, EncodedVideoPacket, UnifiedVideoDecoder,
     UnifiedVideoEncoder, probe_local_codec_support,
@@ -43,7 +57,8 @@ pub use wayland_capture::is_wayland_session;
 pub use win_capture::{WindowsFrameSource, enumerate_windows_displays};
 #[cfg(target_os = "windows")]
 pub use win_sessions::{
-    current_windows_session_id, session_switch_refusal, state_zh, station_zh, windows_session_report,
+    current_windows_session_id, session_switch_refusal, state_zh, station_zh,
+    windows_session_report,
 };
 #[cfg(not(target_os = "windows"))]
 pub fn current_windows_session_id() -> u32 {

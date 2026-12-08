@@ -383,6 +383,7 @@ async fn run_rdp_tunnel(cli: &Cli, target_device_id: &str) -> Result<(), String>
 
 #[tokio::main]
 async fn main() {
+    omnidesk_media::enable_high_resolution_timer();
     tracing_subscriber::fmt::init();
     let cli = Cli::parse();
     let supervisor = ServiceSupervisor::new();

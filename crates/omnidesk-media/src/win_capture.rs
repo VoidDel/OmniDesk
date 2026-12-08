@@ -21,11 +21,11 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CDS_UPDATEREGISTRY,
-    ChangeDisplaySettingsExW, CreateCompatibleBitmap, CreateCompatibleDC, CreateDCW, CreateDIBSection,
-    DEVMODEW,
-    DIB_RGB_COLORS, DISP_CHANGE_SUCCESSFUL, DM_PELSHEIGHT, DM_PELSWIDTH, DeleteDC, DeleteObject,
-    ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW, GetDC, GetDIBits,
-    GetMonitorInfoW, GetObjectW, HDC, HMONITOR, MONITORINFOEXW, ReleaseDC, SRCCOPY, SelectObject,
+    ChangeDisplaySettingsExW, CreateCompatibleBitmap, CreateCompatibleDC, CreateDCW,
+    CreateDIBSection, DEVMODEW, DIB_RGB_COLORS, DISP_CHANGE_SUCCESSFUL, DM_PELSHEIGHT,
+    DM_PELSWIDTH, DeleteDC, DeleteObject, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors,
+    EnumDisplaySettingsW, GetDC, GetDIBits, GetMonitorInfoW, GetObjectW, HDC, HMONITOR,
+    MONITORINFOEXW, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, GetThreadDesktop,
@@ -468,7 +468,9 @@ fn thread_desktop_name() -> String {
             return "unnamed".to_owned();
         }
         let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        OsString::from_wide(&buf[..n]).to_string_lossy().into_owned()
+        OsString::from_wide(&buf[..n])
+            .to_string_lossy()
+            .into_owned()
     }
 }
 
@@ -527,123 +529,122 @@ fn capture_gdi_bgrx(
     device_name_wide: Option<&[u16]>,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
-    let capture_from_dc =
-        |hdc_screen: HDC, src_x: i32, src_y: i32, out: &mut Vec<u8>| -> Result<(), String> {
-            let total = (width * height * 4) as usize;
-            if out.len() != total {
-                out.resize(total, 0);
-            }
-            let mut bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: width as i32,
-                    biHeight: -(height as i32), // top-down BGRX
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    biSizeImage: total as u32,
-                    ..Default::default()
-                },
+    let capture_from_dc = |hdc_screen: HDC,
+                           src_x: i32,
+                           src_y: i32,
+                           out: &mut Vec<u8>|
+     -> Result<(), String> {
+        let total = (width * height * 4) as usize;
+        if out.len() != total {
+            out.resize(total, 0);
+        }
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32), // top-down BGRX
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                biSizeImage: total as u32,
                 ..Default::default()
-            };
+            },
+            ..Default::default()
+        };
 
-            // The RDP display driver rejects GetDIBits while the bitmap is still selected,
-            // and often rejects it on a compatible bitmap entirely. Draw into a DIB section
-            // and read those bits instead.
-            let mut dib_bits: *mut core::ffi::c_void = std::ptr::null_mut();
-            let dib = unsafe {
-                CreateDIBSection(
-                    Some(hdc_screen),
-                    &bmi,
-                    DIB_RGB_COLORS,
-                    &mut dib_bits,
-                    None,
-                    0,
-                )
-            };
-            if let Ok(hbm) = dib
-                && !dib_bits.is_null()
-            {
-                let hdc_mem = unsafe { CreateCompatibleDC(Some(hdc_screen)) };
-                if hdc_mem.is_invalid() {
-                    unsafe {
-                        let _ = DeleteObject(hbm.into());
-                    }
-                    return Err("CreateCompatibleDC failed".to_owned());
-                }
-                let old = unsafe { SelectObject(hdc_mem, hbm.into()) };
-                let blt_err = blit_screen(hdc_mem, hdc_screen, width, height, src_x, src_y);
-                unsafe {
-                    if !old.is_invalid() {
-                        let _ = SelectObject(hdc_mem, old);
-                    }
-                    let _ = DeleteDC(hdc_mem);
-                }
-                if blt_err.is_ok() {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            dib_bits.cast::<u8>(),
-                            out.as_mut_ptr(),
-                            total,
-                        );
-                    }
-                    unsafe {
-                        let _ = DeleteObject(hbm.into());
-                    }
-                    return Ok(());
-                }
+        // The RDP display driver rejects GetDIBits while the bitmap is still selected,
+        // and often rejects it on a compatible bitmap entirely. Draw into a DIB section
+        // and read those bits instead.
+        let mut dib_bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let dib = unsafe {
+            CreateDIBSection(
+                Some(hdc_screen),
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut dib_bits,
+                None,
+                0,
+            )
+        };
+        if let Ok(hbm) = dib
+            && !dib_bits.is_null()
+        {
+            let hdc_mem = unsafe { CreateCompatibleDC(Some(hdc_screen)) };
+            if hdc_mem.is_invalid() {
                 unsafe {
                     let _ = DeleteObject(hbm.into());
                 }
-            }
-
-            let hdc_mem = unsafe { CreateCompatibleDC(Some(hdc_screen)) };
-            if hdc_mem.is_invalid() {
                 return Err("CreateCompatibleDC failed".to_owned());
             }
-            let hbm = unsafe { CreateCompatibleBitmap(hdc_screen, width as i32, height as i32) };
-            if hbm.is_invalid() {
-                unsafe {
-                    let _ = DeleteDC(hdc_mem);
-                }
-                return Err("CreateCompatibleBitmap failed".to_owned());
-            }
-
             let old = unsafe { SelectObject(hdc_mem, hbm.into()) };
             let blt_err = blit_screen(hdc_mem, hdc_screen, width, height, src_x, src_y);
-            // GetDIBits fails if `hbm` is still selected into a DC.
             unsafe {
                 if !old.is_invalid() {
                     let _ = SelectObject(hdc_mem, old);
                 }
-            }
-            let lines = if blt_err.is_ok() {
-                unsafe {
-                    GetDIBits(
-                        hdc_mem,
-                        hbm,
-                        0,
-                        height,
-                        Some(out.as_mut_ptr() as *mut _),
-                        &mut bmi,
-                        DIB_RGB_COLORS,
-                    )
-                }
-            } else {
-                0
-            };
-            unsafe {
-                let _ = DeleteObject(hbm.into());
                 let _ = DeleteDC(hdc_mem);
             }
-            if lines == 0 {
-                return Err(match blt_err {
-                    Ok(()) => "GetDIBits captured 0 scanlines".to_owned(),
-                    Err(err) => err,
-                });
+            if blt_err.is_ok() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(dib_bits.cast::<u8>(), out.as_mut_ptr(), total);
+                }
+                unsafe {
+                    let _ = DeleteObject(hbm.into());
+                }
+                return Ok(());
             }
-            Ok(())
+            unsafe {
+                let _ = DeleteObject(hbm.into());
+            }
+        }
+
+        let hdc_mem = unsafe { CreateCompatibleDC(Some(hdc_screen)) };
+        if hdc_mem.is_invalid() {
+            return Err("CreateCompatibleDC failed".to_owned());
+        }
+        let hbm = unsafe { CreateCompatibleBitmap(hdc_screen, width as i32, height as i32) };
+        if hbm.is_invalid() {
+            unsafe {
+                let _ = DeleteDC(hdc_mem);
+            }
+            return Err("CreateCompatibleBitmap failed".to_owned());
+        }
+
+        let old = unsafe { SelectObject(hdc_mem, hbm.into()) };
+        let blt_err = blit_screen(hdc_mem, hdc_screen, width, height, src_x, src_y);
+        // GetDIBits fails if `hbm` is still selected into a DC.
+        unsafe {
+            if !old.is_invalid() {
+                let _ = SelectObject(hdc_mem, old);
+            }
+        }
+        let lines = if blt_err.is_ok() {
+            unsafe {
+                GetDIBits(
+                    hdc_mem,
+                    hbm,
+                    0,
+                    height,
+                    Some(out.as_mut_ptr() as *mut _),
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                )
+            }
+        } else {
+            0
         };
+        unsafe {
+            let _ = DeleteObject(hbm.into());
+            let _ = DeleteDC(hdc_mem);
+        }
+        if lines == 0 {
+            return Err(match blt_err {
+                Ok(()) => "GetDIBits captured 0 scanlines".to_owned(),
+                Err(err) => err,
+            });
+        }
+        Ok(())
+    };
 
     let mut failure;
     let hdc_screen = unsafe { GetDC(None) };

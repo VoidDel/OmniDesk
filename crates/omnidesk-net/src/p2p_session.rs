@@ -412,6 +412,23 @@ pub fn is_routed_via_tun_proxy(peer: SocketAddr) -> bool {
     }
 }
 
+/// LAN, loopback, link-local, CGNAT/overlay (`100.64.0.0/10`, Tailscale) or IPv6 ULA address.
+pub fn is_lan_peer(addr: SocketAddr) -> bool {
+    match addr.ip() {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || (o[0] == 100 && (o[1] & 0xC0) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            v6.is_loopback() || (seg0 & 0xFE00) == 0xFC00 || (seg0 & 0xFFC0) == 0xFE80
+        }
+    }
+}
+
 fn filter_direct_punch_candidates(candidates: Vec<SocketAddr>) -> Vec<SocketAddr> {
     candidates
         .into_iter()
@@ -1204,7 +1221,104 @@ pub struct EncryptedUdpPeerSession {
     _ws_bridge: Option<Arc<LocalWsUdpBridge>>,
 }
 
-type FragmentReassemblyMap = HashMap<u32, (u16, Vec<Option<Vec<u8>>>)>;
+type FragmentReassemblyMap = HashMap<u32, FragmentEntry>;
+
+/// One message being reassembled: data chunks plus optional XOR parity chunks.
+struct FragmentEntry {
+    got: u16,
+    slots: Vec<Option<Vec<u8>>>,
+    parity: Vec<Option<Vec<u8>>>,
+}
+
+/// Data chunks per XOR parity chunk (~10% redundancy).
+const FEC_GROUP_SIZE: usize = 10;
+/// Messages with fewer chunks are sent without parity.
+const FEC_MIN_CHUNKS: usize = 4;
+/// Token-bucket pacing for multi-chunk frames (chunks per millisecond, burst size).
+const PACE_DIRECT_CHUNKS_PER_MS: f64 = 40.0;
+const PACE_RELAY_CHUNKS_PER_MS: f64 = 16.0;
+const PACE_BURST_CHUNKS: f64 = 16.0;
+
+fn fec_group_count(total_chunks: usize) -> usize {
+    if total_chunks < FEC_MIN_CHUNKS {
+        0
+    } else {
+        total_chunks.div_ceil(FEC_GROUP_SIZE)
+    }
+}
+
+/// Builds one XOR parity chunk per interleaved group (data chunk `i` belongs to group `i % G`),
+/// so a burst of consecutive losses lands in different groups. Each parity payload is
+/// `[framed_len: u32 BE][xor of the group's chunks zero-padded to max_chunk]`.
+fn fec_build_parity(chunks: &[&[u8]], framed_len: usize, max_chunk: usize) -> Vec<Vec<u8>> {
+    let groups = fec_group_count(chunks.len());
+    if groups == 0 {
+        return Vec::new();
+    }
+    let mut template = Vec::with_capacity(4 + max_chunk);
+    template.extend_from_slice(&(framed_len as u32).to_be_bytes());
+    template.resize(4 + max_chunk, 0);
+    let mut out = vec![template; groups];
+    for (i, chunk) in chunks.iter().enumerate() {
+        let par = &mut out[i % groups][4..];
+        for (dst, src) in par.iter_mut().zip(chunk.iter()) {
+            *dst ^= *src;
+        }
+    }
+    out
+}
+
+/// Rebuilds the single missing data chunk of `group` from its parity, if exactly one is missing.
+/// Returns the recovered chunk index. AEAD already authenticated every input, so the XOR result
+/// is trustworthy.
+fn fec_try_recover(
+    slots: &mut [Option<Vec<u8>>],
+    parity: &[Option<Vec<u8>>],
+    group: usize,
+) -> Option<usize> {
+    let total = slots.len();
+    let groups = parity.len();
+    if groups == 0 || group >= groups {
+        return None;
+    }
+    let par = parity[group].as_ref()?;
+    if par.len() < 5 {
+        return None;
+    }
+    let framed_len = u32::from_be_bytes([par[0], par[1], par[2], par[3]]) as usize;
+    let max_chunk = par.len() - 4;
+    let mut missing = None;
+    for i in (group..total).step_by(groups) {
+        if slots[i].is_none() {
+            if missing.is_some() {
+                return None;
+            }
+            missing = Some(i);
+        }
+    }
+    let lost = missing?;
+    let mut buf = par[4..].to_vec();
+    for i in (group..total).step_by(groups) {
+        if i == lost {
+            continue;
+        }
+        let chunk = slots[i].as_ref()?;
+        for (dst, src) in buf.iter_mut().zip(chunk.iter()) {
+            *dst ^= *src;
+        }
+    }
+    let len = if lost == total - 1 {
+        framed_len.checked_sub((total - 1) * max_chunk)?
+    } else {
+        max_chunk
+    };
+    if len > max_chunk {
+        return None;
+    }
+    buf.truncate(len);
+    slots[lost] = Some(buf);
+    Some(lost)
+}
 
 impl EncryptedUdpPeerSession {
     /// Host and client on `127.0.0.1` after the real X25519 + ChaCha20-Poly1305 handshake.
@@ -1285,6 +1399,12 @@ impl EncryptedUdpPeerSession {
         self._ws_bridge.is_some()
     }
 
+    /// Direct UDP to a LAN / loopback / overlay (Tailscale, ZeroTier) peer, where bandwidth is
+    /// plentiful and loss is rare. Relayed and public-Internet paths return `false`.
+    pub fn is_lan_path(&self) -> bool {
+        matches!(self.path, P2pTransportPath::DirectUdp(addr) if is_lan_peer(addr))
+    }
+
     /// Takes the HKDF-derived `Bulk-UDP-Plane` `(bulk_channel_token, AeadSessionCipher)`
     /// so a dedicated `BulkUdpLane` socket can run zero-HoL file transfers concurrently.
     /// Returns `None` when tunneled over WebSocket so bulk data stays on the primary E2EE tunnel.
@@ -1307,7 +1427,7 @@ impl EncryptedUdpPeerSession {
         let best = self
             .reassembly
             .iter()
-            .map(|(&id, (got, slots))| (id, *got, slots.len()))
+            .map(|(&id, e)| (id, e.got, e.slots.len()))
             .max_by_key(|&(_, got, _)| got);
         self.reassembly.clear();
         best
@@ -1328,18 +1448,37 @@ impl EncryptedUdpPeerSession {
         } else {
             framed.chunks(max_chunk).collect()
         };
+        // Lossless TCP WebSocket bridges never need parity.
+        let parity = if self.is_ws_bridged() {
+            Vec::new()
+        } else {
+            fec_build_parity(&chunks, framed.len(), max_chunk)
+        };
         let total_chunks = u16::try_from(chunks.len())
-            .map_err(|_| "message too large for UDP chunking".to_owned())?;
+            .ok()
+            .filter(|&t| usize::from(t) + parity.len() <= usize::from(u16::MAX))
+            .ok_or_else(|| "message too large for UDP chunking".to_owned())?;
 
-        // Smooth sub-millisecond burst pacing on raw UDP multi-chunk frames (>12 chunks)
-        // using wall-clock yield (never tokio::time::sleep which snaps to 15.625ms on Windows).
-        // Prevents WAN ISP/NAT routers from dropping 60..250-packet I-frame micro-bursts while
-        // skipping pacing on lossless loopback TCP WebSocket bridges (`is_ws_bridged()`).
-        let pace_direct_burst = total_chunks > 12 && !self.is_ws_bridged();
-        let mut burst_start = Instant::now();
+        // Token-bucket pacing on raw UDP multi-chunk frames (>12 chunks) so WAN routers do not
+        // drop 100-400 packet I-frame micro-bursts. Sleeps instead of spinning; if the OS timer
+        // oversleeps, the bucket refills and the next burst catches up, keeping throughput.
+        let pace_rate = if total_chunks > 12 && !self.is_ws_bridged() {
+            match self.path {
+                P2pTransportPath::DirectUdp(_) => Some(PACE_DIRECT_CHUNKS_PER_MS),
+                P2pTransportPath::BlindRelay { .. } => Some(PACE_RELAY_CHUNKS_PER_MS),
+            }
+        } else {
+            None
+        };
+        let pace_start = Instant::now();
 
         let mut total_wire_bytes = 0usize;
-        for (idx, chunk) in chunks.into_iter().enumerate() {
+        let indexed = chunks
+            .iter()
+            .copied()
+            .chain(parity.iter().map(Vec::as_slice))
+            .enumerate();
+        for (idx, chunk) in indexed {
             let mut plain = Vec::with_capacity(8 + chunk.len());
             plain.extend_from_slice(&msg_id.to_be_bytes());
             plain.extend_from_slice(&(idx as u16).to_be_bytes());
@@ -1370,12 +1509,15 @@ impl EncryptedUdpPeerSession {
                     total_wire_bytes += wire.len();
                 }
             }
-            if pace_direct_burst && (idx + 1) % 8 == 0 {
-                let target_elapsed = Duration::from_micros(220);
-                while burst_start.elapsed() < target_elapsed {
-                    tokio::task::yield_now().await;
+            if let Some(rate) = pace_rate {
+                let sent = (idx + 1) as f64;
+                let elapsed_ms = pace_start.elapsed().as_secs_f64() * 1000.0;
+                if sent > PACE_BURST_CHUNKS + elapsed_ms * rate {
+                    let wait_ms = (sent - PACE_BURST_CHUNKS) / rate - elapsed_ms;
+                    if wait_ms > 0.0 {
+                        tokio::time::sleep(Duration::from_secs_f64(wait_ms / 1000.0)).await;
+                    }
                 }
-                burst_start = Instant::now();
             }
         }
         Ok(total_wire_bytes)
@@ -1455,25 +1597,67 @@ impl EncryptedUdpPeerSession {
                 return Ok(msg);
             }
             if chunk_idx >= usize::from(total_chunks) {
-                continue;
+                // XOR parity chunk (older peers skip these).
+                let groups = fec_group_count(usize::from(total_chunks));
+                let group = chunk_idx - usize::from(total_chunks);
+                if group >= groups {
+                    continue;
+                }
+                if self.reassembly.len() > 256 {
+                    self.reassembly
+                        .retain(|&id, _| msg_id.wrapping_sub(id) < 128);
+                }
+                let entry = self
+                    .reassembly
+                    .entry(msg_id)
+                    .or_insert_with(|| FragmentEntry {
+                        got: 0,
+                        slots: vec![None; usize::from(total_chunks)],
+                        parity: vec![None; groups],
+                    });
+                if entry.parity.len() != groups || entry.parity[group].is_some() {
+                    continue;
+                }
+                entry.parity[group] = Some(chunk_data.to_vec());
+                if fec_try_recover(&mut entry.slots, &entry.parity, group).is_some() {
+                    entry.got += 1;
+                }
+            } else {
+                if self.reassembly.len() > 256 {
+                    self.reassembly
+                        .retain(|&id, _| msg_id.wrapping_sub(id) < 128);
+                }
+                let groups = fec_group_count(usize::from(total_chunks));
+                let entry = self
+                    .reassembly
+                    .entry(msg_id)
+                    .or_insert_with(|| FragmentEntry {
+                        got: 0,
+                        slots: vec![None; usize::from(total_chunks)],
+                        parity: vec![None; groups],
+                    });
+                if entry.slots.len() != usize::from(total_chunks)
+                    || entry.slots[chunk_idx].is_some()
+                {
+                    continue;
+                }
+                entry.slots[chunk_idx] = Some(chunk_data.to_vec());
+                entry.got += 1;
+                if groups > 0
+                    && fec_try_recover(&mut entry.slots, &entry.parity, chunk_idx % groups)
+                        .is_some()
+                {
+                    entry.got += 1;
+                }
             }
-            if self.reassembly.len() > 256 {
-                self.reassembly
-                    .retain(|&id, _| msg_id.wrapping_sub(id) < 128);
-            }
-            let entry = self
+            if self
                 .reassembly
-                .entry(msg_id)
-                .or_insert_with(|| (0, vec![None; usize::from(total_chunks)]));
-            if entry.1.len() == usize::from(total_chunks) && entry.1[chunk_idx].is_none() {
-                entry.1[chunk_idx] = Some(chunk_data.to_vec());
-                entry.0 += 1;
-            }
-            if entry.0 == total_chunks
-                && let Some((_, slots)) = self.reassembly.remove(&msg_id)
+                .get(&msg_id)
+                .is_some_and(|e| e.got == total_chunks)
+                && let Some(entry) = self.reassembly.remove(&msg_id)
             {
                 let mut assembled = Vec::new();
-                for part in slots.into_iter().flatten() {
+                for part in entry.slots.into_iter().flatten() {
                     assembled.extend_from_slice(&part);
                 }
                 let (msg, _) =
@@ -3007,10 +3191,9 @@ mod transport_bench {
                 coalesced,
             )
             .await
+                && id >= 8
             {
-                if id >= 8 {
-                    small.push(us);
-                }
+                small.push(us);
             }
         }
         report(path, "input_rtt", &small);
@@ -3065,7 +3248,7 @@ mod transport_bench {
             coalesced,
         )
         .await;
-        if let Some(_) = ack {
+        if ack.is_some() {
             let us = burst_started.elapsed().as_micros().max(1);
             let bytes = queued * 160 * 1024;
             let mbps = (bytes as f64 * 8.0) / (us as f64);
@@ -3954,5 +4137,100 @@ mod auth_tests {
         assert!(!should_failover_signal_node(
             "ERR_NAT_TRAVERSAL_FAILED: direct punch failed"
         ));
+    }
+}
+
+#[cfg(test)]
+mod fec_tests {
+    use super::*;
+
+    fn make_frame(len: usize) -> Vec<u8> {
+        let mut data = vec![0u8; len];
+        OsRng.fill_bytes(&mut data);
+        data
+    }
+
+    /// Chunks `framed`, drops `lost`, then feeds data + parity through recovery.
+    fn roundtrip_with_loss(framed: &[u8], max_chunk: usize, lost: &[usize]) -> Option<Vec<u8>> {
+        let chunks: Vec<&[u8]> = framed.chunks(max_chunk).collect();
+        let parity = fec_build_parity(&chunks, framed.len(), max_chunk);
+        let mut slots: Vec<Option<Vec<u8>>> = chunks
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (!lost.contains(&i)).then(|| c.to_vec()))
+            .collect();
+        let parity: Vec<Option<Vec<u8>>> = parity.into_iter().map(Some).collect();
+        for g in 0..parity.len() {
+            let _ = fec_try_recover(&mut slots, &parity, g);
+        }
+        let mut out = Vec::new();
+        for s in slots {
+            out.extend_from_slice(&s?);
+        }
+        Some(out)
+    }
+
+    #[test]
+    fn fec_recovers_one_loss_per_group_including_short_last_chunk() {
+        // 300 chunks + short tail, like a ~330 KB 1080p keyframe.
+        let framed = make_frame(1100 * 300 + 357);
+        let total = framed.len().div_ceil(1100);
+        let groups = fec_group_count(total);
+        // Lose exactly one chunk in every group, including the short last chunk.
+        let mut lost: Vec<usize> = (0..groups).map(|g| g + groups * 3).collect();
+        lost.retain(|&i| i < total);
+        let last_group = (total - 1) % groups;
+        lost.retain(|&i| i % groups != last_group);
+        lost.push(total - 1);
+        let rebuilt = roundtrip_with_loss(&framed, 1100, &lost).expect("all groups recover");
+        assert_eq!(rebuilt, framed);
+    }
+
+    #[test]
+    fn fec_interleaving_survives_a_burst_of_consecutive_losses() {
+        let framed = make_frame(1100 * 200);
+        let groups = fec_group_count(200);
+        // A burst of `groups` consecutive packets touches every group exactly once.
+        let lost: Vec<usize> = (50..50 + groups).collect();
+        let rebuilt = roundtrip_with_loss(&framed, 1100, &lost).expect("burst recovers");
+        assert_eq!(rebuilt, framed);
+    }
+
+    #[test]
+    fn fec_reports_unrecoverable_double_loss_in_one_group() {
+        let framed = make_frame(1100 * 40);
+        let groups = fec_group_count(40);
+        assert!(roundtrip_with_loss(&framed, 1100, &[0, groups]).is_none());
+        assert!(
+            fec_build_parity(&framed.chunks(1100).take(3).collect::<Vec<_>>(), 3300, 1100)
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn loopback_session_delivers_parity_protected_multichunk_frames() {
+        let (mut host, mut client) = EncryptedUdpPeerSession::establish_loopback_pair()
+            .await
+            .expect("pair");
+        for seq in 0..3u64 {
+            let msg = SessionMessage::VideoFrame {
+                seq,
+                pts_us: 0,
+                display_id: 0,
+                width: 1920,
+                height: 1080,
+                codec: omnidesk_proto::CodecFormat::H264,
+                chroma: omnidesk_proto::ChromaSubsampling::Yuv420,
+                keyframe: seq == 0,
+                tiles: Vec::new(),
+                bitstream: make_frame(120_000),
+            };
+            host.send_message(&msg).await.expect("send");
+            let got = client
+                .recv_message(Duration::from_secs(2))
+                .await
+                .expect("recv");
+            assert_eq!(got, msg);
+        }
     }
 }

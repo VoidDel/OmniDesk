@@ -28,6 +28,8 @@ export type NavSection = 'remote' | 'devices' | 'discovery' | 'monitor' | 'setti
 export type SettingsTab = 'general' | 'appearance' | 'network' | 'security' | 'about';
 
 let nextToastId = 1;
+/** Show the TUN-proxy DIRECT-rule hint at most once per app run. */
+let tunHintShown = false;
 export const LEGACY_ACCOUNT_STORAGE_KEY = 'omnidesk.desktop.account.v1';
 const RECENT_CONNECTIONS_STORAGE_KEY = 'omnidesk.desktop.recent-connections.v1';
 const LAST_ACTIVITY_STORAGE_KEY = 'omnidesk.desktop.last-activity.v1';
@@ -877,6 +879,17 @@ export const useApp = create<AppStore>((set, get) => ({
           ? ' · 仅中转'
           : '';
     notify(`已弹出独立远程控制窗口 (${targetId}${modeTag})`, 'success');
+    if (!tunHintShown) {
+      tunHintShown = true;
+      void api.detectTunProxy().then((tun) => {
+        if (tun) {
+          notify(
+            '检测到 Mihomo/Clash 等 TUN 代理，跨公网时只能走中转。可在代理规则中为 omnidesk-desktop.exe / omnidesk-service.exe 添加 PROCESS-NAME,…,DIRECT 以启用直连打洞',
+            'warn',
+          );
+        }
+      });
+    }
   },
 
   connectTo: async (input, accessCode, connectionMode) => {

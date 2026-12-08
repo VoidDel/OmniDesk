@@ -24,6 +24,7 @@ pub struct VideoQosController {
     consecutive_congested: u32,
     idle_ms: u64,
     refreshed_since_idle: bool,
+    max_bitrate_kbps: u32,
 }
 
 impl VideoQosController {
@@ -39,7 +40,24 @@ impl VideoQosController {
             consecutive_congested: 0,
             idle_ms: 0,
             refreshed_since_idle: true,
+            max_bitrate_kbps: 100_000,
         }
+    }
+
+    /// Starts at `initial_kbps` and never targets more than `max_kbps`. Used for relayed and WAN
+    /// paths, where the resolution-based default (3 Mbps at 1080p, growing up to 8x) makes
+    /// keyframes so large that losing any of their hundreds of UDP chunks stalls the stream.
+    pub fn with_bitrate_limits(mut self, initial_kbps: u32, max_kbps: u32) -> Self {
+        self.max_bitrate_kbps = max_kbps.max(300);
+        let base = f64::from(self.base_bitrate_kbps().max(1));
+        self.ratio = (f64::from(initial_kbps.min(self.max_bitrate_kbps)) / base).clamp(0.15, 8.0);
+        self
+    }
+
+    /// Current bitrate target without recording a new delay sample.
+    pub fn current_bitrate_kbps(&self) -> u32 {
+        ((f64::from(self.base_bitrate_kbps()) * self.ratio) as u32)
+            .clamp(300, self.max_bitrate_kbps)
     }
 
     pub fn set_dimensions(&mut self, width: u32, height: u32) {
@@ -108,8 +126,12 @@ impl VideoQosController {
             self.refreshed_since_idle = true;
         }
 
-        let target_bitrate_kbps =
-            ((f64::from(self.base_bitrate_kbps()) * self.ratio) as u32).clamp(300, 100_000);
+        let target_bitrate_kbps = ((f64::from(self.base_bitrate_kbps()) * self.ratio) as u32)
+            .clamp(300, self.max_bitrate_kbps);
+        // Do not let the ratio drift far above the cap, so congestion backs off immediately.
+        let cap_ratio =
+            f64::from(self.max_bitrate_kbps) / f64::from(self.base_bitrate_kbps().max(1));
+        self.ratio = self.ratio.min(cap_ratio.max(0.15));
 
         VideoQosSnapshot {
             base_rtt_ms: base_rtt,

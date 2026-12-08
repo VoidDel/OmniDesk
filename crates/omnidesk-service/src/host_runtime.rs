@@ -385,7 +385,11 @@ fn note_capture_failure(err: &str) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
         use std::io::Write;
         let line: String = err.chars().take(500).collect();
         let _ = writeln!(file, "{line}");
@@ -1391,8 +1395,7 @@ pub async fn run_host_daemon_with_reload(
     );
 
     let mut failed_auth: HashMap<String, (u32, Instant)> = HashMap::new();
-    let mut carried_listen: Option<tokio::task::JoinHandle<Result<IncomingSession, String>>> =
-        None;
+    let mut carried_listen: Option<tokio::task::JoinHandle<Result<IncomingSession, String>>> = None;
     let mut queued_session: Option<Result<IncomingSession, String>> = None;
 
     loop {
@@ -1567,7 +1570,12 @@ pub async fn run_host_daemon_with_reload(
                 let mut active_codec = CodecFormat::H264;
                 let mut active_chroma = ChromaSubsampling::Yuv420;
                 let mut encoder = TileDeltaEncoder::new(enc_w, enc_h);
-                let mut video_encoder = UnifiedVideoEncoder::new(active_codec, 4_000);
+                // Relayed / public-Internet sessions start at 1.5 Mbps: a 4 Mbps 1080p keyframe is
+                // 200-400 UDP chunks and losing any one of them used to drop the whole frame.
+                // The controller raises the target via FrameTimingProbe when the link allows.
+                let initial_bitrate_kbps = if session.is_lan_path() { 4_000 } else { 1_500 };
+                let mut video_encoder =
+                    UnifiedVideoEncoder::new(active_codec, initial_bitrate_kbps);
                 let audio_capture = match SystemAudioCapture::start(96) {
                     Ok(cap) => {
                         tracing::info!(session_id = %session.session_id, "Opus 48kHz stereo system audio capture started");
@@ -1741,11 +1749,43 @@ pub async fn run_host_daemon_with_reload(
                         }), if next_listen.is_some() => {
                             let _done = next_listen.take();
                             match joined {
+                                Ok(Ok(next)) if next.0.peer_device_id != session.peer_device_id => {
+                                    // Only the controller that owns this session may take it over
+                                    // (e.g. reconnecting after a network change). Anyone else gets
+                                    // a clear "busy" answer instead of kicking the active user.
+                                    tracing::info!(
+                                        session_id = %session.session_id,
+                                        active_peer = %session.peer_device_id,
+                                        new_peer = %next.0.peer_device_id,
+                                        "Rejecting a second controller while a session is active"
+                                    );
+                                    let (mut extra, _, _) = next;
+                                    tokio::spawn(async move {
+                                        for _ in 0..2 {
+                                            let _ = extra
+                                                .send_message(&SessionMessage::AuthResult {
+                                                    accepted: false,
+                                                    reason: Some(
+                                                        "CONTROL_DISABLED:对方正在被其他设备远程控制，请稍后再试"
+                                                            .to_owned(),
+                                                    ),
+                                                    displays: vec![],
+                                                    negotiated_codec: CodecFormat::TileLz4,
+                                                    new_trusted_device_token: None,
+                                                })
+                                                .await;
+                                            tokio::time::sleep(Duration::from_millis(150)).await;
+                                        }
+                                        let _ = extra.send_message(&SessionMessage::SessionClose).await;
+                                    });
+                                    next_listen = Some(spawn_listen());
+                                    continue;
+                                }
                                 Ok(Ok(next)) => {
                                     tracing::info!(
                                         session_id = %session.session_id,
                                         new_peer = %next.0.peer_device_id,
-                                        "Replacing the active session with a new signal connection"
+                                        "Same controller reconnected; replacing the active session"
                                     );
                                     let _ = session.send_message(&SessionMessage::SessionClose).await;
                                     replaced = Some(Ok(next));
@@ -1857,7 +1897,8 @@ pub async fn run_host_daemon_with_reload(
                                 if capture_down && !detail.is_empty() {
                                     let _ = session
                                         .send_message(&SessionMessage::WindowsSessionStatus {
-                                            session_id: omnidesk_media::current_windows_session_id(),
+                                            session_id: omnidesk_media::current_windows_session_id(
+                                            ),
                                             ok: false,
                                             detail,
                                             displays: source.displays(),
@@ -2094,42 +2135,41 @@ pub async fn run_host_daemon_with_reload(
                                         #[cfg(target_os = "windows")]
                                         if let Ok((rw, rh, rrgba)) =
                                             source.capture_rgba(active_display_id)
-                                                && let Ok(pkt) = video_encoder
-                                                    .encode_rgba_with_chroma(
-                                                        &rrgba,
-                                                        rw,
-                                                        rh,
-                                                        active_chroma,
-                                                        true,
+                                            && let Ok(pkt) = video_encoder.encode_rgba_with_chroma(
+                                                &rrgba,
+                                                rw,
+                                                rh,
+                                                active_chroma,
+                                                true,
+                                            )
+                                        {
+                                            let msg = SessionMessage::VideoFrame {
+                                                seq: frame_seq,
+                                                pts_us: frame_seq * 33_333,
+                                                display_id: active_display_id,
+                                                width: pkt.width,
+                                                height: pkt.height,
+                                                codec: pkt.codec,
+                                                chroma: active_chroma,
+                                                keyframe: pkt.keyframe,
+                                                tiles: Vec::new(),
+                                                bitstream: pkt.bitstream,
+                                            };
+                                            frame_seq += 1;
+                                            let _ = session.send_message(&msg).await;
+                                            recovered = true;
+                                            if capture_down {
+                                                capture_down = false;
+                                                let (sessions, detail) =
+                                                    omnidesk_media::windows_session_report();
+                                                let _ = session
+                                                    .send_message(
+                                                        &SessionMessage::WindowsSessions {
+                                                            sessions,
+                                                        },
                                                     )
-                                            {
-                                                let msg = SessionMessage::VideoFrame {
-                                                    seq: frame_seq,
-                                                    pts_us: frame_seq * 33_333,
-                                                    display_id: active_display_id,
-                                                    width: pkt.width,
-                                                    height: pkt.height,
-                                                    codec: pkt.codec,
-                                                    chroma: active_chroma,
-                                                    keyframe: pkt.keyframe,
-                                                    tiles: Vec::new(),
-                                                    bitstream: pkt.bitstream,
-                                                };
-                                                frame_seq += 1;
-                                                let _ = session.send_message(&msg).await;
-                                                recovered = true;
-                                                if capture_down {
-                                                    capture_down = false;
-                                                    let (sessions, detail) =
-                                                        omnidesk_media::windows_session_report();
-                                                    let _ = session
-                                                        .send_message(
-                                                            &SessionMessage::WindowsSessions {
-                                                                sessions,
-                                                            },
-                                                        )
-                                                        .await;
-                                                    let _ = session
+                                                    .await;
+                                                let _ = session
                                                         .send_message(
                                                             &SessionMessage::WindowsSessionStatus {
                                                                 session_id:
@@ -2141,20 +2181,23 @@ pub async fn run_host_daemon_with_reload(
                                                             },
                                                         )
                                                         .await;
-                                                }
                                             }
+                                        }
                                         if !recovered {
                                             capture_down = true;
-                                            if last_capture_notice.elapsed() >= Duration::from_secs(3)
+                                            if last_capture_notice.elapsed()
+                                                >= Duration::from_secs(3)
                                             {
                                                 last_capture_notice = Instant::now();
                                                 note_capture_failure(&e);
                                                 let (sessions, detail) =
                                                     omnidesk_media::windows_session_report();
                                                 let _ = session
-                                                    .send_message(&SessionMessage::WindowsSessions {
-                                                        sessions,
-                                                    })
+                                                    .send_message(
+                                                        &SessionMessage::WindowsSessions {
+                                                            sessions,
+                                                        },
+                                                    )
                                                     .await;
                                                 if !detail.is_empty() {
                                                     let _ = session
@@ -3020,7 +3063,9 @@ pub async fn run_host_daemon_with_reload(
                                                     &SessionMessage::WindowsSessionStatus {
                                                         session_id,
                                                         ok: false,
-                                                        detail: format!("{report} 重新打开采集失败：{err}"),
+                                                        detail: format!(
+                                                            "{report} 重新打开采集失败：{err}"
+                                                        ),
                                                         displays: source.displays(),
                                                     },
                                                 )

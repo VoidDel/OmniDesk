@@ -7,9 +7,9 @@ use omnidesk_proto::WindowsSessionWire;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use windows::Win32::System::RemoteDesktop::{
-    ProcessIdToSessionId, WTSEnumerateSessionsW, WTSFreeMemory, WTSQuerySessionInformationW,
-    WTS_CONNECTSTATE_CLASS, WTS_INFO_CLASS, WTS_SESSION_INFOW, WTSActive, WTSConnected,
-    WTSConnectQuery, WTSDisconnected, WTSIdle, WTSListen, WTSUserName,
+    ProcessIdToSessionId, WTS_CONNECTSTATE_CLASS, WTS_INFO_CLASS, WTS_SESSION_INFOW, WTSActive,
+    WTSConnectQuery, WTSConnected, WTSDisconnected, WTSEnumerateSessionsW, WTSFreeMemory, WTSIdle,
+    WTSListen, WTSQuerySessionInformationW, WTSUserName,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::core::PWSTR;
@@ -153,9 +153,7 @@ fn state_name(state: WTS_CONNECTSTATE_CLASS) -> &'static str {
 fn query_session_string(session_id: u32, class: WTS_INFO_CLASS) -> String {
     let mut buf = PWSTR::null();
     let mut bytes = 0u32;
-    let ok = unsafe {
-        WTSQuerySessionInformationW(None, session_id, class, &mut buf, &mut bytes)
-    };
+    let ok = unsafe { WTSQuerySessionInformationW(None, session_id, class, &mut buf, &mut bytes) };
     if ok.is_err() || buf.is_null() {
         return String::new();
     }

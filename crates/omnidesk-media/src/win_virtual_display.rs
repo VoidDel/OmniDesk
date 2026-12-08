@@ -10,19 +10,18 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
 use std::sync::Mutex;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use windows::core::{BOOL, HRESULT, PCWSTR};
-use windows::Win32::Devices::Enumeration::Pnp::{
-    SwDeviceCreate, HSWDEVICE, SW_DEVICE_CREATE_INFO,
-};
+use windows::Win32::Devices::Enumeration::Pnp::{HSWDEVICE, SW_DEVICE_CREATE_INFO, SwDeviceCreate};
 use windows::Win32::Foundation::LPARAM;
 use windows::Win32::Graphics::Gdi::EnumDisplayMonitors;
+use windows::core::{BOOL, HRESULT, PCWSTR};
 
 const DRIVER_DLL: &str = r"C:\Windows\System32\drivers\UMDF\MttVDD.dll";
-const PROJECT_URL: &str = "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest";
+const PROJECT_URL: &str =
+    "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest";
 
 struct HeldDevice(#[allow(dead_code)] HSWDEVICE);
 unsafe impl Send for HeldDevice {}
@@ -49,8 +48,12 @@ pub(crate) fn ensure_plugged() -> Result<(), String> {
         && let Some(inf) = bundled_inf()
     {
         match install_driver(&inf) {
-            Ok(output) => tracing::info!(inf = %inf.display(), output = %output, "Installed Virtual Display Driver"),
-            Err(err) => tracing::warn!(inf = %inf.display(), error = %err, "Virtual Display Driver install failed"),
+            Ok(output) => {
+                tracing::info!(inf = %inf.display(), output = %output, "Installed Virtual Display Driver")
+            }
+            Err(err) => {
+                tracing::warn!(inf = %inf.display(), error = %err, "Virtual Display Driver install failed")
+            }
         }
     }
 
@@ -96,7 +99,9 @@ fn plug_software_device() -> Result<(), String> {
             ));
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            tracing::warn!("SwDeviceCreate callback timed out; waiting to see if a monitor appears");
+            tracing::warn!(
+                "SwDeviceCreate callback timed out; waiting to see if a monitor appears"
+            );
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             return Err("virtual display create callback dropped".to_owned());
