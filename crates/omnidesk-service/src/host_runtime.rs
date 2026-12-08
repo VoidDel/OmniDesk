@@ -1217,6 +1217,508 @@ fn spawn_signal_listen(
     })
 }
 
+enum HostVideoCmd {
+    RequestFrame {
+        keyframe: bool,
+    },
+    SetBitrate {
+        target_bitrate_kbps: u32,
+    },
+    SetCodec {
+        codec: CodecFormat,
+        chroma: ChromaSubsampling,
+        target_bitrate_kbps: u32,
+    },
+    SetResolution {
+        width: u32,
+        height: u32,
+        reply: tokio::sync::oneshot::Sender<Result<(u32, u32), String>>,
+    },
+    SelectDisplay {
+        display_id: u32,
+        reply: tokio::sync::oneshot::Sender<Option<DisplayInfoWire>>,
+    },
+    SelectWindowsSession {
+        session_id: u32,
+        reply: tokio::sync::oneshot::Sender<Option<(u32, u32)>>,
+    },
+    Shutdown {
+        reply: tokio::sync::oneshot::Sender<()>,
+    },
+}
+
+/// Spawns a dedicated OS thread owning `FrameSource` + `UnifiedVideoEncoder` + `TileDeltaEncoder`
+/// so blocking DXGI/GDI screen capture, SIMD color conversion, and video encoding never stall
+/// mouse/keyboard input dispatch or inflate `FrameTimingProbe` RTT on the Tokio session task.
+fn spawn_host_video_worker(
+    mut source: Box<dyn FrameSource>,
+    init_w: u32,
+    init_h: u32,
+    initial_bitrate_kbps: u32,
+    is_real_capture: bool,
+    shared_dims: Arc<RwLock<(u32, u32)>>,
+    out_tx: mpsc::UnboundedSender<SessionMessage>,
+) -> std::sync::mpsc::Sender<HostVideoCmd> {
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<HostVideoCmd>();
+    let _ = std::thread::Builder::new()
+        .name("omnidesk-host-video".to_owned())
+        .spawn(move || {
+            let mut active_display_id: u32 = 0;
+            let mut enc_w = init_w;
+            let mut enc_h = init_h;
+            let mut active_codec = CodecFormat::H264;
+            let mut active_chroma = ChromaSubsampling::Yuv420;
+            let mut encoder = TileDeltaEncoder::new(enc_w, enc_h);
+            let mut video_encoder = UnifiedVideoEncoder::new(active_codec, initial_bitrate_kbps);
+            let mut frame_seq: u64 = 0;
+            let mut cursor_cache = CursorShapeCache::default();
+            let mut last_cursor_state: Option<(u64, i32, i32, bool)> = None;
+            let mut resolution_modified = false;
+            let mut capture_down = !is_real_capture;
+            let mut sessions_announced = false;
+            let mut last_capture_notice = Instant::now() - Duration::from_secs(30);
+
+            while let Ok(cmd) = cmd_rx.recv() {
+                match cmd {
+                    HostVideoCmd::Shutdown { reply } => {
+                        if resolution_modified {
+                            let _ = source.set_target_resolution(0, 0);
+                            resolution_modified = false;
+                        }
+                        let _ = reply.send(());
+                        break;
+                    }
+                    HostVideoCmd::SetBitrate {
+                        target_bitrate_kbps,
+                    } => {
+                        if active_codec != CodecFormat::TileLz4 && target_bitrate_kbps > 0 {
+                            video_encoder.reconfigure(active_codec, target_bitrate_kbps);
+                        }
+                    }
+                    HostVideoCmd::SetCodec {
+                        codec,
+                        chroma,
+                        target_bitrate_kbps,
+                    } => {
+                        active_codec = codec;
+                        active_chroma = chroma;
+                        if codec != CodecFormat::TileLz4 {
+                            video_encoder.reconfigure_with_chroma(
+                                codec,
+                                chroma,
+                                target_bitrate_kbps,
+                            );
+                        }
+                        frame_seq = 0;
+                    }
+                    HostVideoCmd::SetResolution {
+                        width,
+                        height,
+                        reply,
+                    } => {
+                        let res = source.set_target_resolution(width, height);
+                        if let Ok((new_w, new_h)) = res {
+                            resolution_modified = width > 0 && height > 0;
+                            enc_w = new_w;
+                            enc_h = new_h;
+                            *shared_dims.write() = (new_w, new_h);
+                            encoder = TileDeltaEncoder::new(new_w, new_h);
+                            frame_seq = 0;
+                        }
+                        let _ = reply.send(res);
+                    }
+                    HostVideoCmd::SelectDisplay { display_id, reply } => {
+                        let all_displays = source.displays();
+                        let picked = all_displays.into_iter().find(|d| d.id == display_id);
+                        if let Some(ref d) = picked {
+                            active_display_id = display_id;
+                            enc_w = d.width;
+                            enc_h = d.height;
+                            *shared_dims.write() = (enc_w, enc_h);
+                            encoder = TileDeltaEncoder::new(enc_w, enc_h);
+                            frame_seq = 0;
+                        }
+                        let _ = reply.send(picked);
+                    }
+                    HostVideoCmd::SelectWindowsSession { session_id, reply } => {
+                        if let Some(detail) = omnidesk_media::session_switch_refusal(session_id) {
+                            let (sessions, _) = omnidesk_media::windows_session_report();
+                            let _ = out_tx.send(SessionMessage::WindowsSessions { sessions });
+                            let _ = out_tx.send(SessionMessage::WindowsSessionStatus {
+                                session_id,
+                                ok: false,
+                                detail,
+                                displays: source.displays(),
+                            });
+                            let _ = reply.send(None);
+                        } else {
+                            #[cfg(target_os = "windows")]
+                            {
+                                match omnidesk_media::WindowsFrameSource::open() {
+                                    Ok(mut fresh) => {
+                                        let _ = fresh.capture_rgba(0);
+                                        let displays = fresh.displays();
+                                        let mut new_dims = None;
+                                        if let Some(d) = displays.first() {
+                                            enc_w = d.width;
+                                            enc_h = d.height;
+                                            *shared_dims.write() = (enc_w, enc_h);
+                                            encoder = TileDeltaEncoder::new(enc_w, enc_h);
+                                            frame_seq = 0;
+                                            new_dims = Some((enc_w, enc_h));
+                                        }
+                                        source = Box::new(fresh);
+                                        capture_down = false;
+                                        let (sessions, detail) =
+                                            omnidesk_media::windows_session_report();
+                                        let _ = out_tx
+                                            .send(SessionMessage::WindowsSessions { sessions });
+                                        let _ = out_tx.send(SessionMessage::WindowsSessionStatus {
+                                            session_id,
+                                            ok: true,
+                                            detail,
+                                            displays,
+                                        });
+                                        let _ = reply.send(new_dims);
+                                    }
+                                    Err(err) => {
+                                        capture_down = true;
+                                        let (_, report) = omnidesk_media::windows_session_report();
+                                        let _ = out_tx.send(SessionMessage::WindowsSessionStatus {
+                                            session_id,
+                                            ok: false,
+                                            detail: format!(
+                                                "{report} 重新打开采集失败：{err}"
+                                            ),
+                                            displays: source.displays(),
+                                        });
+                                        let _ = reply.send(None);
+                                    }
+                                }
+                            }
+                            #[cfg(not(target_os = "windows"))]
+                            {
+                                let _ = session_id;
+                                let _ = reply.send(None);
+                            }
+                        }
+                    }
+                    HostVideoCmd::RequestFrame { keyframe } => {
+                        if !sessions_announced {
+                            sessions_announced = true;
+                            let (sessions, detail) = omnidesk_media::windows_session_report();
+                            let _ = out_tx.send(SessionMessage::WindowsSessions { sessions });
+                            if capture_down && !detail.is_empty() {
+                                let _ = out_tx.send(SessionMessage::WindowsSessionStatus {
+                                    session_id: omnidesk_media::current_windows_session_id(),
+                                    ok: false,
+                                    detail,
+                                    displays: source.displays(),
+                                });
+                            }
+                        }
+
+                        let all_displays = source.displays();
+                        let (cur_w, cur_h) = all_displays
+                            .iter()
+                            .find(|d| d.id == active_display_id)
+                            .or_else(|| all_displays.first())
+                            .map_or((enc_w, enc_h), |d| (d.width, d.height));
+                        if cur_w != enc_w || cur_h != enc_h {
+                            enc_w = cur_w;
+                            enc_h = cur_h;
+                            *shared_dims.write() = (cur_w, cur_h);
+                            encoder = TileDeltaEncoder::new(cur_w, cur_h);
+                            frame_seq = 0;
+                        }
+                        let is_kf = keyframe || frame_seq == 0;
+
+                        if let Some(cur) = source.capture_cursor(active_display_id) {
+                            if !cur.visible {
+                                if last_cursor_state.is_none_or(|(_, _, _, vis)| vis) {
+                                    let _ = out_tx.send(SessionMessage::CursorMove {
+                                        cursor_id: 0,
+                                        x: cur.x,
+                                        y: cur.y,
+                                    });
+                                    last_cursor_state = Some((0, cur.x, cur.y, false));
+                                }
+                            } else if let Some(shape) = cur.shape {
+                                let (cid, is_new) = cursor_cache.observe_shape(&shape.rgba);
+                                if is_new || is_kf {
+                                    let _ = out_tx.send(SessionMessage::CursorShape {
+                                        cursor_id: cid,
+                                        hot_x: shape.hot_x,
+                                        hot_y: shape.hot_y,
+                                        width: shape.width,
+                                        height: shape.height,
+                                        rgba: shape.rgba,
+                                    });
+                                }
+                                if last_cursor_state != Some((cid, cur.x, cur.y, true)) {
+                                    let _ = out_tx.send(SessionMessage::CursorMove {
+                                        cursor_id: cid,
+                                        x: cur.x,
+                                        y: cur.y,
+                                    });
+                                    last_cursor_state = Some((cid, cur.x, cur.y, true));
+                                }
+                            }
+                        }
+
+                        if active_codec == CodecFormat::TileLz4 {
+                            match source.capture_dirty_tiles(
+                                active_display_id,
+                                &mut encoder,
+                                is_kf,
+                                active_chroma,
+                            ) {
+                                Ok((w, h, tiles)) => {
+                                    let msg = SessionMessage::VideoFrame {
+                                        seq: frame_seq,
+                                        pts_us: frame_seq * 33_333,
+                                        display_id: active_display_id,
+                                        width: w,
+                                        height: h,
+                                        codec: CodecFormat::TileLz4,
+                                        chroma: active_chroma,
+                                        keyframe: is_kf,
+                                        tiles,
+                                        bitstream: Vec::new(),
+                                    };
+                                    frame_seq += 1;
+                                    if out_tx.send(msg).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "Frame capture/encode failed");
+                                }
+                            }
+                        } else {
+                            match source.capture_rgba_if_changed(active_display_id, is_kf) {
+                                Ok((w, h, None)) => {
+                                    // Static desktop: emit a 60-byte idle VideoFrame with 0 CPU
+                                    // color-space conversion, 0 GPU/CPU encode, and 0 IPC pixels!
+                                    let msg = SessionMessage::VideoFrame {
+                                        seq: frame_seq,
+                                        pts_us: frame_seq * 33_333,
+                                        display_id: active_display_id,
+                                        width: w,
+                                        height: h,
+                                        codec: active_codec,
+                                        chroma: active_chroma,
+                                        keyframe: false,
+                                        tiles: Vec::new(),
+                                        bitstream: Vec::new(),
+                                    };
+                                    frame_seq += 1;
+                                    if out_tx.send(msg).is_err() {
+                                        break;
+                                    }
+                                }
+                                Ok((w, h, Some(rgba_cow))) => {
+                                    let rgba: &[u8] = &rgba_cow;
+                                    match video_encoder.encode_rgba_with_chroma(
+                                        rgba,
+                                        w,
+                                        h,
+                                        active_chroma,
+                                        is_kf,
+                                    ) {
+                                        Ok(pkt) => {
+                                            let msg = SessionMessage::VideoFrame {
+                                                seq: frame_seq,
+                                                pts_us: frame_seq * 33_333,
+                                                display_id: active_display_id,
+                                                width: pkt.width,
+                                                height: pkt.height,
+                                                codec: pkt.codec,
+                                                chroma: active_chroma,
+                                                keyframe: pkt.keyframe,
+                                                tiles: Vec::new(),
+                                                bitstream: pkt.bitstream,
+                                            };
+                                            frame_seq += 1;
+                                            if out_tx.send(msg).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(e) if active_codec != CodecFormat::H264 => {
+                                            tracing::warn!(
+                                                from_codec = ?active_codec,
+                                                error = %e,
+                                                "Requested video codec unavailable on host; switching session to H.264"
+                                            );
+                                            active_codec = CodecFormat::H264;
+                                            video_encoder.reconfigure_with_chroma(
+                                                CodecFormat::H264,
+                                                active_chroma,
+                                                video_encoder.target_bitrate_kbps(),
+                                            );
+                                            if let Ok(pkt) = video_encoder.encode_rgba_with_chroma(
+                                                rgba,
+                                                w,
+                                                h,
+                                                active_chroma,
+                                                true,
+                                            ) {
+                                                let msg = SessionMessage::VideoFrame {
+                                                    seq: frame_seq,
+                                                    pts_us: frame_seq * 33_333,
+                                                    display_id: active_display_id,
+                                                    width: pkt.width,
+                                                    height: pkt.height,
+                                                    codec: pkt.codec,
+                                                    chroma: active_chroma,
+                                                    keyframe: pkt.keyframe,
+                                                    tiles: Vec::new(),
+                                                    bitstream: pkt.bitstream,
+                                                };
+                                                frame_seq += 1;
+                                                let _ = out_tx.send(msg);
+                                            }
+                                        }
+                                        Err(e) => {
+                                            tracing::warn!(codec = ?active_codec, error = %e, "Video bitstream encode failed, falling back to TileLz4 for this frame");
+                                            if let Ok(tiles) =
+                                                encoder.encode_rgba(rgba, true, active_chroma)
+                                            {
+                                                let msg = SessionMessage::VideoFrame {
+                                                    seq: frame_seq,
+                                                    pts_us: frame_seq * 33_333,
+                                                    display_id: active_display_id,
+                                                    width: w,
+                                                    height: h,
+                                                    codec: CodecFormat::TileLz4,
+                                                    chroma: active_chroma,
+                                                    keyframe: true,
+                                                    tiles,
+                                                    bitstream: Vec::new(),
+                                                };
+                                                frame_seq += 1;
+                                                let _ = out_tx.send(msg);
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "RGBA frame capture failed");
+                                    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+                                    let mut recovered = false;
+                                    #[cfg(target_os = "windows")]
+                                    {
+                                        let replace_source = !e.starts_with("dxgi-warmup");
+                                        if replace_source
+                                            && let Ok(fresh_win) =
+                                                omnidesk_media::WindowsFrameSource::open()
+                                        {
+                                            source = Box::new(fresh_win);
+                                        }
+                                    }
+                                    #[cfg(target_os = "windows")]
+                                    if let Ok((rw, rh, rrgba)) =
+                                        source.capture_rgba(active_display_id)
+                                        && let Ok(pkt) = video_encoder.encode_rgba_with_chroma(
+                                            &rrgba,
+                                            rw,
+                                            rh,
+                                            active_chroma,
+                                            true,
+                                        )
+                                    {
+                                        let msg = SessionMessage::VideoFrame {
+                                            seq: frame_seq,
+                                            pts_us: frame_seq * 33_333,
+                                            display_id: active_display_id,
+                                            width: pkt.width,
+                                            height: pkt.height,
+                                            codec: pkt.codec,
+                                            chroma: active_chroma,
+                                            keyframe: pkt.keyframe,
+                                            tiles: Vec::new(),
+                                            bitstream: pkt.bitstream,
+                                        };
+                                        frame_seq += 1;
+                                        let _ = out_tx.send(msg);
+                                        recovered = true;
+                                        if capture_down {
+                                            capture_down = false;
+                                            let (sessions, detail) =
+                                                omnidesk_media::windows_session_report();
+                                            let _ = out_tx
+                                                .send(SessionMessage::WindowsSessions { sessions });
+                                            let _ = out_tx.send(
+                                                SessionMessage::WindowsSessionStatus {
+                                                    session_id:
+                                                        omnidesk_media::current_windows_session_id(),
+                                                    ok: true,
+                                                    detail,
+                                                    displays: source.displays(),
+                                                },
+                                            );
+                                        }
+                                    }
+                                    if !recovered {
+                                        capture_down = true;
+                                        if last_capture_notice.elapsed() >= Duration::from_secs(3) {
+                                            last_capture_notice = Instant::now();
+                                            note_capture_failure(&e);
+                                            let (sessions, detail) =
+                                                omnidesk_media::windows_session_report();
+                                            let _ = out_tx
+                                                .send(SessionMessage::WindowsSessions { sessions });
+                                            if !detail.is_empty() {
+                                                let _ = out_tx.send(
+                                                    SessionMessage::WindowsSessionStatus {
+                                                        session_id:
+                                                            omnidesk_media::current_windows_session_id(),
+                                                        ok: false,
+                                                        detail,
+                                                        displays: source.displays(),
+                                                    },
+                                                );
+                                            }
+                                        }
+                                        let mut fallback_src = SyntheticFrameSource::new(1280, 720);
+                                        if let Ok((fw, fh, frgba)) = fallback_src.capture_rgba(0)
+                                            && let Ok(pkt) = video_encoder.encode_rgba_with_chroma(
+                                                &frgba,
+                                                fw,
+                                                fh,
+                                                active_chroma,
+                                                true,
+                                            )
+                                        {
+                                            let msg = SessionMessage::VideoFrame {
+                                                seq: frame_seq,
+                                                pts_us: frame_seq * 33_333,
+                                                display_id: active_display_id,
+                                                width: pkt.width,
+                                                height: pkt.height,
+                                                codec: pkt.codec,
+                                                chroma: active_chroma,
+                                                keyframe: pkt.keyframe,
+                                                tiles: Vec::new(),
+                                                bitstream: pkt.bitstream,
+                                            };
+                                            frame_seq += 1;
+                                            let _ = out_tx.send(msg);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if resolution_modified {
+                let _ = source.set_target_resolution(0, 0);
+            }
+        });
+    cmd_tx
+}
+
 pub async fn run_host_daemon(cfg: &HostDaemonConfig) -> Result<(), String> {
     let (_tx, rx) = watch::channel(0u64);
     run_host_daemon_with_reload(cfg, rx).await
@@ -1461,7 +1963,7 @@ pub async fn run_host_daemon_with_reload(
 
                 // `input_sink` is only reassigned by the Windows session-switch path.
                 #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
-                let (mut source, mut input_sink, cap_w, cap_h, is_real_capture) =
+                let (source, mut input_sink, cap_w, cap_h, is_real_capture) =
                     open_host_capture_and_input();
                 let mut displays = source.displays();
                 if displays.is_empty() {
@@ -1566,18 +2068,23 @@ pub async fn run_host_daemon_with_reload(
                     }
                 }
 
-                let mut active_display_id: u32 = 0;
                 let mut enc_w = cap_w;
                 let mut enc_h = cap_h;
-                let mut active_codec = CodecFormat::H264;
-                let mut active_chroma = ChromaSubsampling::Yuv420;
-                let mut encoder = TileDeltaEncoder::new(enc_w, enc_h);
                 // Relayed / public-Internet sessions start at 1.5 Mbps: a 4 Mbps 1080p keyframe is
                 // 200-400 UDP chunks and losing any one of them used to drop the whole frame.
                 // The controller raises the target via FrameTimingProbe when the link allows.
                 let initial_bitrate_kbps = if session.is_lan_path() { 4_000 } else { 1_500 };
-                let mut video_encoder =
-                    UnifiedVideoEncoder::new(active_codec, initial_bitrate_kbps);
+                let shared_capture_dims = Arc::new(RwLock::new((enc_w, enc_h)));
+                let (video_out_tx, mut video_out_rx) = mpsc::unbounded_channel::<SessionMessage>();
+                let video_cmd_tx = spawn_host_video_worker(
+                    source,
+                    enc_w,
+                    enc_h,
+                    initial_bitrate_kbps,
+                    is_real_capture,
+                    Arc::clone(&shared_capture_dims),
+                    video_out_tx,
+                );
                 let audio_capture = match SystemAudioCapture::start(96) {
                     Ok(cap) => {
                         tracing::info!(session_id = %session.session_id, "Opus 48kHz stereo system audio capture started");
@@ -1588,17 +2095,10 @@ pub async fn run_host_daemon_with_reload(
                         None
                     }
                 };
-                let mut frame_seq: u64 = 0;
-                let mut cursor_cache = CursorShapeCache::default();
-                let mut last_cursor_state: Option<(u64, i32, i32, bool)> = None;
-                let mut resolution_modified = false;
                 let mut sas_ctrl_down = false;
                 let mut sas_alt_down = false;
                 let mut last_host_clipboard: Option<String> = get_system_clipboard_text().ok();
                 let mut last_clipboard_poll = Instant::now();
-                let mut capture_down = !is_real_capture;
-                let mut sessions_announced = false;
-                let mut last_capture_notice = Instant::now() - Duration::from_secs(30);
 
                 if let Some(tok_arc) = &shared_console_token
                     && let Ok(c) = ConsoleNetClient::new(&cfg.console_url)
@@ -1736,6 +2236,13 @@ pub async fn run_host_daemon_with_reload(
                             }
                             continue;
                         }
+                        Some(v_msg) = video_out_rx.recv() => {
+                            if let Err(e) = session.send_message(&v_msg).await {
+                                tracing::warn!(error = %e, "Failed sending encoded video/cursor message");
+                                break;
+                            }
+                            continue;
+                        }
                         Some(out_msg) = session_out_rx.recv() => {
                             if let Err(e) = session.send_message(&out_msg).await {
                                 tracing::warn!(error = %e, "Failed sending multiplexed tunnel message");
@@ -1811,45 +2318,57 @@ pub async fn run_host_daemon_with_reload(
                     }
                     match msg_res {
                         Ok(SessionMessage::SetDisplayResolution { width, height, .. }) => {
-                            match source.set_target_resolution(width, height) {
-                                Ok((new_w, new_h)) => {
-                                    resolution_modified = width > 0 && height > 0;
-                                    enc_w = new_w;
-                                    enc_h = new_h;
-                                    input_sink.set_capture_dimensions(new_w, new_h);
-                                    encoder = TileDeltaEncoder::new(new_w, new_h);
-                                    frame_seq = 0;
-                                    if let Some(c) = runtime
-                                        .controllers
-                                        .write()
-                                        .iter_mut()
-                                        .find(|c| c.session_id == session_id_str)
-                                    {
-                                        c.width = new_w;
-                                        c.height = new_h;
+                            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                            if video_cmd_tx
+                                .send(HostVideoCmd::SetResolution {
+                                    width,
+                                    height,
+                                    reply: reply_tx,
+                                })
+                                .is_ok()
+                            {
+                                match reply_rx.await {
+                                    Ok(Ok((new_w, new_h))) => {
+                                        enc_w = new_w;
+                                        enc_h = new_h;
+                                        input_sink.set_capture_dimensions(new_w, new_h);
+                                        if let Some(c) = runtime
+                                            .controllers
+                                            .write()
+                                            .iter_mut()
+                                            .find(|c| c.session_id == session_id_str)
+                                        {
+                                            c.width = new_w;
+                                            c.height = new_h;
+                                        }
+                                        tracing::info!(
+                                            session_id = %session.session_id,
+                                            width = new_w,
+                                            height = new_h,
+                                            "Adjusted remote capture resolution"
+                                        );
                                     }
-                                    tracing::info!(
-                                        session_id = %session.session_id,
-                                        width = new_w,
-                                        height = new_h,
-                                        "Adjusted remote capture resolution"
-                                    );
-                                }
-                                Err(e) => {
-                                    tracing::warn!(error = %e, "Failed to adjust remote resolution");
+                                    Ok(Err(e)) => {
+                                        tracing::warn!(error = %e, "Failed to adjust remote resolution");
+                                    }
+                                    Err(_) => {}
                                 }
                             }
                         }
                         Ok(SessionMessage::SelectDisplay { display_id }) => {
-                            let all_displays = source.displays();
-                            if let Some(d) = all_displays.iter().find(|d| d.id == display_id) {
-                                active_display_id = display_id;
+                            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                            if video_cmd_tx
+                                .send(HostVideoCmd::SelectDisplay {
+                                    display_id,
+                                    reply: reply_tx,
+                                })
+                                .is_ok()
+                                && let Ok(Some(d)) = reply_rx.await
+                            {
                                 enc_w = d.width;
                                 enc_h = d.height;
                                 input_sink.set_capture_dimensions(enc_w, enc_h);
                                 input_sink.set_monitor_origin(d.x, d.y);
-                                encoder = TileDeltaEncoder::new(enc_w, enc_h);
-                                frame_seq = 0;
                                 tracing::info!(
                                     session_id = %session.session_id,
                                     display_id,
@@ -1866,16 +2385,11 @@ pub async fn run_host_daemon_with_reload(
                             chroma,
                             target_bitrate_kbps,
                         }) => {
-                            active_codec = codec;
-                            active_chroma = chroma;
-                            if codec != CodecFormat::TileLz4 {
-                                video_encoder.reconfigure_with_chroma(
-                                    codec,
-                                    chroma,
-                                    target_bitrate_kbps,
-                                );
-                            }
-                            frame_seq = 0;
+                            let _ = video_cmd_tx.send(HostVideoCmd::SetCodec {
+                                codec,
+                                chroma,
+                                target_bitrate_kbps,
+                            });
                             tracing::info!(
                                 session_id = %session.session_id,
                                 ?codec,
@@ -1890,25 +2404,14 @@ pub async fn run_host_daemon_with_reload(
                             }
                         }
                         Ok(SessionMessage::RequestFrame { keyframe }) => {
-                            if !sessions_announced {
-                                sessions_announced = true;
-                                let (sessions, detail) = omnidesk_media::windows_session_report();
-                                let _ = session
-                                    .send_message(&SessionMessage::WindowsSessions { sessions })
-                                    .await;
-                                if capture_down && !detail.is_empty() {
-                                    let _ = session
-                                        .send_message(&SessionMessage::WindowsSessionStatus {
-                                            session_id: omnidesk_media::current_windows_session_id(
-                                            ),
-                                            ok: false,
-                                            detail,
-                                            displays: source.displays(),
-                                        })
-                                        .await;
-                                }
+                            // Sync any asynchronous OS monitor resize detected by the video worker
+                            let (dw, dh) = *shared_capture_dims.read();
+                            if dw != enc_w || dh != enc_h {
+                                enc_w = dw;
+                                enc_h = dh;
+                                input_sink.set_capture_dimensions(dw, dh);
                             }
-                            // Bidirectional clipboard sync: push host clipboard updates to controller (~1s interval)
+                            // Bidirectional clipboard sync (~1s interval)
                             if runtime.policy.read().allow_clipboard_sync
                                 && last_clipboard_poll.elapsed() >= Duration::from_millis(1000)
                             {
@@ -1941,318 +2444,7 @@ pub async fn run_host_daemon_with_reload(
                                     }
                                 }
                             }
-                            let all_displays = source.displays();
-                            let (cur_w, cur_h) = all_displays
-                                .iter()
-                                .find(|d| d.id == active_display_id)
-                                .or_else(|| all_displays.first())
-                                .map_or((enc_w, enc_h), |d| (d.width, d.height));
-                            if cur_w != enc_w || cur_h != enc_h {
-                                enc_w = cur_w;
-                                enc_h = cur_h;
-                                input_sink.set_capture_dimensions(cur_w, cur_h);
-                                encoder = TileDeltaEncoder::new(cur_w, cur_h);
-                                frame_seq = 0;
-                            }
-                            let is_kf = keyframe || frame_seq == 0;
-                            if let Some(cur) = source.capture_cursor(active_display_id) {
-                                if !cur.visible {
-                                    if last_cursor_state.is_none_or(|(_, _, _, vis)| vis) {
-                                        let _ = session
-                                            .send_message(&SessionMessage::CursorMove {
-                                                cursor_id: 0,
-                                                x: cur.x,
-                                                y: cur.y,
-                                            })
-                                            .await;
-                                        last_cursor_state = Some((0, cur.x, cur.y, false));
-                                    }
-                                } else if let Some(shape) = cur.shape {
-                                    let (cid, is_new) = cursor_cache.observe_shape(&shape.rgba);
-                                    if is_new || is_kf {
-                                        let _ = session
-                                            .send_message(&SessionMessage::CursorShape {
-                                                cursor_id: cid,
-                                                hot_x: shape.hot_x,
-                                                hot_y: shape.hot_y,
-                                                width: shape.width,
-                                                height: shape.height,
-                                                rgba: shape.rgba,
-                                            })
-                                            .await;
-                                    }
-                                    if last_cursor_state != Some((cid, cur.x, cur.y, true)) {
-                                        let _ = session
-                                            .send_message(&SessionMessage::CursorMove {
-                                                cursor_id: cid,
-                                                x: cur.x,
-                                                y: cur.y,
-                                            })
-                                            .await;
-                                        last_cursor_state = Some((cid, cur.x, cur.y, true));
-                                    }
-                                }
-                            }
-                            if active_codec == CodecFormat::TileLz4 {
-                                match source.capture_dirty_tiles(
-                                    active_display_id,
-                                    &mut encoder,
-                                    is_kf,
-                                    active_chroma,
-                                ) {
-                                    Ok((w, h, tiles)) => {
-                                        let msg = SessionMessage::VideoFrame {
-                                            seq: frame_seq,
-                                            pts_us: frame_seq * 33_333,
-                                            display_id: active_display_id,
-                                            width: w,
-                                            height: h,
-                                            codec: CodecFormat::TileLz4,
-                                            chroma: active_chroma,
-                                            keyframe: is_kf,
-                                            tiles,
-                                            bitstream: Vec::new(),
-                                        };
-                                        frame_seq += 1;
-                                        if let Err(e) = session.send_message(&msg).await {
-                                            tracing::warn!(error = %e, "Failed to send VideoFrame");
-                                            break;
-                                        }
-                                    }
-                                    Err(e) => {
-                                        tracing::warn!(error = %e, "Frame capture/encode failed")
-                                    }
-                                }
-                            } else {
-                                match source.capture_rgba(active_display_id) {
-                                    Ok((w, h, rgba)) => {
-                                        match video_encoder.encode_rgba_with_chroma(
-                                            &rgba,
-                                            w,
-                                            h,
-                                            active_chroma,
-                                            is_kf,
-                                        ) {
-                                            Ok(pkt) => {
-                                                let msg = SessionMessage::VideoFrame {
-                                                    seq: frame_seq,
-                                                    pts_us: frame_seq * 33_333,
-                                                    display_id: active_display_id,
-                                                    width: pkt.width,
-                                                    height: pkt.height,
-                                                    codec: pkt.codec,
-                                                    chroma: active_chroma,
-                                                    keyframe: pkt.keyframe,
-                                                    tiles: Vec::new(),
-                                                    bitstream: pkt.bitstream,
-                                                };
-                                                frame_seq += 1;
-                                                if let Err(e) = session.send_message(&msg).await {
-                                                    tracing::warn!(error = %e, "Failed to send encoded VideoFrame");
-                                                    break;
-                                                }
-                                            }
-                                            Err(e) if active_codec != CodecFormat::H264 => {
-                                                // Requested codec is unusable on this host (e.g. no GPU HEVC
-                                                // encoder: software HEVC takes 1-18s per 1080p frame). Switch
-                                                // the session to H.264 and send a fresh keyframe; controllers
-                                                // adopt a host-substituted codec on its first keyframe.
-                                                tracing::warn!(
-                                                    from_codec = ?active_codec,
-                                                    error = %e,
-                                                    "Requested video codec unavailable on host; switching session to H.264"
-                                                );
-                                                active_codec = CodecFormat::H264;
-                                                video_encoder.reconfigure_with_chroma(
-                                                    CodecFormat::H264,
-                                                    active_chroma,
-                                                    video_encoder.target_bitrate_kbps(),
-                                                );
-                                                if let Ok(pkt) = video_encoder
-                                                    .encode_rgba_with_chroma(
-                                                        &rgba,
-                                                        w,
-                                                        h,
-                                                        active_chroma,
-                                                        true,
-                                                    )
-                                                {
-                                                    let msg = SessionMessage::VideoFrame {
-                                                        seq: frame_seq,
-                                                        pts_us: frame_seq * 33_333,
-                                                        display_id: active_display_id,
-                                                        width: pkt.width,
-                                                        height: pkt.height,
-                                                        codec: pkt.codec,
-                                                        chroma: active_chroma,
-                                                        keyframe: pkt.keyframe,
-                                                        tiles: Vec::new(),
-                                                        bitstream: pkt.bitstream,
-                                                    };
-                                                    frame_seq += 1;
-                                                    let _ = session.send_message(&msg).await;
-                                                }
-                                            }
-                                            Err(e) => {
-                                                tracing::warn!(codec = ?active_codec, error = %e, "Video bitstream encode failed, falling back to TileLz4 for this frame");
-                                                if let Ok(tiles) =
-                                                    encoder.encode_rgba(&rgba, true, active_chroma)
-                                                {
-                                                    let msg = SessionMessage::VideoFrame {
-                                                        seq: frame_seq,
-                                                        pts_us: frame_seq * 33_333,
-                                                        display_id: active_display_id,
-                                                        width: w,
-                                                        height: h,
-                                                        codec: CodecFormat::TileLz4,
-                                                        chroma: active_chroma,
-                                                        keyframe: true,
-                                                        tiles,
-                                                        bitstream: Vec::new(),
-                                                    };
-                                                    frame_seq += 1;
-                                                    let _ = session.send_message(&msg).await;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        tracing::warn!(error = %e, "RGBA frame capture failed");
-                                        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
-                                        let mut recovered = false;
-                                        #[cfg(target_os = "windows")]
-                                        {
-                                            // "dxgi-warmup" means this source still owns the only
-                                            // Desktop Duplication on the live output. Opening a
-                                            // second one fails there and latches onto a virtual
-                                            // display that never presents, which is the 1280x720
-                                            // blue-bar placeholder.
-                                            let replace_source = !e.starts_with("dxgi-warmup");
-                                            if replace_source
-                                                && let Ok(fresh_win) =
-                                                    omnidesk_media::WindowsFrameSource::open()
-                                            {
-                                                source = Box::new(fresh_win);
-                                            }
-                                        }
-                                        #[cfg(target_os = "windows")]
-                                        if let Ok((rw, rh, rrgba)) =
-                                            source.capture_rgba(active_display_id)
-                                            && let Ok(pkt) = video_encoder.encode_rgba_with_chroma(
-                                                &rrgba,
-                                                rw,
-                                                rh,
-                                                active_chroma,
-                                                true,
-                                            )
-                                        {
-                                            let msg = SessionMessage::VideoFrame {
-                                                seq: frame_seq,
-                                                pts_us: frame_seq * 33_333,
-                                                display_id: active_display_id,
-                                                width: pkt.width,
-                                                height: pkt.height,
-                                                codec: pkt.codec,
-                                                chroma: active_chroma,
-                                                keyframe: pkt.keyframe,
-                                                tiles: Vec::new(),
-                                                bitstream: pkt.bitstream,
-                                            };
-                                            frame_seq += 1;
-                                            let _ = session.send_message(&msg).await;
-                                            recovered = true;
-                                            if capture_down {
-                                                capture_down = false;
-                                                let (sessions, detail) =
-                                                    omnidesk_media::windows_session_report();
-                                                let _ = session
-                                                    .send_message(
-                                                        &SessionMessage::WindowsSessions {
-                                                            sessions,
-                                                        },
-                                                    )
-                                                    .await;
-                                                let _ = session
-                                                        .send_message(
-                                                            &SessionMessage::WindowsSessionStatus {
-                                                                session_id:
-                                                                    omnidesk_media::current_windows_session_id(
-                                                                    ),
-                                                                ok: true,
-                                                                detail,
-                                                                displays: source.displays(),
-                                                            },
-                                                        )
-                                                        .await;
-                                            }
-                                        }
-                                        if !recovered {
-                                            capture_down = true;
-                                            if last_capture_notice.elapsed()
-                                                >= Duration::from_secs(3)
-                                            {
-                                                last_capture_notice = Instant::now();
-                                                note_capture_failure(&e);
-                                                let (sessions, detail) =
-                                                    omnidesk_media::windows_session_report();
-                                                let _ = session
-                                                    .send_message(
-                                                        &SessionMessage::WindowsSessions {
-                                                            sessions,
-                                                        },
-                                                    )
-                                                    .await;
-                                                if !detail.is_empty() {
-                                                    let _ = session
-                                                        .send_message(
-                                                            &SessionMessage::WindowsSessionStatus {
-                                                                session_id:
-                                                                    omnidesk_media::current_windows_session_id(
-                                                                    ),
-                                                                ok: false,
-                                                                detail,
-                                                                displays: source.displays(),
-                                                            },
-                                                        )
-                                                        .await;
-                                                }
-                                            }
-                                            // Keep session alive when host is at a locked/sleeping
-                                            // secure desktop (Winlogon/UAC without SYSTEM privilege)
-                                            // so the controller can send wake/unlock input instead
-                                            // of hitting an infinite VideoFrame timeout loop.
-                                            let mut fallback_src =
-                                                SyntheticFrameSource::new(1280, 720);
-                                            if let Ok((fw, fh, frgba)) =
-                                                fallback_src.capture_rgba(0)
-                                                && let Ok(pkt) = video_encoder
-                                                    .encode_rgba_with_chroma(
-                                                        &frgba,
-                                                        fw,
-                                                        fh,
-                                                        active_chroma,
-                                                        true,
-                                                    )
-                                            {
-                                                let msg = SessionMessage::VideoFrame {
-                                                    seq: frame_seq,
-                                                    pts_us: frame_seq * 33_333,
-                                                    display_id: active_display_id,
-                                                    width: pkt.width,
-                                                    height: pkt.height,
-                                                    codec: pkt.codec,
-                                                    chroma: active_chroma,
-                                                    keyframe: pkt.keyframe,
-                                                    tiles: Vec::new(),
-                                                    bitstream: pkt.bitstream,
-                                                };
-                                                frame_seq += 1;
-                                                let _ = session.send_message(&msg).await;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                            let _ = video_cmd_tx.send(HostVideoCmd::RequestFrame { keyframe });
                         }
                         Ok(
                             ev @ (SessionMessage::PointerMove { .. }
@@ -2572,8 +2764,10 @@ pub async fn run_host_daemon_with_reload(
                             sent_at_us,
                             target_bitrate_kbps,
                         }) => {
-                            if active_codec != CodecFormat::TileLz4 && target_bitrate_kbps > 0 {
-                                video_encoder.reconfigure(active_codec, target_bitrate_kbps);
+                            if target_bitrate_kbps > 0 {
+                                let _ = video_cmd_tx.send(HostVideoCmd::SetBitrate {
+                                    target_bitrate_kbps,
+                                });
                             }
                             let ack = SessionMessage::FrameTimingAck {
                                 probe_id,
@@ -3005,80 +3199,22 @@ pub async fn run_host_daemon_with_reload(
                             }
                         }
                         Ok(SessionMessage::SelectWindowsSession { session_id }) => {
-                            if let Some(detail) = omnidesk_media::session_switch_refusal(session_id)
+                            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                            if video_cmd_tx
+                                .send(HostVideoCmd::SelectWindowsSession {
+                                    session_id,
+                                    reply: reply_tx,
+                                })
+                                .is_ok()
+                                && let Ok(Some((new_w, new_h))) = reply_rx.await
                             {
-                                let (sessions, _) = omnidesk_media::windows_session_report();
-                                let _ = session
-                                    .send_message(&SessionMessage::WindowsSessions { sessions })
-                                    .await;
-                                let _ = session
-                                    .send_message(&SessionMessage::WindowsSessionStatus {
-                                        session_id,
-                                        ok: false,
-                                        detail,
-                                        displays: source.displays(),
-                                    })
-                                    .await;
-                            } else {
+                                enc_w = new_w;
+                                enc_h = new_h;
                                 #[cfg(target_os = "windows")]
                                 {
-                                    match omnidesk_media::WindowsFrameSource::open() {
-                                        Ok(mut fresh) => {
-                                            let _ = fresh.capture_rgba(0);
-                                            let displays = fresh.displays();
-                                            if let Some(d) = displays.first() {
-                                                enc_w = d.width;
-                                                enc_h = d.height;
-                                                input_sink = Box::new(
-                                                    omnidesk_input::WindowsInputSink::open(
-                                                        enc_w, enc_h,
-                                                    ),
-                                                );
-                                                encoder = TileDeltaEncoder::new(enc_w, enc_h);
-                                                frame_seq = 0;
-                                            }
-                                            source = Box::new(fresh);
-                                            capture_down = false;
-                                            let (sessions, detail) =
-                                                omnidesk_media::windows_session_report();
-                                            let _ = session
-                                                .send_message(&SessionMessage::WindowsSessions {
-                                                    sessions,
-                                                })
-                                                .await;
-                                            let _ = session
-                                                .send_message(
-                                                    &SessionMessage::WindowsSessionStatus {
-                                                        session_id,
-                                                        ok: true,
-                                                        detail,
-                                                        displays,
-                                                    },
-                                                )
-                                                .await;
-                                        }
-                                        Err(err) => {
-                                            capture_down = true;
-                                            let (_, report) =
-                                                omnidesk_media::windows_session_report();
-                                            let _ = session
-                                                .send_message(
-                                                    &SessionMessage::WindowsSessionStatus {
-                                                        session_id,
-                                                        ok: false,
-                                                        detail: format!(
-                                                            "{report} 重新打开采集失败：{err}"
-                                                        ),
-                                                        displays: source.displays(),
-                                                    },
-                                                )
-                                                .await;
-                                        }
-                                    }
-                                }
-                                #[cfg(not(target_os = "windows"))]
-                                {
-                                    let _ = session_id;
+                                    input_sink = Box::new(omnidesk_input::WindowsInputSink::open(
+                                        enc_w, enc_h,
+                                    ));
                                 }
                             }
                         }
@@ -3096,8 +3232,14 @@ pub async fn run_host_daemon_with_reload(
                     }
                     let _ = privacy.heartbeat(privacy_session_tag, now_epoch_ms());
                 }
-                if resolution_modified {
-                    let _ = source.set_target_resolution(0, 0);
+                {
+                    let (sd_tx, sd_rx) = tokio::sync::oneshot::channel();
+                    if video_cmd_tx
+                        .send(HostVideoCmd::Shutdown { reply: sd_tx })
+                        .is_ok()
+                    {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), sd_rx).await;
+                    }
                 }
                 let _ = privacy.deactivate(privacy_session_tag);
                 // A replacement is not a disconnect: locking or rotating the code here would

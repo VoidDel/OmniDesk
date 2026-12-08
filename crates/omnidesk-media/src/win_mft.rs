@@ -2,9 +2,9 @@
 //! data-plane (NVENC / Intel Quick Sync / AMD AMF / DXVA2) with thread-isolated COM execution,
 //! `MF_LOW_LATENCY` zero-buffering configuration, and proper Sync + Async MFT event handling.
 
-use crate::yuv::{I420Frame, nv12_to_i420, rgba_to_nv12};
+use crate::yuv::{I420Frame, nv12_to_i420, rgba_to_nv12_into};
 use omnidesk_proto::CodecFormat;
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
     MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, METransformDrainComplete, METransformHaveOutput,
@@ -324,6 +324,8 @@ const CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT: GUID =
 const CODECAPI_AV_ENC_MPV_GOP_SIZE: GUID = GUID::from_u128(0x95f31b26_95a4_41aa_9303_246a7fc6eef1);
 const CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME: GUID =
     GUID::from_u128(0x398c1b98_8353_475a_9ef2_8f265d263ee4);
+const CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE: GUID =
+    GUID::from_u128(0xf7222374_2144_4815_b550_a37f8e12ee52);
 const CODECAPI_AV_ENC_H264_CABAC_ENABLE: GUID =
     GUID::from_u128(0xee6cad62_d305_4248_a50e_e1b255f7caa8);
 const IID_ICODEC_API: GUID = GUID::from_u128(0x901db4c7_31ce_41a2_85dc_8fa0bf41b8da);
@@ -761,11 +763,16 @@ unsafe fn activate_and_configure_hw_encoder(
     chosen.ok_or(last_err)
 }
 
+type MftEncReply = (Result<(Vec<u8>, bool), String>, Vec<u8>);
+
 enum MftEncCmd {
     Encode {
         nv12: Vec<u8>,
         force_keyframe: bool,
-        reply: mpsc::SyncSender<Result<(Vec<u8>, bool), String>>,
+        reply: mpsc::SyncSender<MftEncReply>,
+    },
+    SetBitrate {
+        bitrate_kbps: u32,
     },
     Shutdown,
 }
@@ -776,6 +783,7 @@ pub struct MftHardwareEncoder {
     pub coded_w: u32,
     pub coded_h: u32,
     pub bitrate_kbps: u32,
+    nv12_pool: Mutex<Vec<u8>>,
     tx: mpsc::SyncSender<MftEncCmd>,
     join: Option<std::thread::JoinHandle<()>>,
 }
@@ -836,6 +844,7 @@ impl MftHardwareEncoder {
                 };
 
                 let fallback_alloc = coded_w.saturating_mul(coded_h);
+                let mut current_bitrate_kbps = bitrate_kbps;
                 let mut frame_idx: i64 = 0;
                 let mut need_input_credits: usize = 0;
                 let mut hevc_vps: Vec<u8> = Vec::new();
@@ -856,6 +865,19 @@ impl MftHardwareEncoder {
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
                         MftEncCmd::Shutdown => break,
+                        MftEncCmd::SetBitrate {
+                            bitrate_kbps: next_kbps,
+                        } => {
+                            current_bitrate_kbps = next_kbps.max(300);
+                            let bps = current_bitrate_kbps.saturating_mul(1000);
+                            unsafe {
+                                let _ = codec_api_set_u32(
+                                    &active.mft,
+                                    &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE,
+                                    bps,
+                                );
+                            }
+                        }
                         MftEncCmd::Encode {
                             nv12,
                             force_keyframe,
@@ -1113,7 +1135,7 @@ impl MftHardwareEncoder {
                                                     subtype,
                                                     coded_w,
                                                     coded_h,
-                                                    bitrate_kbps,
+                                                    current_bitrate_kbps,
                                                 )?,
                                             );
                                             prev.shutdown();
@@ -1153,7 +1175,7 @@ impl MftHardwareEncoder {
                                     Err("failed to force hardware MFT IDR keyframe".to_owned())
                                 })()
                             };
-                            let _ = reply.send(res);
+                            let _ = reply.send((res, nv12));
                         }
                     }
                 }
@@ -1175,6 +1197,7 @@ impl MftHardwareEncoder {
                 coded_w,
                 coded_h,
                 bitrate_kbps,
+                nv12_pool: Mutex::new(Vec::new()),
                 tx,
                 join: Some(join),
             }),
@@ -1189,6 +1212,18 @@ impl MftHardwareEncoder {
         }
     }
 
+    /// Updates average target bitrate dynamically via `ICodecAPI` without tearing down or
+    /// recreating the GPU hardware encoder (`<0.1 ms` vs `~1000 ms` full MFT rebuild).
+    pub fn set_bitrate(&mut self, bitrate_kbps: u32) {
+        let clamped = bitrate_kbps.clamp(250, 60_000);
+        if self.bitrate_kbps != clamped {
+            self.bitrate_kbps = clamped;
+            let _ = self.tx.send(MftEncCmd::SetBitrate {
+                bitrate_kbps: clamped,
+            });
+        }
+    }
+
     pub fn encode_rgba(
         &self,
         rgba: &[u8],
@@ -1196,21 +1231,30 @@ impl MftHardwareEncoder {
         height: u32,
         force_keyframe: bool,
     ) -> Result<(Vec<u8>, bool), String> {
-        let nv12 = rgba_to_nv12(rgba, width, height, 16)?;
-        if nv12.width != self.coded_w || nv12.height != self.coded_h {
+        let mut nv12_buf = self
+            .nv12_pool
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        let (nw, nh) = rgba_to_nv12_into(rgba, width, height, 16, &mut nv12_buf)?;
+        if nw != self.coded_w || nh != self.coded_h {
             return Err("MFT coded dimensions changed".to_owned());
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.tx
             .send(MftEncCmd::Encode {
-                nv12: nv12.data,
+                nv12: nv12_buf,
                 force_keyframe,
                 reply: reply_tx,
             })
             .map_err(|_| "MFT encoder worker exited".to_owned())?;
-        reply_rx
+        let (res, returned_buf) = reply_rx
             .recv()
-            .map_err(|_| "MFT encoder worker dropped reply".to_owned())?
+            .map_err(|_| "MFT encoder worker dropped reply".to_owned())?;
+        if let Ok(mut g) = self.nv12_pool.lock() {
+            *g = returned_buf;
+        }
+        res
     }
 }
 

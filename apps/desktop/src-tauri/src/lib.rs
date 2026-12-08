@@ -3055,6 +3055,7 @@ fn spawn_wgpu_render_pump(
             if !state.sessions.lock().contains_key(&session_id) {
                 break;
             }
+            let cycle_start = Instant::now();
             match poll_session_frame_native(&state, &session_id).await {
                 Ok(frame) => {
                     if controller.stop.load(Ordering::Relaxed) {
@@ -3106,12 +3107,17 @@ fn spawn_wgpu_render_pump(
                         },
                     );
 
-                    let delay_ms = if drew {
+                    let budget_ms = if drew {
                         (1000 / u64::from(target_fps)).clamp(8, 33)
                     } else {
-                        28
+                        16
                     };
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    let elapsed_ms = cycle_start.elapsed().as_millis() as u64;
+                    if budget_ms > elapsed_ms {
+                        tokio::time::sleep(Duration::from_millis(budget_ms - elapsed_ms)).await;
+                    } else if !drew {
+                        tokio::time::sleep(Duration::from_millis(4)).await;
+                    }
                 }
                 Err(_) => {
                     tokio::time::sleep(Duration::from_millis(120)).await;

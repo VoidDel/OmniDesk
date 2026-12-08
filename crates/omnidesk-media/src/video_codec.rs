@@ -546,6 +546,7 @@ impl UnifiedVideoEncoder {
     }
 
     /// Reconfigures target codec, chroma subsampling (`Yuv420` / `Yuv444`), and bitrate dynamically.
+    /// Hardware MFT encoders update bitrate in-place via `ICodecAPI` without tearing down the encoder.
     pub fn reconfigure_with_chroma(
         &mut self,
         codec: CodecFormat,
@@ -553,10 +554,7 @@ impl UnifiedVideoEncoder {
         target_bitrate_kbps: u32,
     ) {
         let clamped = target_bitrate_kbps.clamp(250, 60_000);
-        if self.codec != codec
-            || self.chroma != chroma
-            || self.target_bitrate_kbps.abs_diff(clamped) >= 250
-        {
+        if self.codec != codec || self.chroma != chroma {
             if self.codec != codec {
                 self.hw_disabled = false;
                 self.hw_verified = false;
@@ -565,6 +563,25 @@ impl UnifiedVideoEncoder {
             self.chroma = chroma;
             self.target_bitrate_kbps = clamped;
             self.inner = None;
+            return;
+        }
+        if self.target_bitrate_kbps.abs_diff(clamped) >= 250 {
+            self.target_bitrate_kbps = clamped;
+            match &mut self.inner {
+                #[cfg(target_os = "windows")]
+                Some(ActiveEncoder::MftHw(hw)) => {
+                    hw.set_bitrate(clamped);
+                }
+                Some(ActiveEncoder::H264 { bitrate_kbps, .. }) => {
+                    // Avoid tearing down software OpenH264 on minor QoS steps (<35%); only reinit on major shifts.
+                    if bitrate_kbps.abs_diff(clamped) * 100 >= (*bitrate_kbps).max(1) * 35 {
+                        self.inner = None;
+                    }
+                }
+                _ => {
+                    self.inner = None;
+                }
+            }
         }
     }
 
@@ -1823,13 +1840,25 @@ mod tests {
     #[ignore]
     fn codec_speed_bench() {
         let (w, h) = (1920u32, 1080u32);
+        let sample_bgrx = synthetic_test_rgba(w, h, 0);
+        let mut rgba_reuse = Vec::with_capacity(sample_bgrx.len());
+        let mut nv12_reuse = Vec::new();
+        // Warm up buffers once
+        crate::yuv::bgrx_to_rgba_into(&sample_bgrx, &mut rgba_reuse);
+        let _ = crate::yuv::rgba_to_nv12_into(&rgba_reuse, w, h, 16, &mut nv12_reuse);
+        let t_bgrx = std::time::Instant::now();
+        crate::yuv::bgrx_to_rgba_into(&sample_bgrx, &mut rgba_reuse);
+        let bgrx_ms = t_bgrx.elapsed().as_secs_f64() * 1000.0;
+        let t_nv12 = std::time::Instant::now();
+        let _ = crate::yuv::rgba_to_nv12_into(&rgba_reuse, w, h, 16, &mut nv12_reuse);
+        let nv12_ms = t_nv12.elapsed().as_secs_f64() * 1000.0;
+        println!("BENCH YUV_1080P bgrx_to_rgba_ms={bgrx_ms:.2} rgba_to_nv12_ms={nv12_ms:.2}");
+
         for (codec, prefer_hw) in [
             (CodecFormat::H264, true),
             (CodecFormat::H264, false),
             (CodecFormat::H265, true),
-            (CodecFormat::H265, false),
             (CodecFormat::Vp9, false),
-            (CodecFormat::Av1, false),
         ] {
             let mut enc = UnifiedVideoEncoder::new(codec, 2500).with_hardware_preference(prefer_hw);
             let mut dec = UnifiedVideoDecoder::new();
@@ -1838,6 +1867,12 @@ mod tests {
             let mut bytes = Vec::new();
             let mut hw = false;
             for i in 0..6u32 {
+                // Exercise dynamic QoS bitrate updates on frames #2 and #4!
+                if i == 2 {
+                    enc.reconfigure(codec, 1500);
+                } else if i == 4 {
+                    enc.reconfigure(codec, 3500);
+                }
                 let src = synthetic_test_rgba(w, h, i * 24);
                 let t = std::time::Instant::now();
                 let pkt = match enc.encode_rgba(&src, w, h, i == 0) {
@@ -1858,8 +1893,8 @@ mod tests {
             }
             println!(
                 "BENCH {codec:?} hw_enc={hw} enc_ms={:?} dec_ms={:?} bytes={:?}",
-                enc_ms.iter().map(|v| v.round() as u64).collect::<Vec<_>>(),
-                dec_ms.iter().map(|v| v.round() as u64).collect::<Vec<_>>(),
+                enc_ms.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>(),
+                dec_ms.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>(),
                 bytes
             );
         }

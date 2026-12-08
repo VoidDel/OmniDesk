@@ -388,7 +388,11 @@ export function SessionView({
       delete document.documentElement.dataset.wgpuSession;
 
       let consecutiveErrors = 0;
+      let lastHudCommitAt = 0;
+      let lastDisplayKey = '';
+      let lastOsSessionKey = '';
       while (active) {
+        const cycleStart = performance.now();
         try {
           const frame = await api.pollSessionFrameBinary(sessionId);
           if (!active) return;
@@ -411,17 +415,29 @@ export function SessionView({
           }
           consecutiveErrors = 0;
           if (drewSomething) {
-            setHasFrame(true);
-            setFrameError(null);
+            setHasFrame((prev) => (prev ? prev : true));
+            setFrameError((prev) => (prev === null ? prev : null));
           }
-          setTelemetry(frame.telemetry);
-          if (typeof frame.netRttMs === 'number') setNetRttMs(frame.netRttMs);
-          if (typeof frame.frameMs === 'number') setFrameMs(frame.frameMs);
-          setPrivacyOn(frame.privacyActive);
+          const nowPerf = performance.now();
+          if (lastHudCommitAt === 0 || nowPerf - lastHudCommitAt >= 200) {
+            lastHudCommitAt = nowPerf;
+            setTelemetry(frame.telemetry);
+            if (typeof frame.netRttMs === 'number') setNetRttMs(frame.netRttMs);
+            if (typeof frame.frameMs === 'number') setFrameMs(frame.frameMs);
+          }
+          setPrivacyOn((prev) => (prev === frame.privacyActive ? prev : frame.privacyActive));
           if (frame.displays.length > 0) {
-            setDisplays(frame.displays);
+            const dKey = frame.displays.map((d) => `${d.id}:${d.width}x${d.height}`).join('|');
+            if (dKey !== lastDisplayKey) {
+              lastDisplayKey = dKey;
+              setDisplays(frame.displays);
+            }
           }
-          applyOsSessions(frame);
+          const osKey = `${frame.windowsSessionId ?? 0}:${frame.windowsSessionOk ?? true}:${frame.windowsSessionDetail ?? ''}:${frame.windowsSessions?.length ?? 0}`;
+          if (osKey !== lastOsSessionKey) {
+            lastOsSessionKey = osKey;
+            applyOsSessions(frame);
+          }
           setMessages((prev) =>
             frame.messages.length !== prev.length ? frame.messages : prev,
           );
@@ -431,10 +447,18 @@ export function SessionView({
               return sameRemoteCursor(prev, next) ? prev : next;
             });
           }
-          const targetDelayMs = drewSomething
-            ? Math.max(8, Math.round(1000 / Math.max(15, frame.telemetry.targetFps || 60)))
-            : 32;
-          await new Promise((r) => window.setTimeout(r, targetDelayMs));
+          // Frame-deadline pacing: subtract actual poll + decode + WebGL upload time instead of
+          // sleeping a full extra frame interval on top of work already completed.
+          const cycleElapsedMs = performance.now() - cycleStart;
+          const budgetMs = drewSomething
+            ? 1000 / Math.max(15, frame.telemetry.targetFps || 60)
+            : 16;
+          const remainMs = budgetMs - cycleElapsedMs;
+          if (remainMs > 1.5) {
+            await new Promise((r) => window.setTimeout(r, Math.round(remainMs)));
+          } else if (!drewSomething) {
+            await new Promise((r) => window.setTimeout(r, 4));
+          }
         } catch (err) {
           if (!active) return;
           consecutiveErrors += 1;

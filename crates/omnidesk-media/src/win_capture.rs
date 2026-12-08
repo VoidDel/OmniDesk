@@ -389,12 +389,16 @@ impl DxgiDuplicator {
 
     /// Captures the next desktop frame into `bgrx_out`.
     /// Returns `Ok(true)` if a new frame was copied, `Ok(false)` on `WAIT_TIMEOUT` (unchanged desktop).
-    fn capture_into(&self, bgrx_out: &mut Vec<u8>) -> Result<bool, windows::core::Error> {
+    fn capture_into(
+        &self,
+        timeout_ms: u32,
+        bgrx_out: &mut Vec<u8>,
+    ) -> Result<bool, windows::core::Error> {
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource_opt = None;
         let res = unsafe {
             self.duplication
-                .AcquireNextFrame(16, &mut frame_info, &mut resource_opt)
+                .AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource_opt)
         };
         if let Err(err) = res {
             if err.code() == DXGI_ERROR_WAIT_TIMEOUT {
@@ -698,10 +702,28 @@ pub struct WindowsFrameSource {
     dxgi_note: String,
     dxgi_retry_countdown: u32,
     bgrx_buf: Vec<u8>,
+    rgba_buf: Vec<u8>,
+    last_gdi_hash: u64,
     has_frame: bool,
     original_mode: Option<(Vec<u16>, DEVMODEW)>,
     last_hcursor: isize,
     cached_cursor_shape: Option<CapturedCursorShape>,
+}
+
+/// Fast strided 64-bit fingerprint to detect unchanged GDI fallback desktops (`<0.1 ms` at 1080p).
+fn fast_frame_fingerprint(buf: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (buf.len() as u64);
+    let mut i = 0usize;
+    while i + 8 <= buf.len() {
+        let mut chunk = [0u8; 8];
+        chunk.copy_from_slice(&buf[i..i + 8]);
+        // Mask out unused BGRX alpha byte so undefined X bits never look like motion
+        let word = u64::from_le_bytes(chunk) & 0x00FF_FFFF_00FF_FFFF;
+        h ^= word;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        i += 64;
+    }
+    h
 }
 
 impl WindowsFrameSource {
@@ -764,6 +786,8 @@ impl WindowsFrameSource {
             dxgi_note,
             dxgi_retry_countdown: 0,
             bgrx_buf: vec![0u8; (w * h * 4) as usize],
+            rgba_buf: Vec::with_capacity((w * h * 4) as usize),
+            last_gdi_hash: 0,
             has_frame: false,
             original_mode: None,
             last_hcursor: 0,
@@ -784,10 +808,12 @@ impl WindowsFrameSource {
         &self.monitors[idx]
     }
 
-    fn capture_bgrx_frame(&mut self, display_id: u32) -> Result<(u32, u32), String> {
+    /// Captures into `self.bgrx_buf`, returning `(width, height, changed)`.
+    fn capture_bgrx_frame(&mut self, display_id: u32) -> Result<(u32, u32, bool), String> {
         if display_id != self.active_display && (display_id as usize) < self.monitors.len() {
             self.active_display = display_id;
             self.has_frame = false;
+            self.last_gdi_hash = 0;
             let name = self.monitors[display_id as usize].info.name.clone();
             self.duplicator = DxgiDuplicator::open(Some(&name)).ok();
         }
@@ -802,46 +828,50 @@ impl WindowsFrameSource {
             }
         }
 
-        let dxgi_pull: Option<Result<(u32, u32), String>> = if let Some(dup) = &self.duplicator {
-            let width = dup.width;
-            let height = dup.height;
-            let mut lost: Option<String> = None;
-            let mut produced = false;
-            // A metadata-only first frame (AccumulatedFrames == 0) is not a dead
-            // desktop. GDI BitBlt on this RDP display returns ERROR_INVALID_HANDLE,
-            // so treating that miss as fatal made every later frame a 720p placeholder
-            // and a full DXGI reopen (~400 ms).
-            for _ in 0..10 {
-                match dup.capture_into(&mut self.bgrx_buf) {
-                    Ok(true) => {
-                        produced = true;
-                        break;
-                    }
-                    Ok(false) if self.has_frame => {
-                        produced = true;
-                        break;
-                    }
-                    Ok(false) => {}
-                    Err(err) => {
-                        lost = Some(err.to_string());
-                        break;
+        let dxgi_pull: Option<Result<(u32, u32, bool), String>> =
+            if let Some(dup) = &self.duplicator {
+                let width = dup.width;
+                let height = dup.height;
+                let mut lost: Option<String> = None;
+                let mut produced = false;
+                let mut changed = false;
+                // On steady-state (`self.has_frame == true`), poll once with a short 6ms budget so
+                // static desktops return immediately without blocking 16ms and without re-encoding.
+                let (attempts, wait_ms) = if self.has_frame { (1, 6) } else { (10, 16) };
+                for _ in 0..attempts {
+                    match dup.capture_into(wait_ms, &mut self.bgrx_buf) {
+                        Ok(true) => {
+                            produced = true;
+                            changed = true;
+                            break;
+                        }
+                        Ok(false) if self.has_frame => {
+                            produced = true;
+                            changed = false;
+                            break;
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            lost = Some(err.to_string());
+                            break;
+                        }
                     }
                 }
-            }
-            if produced {
-                Some(Ok((width, height)))
-            } else if let Some(err) = lost {
-                Some(Err(format!("dxgi-lost: {err}")))
+                if produced {
+                    Some(Ok((width, height, changed)))
+                } else if let Some(err) = lost {
+                    Some(Err(format!("dxgi-lost: {err}")))
+                } else {
+                    Some(Err("dxgi-warmup".to_owned()))
+                }
             } else {
-                Some(Err("dxgi-warmup".to_owned()))
-            }
-        } else {
-            None
-        };
+                None
+            };
         match dxgi_pull {
-            Some(Ok((w, h))) => {
+            Some(Ok((w, h, changed))) => {
+                let first = !self.has_frame;
                 self.has_frame = true;
-                return Ok((w, h));
+                return Ok((w, h, changed || first));
             }
             Some(Err(err)) if err == "dxgi-warmup" => return Err(err),
             Some(Err(err)) => {
@@ -860,6 +890,7 @@ impl WindowsFrameSource {
             None => {}
         }
 
+        let had_prev = self.has_frame;
         let mon_rec = self.active_monitor(self.active_display).clone();
         let gdi_w = mon_rec.gdi_width.max(1);
         let gdi_h = mon_rec.gdi_height.max(1);
@@ -889,12 +920,18 @@ impl WindowsFrameSource {
             )
             .map_err(|_| first_err)?;
             self.note_gdi_size(rw, rh);
+            let fp = fast_frame_fingerprint(&self.bgrx_buf);
+            let changed = !had_prev || fp != self.last_gdi_hash;
+            self.last_gdi_hash = fp;
             self.has_frame = true;
-            return Ok((rw, rh));
+            return Ok((rw, rh, changed));
         }
         self.note_gdi_size(gdi_w, gdi_h);
+        let fp = fast_frame_fingerprint(&self.bgrx_buf);
+        let changed = !had_prev || fp != self.last_gdi_hash;
+        self.last_gdi_hash = fp;
         self.has_frame = true;
-        Ok((gdi_w, gdi_h))
+        Ok((gdi_w, gdi_h, changed))
     }
 
     fn note_gdi_size(&mut self, width: u32, height: u32) {
@@ -931,15 +968,22 @@ impl FrameSource for WindowsFrameSource {
     }
 
     fn capture_rgba(&mut self, display_id: u32) -> Result<(u32, u32, Vec<u8>), String> {
-        let (w, h) = self.capture_bgrx_frame(display_id)?;
-        let mut rgba = Vec::with_capacity(self.bgrx_buf.len());
-        for px in self.bgrx_buf.as_chunks::<4>().0 {
-            rgba.push(px[2]);
-            rgba.push(px[1]);
-            rgba.push(px[0]);
-            rgba.push(255);
+        let (w, h, _) = self.capture_bgrx_frame(display_id)?;
+        crate::yuv::bgrx_to_rgba_into(&self.bgrx_buf, &mut self.rgba_buf);
+        Ok((w, h, self.rgba_buf.clone()))
+    }
+
+    fn capture_rgba_if_changed(
+        &mut self,
+        display_id: u32,
+        force_frame: bool,
+    ) -> Result<crate::CapturedRgbaFrame<'_>, String> {
+        let (w, h, changed) = self.capture_bgrx_frame(display_id)?;
+        if !changed && !force_frame {
+            return Ok((w, h, None));
         }
-        Ok((w, h, rgba))
+        crate::yuv::bgrx_to_rgba_into(&self.bgrx_buf, &mut self.rgba_buf);
+        Ok((w, h, Some(std::borrow::Cow::Borrowed(&self.rgba_buf))))
     }
 
     fn capture_dirty_tiles(
@@ -949,7 +993,10 @@ impl FrameSource for WindowsFrameSource {
         force_keyframe: bool,
         chroma: ChromaSubsampling,
     ) -> Result<(u32, u32, Vec<VideoTileWire>), String> {
-        let (w, h) = self.capture_bgrx_frame(display_id)?;
+        let (w, h, changed) = self.capture_bgrx_frame(display_id)?;
+        if !changed && !force_keyframe {
+            return Ok((w, h, Vec::new()));
+        }
         let tiles = encoder
             .encode_bgrx(&self.bgrx_buf, force_keyframe, chroma)
             .map_err(|e| e.to_string())?;

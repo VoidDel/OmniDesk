@@ -76,7 +76,7 @@ pub fn session_switch_refusal(_target: u32) -> Option<String> {
 pub use win_mft::{
     MftHardwareDecoder, MftHardwareEncoder, WindowsMftCapabilities, probe_windows_mft_codecs,
 };
-pub use yuv::{I420Frame, I444Frame, Nv12Frame};
+pub use yuv::{I420Frame, I444Frame, Nv12Frame, bgrx_to_rgba_into, rgba_to_nv12_into};
 
 /// Hardware cursor RGBA8 bitmap and hotspot captured out-of-band from the desktop surface.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,9 +97,22 @@ pub struct CapturedCursor {
     pub shape: Option<CapturedCursorShape>,
 }
 
+/// Borrowed-or-owned RGBA frame returned when desktop pixels changed (`None` when static).
+pub type CapturedRgbaFrame<'a> = (u32, u32, Option<std::borrow::Cow<'a, [u8]>>);
+
 pub trait FrameSource: Send {
     fn displays(&self) -> Vec<DisplayInfoWire>;
     fn capture_rgba(&mut self, display_id: u32) -> Result<(u32, u32, Vec<u8>), String>;
+    /// Captures the desktop RGBA8 buffer, borrowing an internal buffer when supported and returning
+    /// `None` when the desktop pixels have not changed since the previous capture (`!force_frame`).
+    fn capture_rgba_if_changed(
+        &mut self,
+        display_id: u32,
+        _force_frame: bool,
+    ) -> Result<CapturedRgbaFrame<'_>, String> {
+        let (w, h, rgba) = self.capture_rgba(display_id)?;
+        Ok((w, h, Some(std::borrow::Cow::Owned(rgba))))
+    }
     /// Captures current OS hardware cursor position and RGBA bitmap/hotspot out-of-band.
     fn capture_cursor(&mut self, _display_id: u32) -> Option<CapturedCursor> {
         None
