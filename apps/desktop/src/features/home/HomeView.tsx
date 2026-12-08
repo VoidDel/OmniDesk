@@ -238,9 +238,11 @@ export function HomeView() {
   const currentModeLabel =
     mode === 'force_direct'
       ? t('connect.mode.forceDirect')
-      : mode === 'peer_relay'
-        ? t('connect.mode.peerRelay')
-        : t('connect.mode.auto');
+      : mode === 'force_relay'
+        ? t('connect.mode.forceRelay')
+        : mode === 'peer_relay'
+          ? t('connect.mode.peerRelay')
+          : t('connect.mode.auto');
 
   const openRouteContextMenu = (
     ev: ReactMouseEvent<HTMLElement>,

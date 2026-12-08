@@ -103,6 +103,10 @@ pub enum DaemonIpcRequest {
         access_code_mode: Option<String>,
         #[serde(default)]
         temp_code_rotation: Option<String>,
+        #[serde(default)]
+        enable_ipv6: Option<bool>,
+        #[serde(default)]
+        enable_upnp: Option<bool>,
     },
     RespondConsent {
         request_id: String,
@@ -359,6 +363,8 @@ mod tests {
             require_manual_consent: Some(true),
             access_code_mode: Some("temp_and_fixed".to_owned()),
             temp_code_rotation: Some("hourly".to_owned()),
+            enable_ipv6: Some(true),
+            enable_upnp: Some(true),
         };
         let raw = serde_json::to_string(&req).expect("serialize");
         let parsed: DaemonIpcRequest = serde_json::from_str(&raw).expect("deserialize");

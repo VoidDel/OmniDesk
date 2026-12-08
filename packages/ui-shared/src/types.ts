@@ -1,6 +1,6 @@
 export type ThemeMode = 'light' | 'dark' | 'system';
 export type Density = 'compact' | 'comfortable' | 'spacious';
-export type ConnectionMode = 'auto' | 'force_direct' | 'peer_relay';
+export type ConnectionMode = 'auto' | 'force_direct' | 'peer_relay' | 'force_relay';
 export type ProtocolKind = 'desk' | 'rdp' | 'ssh' | 'sftp';
 export type AccessCodeMode = 'temp_only' | 'temp_and_fixed' | 'fixed_only';
 export type TempCodeRotation = 'after_session' | 'hourly' | 'daily' | 'manual';

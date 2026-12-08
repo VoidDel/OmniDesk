@@ -63,7 +63,8 @@
     "mode": {
       "auto": "Auto",
       "forceDirect": "Direct only",
-      "peerRelay": "Relay only"
+      "peerRelay": "Relay only",
+      "forceRelay": "Force Cloud Relay (VIP)"
     },
     "toast": {
       "ssh": "Opening a terminal for {{target}}",

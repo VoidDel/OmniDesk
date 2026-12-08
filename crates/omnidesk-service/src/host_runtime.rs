@@ -18,9 +18,8 @@ use omnidesk_net::{
     BulkBurstPacer, BulkUdpLane, ConsoleNetClient, DaemonControllerInfo, DaemonIpcEnvelope,
     DaemonIpcRequest, DaemonIpcResponse, DaemonPendingConsent, DaemonStatusSnapshot,
     DaemonTransferInfo, EncryptedUdpPeerSession, HostAuthPolicy, NodeScheduler, P2pTransportPath,
-    accept_incoming_p2p_session_multi_node, authenticate_host_session,
-    load_or_generate_access_code, load_or_generate_device_identity, load_or_generate_ipc_token,
-    local_ip_facing_peer, resolve_peer_bulk_addr, verify_ipc_token,
+    authenticate_host_session, load_or_generate_access_code, load_or_generate_device_identity,
+    load_or_generate_ipc_token, local_ip_facing_peer, resolve_peer_bulk_addr, verify_ipc_token,
 };
 #[cfg(unix)]
 use omnidesk_net::{DEFAULT_UNIX_IPC_SOCKET, FALLBACK_UNIX_IPC_SOCKET};
@@ -752,6 +751,10 @@ struct HostRuntimePolicy {
     access_code_mode: String,
     #[serde(default = "default_temp_code_rotation")]
     temp_code_rotation: String,
+    #[serde(default = "default_true")]
+    enable_ipv6: bool,
+    #[serde(default = "default_true")]
+    enable_upnp: bool,
 }
 
 fn default_true() -> bool {
@@ -795,6 +798,8 @@ impl HostRuntimePolicy {
             max_peer_relay_mbps: 4,
             access_code_mode: default_access_code_mode(),
             temp_code_rotation: default_temp_code_rotation(),
+            enable_ipv6: true,
+            enable_upnp: true,
         }
     }
 
@@ -923,6 +928,8 @@ impl HostRuntimeState {
                 require_manual_consent,
                 access_code_mode,
                 temp_code_rotation,
+                enable_ipv6,
+                enable_upnp,
             } => {
                 let mut kick_all = false;
                 {
@@ -969,6 +976,12 @@ impl HostRuntimeState {
                         && matches!(v.as_str(), "after_session" | "hourly" | "daily" | "manual")
                     {
                         p.temp_code_rotation = v;
+                    }
+                    if let Some(v) = enable_ipv6 {
+                        p.enable_ipv6 = v;
+                    }
+                    if let Some(v) = enable_upnp {
+                        p.enable_upnp = v;
                     }
                     p.save(&self.data_dir);
                 }
@@ -1194,22 +1207,25 @@ type IncomingSession = (
 /// Keeps this host registered on the signal nodes while a session is already running.
 /// RustDesk leaves the rendezvous registration up for the life of the service; a new
 /// connect then replaces the previous session instead of finding the peer evicted.
+#[allow(clippy::too_many_arguments)]
 fn spawn_signal_listen(
     nodes: Vec<omnidesk_net::DiscoveredSignalNode>,
     sk: ed25519_dalek::SigningKey,
     device_id: String,
     group_hash: Option<[u8; 32]>,
     enable_peer_relay: bool,
+    net_options: omnidesk_net::P2pNetworkOptions,
     nat_kind_shared: Arc<RwLock<String>>,
     observed_public_addr: Arc<RwLock<Option<String>>>,
 ) -> tokio::task::JoinHandle<Result<IncomingSession, String>> {
     tokio::spawn(async move {
-        accept_incoming_p2p_session_multi_node(
+        omnidesk_net::accept_incoming_p2p_session_multi_node_with_options(
             &nodes,
             &sk,
             &device_id,
             group_hash,
             enable_peer_relay,
+            net_options,
             nat_kind_shared,
             observed_public_addr,
         )
@@ -1905,7 +1921,16 @@ pub async fn run_host_daemon_with_reload(
     let mut queued_session: Option<Result<IncomingSession, String>> = None;
 
     loop {
-        let enable_peer_relay = runtime.policy.read().peer_relay_assist;
+        let (enable_peer_relay, net_options) = {
+            let p = runtime.policy.read();
+            (
+                p.peer_relay_assist,
+                omnidesk_net::P2pNetworkOptions {
+                    enable_ipv6: p.enable_ipv6,
+                    enable_upnp: p.enable_upnp,
+                },
+            )
+        };
         let accept_res = if let Some(ready) = queued_session.take() {
             ready
         } else if let Some(mut handle) = carried_listen.take() {
@@ -1929,12 +1954,13 @@ pub async fn run_host_daemon_with_reload(
                 }
                 continue;
             }
-            res = accept_incoming_p2p_session_multi_node(
+            res = omnidesk_net::accept_incoming_p2p_session_multi_node_with_options(
                 &healthy_host_nodes,
                 &sk,
                 &device_id,
                 group_hash,
                 enable_peer_relay,
+                net_options,
                 Arc::clone(&nat_kind_shared),
                 Arc::clone(&runtime.observed_public_addr),
             ) => res,
@@ -2189,6 +2215,7 @@ pub async fn run_host_daemon_with_reload(
                         listen_id.clone(),
                         group_hash,
                         enable_peer_relay,
+                        net_options,
                         Arc::clone(&listen_nat),
                         Arc::clone(&listen_pub),
                     )

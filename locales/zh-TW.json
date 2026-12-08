@@ -63,7 +63,8 @@
     "mode": {
       "auto": "自動",
       "forceDirect": "僅直連",
-      "peerRelay": "僅中繼"
+      "peerRelay": "僅中繼",
+      "forceRelay": "強制雲中繼 (VIP)"
     },
     "toast": {
       "ssh": "正在為 {{target}} 開啟終端機",

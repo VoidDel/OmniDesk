@@ -30,11 +30,40 @@ use uuid::Uuid;
 
 use crate::netmap::NetMapStore;
 use crate::peer_relay::BlindPeerRelayNode;
+use crate::port_map::{PortMapLeaseGuard, map_udp_port_with_renewal, try_map_udp_port};
 use crate::punch::{
-    build_punch_candidates, classify_nat_mapping, gather_lan_candidates, probe_budget_for_mapping,
-    punch_udp_pair,
+    BIRTHDAY_HARD_SOCKETS, HardSidePunchHit, MAX_PUNCH_PACKETS_PER_SEC, PUNCH_BURST_PACKETS,
+    PunchTokenBucket, bind_dual_stack_udp_socket, build_l0_to_l3_candidates,
+    build_punch_candidates_for_pair, classify_nat_mapping, gather_global_ipv6_candidate,
+    gather_lan_candidates, normalize_socket_addr, probe_budget_for_mapping,
+    punch_hard_side_birthday, punch_udp_pair, recv_from_compat, send_to_compat,
+    should_activate_hard_side, try_into_std_udp_socket,
 };
 use crate::scheduler::{ClientProbeSample, NodeScheduler, evaluate_node_cost};
+
+/// Network feature flags passed from `Settings.network` into NAT probing, dual-stack binding,
+/// and 5-stage UDP hole punching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct P2pNetworkOptions {
+    pub enable_ipv6: bool,
+    pub enable_upnp: bool,
+}
+
+impl Default for P2pNetworkOptions {
+    fn default() -> Self {
+        Self {
+            enable_ipv6: true,
+            enable_upnp: true,
+        }
+    }
+}
+
+/// Fast initial L0–L3 race budget in `ConnectionMode::Auto` before immediately launching relay
+/// while continuing L3/L4 punching in the background for seamless `< 50ms` P2P switchback.
+pub const AUTO_RACE_BUDGET: Duration = Duration::from_millis(800);
+/// Grace window after switching from `BlindRelay` to `DirectUdp` during which stray in-flight
+/// relay packets are still accepted so zero frames are dropped.
+const RELAY_DRAIN_GRACE: Duration = Duration::from_millis(250);
 
 /// Built-in default Console control-plane URL (clients embed only the Console domain;
 /// Server topology is dynamically distributed via `SignedNetMap`).
@@ -441,9 +470,9 @@ fn filter_direct_punch_candidates(candidates: Vec<SocketAddr>) -> Vec<SocketAddr
         .collect()
 }
 
-/// Both ends must use this. Keying the budget off `ws_bridge.is_some()` made the
-/// WebSocket host give up at 850ms while the controller kept punching for 2.4s,
-/// so one side committed to direct UDP and the other waited on the relay.
+/// Both ends must use this for the fast L0–L3 race window (`AUTO_RACE_BUDGET = 800ms`).
+/// If no direct hit lands within 800ms, `Auto` immediately opens relay so video starts fast,
+/// while background L3/L4 punching continues and upgrades back to `DirectUdp` in `< 50ms`.
 fn auto_punch_budget(peer: &NatProfile) -> Duration {
     let routable = |addr: SocketAddr| {
         let ip = addr.ip();
@@ -454,44 +483,117 @@ fn auto_punch_budget(peer: &NatProfile) -> Duration {
         || peer.upnp_mapped_v4.is_some_and(routable)
         || peer.lan_addrs.iter().any(|addr| routable(*addr));
     if has_target {
-        Duration::from_millis(2400)
+        AUTO_RACE_BUDGET
     } else {
         Duration::from_millis(400)
     }
 }
 
-fn direct_candidates(peer: &NatProfile) -> Vec<SocketAddr> {
+fn direct_l0_to_l3_candidates(peer: &NatProfile, enable_ipv6: bool) -> Vec<SocketAddr> {
+    filter_direct_punch_candidates(build_l0_to_l3_candidates(peer, enable_ipv6))
+}
+
+fn direct_candidates_for_pair(
+    my_mapping: NatMappingKind,
+    peer: &NatProfile,
+    enable_ipv6: bool,
+) -> Vec<SocketAddr> {
     let mut seed_bytes = [0u8; 8];
     OsRng.fill_bytes(&mut seed_bytes);
-    filter_direct_punch_candidates(build_punch_candidates(
+    filter_direct_punch_candidates(build_punch_candidates_for_pair(
+        my_mapping,
         peer,
         probe_budget_for_mapping(peer.mapping),
         u64::from_le_bytes(seed_bytes),
+        enable_ipv6,
     ))
 }
 
-/// Sprays [`probe_budget_for_mapping`] from the session socket.
-/// Symmetric multi-socket mappings stay on [`crate::punch::serve_hard_sockets`]; the live
-/// handshake still finishes on this socket, which is the one the signal server already knows.
-async fn punch_direct(
+/// Outcome of a successful direct UDP hole punch, carrying the winning socket (which may be a
+/// freshly hit Hard-side Birthday-Paradox socket ready for immediate session or QUIC handoff).
+struct DirectPunchOutcome {
+    socket: Arc<UdpSocket>,
+    peer_addr: SocketAddr,
+}
+
+/// Runs Stage L0–L4 hole punching for `(my_mapping, peer)`:
+/// - When `allow_l4_birthday && should_activate_hard_side(my_mapping, peer.mapping)`:
+///   races L0–L3 on the primary socket concurrently against Hard-side 256-socket Birthday Paradox,
+///   returning the exact winning Hard socket when hit.
+/// - Otherwise paces candidates with `punch_udp_pair` (`<= 120 pkt/s` token-bucket guardrail).
+#[allow(clippy::too_many_arguments)]
+async fn punch_direct_for_pair(
     socket: Arc<UdpSocket>,
     session_id: Uuid,
     device_id: String,
+    my_mapping: NatMappingKind,
     peer: &NatProfile,
     budget: Duration,
-) -> Result<SocketAddr, String> {
-    let candidates = direct_candidates(peer);
+    allow_l4_birthday: bool,
+    options: P2pNetworkOptions,
+) -> Result<DirectPunchOutcome, String> {
+    let candidates = if allow_l4_birthday {
+        direct_candidates_for_pair(my_mapping, peer, options.enable_ipv6)
+    } else {
+        direct_l0_to_l3_candidates(peer, options.enable_ipv6)
+    };
     if candidates.is_empty() {
         return Err("no direct punch candidates".to_owned());
     }
-    punch_udp_pair(socket, session_id, device_id, candidates, budget).await
+
+    if allow_l4_birthday && should_activate_hard_side(my_mapping, peer.mapping) {
+        let easy_targets = direct_l0_to_l3_candidates(peer, options.enable_ipv6);
+        let main_sock = Arc::clone(&socket);
+        let main_dev = device_id.clone();
+        let main_cands = candidates.clone();
+        let hard_fut = punch_hard_side_birthday(
+            BIRTHDAY_HARD_SOCKETS,
+            options.enable_ipv6,
+            session_id,
+            device_id,
+            easy_targets,
+            budget,
+        );
+        tokio::pin!(hard_fut);
+        tokio::select! {
+            main_res = punch_udp_pair(main_sock, session_id, main_dev, main_cands, budget) => {
+                match main_res {
+                    Ok(peer_addr) => Ok(DirectPunchOutcome { socket, peer_addr }),
+                    Err(_) => {
+                        let hit = hard_fut.await?;
+                        Ok(DirectPunchOutcome {
+                            socket: hit.socket,
+                            peer_addr: hit.peer_addr,
+                        })
+                    }
+                }
+            }
+            hard_res = &mut hard_fut => {
+                let hit = hard_res?;
+                Ok(DirectPunchOutcome {
+                    socket: hit.socket,
+                    peer_addr: hit.peer_addr,
+                })
+            }
+        }
+    } else {
+        let peer_addr = punch_udp_pair(
+            Arc::clone(&socket),
+            session_id,
+            device_id,
+            candidates,
+            budget,
+        )
+        .await?;
+        Ok(DirectPunchOutcome { socket, peer_addr })
+    }
 }
 
 /// Probes one signal node: native UDP STUN echo first (skipped when routed via a local TUN
 /// proxy), falling back to a WebSocket `/ws/session` echo that measures real application RTT.
 async fn probe_single_signal_node(addr: SocketAddr, ws_port_hint: u16) -> ClientProbeSample {
     let tun_routed = is_routed_via_tun_proxy(addr);
-    let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
+    let Ok(sock) = bind_dual_stack_udp_socket(true, 0) else {
         return ClientProbeSample::default();
     };
     let mut rtts = Vec::with_capacity(2);
@@ -569,15 +671,17 @@ pub async fn probe_stun_echo(
     let req = SignalEnvelope::StunEchoRequest { tx_id, sent_at_us };
     let wire = encode_frame(&req).ok()?;
     let started = Instant::now();
-    socket.send_to(&wire, server_addr).await.ok()?;
+    send_to_compat(socket, &wire, server_addr).await.ok()?;
 
     let mut buf = [0u8; 2048];
     let deadline = Instant::now() + timeout;
+    let normalized_server = normalize_socket_addr(server_addr);
     while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
-        let Ok(Ok((n, src))) = tokio::time::timeout(rem, socket.recv_from(&mut buf)).await else {
+        let Ok(Ok((n, src))) = tokio::time::timeout(rem, recv_from_compat(socket, &mut buf)).await
+        else {
             break;
         };
-        if src != server_addr {
+        if src != normalized_server {
             continue;
         }
         if let Ok((
@@ -591,61 +695,124 @@ pub async fn probe_stun_echo(
             && rx_tx_id == tx_id
         {
             let rtt_ms = started.elapsed().as_secs_f64() * 1000.0;
-            return Some((observed_addr, rtt_ms));
+            return Some((normalize_socket_addr(observed_addr), rtt_ms));
         }
     }
     None
 }
 
-/// Runs RFC 5780-inspired dual-port UDP STUN probing to classify local NAT mapping behavior
-/// (`EndpointIndependent`, `AddressDependent`, `SymmetricLinearStep`, `SymmetricRandom`)
-/// and measure baseline UDP RTT.
-pub async fn probe_nat_profile(
+/// Runs RFC 5780 3-endpoint UDP STUN probing (primary port, server alt port, and optional
+/// secondary signal node) plus optional Stage-L1 global IPv6 and UPnP/PCP/NAT-PMP mapping.
+pub async fn probe_nat_profile_with_options(
     socket: &UdpSocket,
     primary_addr: SocketAddr,
-    alt_addr: Option<SocketAddr>,
+    primary_alt_addr: Option<SocketAddr>,
+    secondary_node_addr: Option<SocketAddr>,
     local_port: u16,
+    options: P2pNetworkOptions,
+    pre_mapped_upnp: Option<SocketAddr>,
 ) -> (NatProfile, Option<f64>) {
-    let lan_addrs = gather_lan_candidates(local_port);
-    let Some((obs_primary, rtt1)) =
-        probe_stun_echo(socket, primary_addr, Duration::from_millis(600)).await
-    else {
+    let lan_addrs: Vec<SocketAddr> = gather_lan_candidates(local_port)
+        .into_iter()
+        .filter(|a| options.enable_ipv6 || a.is_ipv4())
+        .collect();
+    let local_v6 = if options.enable_ipv6 {
+        gather_global_ipv6_candidate(local_port)
+    } else {
+        None
+    };
+
+    let upnp_fut = async {
+        if let Some(existing) = pre_mapped_upnp {
+            Some(existing)
+        } else if options.enable_upnp {
+            try_map_udp_port(local_port, 3600, Duration::from_millis(450))
+                .await
+                .map(|lease| lease.external_addr)
+        } else {
+            None
+        }
+    };
+
+    let stun_fut = async {
+        let (obs1, rtt1) =
+            probe_stun_echo(socket, primary_addr, Duration::from_millis(600)).await?;
+        let alt = primary_alt_addr.filter(|&a| a != primary_addr);
+        let third = secondary_node_addr.filter(|&a| a != primary_addr && Some(a) != alt);
+
+        // Probe alt and third endpoints sequentially on the shared UDP socket so concurrent
+        // `recv_from` tasks never steal each other's StunEchoResponse datagrams.
+        let obs2 = match alt {
+            Some(a2) => probe_stun_echo(socket, a2, Duration::from_millis(450))
+                .await
+                .map(|(a, _)| a),
+            None => None,
+        };
+        let obs3 = match third {
+            Some(a3) => probe_stun_echo(socket, a3, Duration::from_millis(450))
+                .await
+                .map(|(a, _)| a),
+            None => None,
+        };
+        Some((obs1, obs2, obs3, rtt1))
+    };
+
+    let (stun_res, upnp_mapped_v4) = tokio::join!(stun_fut, upnp_fut);
+    let Some((obs1, obs2, obs3, rtt1)) = stun_res else {
         return (
             NatProfile {
                 mapping: NatMappingKind::Unknown,
                 public_v4: None,
-                public_v6: None,
-                upnp_mapped_v4: None,
+                public_v6: local_v6,
+                upnp_mapped_v4,
                 lan_addrs,
             },
             None,
         );
     };
 
-    let obs_alt = if let Some(alt) = alt_addr
-        && alt != primary_addr
-    {
-        probe_stun_echo(socket, alt, Duration::from_millis(450))
-            .await
-            .map(|(addr, _)| addr)
-    } else {
-        None
+    // Strict RFC 5780 classification: only classify as EIM/Linear/RandomSymmetric when at least
+    // 2 distinct STUN endpoints responded; single-port observations stay `Unknown` instead of
+    // falsely assuming `EndpointIndependent`.
+    let mapping = match (obs2, obs3) {
+        (Some(a2), Some(a3)) => classify_nat_mapping(obs1, a2, Some(a3)),
+        (Some(a2), None) => classify_nat_mapping(obs1, a2, None),
+        (None, Some(a3)) => classify_nat_mapping(obs1, a3, None),
+        (None, None) => NatMappingKind::Unknown,
     };
 
-    let mapping = match obs_alt {
-        Some(alt) => classify_nat_mapping(obs_primary, alt, None),
-        None => NatMappingKind::EndpointIndependent,
-    };
     (
         NatProfile {
             mapping,
-            public_v4: obs_primary.is_ipv4().then_some(obs_primary),
-            public_v6: obs_primary.is_ipv6().then_some(obs_primary),
-            upnp_mapped_v4: None,
+            public_v4: obs1.is_ipv4().then_some(obs1),
+            public_v6: obs1.is_ipv6().then_some(obs1).or(local_v6),
+            upnp_mapped_v4,
             lan_addrs,
         },
         Some(rtt1),
     )
+}
+
+/// Runs RFC 5780 multi-endpoint UDP STUN probing (backwards-compatible wrapper).
+pub async fn probe_nat_profile(
+    socket: &UdpSocket,
+    primary_addr: SocketAddr,
+    alt_addr: Option<SocketAddr>,
+    local_port: u16,
+) -> (NatProfile, Option<f64>) {
+    probe_nat_profile_with_options(
+        socket,
+        primary_addr,
+        alt_addr,
+        None,
+        local_port,
+        P2pNetworkOptions {
+            enable_ipv6: true,
+            enable_upnp: false,
+        },
+        None,
+    )
+    .await
 }
 
 /// HTTP client talking to `OmniDesk-Console` for authentication, `SignedNetMap` discovery, and telemetry.
@@ -1202,8 +1369,18 @@ pub enum P2pTransportPath {
     },
 }
 
+/// Parameters for background L3/L4 direct UDP upgrade after an `Auto` 800ms race falls back to relay.
+#[derive(Debug, Clone)]
+pub struct DirectUpgradeConfig {
+    pub server_addr: SocketAddr,
+    pub my_nat_mapping: NatMappingKind,
+    pub peer_profile: NatProfile,
+    pub options: P2pNetworkOptions,
+    pub relay_session_tag: [u8; 16],
+}
+
 /// Live end-to-end encrypted (`X25519 + ChaCha20-Poly1305`) UDP peer session
-/// with transparent MTU-safe chunking and reassembly for large video frames and RDP tunnels.
+/// with transparent MTU-safe chunking, reassembly, and `< 50ms` seamless BlindRelay -> DirectUdp upgrade.
 pub struct EncryptedUdpPeerSession {
     pub session_id: Uuid,
     pub local_device_id: String,
@@ -1220,6 +1397,21 @@ pub struct EncryptedUdpPeerSession {
     sent_cache: SentChunkRing,
     pending_kx_reply: Option<SessionMessage>,
     _ws_bridge: Option<Arc<LocalWsUdpBridge>>,
+    _port_map_guard: Option<PortMapLeaseGuard>,
+    upgrade_ping_task: Option<tokio::task::JoinHandle<()>>,
+    hard_upgrade_rx: Option<tokio::sync::oneshot::Receiver<HardSidePunchHit>>,
+    relay_release_ctx: Option<(SocketAddr, [u8; 16])>,
+    draining_relay: Option<(Arc<UdpSocket>, [u8; 16], Instant)>,
+    upgraded_to_direct: bool,
+    last_upgrade_duration_ms: Option<u64>,
+}
+
+impl Drop for EncryptedUdpPeerSession {
+    fn drop(&mut self) {
+        if let Some(task) = self.upgrade_ping_task.take() {
+            task.abort();
+        }
+    }
 }
 
 type FragmentReassemblyMap = HashMap<u32, FragmentEntry>;
@@ -1437,6 +1629,13 @@ impl EncryptedUdpPeerSession {
             sent_cache: SentChunkRing::default(),
             pending_kx_reply: None,
             _ws_bridge: None,
+            _port_map_guard: None,
+            upgrade_ping_task: None,
+            hard_upgrade_rx: None,
+            relay_release_ctx: None,
+            draining_relay: None,
+            upgraded_to_direct: false,
+            last_upgrade_duration_ms: None,
         };
         let client = Self {
             session_id,
@@ -1457,6 +1656,13 @@ impl EncryptedUdpPeerSession {
             sent_cache: SentChunkRing::default(),
             pending_kx_reply: None,
             _ws_bridge: None,
+            _port_map_guard: None,
+            upgrade_ping_task: None,
+            hard_upgrade_rx: None,
+            relay_release_ctx: None,
+            draining_relay: None,
+            upgraded_to_direct: false,
+            last_upgrade_duration_ms: None,
         };
         Ok((host, client))
     }
@@ -1464,6 +1670,178 @@ impl EncryptedUdpPeerSession {
     /// Attaches an optional `LocalWsUdpBridge` so the TCP/WS tunnel stays alive for the session's lifetime.
     pub fn attach_ws_bridge(&mut self, bridge: Option<Arc<LocalWsUdpBridge>>) {
         self._ws_bridge = bridge;
+    }
+
+    /// Returns `true` if this session started on relay and seamlessly upgraded to direct P2P.
+    pub fn is_upgraded_to_direct(&self) -> bool {
+        self.upgraded_to_direct
+    }
+
+    /// Duration in milliseconds of the BlindRelay -> DirectUdp switchover, if an upgrade occurred.
+    pub fn last_upgrade_duration_ms(&self) -> Option<u64> {
+        self.last_upgrade_duration_ms
+    }
+
+    /// Extracts the underlying UDP socket as `std::net::UdpSocket` (after canceling any background
+    /// upgrade task) for zero-port-change handoff to `QuicDualPlaneEndpoint::bind_*_with_socket` / `rebind`.
+    pub fn into_std_socket_for_quic(
+        mut self,
+    ) -> Result<(std::net::UdpSocket, P2pTransportPath), String> {
+        if let Some(task) = self.upgrade_ping_task.take() {
+            task.abort();
+        }
+        self.draining_relay = None;
+        let path = self.path.clone();
+        let sock = Arc::clone(&self.socket);
+        // Drop `self` fields holding any extra socket clones by replacing `self.socket` with dummy?
+        // Instead move out via `try_into_std_udp_socket` after ensuring no other clone exists.
+        drop(self);
+        let std_sock = try_into_std_udp_socket(sock)?;
+        Ok((std_sock, path))
+    }
+
+    /// Launches background L3/L4 direct UDP punching on an active `BlindRelay` session so that
+    /// once direct connectivity succeeds, the session switches to `DirectUdp` in `< 50ms` and
+    /// releases the server relay slot without dropping video frames.
+    pub fn start_background_direct_upgrade(&mut self, cfg: DirectUpgradeConfig) {
+        if !matches!(self.path, P2pTransportPath::BlindRelay { .. }) {
+            return;
+        }
+        if let Some(prev) = self.upgrade_ping_task.take() {
+            prev.abort();
+        }
+        self.relay_release_ctx = Some((cfg.server_addr, cfg.relay_session_tag));
+
+        if should_activate_hard_side(cfg.my_nat_mapping, cfg.peer_profile.mapping) {
+            let easy_targets =
+                direct_l0_to_l3_candidates(&cfg.peer_profile, cfg.options.enable_ipv6);
+            if easy_targets.is_empty() {
+                return;
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.hard_upgrade_rx = Some(rx);
+            let sid = self.session_id;
+            let dev_id = self.local_device_id.clone();
+            let enable_v6 = cfg.options.enable_ipv6;
+            self.upgrade_ping_task = Some(tokio::spawn(async move {
+                if let Ok(hit) = punch_hard_side_birthday(
+                    BIRTHDAY_HARD_SOCKETS,
+                    enable_v6,
+                    sid,
+                    dev_id,
+                    easy_targets,
+                    Duration::from_secs(6),
+                )
+                .await
+                {
+                    let _ = tx.send(hit);
+                }
+            }));
+            return;
+        }
+
+        // Easy / Cone / Linear side: sender-only paced `Disco::Ping` task sharing `self.socket`
+        // for sends (zero `recv_from` contention — `recv_message` owns all reads!).
+        let candidates = direct_candidates_for_pair(
+            cfg.my_nat_mapping,
+            &cfg.peer_profile,
+            cfg.options.enable_ipv6,
+        );
+        if candidates.is_empty() {
+            return;
+        }
+        let ping = DiscoPacket::Ping {
+            tx_id: [0x3Bu8; 12],
+            session_id: self.session_id,
+            sender_device_id: self.local_device_id.clone(),
+            sent_at_us: 2_000,
+        };
+        let Ok(encoded_ping) = encode_frame(&ping) else {
+            return;
+        };
+        let send_sock = Arc::clone(&self.socket);
+        self.upgrade_ping_task = Some(tokio::spawn(async move {
+            let mut pacer = PunchTokenBucket::new(MAX_PUNCH_PACKETS_PER_SEC, PUNCH_BURST_PACKETS);
+            for _round in 0..10 {
+                for &cand in &candidates {
+                    pacer.acquire_one().await;
+                    let _ = send_to_compat(&send_sock, &encoded_ping, cand).await;
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+        }));
+    }
+
+    async fn complete_direct_upgrade(
+        &mut self,
+        new_socket: Option<Arc<UdpSocket>>,
+        direct_peer: SocketAddr,
+    ) {
+        if matches!(self.path, P2pTransportPath::DirectUdp(_)) {
+            return;
+        }
+        let started = Instant::now();
+        let direct_peer = normalize_socket_addr(direct_peer);
+        if let Some(task) = self.upgrade_ping_task.take() {
+            task.abort();
+        }
+        self.hard_upgrade_rx = None;
+
+        let old_socket = Arc::clone(&self.socket);
+        let old_tag = match self.path {
+            P2pTransportPath::BlindRelay { session_tag, .. } => Some(session_tag),
+            P2pTransportPath::DirectUdp(_) => None,
+        };
+        if let Some(sock) = new_socket {
+            self.socket = sock;
+        }
+        self.path = P2pTransportPath::DirectUdp(direct_peer);
+        self._ws_bridge = None;
+
+        if let Some(tag) = old_tag {
+            self.draining_relay = Some((Arc::clone(&old_socket), tag, Instant::now()));
+        }
+        if let Some((server_addr, tag)) = self.relay_release_ctx.take() {
+            let rel = SignalEnvelope::PeerRelayRelease {
+                session_id: self.session_id,
+                session_tag: tag,
+            };
+            if let Ok(bytes) = encode_frame(&rel) {
+                let _ = send_to_compat(&old_socket, &bytes, server_addr).await;
+            }
+        }
+        self.upgraded_to_direct = true;
+        self.last_upgrade_duration_ms = Some(started.elapsed().as_millis() as u64);
+        tracing::info!(
+            session_id = %self.session_id,
+            direct_peer = %direct_peer,
+            switchover_ms = self.last_upgrade_duration_ms.unwrap_or(0),
+            "Seamlessly upgraded active session from BlindRelay to DirectUdp and released relay slot"
+        );
+    }
+
+    async fn poll_pending_hard_upgrade(&mut self) {
+        let ready = if let Some(ref mut rx) = self.hard_upgrade_rx {
+            match rx.try_recv() {
+                Ok(hit) => Some(hit),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    self.hard_upgrade_rx = None;
+                    None
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
+            }
+        } else {
+            None
+        };
+        if let Some(hit) = ready {
+            self.complete_direct_upgrade(Some(hit.socket), hit.peer_addr)
+                .await;
+        }
+        if let Some((_, _, since)) = &self.draining_relay
+            && since.elapsed() >= RELAY_DRAIN_GRACE
+        {
+            self.draining_relay = None;
+        }
     }
 
     /// Returns `true` if this session is tunneled through a local UDP <-> WebSocket `/ws/session` bridge.
@@ -1511,14 +1889,14 @@ impl EncryptedUdpPeerSession {
     }
 
     async fn send_encrypted_plain_packet(&mut self, plain: &[u8]) -> Result<usize, String> {
+        self.poll_pending_hard_upgrade().await;
         let sealed = self.cipher.seal_packet(plain).map_err(|e| e.to_string())?;
         match self.path {
             P2pTransportPath::DirectUdp(peer_addr) => {
                 let mut pkt = Vec::with_capacity(1 + sealed.len());
                 pkt.push(DIRECT_E2EE_MAGIC);
                 pkt.extend_from_slice(&sealed);
-                self.socket
-                    .send_to(&pkt, peer_addr)
+                send_to_compat(&self.socket, &pkt, peer_addr)
                     .await
                     .map_err(|e| e.to_string())?;
                 Ok(pkt.len())
@@ -1528,8 +1906,7 @@ impl EncryptedUdpPeerSession {
                 session_tag,
             } => {
                 let wire = encode_blind_relay_packet(&session_tag, &sealed);
-                self.socket
-                    .send_to(&wire, relay_addr)
+                send_to_compat(&self.socket, &wire, relay_addr)
                     .await
                     .map_err(|e| e.to_string())?;
                 Ok(wire.len())
@@ -1714,6 +2091,7 @@ impl EncryptedUdpPeerSession {
         let mut buf = vec![0u8; 65_536];
         let deadline = Instant::now() + timeout;
         loop {
+            self.poll_pending_hard_upgrade().await;
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 return Err("timed out waiting for encrypted peer message".into());
@@ -1723,8 +2101,65 @@ impl EncryptedUdpPeerSession {
             } else {
                 rem
             };
-            let (n, _src) =
-                match tokio::time::timeout(wait_slice, self.socket.recv_from(&mut buf)).await {
+            let (n, src) = if let Some(ref mut hard_rx) = self.hard_upgrade_rx {
+                tokio::select! {
+                    biased;
+                    hard_res = hard_rx => {
+                        self.hard_upgrade_rx = None;
+                        if let Ok(hit) = hard_res {
+                            self.complete_direct_upgrade(Some(hit.socket), hit.peer_addr).await;
+                        }
+                        continue;
+                    }
+                    rx_res = tokio::time::timeout(wait_slice, recv_from_compat(&self.socket, &mut buf)) => {
+                        match rx_res {
+                            Ok(Ok(v)) => v,
+                            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                            Ok(Err(e)) => return Err(e.to_string()),
+                            Err(_) => {
+                                if Instant::now() >= deadline {
+                                    return Err("timed out waiting for encrypted peer message".to_owned());
+                                }
+                                if !self.is_ws_bridged() {
+                                    let now = Instant::now();
+                                    let mut pending_nacks: Vec<(u32, u16, Vec<u16>)> = Vec::new();
+                                    for (&mid, entry) in &mut self.reassembly {
+                                        let total = entry.slots.len() as u16;
+                                        if total >= 2
+                                            && entry.got < total
+                                            && entry.nack_rounds < NACK_MAX_ROUNDS_PER_MSG
+                                            && now.saturating_duration_since(entry.last_rx_at) >= NACK_TAIL_STALL
+                                            && entry.last_nack_at.is_none_or(|t| {
+                                                now.saturating_duration_since(t) >= NACK_MIN_INTERVAL
+                                            })
+                                        {
+                                            let missing: Vec<u16> = entry
+                                                .slots
+                                                .iter()
+                                                .enumerate()
+                                                .filter_map(|(i, s)| s.is_none().then_some(i as u16))
+                                                .take(NACK_MAX_INDICES_PER_PKT)
+                                                .collect();
+                                            if !missing.is_empty() {
+                                                entry.last_nack_at = Some(now);
+                                                entry.nack_rounds += 1;
+                                                pending_nacks.push((mid, total, missing));
+                                            }
+                                        }
+                                    }
+                                    for (mid, total, missing) in pending_nacks {
+                                        let _ = self.send_selective_nack(mid, total, &missing).await;
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+            } else {
+                match tokio::time::timeout(wait_slice, recv_from_compat(&self.socket, &mut buf))
+                    .await
+                {
                     Ok(Ok(v)) => v,
                     Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
                     Ok(Err(e)) => return Err(e.to_string()),
@@ -1768,12 +2203,22 @@ impl EncryptedUdpPeerSession {
                         }
                         continue;
                     }
-                };
+                }
+            };
             let pkt = &buf[..n];
+            let mut upgraded_via_aead = false;
             let ciphertext = match self.path {
                 P2pTransportPath::DirectUdp(_) => {
                     if pkt.first() == Some(&DIRECT_E2EE_MAGIC) {
                         &pkt[1..]
+                    } else if let Some((_, old_tag, since)) = &self.draining_relay
+                        && since.elapsed() < RELAY_DRAIN_GRACE
+                        && pkt.first() == Some(&PEER_RELAY_MAGIC)
+                        && let Ok((tag, body)) = decode_blind_relay_packet(pkt)
+                        && tag == *old_tag
+                    {
+                        // Accept stray in-flight relay packets during the 250ms cutover grace window!
+                        body
                     } else {
                         if let Some(ref kx) = self.pending_kx_reply
                             && matches!(
@@ -1792,6 +2237,50 @@ impl EncryptedUdpPeerSession {
                         && tag == session_tag
                     {
                         body
+                    } else if pkt.first() == Some(&DIRECT_E2EE_MAGIC) {
+                        // Peer already switched to DirectUdp — authenticate with AEAD below and switch immediately!
+                        upgraded_via_aead = true;
+                        &pkt[1..]
+                    } else if pkt.len() <= 160
+                        && let Ok((disco, _)) = decode_frame::<DiscoPacket>(pkt)
+                    {
+                        match disco {
+                            DiscoPacket::Ping {
+                                tx_id,
+                                session_id: sid,
+                                sent_at_us,
+                                ..
+                            } if sid == self.session_id => {
+                                let pong = DiscoPacket::Pong {
+                                    tx_id,
+                                    session_id: sid,
+                                    observed_sender_addr: src,
+                                    sent_at_us,
+                                };
+                                if let Ok(bytes) = encode_frame(&pong) {
+                                    let _ = send_to_compat(&self.socket, &bytes, src).await;
+                                }
+                            }
+                            DiscoPacket::Pong {
+                                tx_id,
+                                session_id: sid,
+                                sent_at_us,
+                                ..
+                            } if sid == self.session_id => {
+                                let echo = DiscoPacket::Pong {
+                                    tx_id,
+                                    session_id: sid,
+                                    observed_sender_addr: src,
+                                    sent_at_us,
+                                };
+                                if let Ok(bytes) = encode_frame(&echo) {
+                                    let _ = send_to_compat(&self.socket, &bytes, src).await;
+                                }
+                                self.complete_direct_upgrade(None, src).await;
+                            }
+                            _ => {}
+                        }
+                        continue;
                     } else {
                         continue;
                     }
@@ -1808,6 +2297,9 @@ impl EncryptedUdpPeerSession {
                 }
                 continue;
             };
+            if upgraded_via_aead {
+                self.complete_direct_upgrade(None, src).await;
+            }
             self.pending_kx_reply = None;
             if plain.len() < 8 {
                 continue;
@@ -1938,8 +2430,7 @@ async fn send_framed_on_path(
     let framed = encode_frame(msg).map_err(|e| e.to_string())?;
     match *path {
         P2pTransportPath::DirectUdp(addr) => {
-            socket
-                .send_to(&framed, addr)
+            send_to_compat(socket, &framed, addr)
                 .await
                 .map_err(|e| e.to_string())?;
         }
@@ -1948,8 +2439,7 @@ async fn send_framed_on_path(
             session_tag,
         } => {
             let wire = encode_blind_relay_packet(&session_tag, &framed);
-            socket
-                .send_to(&wire, relay_addr)
+            send_to_compat(socket, &wire, relay_addr)
                 .await
                 .map_err(|e| e.to_string())?;
         }
@@ -1969,7 +2459,7 @@ async fn recv_handshake_msg(
         if rem.is_zero() {
             return Err("E2EE handshake timed out".into());
         }
-        let (n, src) = match tokio::time::timeout(rem, socket.recv_from(&mut buf))
+        let (n, src) = match tokio::time::timeout(rem, recv_from_compat(socket, &mut buf))
             .await
             .map_err(|_| "E2EE handshake timed out".to_owned())?
         {
@@ -1999,7 +2489,7 @@ async fn recv_handshake_msg(
                 sent_at_us,
             };
             if let Ok(b) = encode_frame(&pong) {
-                let _ = socket.send_to(&b, src).await;
+                let _ = send_to_compat(socket, &b, src).await;
             }
             continue;
         }
@@ -2055,12 +2545,12 @@ pub async fn register_with_signal_server_with_options(
         group_hash,
     };
     let bytes = encode_frame(&reg).map_err(|e| e.to_string())?;
-    socket
-        .send_to(&bytes, server_addr)
+    send_to_compat(socket, &bytes, server_addr)
         .await
         .map_err(|e| e.to_string())?;
 
     let mut buf = vec![0u8; 8192];
+    let normalized_server = normalize_socket_addr(server_addr);
     let deadline = Instant::now() + Duration::from_secs(4);
     let mut next_retry = Instant::now() + Duration::from_millis(1200);
     loop {
@@ -2070,17 +2560,17 @@ pub async fn register_with_signal_server_with_options(
             return Err(format!("RegisterPeer timed out to {server_addr}"));
         }
         let step_wait = rem.min(next_retry.saturating_duration_since(now_inst));
-        match tokio::time::timeout(step_wait, socket.recv_from(&mut buf)).await {
+        match tokio::time::timeout(step_wait, recv_from_compat(socket, &mut buf)).await {
             Err(_) => {
                 if Instant::now() >= deadline {
                     return Err(format!("RegisterPeer timed out to {server_addr}"));
                 }
-                let _ = socket.send_to(&bytes, server_addr).await;
+                let _ = send_to_compat(socket, &bytes, server_addr).await;
                 next_retry = Instant::now() + Duration::from_millis(1200);
                 continue;
             }
             Ok(Ok((n, src))) => {
-                if src != server_addr {
+                if src != normalized_server {
                     continue;
                 }
                 if let Ok((env, _)) = decode_frame::<SignalEnvelope>(&buf[..n]) {
@@ -2089,7 +2579,7 @@ pub async fn register_with_signal_server_with_options(
                             observed_addr,
                             host_cert,
                             ..
-                        } => return Ok((observed_addr, host_cert)),
+                        } => return Ok((normalize_socket_addr(observed_addr), host_cert)),
                         SignalEnvelope::Error { code, message } => {
                             return Err(format!("RegisterPeer error {code}: {message}"));
                         }
@@ -2122,6 +2612,54 @@ pub async fn register_with_signal_server(
     .await
 }
 
+async fn request_relay_path_inner(
+    socket: &UdpSocket,
+    server_addr: SocketAddr,
+    session_id: Uuid,
+    req: SignalEnvelope,
+) -> Result<P2pTransportPath, String> {
+    send_to_compat(
+        socket,
+        &encode_frame(&req).map_err(|e| e.to_string())?,
+        server_addr,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; 8192];
+    let normalized_server = normalize_socket_addr(server_addr);
+    let (relay_addr, session_tag) = loop {
+        let (n, src) =
+            tokio::time::timeout(Duration::from_secs(5), recv_from_compat(socket, &mut buf))
+                .await
+                .map_err(|_| "PeerRelayRequest timed out".to_owned())?
+                .map_err(|e| e.to_string())?;
+        if src != normalized_server {
+            continue;
+        }
+        if let Ok((env, _)) = decode_frame::<SignalEnvelope>(&buf[..n]) {
+            match env {
+                SignalEnvelope::PeerRelayReady {
+                    session_id: sid,
+                    relay_addr,
+                    session_tag,
+                    ..
+                } if sid == session_id => break (normalize_socket_addr(relay_addr), session_tag),
+                SignalEnvelope::Error { code, message } => {
+                    return Err(format!("PeerRelay failed ({code}): {message}"));
+                }
+                _ => {}
+            }
+        }
+    };
+    // Prime relay leg A
+    let prime = encode_blind_relay_packet(&session_tag, b"prime");
+    let _ = send_to_compat(socket, &prime, relay_addr).await;
+    Ok(P2pTransportPath::BlindRelay {
+        relay_addr,
+        session_tag,
+    })
+}
+
 async fn request_blind_relay_path(
     socket: &UdpSocket,
     server_addr: SocketAddr,
@@ -2136,41 +2674,24 @@ async fn request_blind_relay_path(
         target_device_id: target_device_id.to_owned(),
         group_hash,
     };
-    socket
-        .send_to(&encode_frame(&req).map_err(|e| e.to_string())?, server_addr)
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut buf = vec![0u8; 8192];
-    let (relay_addr, session_tag) = loop {
-        let (n, src) = tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut buf))
-            .await
-            .map_err(|_| "PeerRelayRequest timed out".to_owned())?
-            .map_err(|e| e.to_string())?;
-        if src != server_addr {
-            continue;
-        }
-        if let Ok((env, _)) = decode_frame::<SignalEnvelope>(&buf[..n]) {
-            match env {
-                SignalEnvelope::PeerRelayReady {
-                    session_id: sid,
-                    relay_addr,
-                    session_tag,
-                    ..
-                } if sid == session_id => break (relay_addr, session_tag),
-                SignalEnvelope::Error { code, message } => {
-                    return Err(format!("PeerRelay failed ({code}): {message}"));
-                }
-                _ => {}
-            }
-        }
+    request_relay_path_inner(socket, server_addr, session_id, req).await
+}
+
+async fn request_dedicated_relay_path(
+    socket: &UdpSocket,
+    server_addr: SocketAddr,
+    session_id: Uuid,
+    my_device_id: &str,
+    target_device_id: &str,
+    group_hash: Option<[u8; 32]>,
+) -> Result<P2pTransportPath, String> {
+    let req = SignalEnvelope::DedicatedRelayRequest {
+        session_id,
+        requester_device_id: my_device_id.to_owned(),
+        target_device_id: target_device_id.to_owned(),
+        group_hash,
     };
-    // Prime relay leg A
-    let prime = encode_blind_relay_packet(&session_tag, b"prime");
-    let _ = socket.send_to(&prime, relay_addr).await;
-    Ok(P2pTransportPath::BlindRelay {
-        relay_addr,
-        session_tag,
-    })
+    request_relay_path_inner(socket, server_addr, session_id, req).await
 }
 
 fn should_retry_over_tcp_ws(err: &str) -> bool {
@@ -2190,34 +2711,40 @@ pub async fn connect_to_remote_host_via_tcp_ws(
 ) -> Result<EncryptedUdpPeerSession, String> {
     connect_to_remote_host_inner(
         server_node,
+        None,
         client_sk,
         target_device_id,
         group_hash,
         ConnectionMode::PeerRelay,
+        P2pNetworkOptions::default(),
         true,
     )
     .await
 }
 
 /// Controller-side: connects to a remote `target_device_id` via `server_node` honoring `mode`
-/// (`Auto`, `ForceDirect`, or `PeerRelay`), probing local NAT behavior via STUN echo first and
-/// automatically falling back to TCP WebSocket (`/ws/session`) relay whenever UDP signaling,
-/// hole punching, UDP relay, or E2EE handshake fails.
-pub async fn connect_to_remote_host_with_mode(
+/// (`Auto`, `ForceDirect`, `PeerRelay`, or `ForceRelay`) with explicit IPv6/UPnP options and
+/// optional secondary STUN node address for 3-endpoint RFC 5780 NAT classification.
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_to_remote_host_with_options(
     server_node: &DiscoveredSignalNode,
+    secondary_stun_addr: Option<SocketAddr>,
     client_sk: &SigningKey,
     target_device_id: &str,
     group_hash: Option<[u8; 32]>,
     mode: ConnectionMode,
+    options: P2pNetworkOptions,
 ) -> Result<EncryptedUdpPeerSession, String> {
     let prefer_tcp_ws =
         mode != ConnectionMode::ForceDirect && is_routed_via_tun_proxy(server_node.addr);
     match connect_to_remote_host_inner(
         server_node,
+        secondary_stun_addr,
         client_sk,
         target_device_id,
         group_hash,
         mode,
+        options,
         prefer_tcp_ws,
     )
     .await
@@ -2236,10 +2763,16 @@ pub async fn connect_to_remote_host_with_mode(
             );
             connect_to_remote_host_inner(
                 server_node,
+                secondary_stun_addr,
                 client_sk,
                 target_device_id,
                 group_hash,
-                ConnectionMode::PeerRelay,
+                if mode == ConnectionMode::ForceRelay {
+                    ConnectionMode::ForceRelay
+                } else {
+                    ConnectionMode::PeerRelay
+                },
+                options,
                 true,
             )
             .await
@@ -2249,35 +2782,69 @@ pub async fn connect_to_remote_host_with_mode(
     }
 }
 
-async fn connect_to_remote_host_inner(
+/// Controller-side: connects to a remote `target_device_id` via `server_node` honoring `mode`
+/// (`Auto`, `ForceDirect`, `PeerRelay`, or `ForceRelay`).
+pub async fn connect_to_remote_host_with_mode(
     server_node: &DiscoveredSignalNode,
     client_sk: &SigningKey,
     target_device_id: &str,
     group_hash: Option<[u8; 32]>,
     mode: ConnectionMode,
+) -> Result<EncryptedUdpPeerSession, String> {
+    connect_to_remote_host_with_options(
+        server_node,
+        None,
+        client_sk,
+        target_device_id,
+        group_hash,
+        mode,
+        P2pNetworkOptions::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_to_remote_host_inner(
+    server_node: &DiscoveredSignalNode,
+    secondary_stun_addr: Option<SocketAddr>,
+    client_sk: &SigningKey,
+    target_device_id: &str,
+    group_hash: Option<[u8; 32]>,
+    mode: ConnectionMode,
+    options: P2pNetworkOptions,
     force_tcp_ws: bool,
 ) -> Result<EncryptedUdpPeerSession, String> {
     let client_vk = client_sk.verifying_key();
     let my_device_id = derive_device_id(client_vk.as_bytes());
-    let socket = Arc::new(bind_tuned_udp_socket("0.0.0.0:0")?);
+    let mut socket = Arc::new(bind_dual_stack_udp_socket(options.enable_ipv6, 0)?);
     let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
     let (mut my_nat_profile, udp_rtt) = if force_tcp_ws {
         (
             NatProfile {
                 mapping: NatMappingKind::Unknown,
                 public_v4: None,
-                public_v6: None,
+                public_v6: if options.enable_ipv6 {
+                    gather_global_ipv6_candidate(local_port)
+                } else {
+                    None
+                },
                 upnp_mapped_v4: None,
-                lan_addrs: gather_lan_candidates(local_port),
+                lan_addrs: gather_lan_candidates(local_port)
+                    .into_iter()
+                    .filter(|a| options.enable_ipv6 || a.is_ipv4())
+                    .collect(),
             },
             None,
         )
     } else {
-        probe_nat_profile(
+        probe_nat_profile_with_options(
             &socket,
             server_node.addr,
             server_node.stun_alt_addr(),
+            secondary_stun_addr,
             local_port,
+            options,
+            None,
         )
         .await
     };
@@ -2343,7 +2910,8 @@ async fn connect_to_remote_host_inner(
     {
         my_nat_profile.public_v4 = Some(my_pub_addr);
     }
-    if my_nat_profile.public_v6.is_none()
+    if options.enable_ipv6
+        && my_nat_profile.public_v6.is_none()
         && my_pub_addr.is_ipv6()
         && !my_pub_addr.ip().is_loopback()
         && !my_pub_addr.ip().is_unspecified()
@@ -2367,22 +2935,24 @@ async fn connect_to_remote_host_inner(
         controller_profile: my_nat_profile.clone(),
         group_hash,
     };
-    socket
-        .send_to(
-            &encode_frame(&intent).map_err(|e| e.to_string())?,
-            effective_server_addr,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+    send_to_compat(
+        &socket,
+        &encode_frame(&intent).map_err(|e| e.to_string())?,
+        effective_server_addr,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
 
     // Wait for HostCandidatesAck from server
     let mut buf = vec![0u8; 8192];
+    let normalized_server = normalize_socket_addr(effective_server_addr);
     let host_profile = loop {
-        let (n, src) = tokio::time::timeout(Duration::from_secs(6), socket.recv_from(&mut buf))
-            .await
-            .map_err(|_| "ConnectIntent timed out waiting for HostCandidatesAck".to_owned())?
-            .map_err(|e| e.to_string())?;
-        if src != effective_server_addr {
+        let (n, src) =
+            tokio::time::timeout(Duration::from_secs(6), recv_from_compat(&socket, &mut buf))
+                .await
+                .map_err(|_| "ConnectIntent timed out waiting for HostCandidatesAck".to_owned())?
+                .map_err(|e| e.to_string())?;
+        if src != normalized_server {
             continue;
         }
         if let Ok((env, _)) = decode_frame::<SignalEnvelope>(&buf[..n]) {
@@ -2401,7 +2971,7 @@ async fn connect_to_remote_host_inner(
     };
 
     let punch_start = Instant::now();
-    let path = match effective_mode {
+    let mut path = match effective_mode {
         ConnectionMode::PeerRelay => {
             request_blind_relay_path(
                 &socket,
@@ -2413,17 +2983,34 @@ async fn connect_to_remote_host_inner(
             )
             .await?
         }
+        ConnectionMode::ForceRelay => {
+            request_dedicated_relay_path(
+                &socket,
+                effective_server_addr,
+                session_id,
+                &my_device_id,
+                target_device_id,
+                group_hash,
+            )
+            .await?
+        }
         ConnectionMode::ForceDirect => {
-            match punch_direct(
+            match punch_direct_for_pair(
                 Arc::clone(&socket),
                 session_id,
                 my_device_id.clone(),
+                my_nat_profile.mapping,
                 &host_profile,
                 Duration::from_secs(4),
+                true,
+                options,
             )
             .await
             {
-                Ok(peer_addr) => P2pTransportPath::DirectUdp(peer_addr),
+                Ok(outcome) => {
+                    socket = outcome.socket;
+                    P2pTransportPath::DirectUdp(outcome.peer_addr)
+                }
                 Err(_) => {
                     return Err(format!(
                         "ERR_NAT_TRAVERSAL_FAILED: 强制直连打洞失败 (local_nat={:?}, host_nat={:?})，请切换为智能自动或允许中继模式",
@@ -2433,17 +3020,25 @@ async fn connect_to_remote_host_inner(
             }
         }
         ConnectionMode::Auto => {
+            // 800ms fast L0–L3 race: if no direct hit within 800ms, immediately open relay for
+            // instant screen display while spawning background L3/L4 direct upgrade after handshake.
             let punch_budget = auto_punch_budget(&host_profile);
-            match punch_direct(
+            match punch_direct_for_pair(
                 Arc::clone(&socket),
                 session_id,
                 my_device_id.clone(),
+                my_nat_profile.mapping,
                 &host_profile,
                 punch_budget,
+                false,
+                options,
             )
             .await
             {
-                Ok(peer_addr) => P2pTransportPath::DirectUdp(peer_addr),
+                Ok(outcome) => {
+                    socket = outcome.socket;
+                    P2pTransportPath::DirectUdp(outcome.peer_addr)
+                }
                 Err(_) => {
                     request_blind_relay_path(
                         &socket,
@@ -2462,7 +3057,6 @@ async fn connect_to_remote_host_inner(
     // Complete mutual Ed25519 + X25519 E2EE handshake!
     let server_vk = VerifyingKey::from_bytes(&server_node.node_pubkey)
         .map_err(|_| "invalid server node_pubkey in SignedNetMap".to_owned())?;
-    let mut path = path;
     let hello = match recv_handshake_msg(&socket, &path, hello_wait_for(&path)).await {
         Ok(msg) => msg,
         Err(err)
@@ -2509,7 +3103,11 @@ async fn connect_to_remote_host_inner(
     } else {
         ws_bridge
     };
-    Ok(EncryptedUdpPeerSession {
+    let relay_tag_opt = match path {
+        P2pTransportPath::BlindRelay { session_tag, .. } => Some(session_tag),
+        P2pTransportPath::DirectUdp(_) => None,
+    };
+    let mut session = EncryptedUdpPeerSession {
         session_id,
         local_device_id: my_device_id,
         peer_device_id: target_device_id.to_owned(),
@@ -2528,7 +3126,26 @@ async fn connect_to_remote_host_inner(
         sent_cache: SentChunkRing::default(),
         pending_kx_reply: Some(kx_reply),
         _ws_bridge: keep_ws_bridge,
-    })
+        _port_map_guard: None,
+        upgrade_ping_task: None,
+        hard_upgrade_rx: None,
+        relay_release_ctx: None,
+        draining_relay: None,
+        upgraded_to_direct: false,
+        last_upgrade_duration_ms: None,
+    };
+    if effective_mode == ConnectionMode::Auto
+        && let Some(relay_session_tag) = relay_tag_opt
+    {
+        session.start_background_direct_upgrade(DirectUpgradeConfig {
+            server_addr: effective_server_addr,
+            my_nat_mapping: my_nat_profile.mapping,
+            peer_profile: host_profile,
+            options,
+            relay_session_tag,
+        });
+    }
+    Ok(session)
 }
 
 /// Returns `true` when an outgoing signaling attempt failed because the target device is registered
@@ -2547,31 +3164,51 @@ pub fn should_failover_signal_node(err: &str) -> bool {
         || err.contains("Host relay fallback timed out")
 }
 
-/// Controller-side multi-node connector: attempts `candidate_nodes` in priority order
-/// (starting with `targetDevice.connectedNodeId` when known) and automatically fails over across
-/// all remaining signal nodes in `SignedNetMap` whenever a node reports `PEER_OFFLINE` or times out.
-pub async fn connect_to_remote_host_across_nodes(
+/// Controller-side multi-node connector with explicit `P2pNetworkOptions` (IPv6 / UPnP) and
+/// automatic 3-endpoint RFC 5780 STUN probing using the secondary candidate node.
+pub async fn connect_to_remote_host_across_nodes_with_options(
     candidate_nodes: &[DiscoveredSignalNode],
     client_sk: &SigningKey,
     target_device_id: &str,
     group_hash: Option<[u8; 32]>,
     mode: ConnectionMode,
+    options: P2pNetworkOptions,
 ) -> Result<(EncryptedUdpPeerSession, DiscoveredSignalNode), String> {
     let Some(first) = candidate_nodes.first() else {
         return Err("SignedNetMap contains no candidate signal nodes".to_owned());
     };
     if candidate_nodes.len() == 1 {
-        let sess =
-            connect_to_remote_host_with_mode(first, client_sk, target_device_id, group_hash, mode)
-                .await?;
+        let sess = connect_to_remote_host_with_options(
+            first,
+            None,
+            client_sk,
+            target_device_id,
+            group_hash,
+            mode,
+            options,
+        )
+        .await?;
         return Ok((sess, first.clone()));
     }
 
     let mut offline_err: Option<String> = None;
     let mut other_err: Option<String> = None;
     for (idx, node) in candidate_nodes.iter().enumerate() {
-        match connect_to_remote_host_with_mode(node, client_sk, target_device_id, group_hash, mode)
-            .await
+        let secondary_stun = candidate_nodes
+            .iter()
+            .find(|other| other.addr.ip() != node.addr.ip())
+            .or_else(|| candidate_nodes.iter().find(|other| other.addr != node.addr))
+            .map(|other| other.addr);
+        match connect_to_remote_host_with_options(
+            node,
+            secondary_stun,
+            client_sk,
+            target_device_id,
+            group_hash,
+            mode,
+            options,
+        )
+        .await
         {
             Ok(sess) => {
                 if idx > 0 {
@@ -2592,9 +3229,6 @@ pub async fn connect_to_remote_host_across_nodes(
                         offline_err = Some(err.clone());
                     }
                 } else if other_err.is_none() {
-                    // A node that actually had the peer (handshake / relay / punch
-                    // failure) must not be replaced by PEER_OFFLINE from a node
-                    // the host was never registered on.
                     other_err = Some(err.clone());
                 }
                 if can_failover {
@@ -2614,6 +3248,25 @@ pub async fn connect_to_remote_host_across_nodes(
     Err(other_err.or(offline_err).unwrap_or_else(|| {
         "ConnectIntent rejected (PEER_OFFLINE): Target device is offline".to_owned()
     }))
+}
+
+/// Controller-side multi-node connector: attempts `candidate_nodes` in priority order.
+pub async fn connect_to_remote_host_across_nodes(
+    candidate_nodes: &[DiscoveredSignalNode],
+    client_sk: &SigningKey,
+    target_device_id: &str,
+    group_hash: Option<[u8; 32]>,
+    mode: ConnectionMode,
+) -> Result<(EncryptedUdpPeerSession, DiscoveredSignalNode), String> {
+    connect_to_remote_host_across_nodes_with_options(
+        candidate_nodes,
+        client_sk,
+        target_device_id,
+        group_hash,
+        mode,
+        P2pNetworkOptions::default(),
+    )
+    .await
 }
 
 fn hello_wait_for(path: &P2pTransportPath) -> Duration {
@@ -2665,23 +3318,26 @@ async fn punch_or_accept_host_relay(
     let encoded_ping = encode_frame(&ping).map_err(|e| e.to_string())?;
     let send_sock = Arc::clone(&socket);
     let probe_task = tokio::spawn(async move {
+        let mut pacer = PunchTokenBucket::new(MAX_PUNCH_PACKETS_PER_SEC, PUNCH_BURST_PACKETS);
         for _round in 0..8 {
             for &cand in &candidates {
-                let _ = send_sock.send_to(&encoded_ping, cand).await;
+                pacer.acquire_one().await;
+                let _ = send_to_compat(&send_sock, &encoded_ping, cand).await;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     });
 
     let mut buf = vec![0u8; 8192];
+    let normalized_server = normalize_socket_addr(server_addr);
     let res = tokio::time::timeout(punch_budget, async {
         loop {
-            let (n, src) = match socket.recv_from(&mut buf).await {
+            let (n, src) = match recv_from_compat(&socket, &mut buf).await {
                 Ok(v) => v,
                 Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
                 Err(e) => return Err(e.to_string()),
             };
-            if src == server_addr
+            if src == normalized_server
                 && let Ok((
                     SignalEnvelope::PeerRelayReady {
                         session_id: sid,
@@ -2693,8 +3349,9 @@ async fn punch_or_accept_host_relay(
                 )) = decode_frame::<SignalEnvelope>(&buf[..n])
                 && sid == session_id
             {
+                let relay_addr = normalize_socket_addr(relay_addr);
                 let prime = encode_blind_relay_packet(&session_tag, b"prime-host");
-                let _ = socket.send_to(&prime, relay_addr).await;
+                let _ = send_to_compat(&socket, &prime, relay_addr).await;
                 return Ok(P2pTransportPath::BlindRelay {
                     relay_addr,
                     session_tag,
@@ -2717,7 +3374,7 @@ async fn punch_or_accept_host_relay(
                             sent_at_us,
                         };
                         if let Ok(bytes) = encode_frame(&pong) {
-                            let _ = socket.send_to(&bytes, src).await;
+                            let _ = send_to_compat(&socket, &bytes, src).await;
                         }
                     }
                     DiscoPacket::Pong {
@@ -2733,7 +3390,7 @@ async fn punch_or_accept_host_relay(
                             sent_at_us,
                         };
                         if let Ok(bytes) = encode_frame(&echo_pong) {
-                            let _ = socket.send_to(&bytes, src).await;
+                            let _ = send_to_compat(&socket, &bytes, src).await;
                         }
                         return Ok(P2pTransportPath::DirectUdp(src));
                     }
@@ -2757,12 +3414,14 @@ async fn wait_for_host_relay(
     session_id: Uuid,
 ) -> Result<P2pTransportPath, String> {
     let mut buf = vec![0u8; 8192];
+    let normalized_server = normalize_socket_addr(server_addr);
     let (relay_addr, session_tag) = loop {
-        let (n, src) = tokio::time::timeout(Duration::from_secs(6), socket.recv_from(&mut buf))
-            .await
-            .map_err(|_| "Host relay fallback timed out waiting for PeerRelayReady".to_owned())?
-            .map_err(|e| e.to_string())?;
-        if src != server_addr {
+        let (n, src) =
+            tokio::time::timeout(Duration::from_secs(6), recv_from_compat(socket, &mut buf))
+                .await
+                .map_err(|_| "Host relay fallback timed out waiting for PeerRelayReady".to_owned())?
+                .map_err(|e| e.to_string())?;
+        if src != normalized_server {
             continue;
         }
         if let Ok((
@@ -2776,27 +3435,27 @@ async fn wait_for_host_relay(
         )) = decode_frame::<SignalEnvelope>(&buf[..n])
             && sid == session_id
         {
-            break (relay_addr, session_tag);
+            break (normalize_socket_addr(relay_addr), session_tag);
         }
     };
     let prime = encode_blind_relay_packet(&session_tag, b"prime-host");
-    let _ = socket.send_to(&prime, relay_addr).await;
+    let _ = send_to_compat(socket, &prime, relay_addr).await;
     Ok(P2pTransportPath::BlindRelay {
         relay_addr,
         session_tag,
     })
 }
 
-/// Host-side multi-node listener: keeps this host registered concurrently across all healthy
-/// signal nodes in `SignedNetMap` (e.g. domestic + overseas nodes) and returns as soon as an
-/// authenticated E2EE P2P handshake arrives on any node.
+/// Host-side multi-node listener with explicit `P2pNetworkOptions` (dual-stack IPv6 + UPnP/PCP/NAT-PMP
+/// automatic lease renewal + 3-endpoint RFC 5780 STUN probing).
 #[allow(clippy::too_many_arguments)]
-pub async fn accept_incoming_p2p_session_multi_node(
+pub async fn accept_incoming_p2p_session_multi_node_with_options(
     nodes: &[DiscoveredSignalNode],
     host_sk: &SigningKey,
     host_device_id: &str,
     group_hash: Option<[u8; 32]>,
     enable_peer_relay: bool,
+    options: P2pNetworkOptions,
     nat_kind_shared: Arc<RwLock<String>>,
     observed_public_addr: Arc<RwLock<Option<String>>>,
 ) -> Result<(EncryptedUdpPeerSession, DiscoveredSignalNode, SocketAddr), String> {
@@ -2804,18 +3463,17 @@ pub async fn accept_incoming_p2p_session_multi_node(
         return Err("no signal nodes provided for host registration".to_owned());
     }
     let mut set = tokio::task::JoinSet::new();
-    let primary_alt = nodes.get(1).map(|b| b.addr);
 
     for (idx, node) in nodes.iter().cloned().enumerate() {
         let sk = host_sk.clone();
         let dev_id = host_device_id.to_owned();
         let nat_out = Arc::clone(&nat_kind_shared);
         let pub_out = Arc::clone(&observed_public_addr);
-        let backup_addr = if idx == 0 {
-            primary_alt
-        } else {
-            nodes.first().map(|p| p.addr)
-        };
+        let secondary_stun_addr = nodes
+            .iter()
+            .find(|other| other.addr.ip() != node.addr.ip())
+            .or_else(|| nodes.iter().find(|other| other.addr != node.addr))
+            .map(|other| other.addr);
 
         set.spawn(async move {
             let peer_relay = if enable_peer_relay {
@@ -2826,7 +3484,7 @@ pub async fn accept_incoming_p2p_session_multi_node(
                 None
             };
             loop {
-                let socket = match bind_tuned_udp_socket("0.0.0.0:0") {
+                let socket = match bind_dual_stack_udp_socket(options.enable_ipv6, 0) {
                     Ok(s) => Arc::new(s),
                     Err(e) => {
                         tracing::warn!(node_id = %node.node_id, error = %e, "Host UDP bind failed; retrying in 3s");
@@ -2836,20 +3494,44 @@ pub async fn accept_incoming_p2p_session_multi_node(
                 };
                 let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
                 let tun_routed = is_routed_via_tun_proxy(node.addr);
-                let stun_alt = node.stun_alt_addr().or(backup_addr);
+                let port_map_guard = if !tun_routed && options.enable_upnp {
+                    Some(
+                        map_udp_port_with_renewal(local_port, 3600, Duration::from_millis(600))
+                            .await,
+                    )
+                } else {
+                    None
+                };
+                let pre_mapped_upnp = port_map_guard.as_ref().and_then(|g| g.mapped_addr());
                 let (nat_profile, udp_rtt) = if tun_routed {
                     (
                         NatProfile {
                             mapping: NatMappingKind::Unknown,
                             public_v4: None,
-                            public_v6: None,
-                            upnp_mapped_v4: None,
-                            lan_addrs: gather_lan_candidates(local_port),
+                            public_v6: if options.enable_ipv6 {
+                                gather_global_ipv6_candidate(local_port)
+                            } else {
+                                None
+                            },
+                            upnp_mapped_v4: pre_mapped_upnp,
+                            lan_addrs: gather_lan_candidates(local_port)
+                                .into_iter()
+                                .filter(|a| options.enable_ipv6 || a.is_ipv4())
+                                .collect(),
                         },
                         None,
                     )
                 } else {
-                    probe_nat_profile(&socket, node.addr, stun_alt, local_port).await
+                    probe_nat_profile_with_options(
+                        &socket,
+                        node.addr,
+                        node.stun_alt_addr(),
+                        secondary_stun_addr,
+                        local_port,
+                        options,
+                        pre_mapped_upnp,
+                    )
+                    .await
                 };
                 if idx == 0 {
                     *nat_out.write() = format!("{:?}", nat_profile.mapping);
@@ -2950,6 +3632,8 @@ pub async fn accept_incoming_p2p_session_multi_node(
                     node_id = %node.node_id,
                     signal_addr = %node.addr,
                     observed_public_addr = %obs_addr,
+                    nat_mapping = ?nat_profile.mapping,
+                    upnp_mapped = ?nat_profile.upnp_mapped_v4,
                     primary = (idx == 0),
                     via_ws_bridge = ws_bridge.is_some(),
                     "Host registered and listening for incoming P2P sessions"
@@ -2962,7 +3646,7 @@ pub async fn accept_incoming_p2p_session_multi_node(
                     );
                 }
 
-                match accept_incoming_p2p_session_with_keepalive(
+                match accept_incoming_p2p_session_with_options(
                     Arc::clone(&socket),
                     effective_server_addr,
                     &sk,
@@ -2976,6 +3660,8 @@ pub async fn accept_incoming_p2p_session_multi_node(
                     Some(nat_profile),
                     group_hash,
                     ws_bridge,
+                    port_map_guard,
+                    options,
                 )
                 .await
                 {
@@ -3001,12 +3687,62 @@ pub async fn accept_incoming_p2p_session_multi_node(
     }
 }
 
-/// Host-side: accepts one incoming `WakeAndPunch` (or `PeerRelayReady`) on a registered UDP socket,
-/// periodically refreshing `RegisterPeer` every 30s to prevent server TTL eviction and optionally
-/// servicing blind `PeerRelay` slots (`PeerRelaySlotPrepare` + `0x52` packets) while idle.
+/// Host-side multi-node listener (backwards-compatible wrapper with default IPv6/UPnP options).
+#[allow(clippy::too_many_arguments)]
+pub async fn accept_incoming_p2p_session_multi_node(
+    nodes: &[DiscoveredSignalNode],
+    host_sk: &SigningKey,
+    host_device_id: &str,
+    group_hash: Option<[u8; 32]>,
+    enable_peer_relay: bool,
+    nat_kind_shared: Arc<RwLock<String>>,
+    observed_public_addr: Arc<RwLock<Option<String>>>,
+) -> Result<(EncryptedUdpPeerSession, DiscoveredSignalNode, SocketAddr), String> {
+    accept_incoming_p2p_session_multi_node_with_options(
+        nodes,
+        host_sk,
+        host_device_id,
+        group_hash,
+        enable_peer_relay,
+        P2pNetworkOptions::default(),
+        nat_kind_shared,
+        observed_public_addr,
+    )
+    .await
+}
+
+/// Host-side: accepts one incoming `WakeAndPunch` (or `PeerRelayReady`) on a registered UDP socket.
 #[allow(clippy::too_many_arguments)]
 pub async fn accept_incoming_p2p_session_with_keepalive(
     socket: Arc<UdpSocket>,
+    server_addr: SocketAddr,
+    host_sk: &SigningKey,
+    host_device_id: &str,
+    host_cert: HostCertificateWire,
+    peer_relay: Option<Arc<BlindPeerRelayNode>>,
+    nat_profile: Option<NatProfile>,
+    group_hash: Option<[u8; 32]>,
+    ws_bridge: Option<Arc<LocalWsUdpBridge>>,
+) -> Result<EncryptedUdpPeerSession, String> {
+    accept_incoming_p2p_session_with_options(
+        socket,
+        server_addr,
+        host_sk,
+        host_device_id,
+        host_cert,
+        peer_relay,
+        nat_profile,
+        group_hash,
+        ws_bridge,
+        None,
+        P2pNetworkOptions::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn accept_incoming_p2p_session_with_options(
+    mut socket: Arc<UdpSocket>,
     server_addr: SocketAddr,
     host_sk: &SigningKey,
     host_device_id: &str,
@@ -3015,12 +3751,18 @@ pub async fn accept_incoming_p2p_session_with_keepalive(
     nat_profile: Option<NatProfile>,
     group_hash: Option<[u8; 32]>,
     ws_bridge: Option<Arc<LocalWsUdpBridge>>,
+    port_map_guard: Option<PortMapLeaseGuard>,
+    options: P2pNetworkOptions,
 ) -> Result<EncryptedUdpPeerSession, String> {
     let mut buf = vec![0u8; 65_536];
     let mut refresh_tick = tokio::time::interval(Duration::from_secs(30));
     refresh_tick.tick().await;
     let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
     let peer_relay_assist = peer_relay.is_some() && ws_bridge.is_none();
+    let normalized_server = normalize_socket_addr(server_addr);
+    let my_nat_mapping = nat_profile
+        .as_ref()
+        .map_or(NatMappingKind::Unknown, |p| p.mapping);
 
     let (session_id, peer_device_id, requested_mode, controller_profile) = loop {
         tokio::select! {
@@ -3031,13 +3773,25 @@ pub async fn accept_incoming_p2p_session_with_keepalive(
                     return Err("WebSocket signaling bridge closed".into());
                 }
                 let now = now_unix();
-                let profile = nat_profile.clone().unwrap_or_else(|| NatProfile {
-                    mapping: NatMappingKind::EndpointIndependent,
+                let mut profile = nat_profile.clone().unwrap_or_else(|| NatProfile {
+                    mapping: NatMappingKind::Unknown,
                     public_v4: None,
-                    public_v6: None,
+                    public_v6: if options.enable_ipv6 {
+                        gather_global_ipv6_candidate(local_port)
+                    } else {
+                        None
+                    },
                     upnp_mapped_v4: None,
-                    lan_addrs: gather_lan_candidates(local_port),
+                    lan_addrs: gather_lan_candidates(local_port)
+                        .into_iter()
+                        .filter(|a| options.enable_ipv6 || a.is_ipv4())
+                        .collect(),
                 });
+                if let Some(ref guard) = port_map_guard
+                    && let Some(fresh_upnp) = guard.mapped_addr()
+                {
+                    profile.upnp_mapped_v4 = Some(fresh_upnp);
+                }
                 let reg = SignalEnvelope::RegisterPeer {
                     device_id: host_device_id.to_owned(),
                     identity_pubkey: host_sk.verifying_key().to_bytes(),
@@ -3049,10 +3803,10 @@ pub async fn accept_incoming_p2p_session_with_keepalive(
                     group_hash,
                 };
                 if let Ok(bytes) = encode_frame(&reg) {
-                    let _ = socket.send_to(&bytes, server_addr).await;
+                    let _ = send_to_compat(&socket, &bytes, server_addr).await;
                 }
             }
-            recv_res = socket.recv_from(&mut buf) => {
+            recv_res = recv_from_compat(&socket, &mut buf) => {
                 let (n, src) = match recv_res {
                     Ok(v) => v,
                     Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
@@ -3064,11 +3818,11 @@ pub async fn accept_incoming_p2p_session_with_keepalive(
                     && let Some(relay) = &peer_relay
                 {
                     if let Some((dst, out)) = relay.route_datagram(src, raw, now_unix()) {
-                        let _ = socket.send_to(&out, dst).await;
+                        let _ = send_to_compat(&socket, &out, dst).await;
                     }
                     continue;
                 }
-                if src != server_addr {
+                if src != normalized_server {
                     continue;
                 }
                 if let Ok((env, _)) = decode_frame::<SignalEnvelope>(raw) {
@@ -3103,21 +3857,27 @@ pub async fn accept_incoming_p2p_session_with_keepalive(
     };
 
     let punch_start = Instant::now();
-    let path = match requested_mode {
-        ConnectionMode::PeerRelay => wait_for_host_relay(&socket, server_addr, session_id).await?,
+    let mut path = match requested_mode {
+        ConnectionMode::PeerRelay | ConnectionMode::ForceRelay => {
+            wait_for_host_relay(&socket, server_addr, session_id).await?
+        }
         ConnectionMode::ForceDirect => {
-            let peer_addr = punch_direct(
+            let outcome = punch_direct_for_pair(
                 Arc::clone(&socket),
                 session_id,
                 host_device_id.to_owned(),
+                my_nat_mapping,
                 &controller_profile,
                 Duration::from_secs(4),
+                true,
+                options,
             )
             .await?;
-            P2pTransportPath::DirectUdp(peer_addr)
+            socket = outcome.socket;
+            P2pTransportPath::DirectUdp(outcome.peer_addr)
         }
         ConnectionMode::Auto => {
-            let candidates = direct_candidates(&controller_profile);
+            let candidates = direct_l0_to_l3_candidates(&controller_profile, options.enable_ipv6);
             let punch_budget = auto_punch_budget(&controller_profile);
             punch_or_accept_host_relay(
                 Arc::clone(&socket),
@@ -3136,7 +3896,6 @@ pub async fn accept_incoming_p2p_session_with_keepalive(
     // controller abandons a one-sided direct punch, PeerRelayReady arrives here and
     // the same SignedHello moves onto the relay instead of dying on the direct path.
     let (responder, hello) = HostHandshake::begin(host_sk, host_cert, None);
-    let mut path = path;
     let hello_deadline = Instant::now() + Duration::from_secs(8);
     loop {
         if Instant::now() >= hello_deadline {
@@ -3154,7 +3913,11 @@ pub async fn accept_incoming_p2p_session_with_keepalive(
                 } else {
                     ws_bridge
                 };
-                return Ok(EncryptedUdpPeerSession {
+                let relay_tag_opt = match path {
+                    P2pTransportPath::BlindRelay { session_tag, .. } => Some(session_tag),
+                    P2pTransportPath::DirectUdp(_) => None,
+                };
+                let mut session = EncryptedUdpPeerSession {
                     session_id,
                     local_device_id: host_device_id.to_owned(),
                     peer_device_id: if verified_client_id.is_empty() {
@@ -3177,7 +3940,26 @@ pub async fn accept_incoming_p2p_session_with_keepalive(
                     sent_cache: SentChunkRing::default(),
                     pending_kx_reply: None,
                     _ws_bridge: keep_ws_bridge,
-                });
+                    _port_map_guard: port_map_guard,
+                    upgrade_ping_task: None,
+                    hard_upgrade_rx: None,
+                    relay_release_ctx: None,
+                    draining_relay: None,
+                    upgraded_to_direct: false,
+                    last_upgrade_duration_ms: None,
+                };
+                if requested_mode == ConnectionMode::Auto
+                    && let Some(relay_session_tag) = relay_tag_opt
+                {
+                    session.start_background_direct_upgrade(DirectUpgradeConfig {
+                        server_addr,
+                        my_nat_mapping,
+                        peer_profile: controller_profile,
+                        options,
+                        relay_session_tag,
+                    });
+                }
+                return Ok(session);
             }
             Ok(HostHandshakeStep::SwitchedToRelay(relay_path)) => {
                 tracing::info!(
@@ -3570,12 +4352,13 @@ async fn recv_host_handshake_step(
 ) -> Result<HostHandshakeStep, String> {
     let mut buf = vec![0u8; 65_536];
     let deadline = Instant::now() + timeout;
+    let normalized_server = normalize_socket_addr(server_addr);
     loop {
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             return Err("E2EE handshake timed out".into());
         }
-        let (n, src) = match tokio::time::timeout(rem, socket.recv_from(&mut buf))
+        let (n, src) = match tokio::time::timeout(rem, recv_from_compat(socket, &mut buf))
             .await
             .map_err(|_| "E2EE handshake timed out".to_owned())?
         {
@@ -3584,7 +4367,7 @@ async fn recv_host_handshake_step(
             Err(e) => return Err(e.to_string()),
         };
         let raw = &buf[..n];
-        if src == server_addr
+        if src == normalized_server
             && matches!(path, P2pTransportPath::DirectUdp(_))
             && let Ok((
                 SignalEnvelope::PeerRelayReady {
@@ -3597,8 +4380,9 @@ async fn recv_host_handshake_step(
             )) = decode_frame::<SignalEnvelope>(raw)
             && sid == session_id
         {
+            let relay_addr = normalize_socket_addr(relay_addr);
             let prime = encode_blind_relay_packet(&session_tag, b"prime-host");
-            let _ = socket.send_to(&prime, relay_addr).await;
+            let _ = send_to_compat(socket, &prime, relay_addr).await;
             return Ok(HostHandshakeStep::SwitchedToRelay(
                 P2pTransportPath::BlindRelay {
                     relay_addr,
@@ -3625,7 +4409,7 @@ async fn recv_host_handshake_step(
                 sent_at_us,
             };
             if let Ok(b) = encode_frame(&pong) {
-                let _ = socket.send_to(&b, src).await;
+                let _ = send_to_compat(socket, &b, src).await;
             }
             continue;
         }
@@ -4098,6 +4882,13 @@ mod auth_tests {
             sent_cache: SentChunkRing::default(),
             pending_kx_reply: None,
             _ws_bridge: None,
+            _port_map_guard: None,
+            upgrade_ping_task: None,
+            hard_upgrade_rx: None,
+            relay_release_ctx: None,
+            draining_relay: None,
+            upgraded_to_direct: false,
+            last_upgrade_duration_ms: None,
         };
         let mut client = EncryptedUdpPeerSession {
             session_id: host.session_id,
@@ -4115,6 +4906,13 @@ mod auth_tests {
             sent_cache: SentChunkRing::default(),
             pending_kx_reply: None,
             _ws_bridge: None,
+            _port_map_guard: None,
+            upgrade_ping_task: None,
+            hard_upgrade_rx: None,
+            relay_release_ctx: None,
+            draining_relay: None,
+            upgraded_to_direct: false,
+            last_upgrade_duration_ms: None,
         };
 
         // Inject an unauthenticated stray packet (matching DIRECT_E2EE_MAGIC) before valid video chunks.
@@ -4192,6 +4990,13 @@ mod auth_tests {
             sent_cache: SentChunkRing::default(),
             pending_kx_reply: None,
             _ws_bridge: None,
+            _port_map_guard: None,
+            upgrade_ping_task: None,
+            hard_upgrade_rx: None,
+            relay_release_ctx: None,
+            draining_relay: None,
+            upgraded_to_direct: false,
+            last_upgrade_duration_ms: None,
         };
         let client = EncryptedUdpPeerSession {
             session_id: sid,
@@ -4209,6 +5014,13 @@ mod auth_tests {
             sent_cache: SentChunkRing::default(),
             pending_kx_reply: None,
             _ws_bridge: None,
+            _port_map_guard: None,
+            upgrade_ping_task: None,
+            hard_upgrade_rx: None,
+            relay_release_ctx: None,
+            draining_relay: None,
+            upgraded_to_direct: false,
+            last_upgrade_duration_ms: None,
         };
         (host, client)
     }
@@ -4589,5 +5401,238 @@ mod fec_tests {
             elapsed < Duration::from_millis(500),
             "NACK recovery took too long: {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn three_endpoint_nat_probe_classifies_linear_and_avoids_single_port_false_eim() {
+        let s1 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let s2 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let s3 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let a1 = s1.local_addr().unwrap();
+        let a2 = s2.local_addr().unwrap();
+        let a3 = s3.local_addr().unwrap();
+
+        let spawn_stun = |sock: Arc<UdpSocket>, reported_port: u16| {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                while let Ok((n, src)) = sock.recv_from(&mut buf).await {
+                    if let Ok((SignalEnvelope::StunEchoRequest { tx_id, sent_at_us }, _)) =
+                        decode_frame::<SignalEnvelope>(&buf[..n])
+                    {
+                        let reply = SignalEnvelope::StunEchoResponse {
+                            tx_id,
+                            sent_at_us,
+                            observed_addr: SocketAddr::from(([203, 0, 113, 55], reported_port)),
+                            telemetry: omnidesk_proto::NodeTelemetry::default(),
+                        };
+                        let _ = sock.send_to(&encode_frame(&reply).unwrap(), src).await;
+                    }
+                }
+            })
+        };
+
+        let t1 = spawn_stun(s1, 41000);
+        let t2 = spawn_stun(s2, 41002);
+        let t3 = spawn_stun(s3, 41004);
+
+        let client_sock = bind_dual_stack_udp_socket(true, 0).expect("dual-stack bind");
+        let local_port = client_sock.local_addr().unwrap().port();
+        let opts = P2pNetworkOptions {
+            enable_ipv6: true,
+            enable_upnp: false,
+        };
+
+        // 1. Single-port observation must report `Unknown` (never falsely assume `EndpointIndependent`)
+        let (single_prof, rtt_single) =
+            probe_nat_profile_with_options(&client_sock, a1, None, None, local_port, opts, None)
+                .await;
+        assert!(rtt_single.is_some());
+        assert_eq!(single_prof.mapping, NatMappingKind::Unknown);
+
+        // 2. 3-endpoint RFC 5780 probe classifies AddressDependentLinear { delta: 2 } accurately
+        let (tri_prof, rtt_tri) = probe_nat_profile_with_options(
+            &client_sock,
+            a1,
+            Some(a2),
+            Some(a3),
+            local_port,
+            opts,
+            Some("203.0.113.55:49999".parse().unwrap()),
+        )
+        .await;
+        assert!(rtt_tri.is_some());
+        assert_eq!(
+            tri_prof.mapping,
+            NatMappingKind::AddressDependentLinear { delta: 2 }
+        );
+        assert_eq!(
+            tri_prof.upnp_mapped_v4,
+            Some("203.0.113.55:49999".parse().unwrap())
+        );
+
+        t1.abort();
+        t2.abort();
+        t3.abort();
+    }
+
+    #[tokio::test]
+    async fn background_direct_upgrade_switches_from_relay_to_p2p_under_50ms_and_releases_slot() {
+        let (mut host, mut client) = EncryptedUdpPeerSession::establish_loopback_pair()
+            .await
+            .expect("pair");
+        let host_direct_addr = host.local_socket_addr().unwrap();
+        let client_direct_addr = client.local_socket_addr().unwrap();
+        let session_tag = [0x7Eu8; 16];
+
+        // Mock relay + signaling server recording PeerRelayRelease
+        let relay_srv = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let relay_addr = relay_srv.local_addr().unwrap();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<[u8; 16]>();
+        let srv_sock = Arc::clone(&relay_srv);
+        let srv_task = tokio::spawn(async move {
+            let mut release_tx = Some(release_tx);
+            let mut leg_a: Option<SocketAddr> = None;
+            let mut leg_b: Option<SocketAddr> = None;
+            let mut buf = vec![0u8; 65_536];
+            loop {
+                let Ok((n, src)) = srv_sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let raw = &buf[..n];
+                if raw.first() == Some(&PEER_RELAY_MAGIC)
+                    && let Ok((tag, _)) = decode_blind_relay_packet(raw)
+                    && tag == session_tag
+                {
+                    if leg_a.is_none() || leg_a == Some(src) {
+                        leg_a = Some(src);
+                        if let Some(b) = leg_b {
+                            let _ = srv_sock.send_to(raw, b).await;
+                        }
+                    } else if leg_b.is_none() || leg_b == Some(src) {
+                        leg_b = Some(src);
+                        if let Some(a) = leg_a {
+                            let _ = srv_sock.send_to(raw, a).await;
+                        }
+                    }
+                    continue;
+                }
+                if let Ok((
+                    SignalEnvelope::PeerRelayRelease {
+                        session_tag: rel_tag,
+                        ..
+                    },
+                    _,
+                )) = decode_frame::<SignalEnvelope>(raw)
+                    && let Some(tx) = release_tx.take()
+                {
+                    let _ = tx.send(rel_tag);
+                }
+            }
+        });
+
+        // Start both ends on BlindRelay (simulating Auto 800ms race instant relay fallback)
+        host.path = P2pTransportPath::BlindRelay {
+            relay_addr,
+            session_tag,
+        };
+        client.path = P2pTransportPath::BlindRelay {
+            relay_addr,
+            session_tag,
+        };
+        let prime = encode_blind_relay_packet(&session_tag, b"prime");
+        send_to_compat(&host.socket, &prime, relay_addr)
+            .await
+            .unwrap();
+        send_to_compat(&client.socket, &prime, relay_addr)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Verify live E2EE messaging works over BlindRelay first
+        host.send_message(&SessionMessage::ClipboardText {
+            text: "via-relay".into(),
+        })
+        .await
+        .unwrap();
+        let rx_relay = client.recv_message(Duration::from_secs(1)).await.unwrap();
+        assert_eq!(
+            rx_relay,
+            SessionMessage::ClipboardText {
+                text: "via-relay".into()
+            }
+        );
+
+        // Now enable background direct upgrade on both peers!
+        // Note: on loopback, filter_direct_punch_candidates filters 127.0.0.1, so we feed a direct
+        // DiscoPacket::Ping + AEAD upgrade directly or start with non-loopback LAN candidates;
+        // let's exercise the real `complete_direct_upgrade` via in-band Disco Ping/Pong + AEAD!
+        host.relay_release_ctx = Some((relay_addr, session_tag));
+        client.relay_release_ctx = Some((relay_addr, session_tag));
+        let ping = encode_frame(&DiscoPacket::Ping {
+            tx_id: [0x55; 12],
+            session_id: host.session_id,
+            sender_device_id: client.local_device_id.clone(),
+            sent_at_us: 1_000,
+        })
+        .unwrap();
+        send_to_compat(&client.socket, &ping, host_direct_addr)
+            .await
+            .unwrap();
+
+        let host_task = tokio::spawn(async move {
+            // Host receives Ping (answers Pong), then receives client's direct AEAD message and upgrades!
+            let m = host.recv_message(Duration::from_secs(2)).await.unwrap();
+            assert_eq!(
+                m,
+                SessionMessage::ClipboardText {
+                    text: "after-upgrade-direct".into()
+                }
+            );
+            assert!(matches!(host.path, P2pTransportPath::DirectUdp(_)));
+            assert!(host.is_upgraded_to_direct());
+            assert!(host.last_upgrade_duration_ms().unwrap_or(999) < 50);
+            host.send_message(&SessionMessage::ClipboardText {
+                text: "host-direct-ack".into(),
+            })
+            .await
+            .unwrap();
+            host
+        });
+
+        // Client keeps pumping `recv_message` briefly to catch Pong & upgrade, then sends direct message!
+        let _ = client.recv_message(Duration::from_millis(120)).await;
+        assert!(
+            matches!(client.path, P2pTransportPath::DirectUdp(addr) if addr.port() == host_direct_addr.port()),
+            "client should upgrade to DirectUdp, got {:?}",
+            client.path
+        );
+        assert!(client.is_upgraded_to_direct());
+        assert!(client.last_upgrade_duration_ms().unwrap_or(999) < 50);
+
+        client
+            .send_message(&SessionMessage::ClipboardText {
+                text: "after-upgrade-direct".into(),
+            })
+            .await
+            .unwrap();
+        let ack = client.recv_message(Duration::from_secs(2)).await.unwrap();
+        assert_eq!(
+            ack,
+            SessionMessage::ClipboardText {
+                text: "host-direct-ack".into()
+            }
+        );
+
+        let host_done = host_task.await.unwrap();
+        assert!(
+            matches!(host_done.path, P2pTransportPath::DirectUdp(addr) if addr.port() == client_direct_addr.port())
+        );
+
+        let released_tag = tokio::time::timeout(Duration::from_secs(1), release_rx)
+            .await
+            .expect("server must receive PeerRelayRelease")
+            .unwrap();
+        assert_eq!(released_tag, session_tag);
+        srv_task.abort();
     }
 }

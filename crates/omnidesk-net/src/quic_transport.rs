@@ -110,6 +110,13 @@ pub struct QuicDualPlaneEndpoint {
 impl QuicDualPlaneEndpoint {
     /// Creates a QUIC server/host endpoint with a fresh ephemeral self-signed certificate.
     pub fn bind_host(bind_addr: SocketAddr) -> Result<Self, String> {
+        let std_sock = std::net::UdpSocket::bind(bind_addr).map_err(|e| e.to_string())?;
+        Self::bind_host_with_socket(std_sock)
+    }
+
+    /// Creates a QUIC server/host endpoint adopting an already-bound UDP socket
+    /// (e.g., a dual-stack socket or a winning Birthday-Paradox hard-side socket).
+    pub fn bind_host_with_socket(std_sock: std::net::UdpSocket) -> Result<Self, String> {
         let cert = rcgen::generate_simple_self_signed(vec!["omnidesk.peer".to_owned()])
             .map_err(|e| format!("rcgen self-signed cert failed: {e}"))?;
         let cert_der = CertificateDer::from(cert.cert.der().to_vec());
@@ -130,7 +137,15 @@ impl QuicDualPlaneEndpoint {
         let mut server_cfg = ServerConfig::with_crypto(Arc::new(quic_server));
         server_cfg.transport_config(build_transport_config());
 
-        let endpoint = Endpoint::server(server_cfg, bind_addr).map_err(|e| e.to_string())?;
+        let runtime =
+            quinn::default_runtime().ok_or_else(|| "no async runtime for QUIC".to_owned())?;
+        let endpoint = Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(server_cfg),
+            std_sock,
+            runtime,
+        )
+        .map_err(|e| e.to_string())?;
         Ok(Self {
             endpoint,
             cert_fingerprint,
@@ -140,6 +155,16 @@ impl QuicDualPlaneEndpoint {
     /// Creates a QUIC client/controller endpoint pinning `expected_fingerprint` (from `SignedHello`).
     pub fn bind_client(
         bind_addr: SocketAddr,
+        expected_fingerprint: Option<[u8; 32]>,
+    ) -> Result<Self, String> {
+        let std_sock = std::net::UdpSocket::bind(bind_addr).map_err(|e| e.to_string())?;
+        Self::bind_client_with_socket(std_sock, expected_fingerprint)
+    }
+
+    /// Creates a QUIC client/controller endpoint adopting an already-bound UDP socket
+    /// (e.g., a dual-stack socket or a winning Birthday-Paradox hard-side socket).
+    pub fn bind_client_with_socket(
+        std_sock: std::net::UdpSocket,
         expected_fingerprint: Option<[u8; 32]>,
     ) -> Result<Self, String> {
         #[allow(deprecated)]
@@ -158,7 +183,10 @@ impl QuicDualPlaneEndpoint {
         let mut client_cfg = ClientConfig::new(Arc::new(quic_client));
         client_cfg.transport_config(build_transport_config());
 
-        let mut endpoint = Endpoint::client(bind_addr).map_err(|e| e.to_string())?;
+        let runtime =
+            quinn::default_runtime().ok_or_else(|| "no async runtime for QUIC".to_owned())?;
+        let mut endpoint = Endpoint::new(quinn::EndpointConfig::default(), None, std_sock, runtime)
+            .map_err(|e| e.to_string())?;
         endpoint.set_default_client_config(client_cfg);
         Ok(Self {
             endpoint,
@@ -178,6 +206,12 @@ impl QuicDualPlaneEndpoint {
     /// Performs zero-drop QUIC connection migration onto a new OS UDP socket (e.g., Wi-Fi -> 5G).
     pub fn migrate_socket(&self, new_bind_addr: SocketAddr) -> Result<SocketAddr, String> {
         let std_sock = std::net::UdpSocket::bind(new_bind_addr).map_err(|e| e.to_string())?;
+        self.migrate_to_socket(std_sock)
+    }
+
+    /// Performs zero-drop QUIC connection migration onto an already-bound UDP socket
+    /// (e.g., a winning Hard-side Birthday-Paradox socket after background P2P punch succeeds).
+    pub fn migrate_to_socket(&self, std_sock: std::net::UdpSocket) -> Result<SocketAddr, String> {
         let bound = std_sock.local_addr().map_err(|e| e.to_string())?;
         self.endpoint.rebind(std_sock).map_err(|e| e.to_string())?;
         Ok(bound)

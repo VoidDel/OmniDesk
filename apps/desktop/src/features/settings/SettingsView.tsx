@@ -72,6 +72,7 @@ function GeneralSettings() {
               ['auto', t('connect.mode.auto')],
               ['force_direct', t('connect.mode.forceDirect')],
               ['peer_relay', t('connect.mode.peerRelay')],
+              ['force_relay', t('connect.mode.forceRelay')],
             ]}
           />
         </SettingRow>

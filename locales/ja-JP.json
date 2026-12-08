@@ -63,7 +63,8 @@
     "mode": {
       "auto": "自動",
       "forceDirect": "直接のみ",
-      "peerRelay": "リレーのみ"
+      "peerRelay": "リレーのみ",
+      "forceRelay": "強制クラウドリレー (VIP)"
     },
     "toast": {
       "ssh": "{{target}} のターミナルを開いています",

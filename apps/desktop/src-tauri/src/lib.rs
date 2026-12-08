@@ -24,9 +24,8 @@ use omnidesk_media::{
 use omnidesk_net::{
     BulkBurstPacer, BulkUdpLane, BulkUdpRouteKind, ConsoleNetClient, DaemonIpcRequest,
     DaemonIpcResponse, EncryptedUdpPeerSession, NodeScheduler, P2pTransportPath,
-    authenticate_client_session, connect_to_remote_host_across_nodes, load_or_generate_access_code,
-    load_or_generate_device_identity, local_ip_facing_peer, plan_dual_plane_routes,
-    probe_nat_profile, resolve_peer_bulk_addr, send_daemon_ipc_request,
+    authenticate_client_session, load_or_generate_access_code, load_or_generate_device_identity,
+    local_ip_facing_peer, plan_dual_plane_routes, resolve_peer_bulk_addr, send_daemon_ipc_request,
 };
 use omnidesk_privacy::{PrivacyManager, PrivacyState};
 use omnidesk_proto::{
@@ -1013,18 +1012,32 @@ async fn get_network_status(
                 .as_ref()
                 .map(|(home, _, _)| home.node_id.clone());
 
+            let net_opts = {
+                let net = &state.settings.read().network;
+                omnidesk_net::P2pNetworkOptions {
+                    enable_ipv6: net.enable_ipv6,
+                    enable_upnp: net.enable_upnp,
+                }
+            };
             if let Some((home, backup, _)) = &selected_and_probes
-                && let Ok(sock) = tokio::net::UdpSocket::bind("0.0.0.0:0").await
+                && let Ok(sock) = omnidesk_net::bind_dual_stack_udp_socket(net_opts.enable_ipv6, 0)
             {
                 let local_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
-                let alt_addr = home
-                    .stun_alt_addr()
-                    .or_else(|| backup.as_ref().map(|b| b.addr));
-                let (profile, _) = probe_nat_profile(&sock, home.addr, alt_addr, local_port).await;
+                let (profile, _) = omnidesk_net::probe_nat_profile_with_options(
+                    &sock,
+                    home.addr,
+                    home.stun_alt_addr(),
+                    backup.as_ref().map(|b| b.addr),
+                    local_port,
+                    net_opts,
+                    None,
+                )
+                .await;
                 nat_kind = format!("{:?}", profile.mapping).to_lowercase();
                 observed_addr = profile
                     .public_v4
                     .or(profile.public_v6)
+                    .or(profile.upnp_mapped_v4)
                     .map(|a| a.to_string());
             }
 
@@ -1248,6 +1261,8 @@ async fn save_settings(
         require_manual_consent: None,
         access_code_mode: Some(settings.security.access_code_mode.clone()),
         temp_code_rotation: Some(settings.security.temp_code_rotation.clone()),
+        enable_ipv6: Some(settings.network.enable_ipv6),
+        enable_upnp: Some(settings.network.enable_upnp),
     })
     .await;
     material::apply(&app, &settings);
@@ -1496,14 +1511,23 @@ async fn establish_remote_session_internal(
         &probes,
         preferred_node_id.as_deref(),
     );
-    let preferred_mode =
-        connection_mode.unwrap_or_else(|| state.settings.read().network.connection_mode);
-    let (mut p2p, node) = match connect_to_remote_host_across_nodes(
+    let (preferred_mode, net_options) = {
+        let net = &state.settings.read().network;
+        (
+            connection_mode.unwrap_or(net.connection_mode),
+            omnidesk_net::P2pNetworkOptions {
+                enable_ipv6: net.enable_ipv6,
+                enable_upnp: net.enable_upnp,
+            },
+        )
+    };
+    let (mut p2p, node) = match omnidesk_net::connect_to_remote_host_across_nodes_with_options(
         &candidate_nodes,
         &sk,
         &clean_target,
         group_hash,
         preferred_mode,
+        net_options,
     )
     .await
     {
@@ -1516,12 +1540,13 @@ async fn establish_remote_session_internal(
                 "Target reported offline; retrying once after host re-registration window"
             );
             tokio::time::sleep(Duration::from_millis(3000)).await;
-            connect_to_remote_host_across_nodes(
+            omnidesk_net::connect_to_remote_host_across_nodes_with_options(
                 &candidate_nodes,
                 &sk,
                 &clean_target,
                 group_hash,
                 preferred_mode,
+                net_options,
             )
             .await?
         }

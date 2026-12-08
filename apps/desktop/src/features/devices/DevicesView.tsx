@@ -182,9 +182,11 @@ export function DevicesView() {
   const currentModeLabel =
     mode === 'force_direct'
       ? t('connect.mode.forceDirect')
-      : mode === 'peer_relay'
-        ? t('connect.mode.peerRelay')
-        : t('connect.mode.auto');
+      : mode === 'force_relay'
+        ? t('connect.mode.forceRelay')
+        : mode === 'peer_relay'
+          ? t('connect.mode.peerRelay')
+          : t('connect.mode.auto');
 
   const openRouteContextMenu = (
     ev: ReactMouseEvent<HTMLElement>,
@@ -199,6 +201,7 @@ export function DevicesView() {
       items: [
         { label: '直连', icon: 'link', disabled, run: () => onSelect('force_direct') },
         { label: '中转', icon: 'globe', disabled, run: () => onSelect('peer_relay') },
+        { label: '云中继 (VIP)', icon: 'shield', disabled, run: () => onSelect('force_relay') },
         { separator: true },
         {
           label: `跟随设置（${currentModeLabel}）`,
