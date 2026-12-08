@@ -1606,8 +1606,8 @@ impl EncryptedUdpPeerSession {
             .min(total);
         let mut out = Vec::new();
         if groups == 0 {
-            for i in 0..safe_limit {
-                if entry.slots[i].is_none() {
+            for (i, slot) in entry.slots.iter().enumerate().take(safe_limit) {
+                if slot.is_none() {
                     out.push(i as u16);
                     if out.len() >= NACK_MAX_INDICES_PER_PKT {
                         break;

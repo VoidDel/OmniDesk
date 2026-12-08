@@ -309,77 +309,237 @@ unsafe fn convert_row_pair_to_nv12_uv_avx2<const BGRX: bool>(
     cx
 }
 
-/// Converts packed RGBA8 into planar I420 (8-bit 4:2:0, BT.601 studio swing).
-/// Odd dimensions are transparently edge-padded to even dimensions.
-pub fn rgba_to_i420(rgba: &[u8], width: u32, height: u32) -> Result<I420Frame, String> {
-    validate_rgba_len(rgba, width, height)?;
-
-    let (ew, eh, owned);
-    let src = if width.is_multiple_of(2) && height.is_multiple_of(2) {
-        ew = width;
-        eh = height;
-        rgba
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn convert_row_pair_to_i420_uv_avx2<const BGRX: bool>(
+    row0: &[u8],
+    row1: &[u8],
+    interior_cx: usize,
+    u_row: &mut [u8],
+    v_row: &mut [u8],
+) -> usize {
+    use std::arch::x86_64::*;
+    let shuf_uv = if BGRX {
+        _mm256_setr_epi8(
+            2, 6, 1, 5, 0, 4, -1, -1, 10, 14, 9, 13, 8, 12, -1, -1, 2, 6, 1, 5, 0, 4, -1, -1, 10,
+            14, 9, 13, 8, 12, -1, -1,
+        )
     } else {
-        let (pw, ph, buf) = pad_rgba_to_multiple(rgba, width, height, 2);
-        ew = pw;
-        eh = ph;
-        owned = buf;
-        &owned
+        _mm256_setr_epi8(
+            0, 4, 1, 5, 2, 6, -1, -1, 8, 12, 9, 13, 10, 14, -1, -1, 0, 4, 1, 5, 2, 6, -1, -1, 8,
+            12, 9, 13, 10, 14, -1, -1,
+        )
     };
+    let ones = _mm256_set1_epi8(1);
+    let round2 = _mm256_set1_epi16(2);
+    let word3_one = _mm256_setr_epi16(0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1);
+    let weights_u = _mm256_setr_epi16(
+        -38, -74, 112, 128, -38, -74, 112, 128, -38, -74, 112, 128, -38, -74, 112, 128,
+    );
+    let weights_v = _mm256_setr_epi16(
+        112, -94, -18, 128, 112, -94, -18, 128, 112, -94, -18, 128, 112, -94, -18, 128,
+    );
+    let off128 = _mm256_set1_epi32(128);
 
+    let mut cx = 0usize;
+    while cx + 4 <= interior_cx {
+        let byte_off = cx * 8;
+        let v0 = unsafe { _mm256_loadu_si256(row0.as_ptr().add(byte_off).cast::<__m256i>()) };
+        let v1 = unsafe { _mm256_loadu_si256(row1.as_ptr().add(byte_off).cast::<__m256i>()) };
+        let s0 = _mm256_maddubs_epi16(_mm256_shuffle_epi8(v0, shuf_uv), ones);
+        let s1 = _mm256_maddubs_epi16(_mm256_shuffle_epi8(v1, shuf_uv), ones);
+        let avg = _mm256_srli_epi16(_mm256_add_epi16(_mm256_add_epi16(s0, s1), round2), 2);
+        let rg_b1 = _mm256_or_si256(avg, word3_one);
+        let u_pairs = _mm256_madd_epi16(rg_b1, weights_u);
+        let v_pairs = _mm256_madd_epi16(rg_b1, weights_v);
+        let uv32 = _mm256_add_epi32(
+            _mm256_srai_epi32(_mm256_hadd_epi32(u_pairs, v_pairs), 8),
+            off128,
+        );
+        // lo = [U0, U1, V0, V1], hi = [U2, U3, V2, V3]
+        let lo = _mm256_castsi256_si128(uv32);
+        let hi = _mm256_extracti128_si256(uv32, 1);
+        let p16 = _mm_packs_epi32(lo, hi);
+        // Group [U0,U1, U2,U3, V0,V1, V2,V3] via 32-bit dword shuffle 0xD8
+        let grouped16 = _mm_shuffle_epi32(p16, 0xD8);
+        let p8 = _mm_packus_epi16(grouped16, grouped16);
+        unsafe {
+            u_row
+                .as_mut_ptr()
+                .add(cx)
+                .cast::<i32>()
+                .write_unaligned(_mm_cvtsi128_si32(p8));
+            v_row
+                .as_mut_ptr()
+                .add(cx)
+                .cast::<i32>()
+                .write_unaligned(_mm_cvtsi128_si32(_mm_srli_si128(p8, 4)));
+        }
+        cx += 4;
+    }
+    cx
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pixels_to_i420_planes<const BGRX: bool>(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    y_dst: &mut [u8],
+    y_stride: usize,
+    u_dst: &mut [u8],
+    u_stride: usize,
+    v_dst: &mut [u8],
+    v_stride: usize,
+) -> Result<(u32, u32), String> {
+    validate_rgba_len(pixels, width, height)?;
+    let ew = width.div_ceil(2) * 2;
+    let eh = height.div_ceil(2) * 2;
+    let src_w = width as usize;
+    let src_h = height as usize;
+    let src_stride = src_w * 4;
     let w = ew as usize;
     let h = eh as usize;
     let cw = w / 2;
     let ch = h / 2;
 
-    let mut y_plane = vec![16u8; w * h];
-    let mut u_plane = vec![128u8; cw * ch];
-    let mut v_plane = vec![128u8; cw * ch];
-
-    for row in 0..h {
-        let row_off = row * w * 4;
-        let y_off = row * w;
-        convert_row_to_luma::<false>(
-            &src[row_off..row_off + w * 4],
-            w,
-            w,
-            &mut y_plane[y_off..y_off + w],
-        );
+    if y_stride < w || y_dst.len() < (h - 1) * y_stride + w {
+        return Err("I420 Y plane buffer too small".to_owned());
+    }
+    if u_stride < cw || u_dst.len() < (ch - 1) * u_stride + cw {
+        return Err("I420 U plane buffer too small".to_owned());
+    }
+    if v_stride < cw || v_dst.len() < (ch - 1) * v_stride + cw {
+        return Err("I420 V plane buffer too small".to_owned());
     }
 
-    for cy in 0..ch {
-        let r0 = (cy * 2) * w * 4;
-        let r1 = (cy * 2 + 1) * w * 4;
-        let uv_off = cy * cw;
-        for cx in 0..cw {
-            let x0 = cx * 8;
-            let x1 = x0 + 4;
-            let r = (i32::from(src[r0 + x0])
-                + i32::from(src[r0 + x1])
-                + i32::from(src[r1 + x0])
-                + i32::from(src[r1 + x1])
-                + 2)
-                >> 2;
-            let g = (i32::from(src[r0 + x0 + 1])
-                + i32::from(src[r0 + x1 + 1])
-                + i32::from(src[r1 + x0 + 1])
-                + i32::from(src[r1 + x1 + 1])
-                + 2)
-                >> 2;
-            let b = (i32::from(src[r0 + x0 + 2])
-                + i32::from(src[r0 + x1 + 2])
-                + i32::from(src[r1 + x0 + 2])
-                + i32::from(src[r1 + x1 + 2])
-                + 2)
-                >> 2;
+    for row in 0..h {
+        let sy = row.min(src_h - 1);
+        let src_row = &pixels[sy * src_stride..(sy + 1) * src_stride];
+        let y_off = row * y_stride;
+        convert_row_to_luma::<BGRX>(src_row, src_w, w, &mut y_dst[y_off..y_off + w]);
+    }
 
+    #[cfg(target_arch = "x86_64")]
+    let interior_cx = src_w / 2;
+    #[cfg(target_arch = "x86_64")]
+    let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+
+    for cy in 0..ch {
+        let r0 = (cy * 2).min(src_h - 1) * src_stride;
+        let r1 = (cy * 2 + 1).min(src_h - 1) * src_stride;
+        let row0 = &pixels[r0..r0 + src_stride];
+        let row1 = &pixels[r1..r1 + src_stride];
+        let u_row = &mut u_dst[cy * u_stride..cy * u_stride + cw];
+        let v_row = &mut v_dst[cy * v_stride..cy * v_stride + cw];
+
+        #[cfg(target_arch = "x86_64")]
+        let start_cx = if has_avx2 {
+            // SAFETY: AVX2 checked at runtime; interior_cx * 8 <= src_stride and cw >= interior_cx.
+            unsafe {
+                convert_row_pair_to_i420_uv_avx2::<BGRX>(row0, row1, interior_cx, u_row, v_row)
+            }
+        } else {
+            0
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let start_cx = 0usize;
+
+        for cx in start_cx..cw {
+            let x0 = (cx * 2).min(src_w - 1) * 4;
+            let x1 = (cx * 2 + 1).min(src_w - 1) * 4;
+            let (c0_a, c0_b) = (i32::from(row0[x0]), i32::from(row0[x1]));
+            let (c1_a, c1_b) = (i32::from(row1[x0]), i32::from(row1[x1]));
+            let ch0 = (c0_a + c0_b + c1_a + c1_b + 2) >> 2;
+            let g = (i32::from(row0[x0 + 1])
+                + i32::from(row0[x1 + 1])
+                + i32::from(row1[x0 + 1])
+                + i32::from(row1[x1 + 1])
+                + 2)
+                >> 2;
+            let ch2 = (i32::from(row0[x0 + 2])
+                + i32::from(row0[x1 + 2])
+                + i32::from(row1[x0 + 2])
+                + i32::from(row1[x1 + 2])
+                + 2)
+                >> 2;
+            let (r, b) = if BGRX { (ch2, ch0) } else { (ch0, ch2) };
             let u_val = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
             let v_val = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-            u_plane[uv_off + cx] = u_val.clamp(0, 255) as u8;
-            v_plane[uv_off + cx] = v_val.clamp(0, 255) as u8;
+            u_row[cx] = u_val.clamp(0, 255) as u8;
+            v_row[cx] = v_val.clamp(0, 255) as u8;
         }
     }
 
+    Ok((ew, eh))
+}
+
+/// Writes planar I420 (`Y`, `U`, `V`) directly into caller-owned plane slices (e.g. `rav1e::Frame`
+/// planes) from packed `RGBA8` in a single AVX2 pass with zero intermediate heap allocations.
+#[allow(clippy::too_many_arguments)]
+pub fn rgba_to_i420_planes(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    y_dst: &mut [u8],
+    y_stride: usize,
+    u_dst: &mut [u8],
+    u_stride: usize,
+    v_dst: &mut [u8],
+    v_stride: usize,
+) -> Result<(u32, u32), String> {
+    pixels_to_i420_planes::<false>(
+        rgba, width, height, y_dst, y_stride, u_dst, u_stride, v_dst, v_stride,
+    )
+}
+
+/// Writes planar I420 (`Y`, `U`, `V`) directly into caller-owned plane slices (e.g. `rav1e::Frame`
+/// planes) from packed `BGRX8`/`BGRA8` in a single AVX2 pass with zero intermediate heap allocations.
+#[allow(clippy::too_many_arguments)]
+pub fn bgrx_to_i420_planes(
+    bgrx: &[u8],
+    width: u32,
+    height: u32,
+    y_dst: &mut [u8],
+    y_stride: usize,
+    u_dst: &mut [u8],
+    u_stride: usize,
+    v_dst: &mut [u8],
+    v_stride: usize,
+) -> Result<(u32, u32), String> {
+    pixels_to_i420_planes::<true>(
+        bgrx, width, height, y_dst, y_stride, u_dst, u_stride, v_dst, v_stride,
+    )
+}
+
+fn alloc_uninit_zeroed(len: usize) -> Vec<u8> {
+    vec![0u8; len]
+}
+
+/// Converts packed RGBA8 into planar I420 (8-bit 4:2:0, BT.601 studio swing).
+/// Odd dimensions are transparently edge-padded to even dimensions.
+pub fn rgba_to_i420(rgba: &[u8], width: u32, height: u32) -> Result<I420Frame, String> {
+    validate_rgba_len(rgba, width, height)?;
+    let ew = width.div_ceil(2) * 2;
+    let eh = height.div_ceil(2) * 2;
+    let w = ew as usize;
+    let h = eh as usize;
+    let cw = w / 2;
+    let ch = h / 2;
+    let mut y_plane = alloc_uninit_zeroed(w * h);
+    let mut u_plane = alloc_uninit_zeroed(cw * ch);
+    let mut v_plane = alloc_uninit_zeroed(cw * ch);
+    pixels_to_i420_planes::<false>(
+        rgba,
+        width,
+        height,
+        &mut y_plane,
+        w,
+        &mut u_plane,
+        cw,
+        &mut v_plane,
+        cw,
+    )?;
     Ok(I420Frame {
         width: ew,
         height: eh,
@@ -485,73 +645,26 @@ pub fn stacked_i420_to_i444(stacked: &I420Frame, orig_h: u32) -> Result<I444Fram
 /// intermediate `BGRX -> RGBA` full-frame pass.
 pub fn bgrx_to_i420(bgrx: &[u8], width: u32, height: u32) -> Result<I420Frame, String> {
     validate_rgba_len(bgrx, width, height)?;
-
-    let (ew, eh, owned);
-    let src = if width.is_multiple_of(2) && height.is_multiple_of(2) {
-        ew = width;
-        eh = height;
-        bgrx
-    } else {
-        let (pw, ph, buf) = pad_rgba_to_multiple(bgrx, width, height, 2);
-        ew = pw;
-        eh = ph;
-        owned = buf;
-        &owned
-    };
-
+    let ew = width.div_ceil(2) * 2;
+    let eh = height.div_ceil(2) * 2;
     let w = ew as usize;
     let h = eh as usize;
     let cw = w / 2;
     let ch = h / 2;
-
-    let mut y_plane = vec![16u8; w * h];
-    let mut u_plane = vec![128u8; cw * ch];
-    let mut v_plane = vec![128u8; cw * ch];
-
-    for row in 0..h {
-        let row_off = row * w * 4;
-        let y_off = row * w;
-        convert_row_to_luma::<true>(
-            &src[row_off..row_off + w * 4],
-            w,
-            w,
-            &mut y_plane[y_off..y_off + w],
-        );
-    }
-
-    for cy in 0..ch {
-        let r0 = (cy * 2) * w * 4;
-        let r1 = (cy * 2 + 1) * w * 4;
-        let uv_off = cy * cw;
-        for cx in 0..cw {
-            let x0 = cx * 8;
-            let x1 = x0 + 4;
-            let b = (i32::from(src[r0 + x0])
-                + i32::from(src[r0 + x1])
-                + i32::from(src[r1 + x0])
-                + i32::from(src[r1 + x1])
-                + 2)
-                >> 2;
-            let g = (i32::from(src[r0 + x0 + 1])
-                + i32::from(src[r0 + x1 + 1])
-                + i32::from(src[r1 + x0 + 1])
-                + i32::from(src[r1 + x1 + 1])
-                + 2)
-                >> 2;
-            let r = (i32::from(src[r0 + x0 + 2])
-                + i32::from(src[r0 + x1 + 2])
-                + i32::from(src[r1 + x0 + 2])
-                + i32::from(src[r1 + x1 + 2])
-                + 2)
-                >> 2;
-
-            let u_val = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-            let v_val = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-            u_plane[uv_off + cx] = u_val.clamp(0, 255) as u8;
-            v_plane[uv_off + cx] = v_val.clamp(0, 255) as u8;
-        }
-    }
-
+    let mut y_plane = alloc_uninit_zeroed(w * h);
+    let mut u_plane = alloc_uninit_zeroed(cw * ch);
+    let mut v_plane = alloc_uninit_zeroed(cw * ch);
+    pixels_to_i420_planes::<true>(
+        bgrx,
+        width,
+        height,
+        &mut y_plane,
+        w,
+        &mut u_plane,
+        cw,
+        &mut v_plane,
+        cw,
+    )?;
     Ok(I420Frame {
         width: ew,
         height: eh,

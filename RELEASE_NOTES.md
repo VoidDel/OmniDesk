@@ -1,5 +1,20 @@
 # OmniDesk Release Notes
 
+## v0.2.3
+
+专项打通 AV1 显存零拷贝 GPU 硬件编解码与多核极速软编管线的性能升级版本。
+
+### ⚡ AV1 全链路硬件加速与软编调优
+- **Windows D3D11 VRAM 零拷贝 + GPU 硬件 AV1 编码（NVENC / AMF / QSV）**：
+  - 打通 `CodecFormat::Av1` 的 DXGI 显存零拷贝通道（`VideoProcessorBlt` → `MFCreateDXGISurfaceBuffer` 直喂 `MFVideoFormat_AV1` 硬件编码器）及 `ICodecAPI` 免重建原地动态调码率；实测 1080p 硬件 AV1 编码耗时从 `286 ~ 1,185 ms` 降至 **`3.5 ms`**（**275+ FPS**），4K（`3840×2160`）实时零拷贝采集+硬编仅需 **`6.0 ~ 6.8 ms`**（**155+ FPS**）；
+  - 新增混合双显卡（如核显采集 + 独显 NVENC AV1）单次探测锁存机制，自动切换单趟 AVX2 `BGRX → NV12` 直喂独显硬件编码器，避免逐帧跨显卡探测开销；
+  - 新增 AV1 Low-Overhead OBU 比特流扫描与 `OBU_SEQUENCE_HEADER` 自动缓存补齐，保障硬件强制关键帧在 Windows 硬解、Linux/macOS 纯软解及浏览器 WebCodecs 间 100% 互通。
+- **D3D11VA 硬件 AV1 解码直出平面 `I420`**：
+  - Windows 主控端默认启用 Media Foundation D3D11VA 硬件 AV1 解码并直接输出平面 `I420` 交由 WebGL2 着色器上屏，1080p AV1 解码耗时从软解 `103 ~ 152 ms` 降至 **`3.0 ~ 3.2 ms`**（提速 **35x+**），4K AV1 硬解仅需 **`8.0 ms`**（**120+ FPS**），单帧 IPC 传输体积缩减 **2.67 倍**。
+- **纯软件 `rav1e` 多 Tile 零前瞻调优与 AVX2 `I420` 直写**：
+  - 新增 AVX2 向量化平面 `I420` 色度转换与零中间分配直写接口（`bgrx_to_i420_planes` / `rgba_to_i420_planes`），单趟直接写入 `rav1e::Frame` 平面内存；
+  - 将 `rav1e` 前瞻帧从默认 `10` 帧收敛至 `1` 帧（消除首帧 11 倍重复编码与 333 ms 队列延迟），关闭 `CDEF` / `LRF` / 场景切换检测，按 CPU 核心数自动划分最多 `16` 个并行 Tiles 复用全局线程池，并加入 `<35%` 动态码率免重建容差与 4K 无硬编自动回退 H.264 保护（1080p 纯 CPU 关键帧提速 **10x**、P 帧提速 **5x**）。
+
 ## v0.2.2
 
 对标一线远控软件的三阶段全链路性能跃升版本，深度重构 D3D11 显存零拷贝采集与硬件编解码、E2EE 选择性分片 NACK 重传及零阻塞操控渲染管线。

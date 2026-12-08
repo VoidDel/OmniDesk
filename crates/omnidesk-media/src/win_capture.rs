@@ -1922,12 +1922,13 @@ mod tests {
         let d3d_dev = dup.device.clone();
         let luid = dup.adapter_luid;
 
-        for codec in [CodecFormat::H264, CodecFormat::H265] {
+        for codec in [CodecFormat::H264, CodecFormat::H265, CodecFormat::Av1] {
             let mut enc = UnifiedVideoEncoder::new(codec, 3000);
             let mut dec = UnifiedVideoDecoder::new();
             let mut vp_plus_enc_ms = Vec::new();
             let mut dec_ms = Vec::new();
             let mut bytes = Vec::new();
+            let mut fallback_bgrx = Vec::new();
             for i in 0..6u32 {
                 if i == 2 {
                     enc.reconfigure(codec, 1500);
@@ -1935,19 +1936,25 @@ mod tests {
                     enc.reconfigure(codec, 4000);
                 }
                 let t = std::time::Instant::now();
-                let nv12_tex = match dup.convert_gpu_bgra_to_nv12(coded_w, coded_h) {
-                    Ok(tex) => tex,
-                    Err(e) => {
-                        println!("D3D11 VideoProcessor failed for {codec:?}: {e}");
-                        break;
+                let pkt = if enc.can_attempt_d3d11_zero_copy(ChromaSubsampling::Yuv420) {
+                    match dup
+                        .convert_gpu_bgra_to_nv12(coded_w, coded_h)
+                        .and_then(|nv12_tex| {
+                            enc.encode_d3d11_nv12(&d3d_dev, luid, &nv12_tex, w, h, i == 0)
+                        }) {
+                        Ok(p) => p,
+                        Err(_) => {
+                            dup.readback_gpu_to_bgrx(&mut fallback_bgrx)
+                                .expect("readback_gpu_to_bgrx");
+                            enc.encode_bgrx(&fallback_bgrx, w, h, i == 0)
+                                .expect("hybrid GPU BGRX->NV12 hardware encode fallback")
+                        }
                     }
-                };
-                let pkt = match enc.encode_d3d11_nv12(&d3d_dev, luid, &nv12_tex, w, h, i == 0) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        println!("D3D11 zero-copy {codec:?} encode #{i} failed: {e}");
-                        break;
-                    }
+                } else {
+                    dup.readback_gpu_to_bgrx(&mut fallback_bgrx)
+                        .expect("readback_gpu_to_bgrx");
+                    enc.encode_bgrx(&fallback_bgrx, w, h, i == 0)
+                        .expect("hybrid GPU BGRX->NV12 hardware encode")
                 };
                 vp_plus_enc_ms.push(t.elapsed().as_secs_f64() * 1000.0);
                 bytes.push(pkt.bitstream.len());
@@ -1955,12 +1962,13 @@ mod tests {
                 let td = std::time::Instant::now();
                 let out = dec
                     .decode_native(pkt.codec, w, h, pkt.keyframe, &pkt.bitstream)
-                    .expect("decode D3D11 zero-copy packet");
+                    .expect("decode live 4K packet");
                 dec_ms.push(td.elapsed().as_secs_f64() * 1000.0);
                 assert_eq!(out.dimensions(), (w, h));
             }
             println!(
-                "BENCH D3D11_VRAM_ZEROCOPY {codec:?} {w}x{h} zc_active={} vp_plus_enc_ms={:?} hw_dec={} dec_ms={:?} bytes={:?}",
+                "BENCH D3D11_LIVE_4K {codec:?} {w}x{h} hw_enc={} zc_active={} enc_ms={:?} hw_dec={} dec_ms={:?} bytes={:?}",
+                enc.is_hardware_active(),
                 enc.is_d3d11_zero_copy_active(),
                 vp_plus_enc_ms
                     .iter()

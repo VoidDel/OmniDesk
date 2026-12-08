@@ -10,8 +10,9 @@
 
 use crate::codec::PeerCodecSupport;
 use crate::yuv::{
-    I420Frame, I444Frame, bgrx_to_i420, bgrx_to_rgba_into, crop_rgba, i420_to_rgba, i444_to_rgba,
-    i444_to_stacked_i420, pad_rgba_to_multiple, rgba_to_i420, rgba_to_i444, stacked_i420_to_i444,
+    I420Frame, I444Frame, bgrx_to_i420, bgrx_to_i420_planes, bgrx_to_rgba_into, crop_rgba,
+    i420_to_rgba, i444_to_rgba, i444_to_stacked_i420, pad_rgba_to_multiple, rgba_to_i420,
+    rgba_to_i420_planes, rgba_to_i444, stacked_i420_to_i444,
 };
 use omnidesk_proto::{ChromaSubsampling, CodecFormat};
 use openh264::OpenH264API;
@@ -27,7 +28,7 @@ use rav1e::config::SpeedSettings;
 use rav1e::prelude::{
     Config as Rav1eConfig, Context as Rav1eContext, EncoderConfig as Rav1eEncoderConfig,
     EncoderStatus as Rav1eStatus, FrameParameters as Rav1eFrameParameters,
-    FrameTypeOverride as Rav1eFrameTypeOverride,
+    FrameTypeOverride as Rav1eFrameTypeOverride, SceneDetectionSpeed,
 };
 use rusty_vp9::{Vp9Decoder, Vp9Encoder, Vp9EncoderConfig};
 use std::future::Future;
@@ -353,24 +354,52 @@ struct Av1EncoderState {
 
 impl Av1EncoderState {
     fn new(coded_w: u32, coded_h: u32, bitrate_kbps: u32) -> Result<Self, String> {
+        let mut speed = SpeedSettings::from_preset(10);
+        // Preset 10 defaults to `rdo_lookahead_frames = 10` and `cdef = true`, which forced 10
+        // lookahead prime frames on startup (~333 ms latency) and heavy CDEF filtering on both
+        // encode & decode. Pinning lookahead to 1 and disabling scene-cut + CDEF/LRF maximizes
+        // real-time throughput while remaining 100% AV1 Main Profile compliant.
+        speed.rdo_lookahead_frames = 1;
+        speed.scene_detection_mode = SceneDetectionSpeed::None;
+        speed.cdef = false;
+        speed.lrf = false;
+        speed.transform.tx_domain_rate = true;
+        speed.prediction.fine_directional_intra = false;
+
+        let sb_cols = (coded_w as usize / 64).max(1);
+        let sb_rows = (coded_h as usize / 64).max(1);
+        let max_sb_tiles = sb_cols.saturating_mul(sb_rows).max(1);
+        let hw_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 16);
+        let tiles = hw_threads
+            .next_power_of_two()
+            .min(max_sb_tiles)
+            .clamp(1, 16);
+
         let mut enc_cfg = Rav1eEncoderConfig {
             width: coded_w as usize,
             height: coded_h as usize,
             bit_depth: 8,
             chroma_sampling: ChromaSampling::Cs420,
-            speed_settings: SpeedSettings::from_preset(10),
+            speed_settings: speed,
             low_latency: true,
+            error_resilient: true,
             min_key_frame_interval: 1,
-            max_key_frame_interval: 60,
+            max_key_frame_interval: 120,
+            reservoir_frame_delay: Some(12),
             bitrate: (bitrate_kbps.max(200) as i32).saturating_mul(1000),
             quantizer: 100,
+            tiles,
             ..Default::default()
         };
         enc_cfg.time_base = rav1e::prelude::Rational::new(1, 30);
 
+        // `with_threads(0)` shares Rayon's global worker pool across all tiles with zero thread-spawn cost.
         let cfg = Rav1eConfig::new()
             .with_encoder_config(enc_cfg)
-            .with_threads(2);
+            .with_threads(0);
         let ctx = cfg
             .new_context::<u8>()
             .map_err(|e| format!("rav1e context init: {e}"))?;
@@ -380,6 +409,91 @@ impl Av1EncoderState {
             bitrate_kbps,
             ctx,
         })
+    }
+
+    fn fill_frame_from_pixels<const BGRX: bool>(
+        frame: &mut rav1e::prelude::Frame<u8>,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let (first, rest) = frame.planes.split_at_mut(1);
+        let (second, third) = rest.split_at_mut(1);
+        let p0 = &mut first[0];
+        let p1 = &mut second[0];
+        let p2 = &mut third[0];
+        let y_stride = p0.cfg.stride;
+        let u_stride = p1.cfg.stride;
+        let v_stride = p2.cfg.stride;
+        if BGRX {
+            bgrx_to_i420_planes(
+                pixels,
+                width,
+                height,
+                p0.data_origin_mut(),
+                y_stride,
+                p1.data_origin_mut(),
+                u_stride,
+                p2.data_origin_mut(),
+                v_stride,
+            )?;
+        } else {
+            rgba_to_i420_planes(
+                pixels,
+                width,
+                height,
+                p0.data_origin_mut(),
+                y_stride,
+                p1.data_origin_mut(),
+                u_stride,
+                p2.data_origin_mut(),
+                v_stride,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn encode_pixels<const BGRX: bool>(
+        &mut self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        force_keyframe: bool,
+    ) -> Result<(Vec<u8>, bool), String> {
+        let mut frame = self.ctx.new_frame();
+        Self::fill_frame_from_pixels::<BGRX>(&mut frame, pixels, width, height)?;
+
+        let params = Rav1eFrameParameters {
+            frame_type_override: if force_keyframe {
+                Rav1eFrameTypeOverride::Key
+            } else {
+                Rav1eFrameTypeOverride::No
+            },
+            opaque: None,
+            t35_metadata: Box::new([]),
+        };
+
+        self.ctx
+            .send_frame((frame, params))
+            .map_err(|e| format!("rav1e send_frame: {e}"))?;
+
+        loop {
+            match self.ctx.receive_packet() {
+                Ok(pkt) => {
+                    let is_key = pkt.frame_type == rav1e::data::FrameType::KEY;
+                    return Ok((pkt.data, is_key));
+                }
+                Err(Rav1eStatus::Encoded) => continue,
+                Err(Rav1eStatus::NeedMoreData) => {
+                    let mut dup = self.ctx.new_frame();
+                    Self::fill_frame_from_pixels::<BGRX>(&mut dup, pixels, width, height)?;
+                    self.ctx
+                        .send_frame(dup)
+                        .map_err(|e| format!("rav1e prime send_frame: {e}"))?;
+                }
+                Err(e) => return Err(format!("rav1e receive_packet: {e:?}")),
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -468,12 +582,18 @@ pub struct UnifiedVideoEncoder {
     target_bitrate_kbps: u32,
     prefer_hardware: bool,
     hw_disabled: bool,
+    #[allow(dead_code)]
+    d3d11_zero_copy_disabled: bool,
     hw_verified: bool,
     inner: Option<ActiveEncoder>,
 }
 
 /// Largest frame (in pixels) the software HEVC fallback may encode in real time (~640x360).
 const MAX_SOFTWARE_HEVC_PIXELS: u64 = 640 * 360;
+
+/// Largest frame (in pixels) pure-Rust software `rav1e` may encode in real time (up to 2560x1600;
+/// 4K+ without a GPU hardware AV1 encoder switches immediately to hardware H.264 instead of stalling).
+const MAX_SOFTWARE_AV1_PIXELS: u64 = 2560 * 1600;
 
 fn default_prefer_hardware_mft_encoder() -> bool {
     #[cfg(target_os = "windows")]
@@ -509,6 +629,7 @@ impl UnifiedVideoEncoder {
             target_bitrate_kbps: target_bitrate_kbps.clamp(250, 60_000),
             prefer_hardware: default_prefer_hardware_mft_encoder(),
             hw_disabled: false,
+            d3d11_zero_copy_disabled: false,
             hw_verified: false,
             inner: None,
         }
@@ -546,8 +667,12 @@ impl UnifiedVideoEncoder {
         {
             self.prefer_hardware
                 && !self.hw_disabled
+                && !self.d3d11_zero_copy_disabled
                 && chroma == ChromaSubsampling::Yuv420
-                && matches!(self.codec, CodecFormat::H264 | CodecFormat::H265)
+                && matches!(
+                    self.codec,
+                    CodecFormat::H264 | CodecFormat::H265 | CodecFormat::Av1
+                )
                 && std::env::var("OMNIDESK_WIN_D3D11_ZEROCOPY").ok().as_deref() != Some("0")
         }
         #[cfg(not(target_os = "windows"))]
@@ -586,6 +711,7 @@ impl UnifiedVideoEncoder {
         if self.codec != codec || self.chroma != chroma {
             if self.codec != codec {
                 self.hw_disabled = false;
+                self.d3d11_zero_copy_disabled = false;
                 self.hw_verified = false;
             }
             self.codec = codec;
@@ -604,6 +730,12 @@ impl UnifiedVideoEncoder {
                 Some(ActiveEncoder::H264 { bitrate_kbps, .. }) => {
                     // Avoid tearing down software OpenH264 on minor QoS steps (<35%); only reinit on major shifts.
                     if bitrate_kbps.abs_diff(clamped) * 100 >= (*bitrate_kbps).max(1) * 35 {
+                        self.inner = None;
+                    }
+                }
+                Some(ActiveEncoder::Av1(st)) => {
+                    // Avoid rebuilding Rav1eContext & triggering keyframe storms on minor QoS steps (<35%).
+                    if st.bitrate_kbps.abs_diff(clamped) * 100 >= st.bitrate_kbps.max(1) * 35 {
                         self.inner = None;
                     }
                 }
@@ -649,10 +781,7 @@ impl UnifiedVideoEncoder {
         match self.codec {
             CodecFormat::H265 => self.encode_h265(rgba, width, height, force_keyframe),
             CodecFormat::H264 => self.encode_h264(rgba, width, height, force_keyframe),
-            CodecFormat::Av1 => {
-                let i420 = rgba_to_i420(rgba, width, height)?;
-                self.encode_av1_i420(&i420, width, height, force_keyframe)
-            }
+            CodecFormat::Av1 => self.encode_av1(rgba, width, height, force_keyframe),
             CodecFormat::Vp9 => {
                 let i420 = rgba_to_i420(rgba, width, height)?;
                 self.encode_vp9_i420(&i420, width, height, force_keyframe)
@@ -698,10 +827,7 @@ impl UnifiedVideoEncoder {
         match self.codec {
             CodecFormat::H265 => self.encode_h265_bgrx(bgrx, width, height, force_keyframe),
             CodecFormat::H264 => self.encode_h264_bgrx(bgrx, width, height, force_keyframe),
-            CodecFormat::Av1 => {
-                let i420 = bgrx_to_i420(bgrx, width, height)?;
-                self.encode_av1_i420(&i420, width, height, force_keyframe)
-            }
+            CodecFormat::Av1 => self.encode_av1_bgrx(bgrx, width, height, force_keyframe),
             CodecFormat::Vp9 => {
                 let i420 = bgrx_to_i420(bgrx, width, height)?;
                 self.encode_vp9_i420(&i420, width, height, force_keyframe)
@@ -754,15 +880,24 @@ impl UnifiedVideoEncoder {
         };
         if need_init {
             self.hw_verified = false;
-            let hw = crate::win_mft::MftHardwareEncoder::try_new_with_d3d11(
+            match crate::win_mft::MftHardwareEncoder::try_new_with_d3d11(
                 codec,
                 coded_w,
                 coded_h,
                 self.target_bitrate_kbps,
                 d3d_device.clone(),
                 adapter_luid,
-            )?;
-            self.inner = Some(ActiveEncoder::MftHw(hw));
+            ) {
+                Ok(hw) => {
+                    self.inner = Some(ActiveEncoder::MftHw(hw));
+                }
+                Err(e) => {
+                    // Latch D3D11 zero-copy off (e.g. hybrid Optimus iGPU capture + dGPU NVENC AV1)
+                    // so subsequent frames keep the dGPU's CPU-NV12 MftHardwareEncoder alive!
+                    self.d3d11_zero_copy_disabled = true;
+                    return Err(e);
+                }
+            }
         }
 
         let Some(ActiveEncoder::MftHw(hw)) = &self.inner else {
@@ -771,23 +906,25 @@ impl UnifiedVideoEncoder {
         let (bitstream, keyframe) = match hw.encode_d3d11_nv12(nv12_tex, force_keyframe) {
             Ok(v) => v,
             Err(e) => {
-                // Reset inner so caller's immediate CPU BGRX->NV12 fallback can create a standard MFT encoder
+                // Reset inner and latch D3D11 zero-copy off so caller's immediate BGRX->NV12 fallback succeeds
+                self.d3d11_zero_copy_disabled = true;
                 self.inner = None;
                 return Err(e);
             }
         };
 
-        if codec == CodecFormat::H265 && !self.hw_verified {
-            let mut probe_dec = UnifiedVideoDecoder::new().with_hardware_preference(false);
+        if matches!(codec, CodecFormat::H265 | CodecFormat::Av1) && !self.hw_verified {
+            let mut probe_dec = UnifiedVideoDecoder::new();
             if probe_dec
-                .decode_native(CodecFormat::H265, width, height, keyframe, &bitstream)
+                .decode_native(codec, width, height, keyframe, &bitstream)
                 .is_err()
             {
                 self.hw_disabled = true;
+                self.d3d11_zero_copy_disabled = true;
                 self.inner = None;
-                return Err(
-                    "D3D11 MFT H.265 stream failed universal decoder verification".to_owned(),
-                );
+                return Err(format!(
+                    "D3D11 MFT {codec:?} stream failed decoder verification"
+                ));
             }
         }
         if !self.hw_verified {
@@ -1318,6 +1455,238 @@ impl UnifiedVideoEncoder {
         })
     }
 
+    fn encode_av1(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        force_keyframe: bool,
+    ) -> Result<EncodedVideoPacket, String> {
+        #[cfg(target_os = "windows")]
+        if self.prefer_hardware && !self.hw_disabled && width <= 4096 && height <= 4096 {
+            let coded_w = width.div_ceil(16) * 16;
+            let coded_h = height.div_ceil(16) * 16;
+            let need_init = match &self.inner {
+                Some(ActiveEncoder::MftHw(hw)) => {
+                    hw.codec != CodecFormat::Av1
+                        || hw.coded_w != coded_w
+                        || hw.coded_h != coded_h
+                        || hw.bitrate_kbps != self.target_bitrate_kbps
+                        || hw.is_d3d11_zero_copy()
+                }
+                _ => true,
+            };
+            let init_ok = if need_init {
+                self.hw_verified = false;
+                match crate::win_mft::MftHardwareEncoder::try_new(
+                    CodecFormat::Av1,
+                    coded_w,
+                    coded_h,
+                    self.target_bitrate_kbps,
+                ) {
+                    Ok(hw) => {
+                        self.inner = Some(ActiveEncoder::MftHw(hw));
+                        true
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "MFT AV1 hardware encoder unavailable, falling back to rav1e: {e}"
+                        );
+                        self.hw_disabled = true;
+                        self.inner = None;
+                        false
+                    }
+                }
+            } else {
+                true
+            };
+
+            if init_ok && let Some(ActiveEncoder::MftHw(hw)) = &self.inner {
+                match hw.encode_rgba(rgba, width, height, force_keyframe) {
+                    Ok((bitstream, keyframe)) => {
+                        let compat_ok = if !self.hw_verified {
+                            let mut probe_dec = UnifiedVideoDecoder::new();
+                            probe_dec
+                                .decode_native(
+                                    CodecFormat::Av1,
+                                    width,
+                                    height,
+                                    keyframe,
+                                    &bitstream,
+                                )
+                                .is_ok()
+                        } else {
+                            true
+                        };
+                        if compat_ok {
+                            if !self.hw_verified {
+                                tracing::info!(width, height, "AV1 hardware encoder active");
+                            }
+                            self.hw_verified = true;
+                            return Ok(EncodedVideoPacket {
+                                codec: CodecFormat::Av1,
+                                width,
+                                height,
+                                keyframe,
+                                bitstream,
+                            });
+                        }
+                        self.hw_disabled = true;
+                        self.inner = None;
+                    }
+                    Err(e) => {
+                        tracing::debug!("MFT AV1 hardware encode fallback to rav1e: {e}");
+                        self.hw_disabled = true;
+                        self.inner = None;
+                    }
+                }
+            }
+        }
+
+        self.encode_av1_pixels_sw::<false>(rgba, width, height, force_keyframe)
+    }
+
+    fn encode_av1_bgrx(
+        &mut self,
+        bgrx: &[u8],
+        width: u32,
+        height: u32,
+        force_keyframe: bool,
+    ) -> Result<EncodedVideoPacket, String> {
+        #[cfg(target_os = "windows")]
+        if self.prefer_hardware && !self.hw_disabled && width <= 4096 && height <= 4096 {
+            let coded_w = width.div_ceil(16) * 16;
+            let coded_h = height.div_ceil(16) * 16;
+            let need_init = match &self.inner {
+                Some(ActiveEncoder::MftHw(hw)) => {
+                    hw.codec != CodecFormat::Av1
+                        || hw.coded_w != coded_w
+                        || hw.coded_h != coded_h
+                        || hw.bitrate_kbps != self.target_bitrate_kbps
+                        || hw.is_d3d11_zero_copy()
+                }
+                _ => true,
+            };
+            let init_ok = if need_init {
+                self.hw_verified = false;
+                match crate::win_mft::MftHardwareEncoder::try_new(
+                    CodecFormat::Av1,
+                    coded_w,
+                    coded_h,
+                    self.target_bitrate_kbps,
+                ) {
+                    Ok(hw) => {
+                        self.inner = Some(ActiveEncoder::MftHw(hw));
+                        true
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "MFT AV1 hardware encoder unavailable, falling back to rav1e: {e}"
+                        );
+                        self.hw_disabled = true;
+                        self.inner = None;
+                        false
+                    }
+                }
+            } else {
+                true
+            };
+
+            if init_ok && let Some(ActiveEncoder::MftHw(hw)) = &self.inner {
+                match hw.encode_bgrx(bgrx, width, height, force_keyframe) {
+                    Ok((bitstream, keyframe)) => {
+                        let compat_ok = if !self.hw_verified {
+                            let mut probe_dec = UnifiedVideoDecoder::new();
+                            probe_dec
+                                .decode_native(
+                                    CodecFormat::Av1,
+                                    width,
+                                    height,
+                                    keyframe,
+                                    &bitstream,
+                                )
+                                .is_ok()
+                        } else {
+                            true
+                        };
+                        if compat_ok {
+                            if !self.hw_verified {
+                                tracing::info!(
+                                    width,
+                                    height,
+                                    "AV1 hardware encoder active (single-pass BGRX->NV12)"
+                                );
+                            }
+                            self.hw_verified = true;
+                            return Ok(EncodedVideoPacket {
+                                codec: CodecFormat::Av1,
+                                width,
+                                height,
+                                keyframe,
+                                bitstream,
+                            });
+                        }
+                        self.hw_disabled = true;
+                        self.inner = None;
+                    }
+                    Err(e) => {
+                        tracing::debug!("MFT AV1 BGRX hardware encode fallback to rav1e: {e}");
+                        self.hw_disabled = true;
+                        self.inner = None;
+                    }
+                }
+            }
+        }
+
+        self.encode_av1_pixels_sw::<true>(bgrx, width, height, force_keyframe)
+    }
+
+    fn encode_av1_pixels_sw<const BGRX: bool>(
+        &mut self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        force_keyframe: bool,
+    ) -> Result<EncodedVideoPacket, String> {
+        if u64::from(width) * u64::from(height) > MAX_SOFTWARE_AV1_PIXELS {
+            return Err(format!(
+                "no hardware AV1 encoder available; software AV1 too slow for {width}x{height}"
+            ));
+        }
+        let ew = width.div_ceil(2) * 2;
+        let eh = height.div_ceil(2) * 2;
+        // `rav1e` requires `coded_w >= 16` and `coded_h >= 16`.
+        if ew < 16 || eh < 16 {
+            let i420 = if BGRX {
+                bgrx_to_i420(pixels, width, height)?
+            } else {
+                rgba_to_i420(pixels, width, height)?
+            };
+            return self.encode_av1_i420(&i420, width, height, force_keyframe);
+        }
+        let need_init = !matches!(
+            &self.inner,
+            Some(ActiveEncoder::Av1(st))
+                if st.coded_w == ew && st.coded_h == eh
+        );
+        if need_init {
+            let st = Av1EncoderState::new(ew, eh, self.target_bitrate_kbps)?;
+            self.inner = Some(ActiveEncoder::Av1(Box::new(st)));
+        }
+        let Some(ActiveEncoder::Av1(st)) = &mut self.inner else {
+            unreachable!();
+        };
+        let (bitstream, keyframe) =
+            st.encode_pixels::<BGRX>(pixels, width, height, force_keyframe)?;
+        Ok(EncodedVideoPacket {
+            codec: CodecFormat::Av1,
+            width,
+            height,
+            keyframe,
+            bitstream,
+        })
+    }
+
     fn encode_av1_i420(
         &mut self,
         i420: &I420Frame,
@@ -1479,6 +1848,8 @@ pub struct UnifiedVideoDecoder {
     hw_h264_disabled: bool,
     #[allow(dead_code)]
     hw_h265_disabled: bool,
+    #[allow(dead_code)]
+    hw_av1_disabled: bool,
     cached_h264_sps: Vec<u8>,
     cached_h264_pps: Vec<u8>,
     cached_h264_dims: (u32, u32),
@@ -1488,6 +1859,8 @@ pub struct UnifiedVideoDecoder {
     cached_hevc_param_annexb: Vec<u8>,
     #[allow(dead_code)]
     cached_hevc_dims: (u32, u32),
+    cached_av1_seq_obu: Vec<u8>,
+    cached_av1_dims: (u32, u32),
     inner: Option<ActiveDecoder>,
 }
 
@@ -1673,18 +2046,284 @@ fn odhv_to_annexb_hevc(
     Ok(annexb)
 }
 
+fn parse_av1_leb128(bytes: &[u8]) -> Option<(usize, usize)> {
+    let mut val = 0u64;
+    for (i, &b) in bytes.iter().take(8).enumerate() {
+        val |= u64::from(b & 0x7F) << (i * 7);
+        if (b & 0x80) == 0 {
+            if val > (u32::MAX as u64) {
+                return None;
+            }
+            return Some((val as usize, i + 1));
+        }
+    }
+    None
+}
+
+struct Av1BitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+}
+
+impl<'a> Av1BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, bit_pos: 0 }
+    }
+
+    fn flag(&mut self) -> Option<bool> {
+        let byte_idx = self.bit_pos >> 3;
+        let bit_idx = 7 - (self.bit_pos & 7);
+        let b = *self.data.get(byte_idx)?;
+        self.bit_pos += 1;
+        Some(((b >> bit_idx) & 1) != 0)
+    }
+
+    fn bits(&mut self, n: usize) -> Option<u32> {
+        if n > 32 {
+            return None;
+        }
+        let mut out = 0u32;
+        for _ in 0..n {
+            out = (out << 1) | u32::from(self.flag()?);
+        }
+        Some(out)
+    }
+
+    fn skip(&mut self, n: usize) -> Option<()> {
+        if self.bit_pos.checked_add(n)? > self.data.len() * 8 {
+            return None;
+        }
+        self.bit_pos += n;
+        Some(())
+    }
+
+    fn uvlc(&mut self) -> Option<u32> {
+        let mut leading_zeros = 0usize;
+        while !self.flag()? {
+            leading_zeros += 1;
+            if leading_zeros >= 32 {
+                return Some(u32::MAX);
+            }
+        }
+        if leading_zeros == 0 {
+            return Some(0);
+        }
+        let value = self.bits(leading_zeros)?;
+        Some(value.saturating_add((1u32 << leading_zeros) - 1))
+    }
+}
+
+fn parse_av1_seq_payload_dims(payload: &[u8]) -> Option<(u32, u32, bool)> {
+    let mut b = Av1BitReader::new(payload);
+    let seq_profile = b.bits(3)?;
+    if seq_profile > 2 {
+        return None;
+    }
+    let _still_picture = b.flag()?;
+    let reduced = b.flag()?;
+    if reduced {
+        b.skip(5)?;
+    } else {
+        let mut decoder_model_info_present = false;
+        let mut buffer_delay_length = 0usize;
+        if b.flag()? {
+            // timing_info (num_units_in_display_tick + time_scale = 64 bits)
+            b.skip(64)?;
+            if b.flag()? {
+                let _ = b.uvlc()?;
+            }
+            decoder_model_info_present = b.flag()?;
+            if decoder_model_info_present {
+                buffer_delay_length = (b.bits(5)? as usize) + 1;
+                b.skip(32 + 5 + 5)?;
+            }
+        }
+        let initial_display_delay_present = b.flag()?;
+        let op_count = (b.bits(5)? as usize) + 1;
+        for _ in 0..op_count {
+            b.skip(12)?;
+            let level = b.bits(5)?;
+            if level > 7 {
+                let _ = b.flag()?;
+            }
+            if decoder_model_info_present && b.flag()? {
+                b.skip(buffer_delay_length * 2 + 1)?;
+            }
+            if initial_display_delay_present && b.flag()? {
+                b.skip(4)?;
+            }
+        }
+    }
+    let fw_bits = (b.bits(4)? as usize) + 1;
+    let fh_bits = (b.bits(4)? as usize) + 1;
+    let max_w = b.bits(fw_bits)?.checked_add(1)?;
+    let max_h = b.bits(fh_bits)?.checked_add(1)?;
+    Some((max_w, max_h, reduced))
+}
+
+/// Extracts `(max_frame_width, max_frame_height)` from a cached AV1 `OBU_SEQUENCE_HEADER` OBU.
+fn parse_av1_seq_header_dimensions(seq_obu: &[u8]) -> Option<(u32, u32)> {
+    let first = *seq_obu.first()?;
+    if ((first >> 3) & 0x0F) != 1 {
+        return None;
+    }
+    let mut pos = 1usize + usize::from((first & 0x04) != 0);
+    let payload = if (first & 0x02) != 0 {
+        let (sz, used) = parse_av1_leb128(seq_obu.get(pos..)?)?;
+        pos += used;
+        seq_obu.get(pos..pos.checked_add(sz)?)?
+    } else {
+        seq_obu.get(pos..)?
+    };
+    let (w, h, _) = parse_av1_seq_payload_dims(payload)?;
+    Some((w, h))
+}
+
+/// Returns `true` if a Low-Overhead AV1 Temporal Unit contains an `OBU_SEQUENCE_HEADER` or a
+/// `KEY_FRAME` (`OBU_FRAME` / `OBU_FRAME_HEADER` with `show_existing_frame == 0 && frame_type == 0`).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn is_av1_obu_keyframe(data: &[u8]) -> bool {
+    let mut pos = 0usize;
+    let mut reduced = false;
+    while pos < data.len() {
+        let first = data[pos];
+        if (first & 0x80) != 0 {
+            break;
+        }
+        let obu_type = (first >> 3) & 0x0F;
+        let has_ext = (first & 0x04) != 0;
+        let has_size = (first & 0x02) != 0;
+        let hdr_len = 1usize + usize::from(has_ext);
+        if pos + hdr_len > data.len() {
+            break;
+        }
+        let (payload_start, payload_len) = if has_size {
+            let Some((sz, used)) = parse_av1_leb128(&data[pos + hdr_len..]) else {
+                break;
+            };
+            let ps = pos + hdr_len + used;
+            if ps.saturating_add(sz) > data.len() {
+                break;
+            }
+            (ps, sz)
+        } else {
+            (pos + hdr_len, data.len() - (pos + hdr_len))
+        };
+        let payload = &data[payload_start..payload_start + payload_len];
+        if obu_type == 1
+            && let Some(&b0) = payload.first()
+        {
+            reduced = ((b0 >> 3) & 1) != 0;
+        } else if matches!(obu_type, 3 | 6)
+            && let Some(&b0) = payload.first()
+            && (reduced || (b0 & 0xE0) == 0)
+        {
+            return true;
+        }
+        pos = payload_start + payload_len;
+    }
+    false
+}
+
+/// Caches the raw AV1 `OBU_SEQUENCE_HEADER` (`obu_type = 1`) from Low-Overhead OBU Temporal Units
+/// and injects it (immediately after any leading `OBU_TEMPORAL_DELIMITER`, per AV1 Spec §7.5)
+/// whenever a keyframe or newly initialized decoder needs inline sequence headers.
+pub(crate) fn normalize_av1_obus_with_seq_header(
+    bitstream: &[u8],
+    force_seq_hdr: bool,
+    cached_seq_obu: &mut Vec<u8>,
+) -> (Vec<u8>, bool) {
+    let mut pos = 0usize;
+    let mut has_seq_hdr = false;
+    let mut has_key_frame = false;
+    let mut leading_td_end = 0usize;
+    let mut reduced = cached_seq_obu
+        .first()
+        .and_then(|&first| {
+            let hdr_len = 1usize + usize::from((first & 0x04) != 0);
+            if (first & 0x02) != 0 {
+                let (_, used) = parse_av1_leb128(cached_seq_obu.get(hdr_len..)?)?;
+                cached_seq_obu.get(hdr_len + used).copied()
+            } else {
+                cached_seq_obu.get(hdr_len).copied()
+            }
+        })
+        .is_some_and(|b0| ((b0 >> 3) & 1) != 0);
+
+    while pos < bitstream.len() {
+        let first = bitstream[pos];
+        if (first & 0x80) != 0 {
+            break;
+        }
+        let obu_type = (first >> 3) & 0x0F;
+        let has_ext = (first & 0x04) != 0;
+        let has_size = (first & 0x02) != 0;
+        let hdr_len = 1usize + usize::from(has_ext);
+        if pos + hdr_len > bitstream.len() {
+            break;
+        }
+        let (payload_start, payload_len) = if has_size {
+            let Some((sz, used)) = parse_av1_leb128(&bitstream[pos + hdr_len..]) else {
+                break;
+            };
+            let ps = pos + hdr_len + used;
+            if ps.saturating_add(sz) > bitstream.len() {
+                break;
+            }
+            (ps, sz)
+        } else {
+            (pos + hdr_len, bitstream.len() - (pos + hdr_len))
+        };
+        let obu_end = payload_start + payload_len;
+        let payload = &bitstream[payload_start..obu_end];
+
+        if pos == 0 && obu_type == 2 {
+            leading_td_end = obu_end;
+        } else if obu_type == 1 {
+            has_seq_hdr = true;
+            if let Some(&b0) = payload.first() {
+                reduced = ((b0 >> 3) & 1) != 0;
+            }
+            if has_size {
+                cached_seq_obu.clear();
+                cached_seq_obu.extend_from_slice(&bitstream[pos..obu_end]);
+            }
+        } else if matches!(obu_type, 3 | 6)
+            && let Some(&b0) = payload.first()
+            && (reduced || (b0 & 0xE0) == 0)
+        {
+            has_key_frame = true;
+        }
+        pos = obu_end;
+    }
+
+    let is_kf = has_key_frame || force_seq_hdr;
+    if is_kf && !has_seq_hdr && !cached_seq_obu.is_empty() {
+        let mut out = Vec::with_capacity(cached_seq_obu.len() + bitstream.len());
+        out.extend_from_slice(&bitstream[..leading_td_end]);
+        out.extend_from_slice(cached_seq_obu);
+        out.extend_from_slice(&bitstream[leading_td_end..]);
+        (out, true)
+    } else {
+        (bitstream.to_vec(), is_kf)
+    }
+}
+
 impl UnifiedVideoDecoder {
     pub fn new() -> Self {
         Self {
             prefer_hardware: default_prefer_hardware_mft(),
             hw_h264_disabled: false,
             hw_h265_disabled: false,
+            hw_av1_disabled: false,
             cached_h264_sps: Vec::new(),
             cached_h264_pps: Vec::new(),
             cached_h264_dims: (0, 0),
             cached_hevc_hvcc: Vec::new(),
             cached_hevc_param_annexb: Vec::new(),
             cached_hevc_dims: (0, 0),
+            cached_av1_seq_obu: Vec::new(),
+            cached_av1_dims: (0, 0),
             inner: None,
         }
     }
@@ -1784,9 +2423,7 @@ impl UnifiedVideoDecoder {
         match codec {
             CodecFormat::H265 => self.decode_h265_native(width, height, keyframe, bitstream),
             CodecFormat::H264 => self.decode_h264_i420(width, height, keyframe, bitstream),
-            CodecFormat::Av1 => self
-                .decode_av1(width, height, keyframe, bitstream)
-                .map(DecodedVideoOutput::Rgba),
+            CodecFormat::Av1 => self.decode_av1_native(width, height, keyframe, bitstream),
             CodecFormat::Vp9 => self.decode_vp9_i420(width, height, bitstream),
             CodecFormat::TileLz4 => Err(
                 "TileLz4 uses TileDeltaDecoder instead of bitstream UnifiedVideoDecoder".to_owned(),
@@ -2127,15 +2764,93 @@ impl UnifiedVideoDecoder {
         })
     }
 
-    fn decode_av1(
+    fn decode_av1_native(
         &mut self,
         width: u32,
         height: u32,
         keyframe: bool,
         bitstream: &[u8],
+    ) -> Result<DecodedVideoOutput, String> {
+        if self.cached_av1_dims != (0, 0) && self.cached_av1_dims != (width, height) {
+            self.cached_av1_seq_obu.clear();
+        }
+        self.cached_av1_dims = (width, height);
+        let need_fresh_seq = keyframe || self.inner.is_none();
+        let (effective_bs, _) = normalize_av1_obus_with_seq_header(
+            bitstream,
+            need_fresh_seq,
+            &mut self.cached_av1_seq_obu,
+        );
+        let bitstream = effective_bs.as_slice();
+        let (seq_w, seq_h) = parse_av1_seq_header_dimensions(&self.cached_av1_seq_obu)
+            .unwrap_or((width.div_ceil(2) * 2, height.div_ceil(2) * 2));
+
+        #[cfg(target_os = "windows")]
+        if self.prefer_hardware && !self.hw_av1_disabled {
+            let coded_w = seq_w.max(width).div_ceil(16) * 16;
+            let coded_h = seq_h.max(height).div_ceil(16) * 16;
+            let need_init = !matches!(
+                &self.inner,
+                Some(ActiveDecoder::MftHw(hw))
+                    if hw.codec == CodecFormat::Av1
+                        && hw.coded_w == coded_w
+                        && hw.coded_h == coded_h
+            );
+            let init_ok = if need_init {
+                match crate::win_mft::MftHardwareDecoder::try_new(
+                    CodecFormat::Av1,
+                    coded_w,
+                    coded_h,
+                ) {
+                    Ok(hw) => {
+                        self.inner = Some(ActiveDecoder::MftHw(hw));
+                        true
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "MFT AV1 hardware decoder unavailable, falling back to zvidlib: {e}"
+                        );
+                        self.hw_av1_disabled = true;
+                        self.inner = None;
+                        false
+                    }
+                }
+            } else {
+                true
+            };
+            if init_ok && let Some(ActiveDecoder::MftHw(hw)) = &self.inner {
+                match hw.decode_i420(bitstream, width, height) {
+                    Ok(frame) => {
+                        return Ok(DecodedVideoOutput::I420 {
+                            display_width: width,
+                            display_height: height,
+                            frame,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "MFT AV1 hardware decode fallback to software zvidlib: {e}"
+                        );
+                        self.hw_av1_disabled = true;
+                        self.inner = None;
+                    }
+                }
+            }
+        }
+
+        self.decode_av1_sw(width, height, seq_w, seq_h, keyframe, bitstream)
+            .map(DecodedVideoOutput::Rgba)
+    }
+
+    fn decode_av1_sw(
+        &mut self,
+        width: u32,
+        height: u32,
+        coded_w: u32,
+        coded_h: u32,
+        keyframe: bool,
+        bitstream: &[u8],
     ) -> Result<DecodedRgbaFrame, String> {
-        let coded_w = width.div_ceil(2) * 2;
-        let coded_h = height.div_ceil(2) * 2;
         let need_init = !matches!(
             &self.inner,
             Some(ActiveDecoder::Av1 {
@@ -2398,10 +3113,18 @@ mod tests {
             "BENCH YUV_1080P bgrx_to_rgba_ms={bgrx_ms:.2} rgba_to_nv12_ms={nv12_ms:.2} direct_bgrx_to_nv12_ms={direct_bgrx_nv12_ms:.2}"
         );
 
+        #[cfg(target_os = "windows")]
+        println!(
+            "BENCH WIN_MFT_CAPS {:?}",
+            crate::win_mft::probe_windows_mft_codecs()
+        );
+
         for (codec, prefer_hw) in [
             (CodecFormat::H264, true),
             (CodecFormat::H264, false),
             (CodecFormat::H265, true),
+            (CodecFormat::Av1, true),
+            (CodecFormat::Av1, false),
             (CodecFormat::Vp9, false),
         ] {
             let mut enc = UnifiedVideoEncoder::new(codec, 2500).with_hardware_preference(prefer_hw);
@@ -2452,7 +3175,7 @@ mod tests {
         #[cfg(target_os = "windows")]
         if let Ok(mut win_src) = crate::win_capture::WindowsFrameSource::open() {
             use crate::FrameSource as _;
-            for codec in [CodecFormat::H264, CodecFormat::H265] {
+            for codec in [CodecFormat::H264, CodecFormat::H265, CodecFormat::Av1] {
                 let mut enc = UnifiedVideoEncoder::new(codec, 3000);
                 let mut dec = UnifiedVideoDecoder::new();
                 let mut cap_enc_ms = Vec::new();

@@ -390,14 +390,15 @@ unsafe fn codec_api_set_bool(mft: &IMFTransform, prop: &GUID, val: bool) -> bool
     }
 }
 
-fn has_annexb_idr(codec: CodecFormat, annexb: &[u8]) -> bool {
+fn has_encoded_keyframe(codec: CodecFormat, bitstream: &[u8]) -> bool {
     match codec {
-        CodecFormat::H264 => crate::video_codec::scan_h264_annexb_nalus(annexb)
+        CodecFormat::H264 => crate::video_codec::scan_h264_annexb_nalus(bitstream)
             .iter()
             .any(|n| n.first().is_some_and(|h| (h & 0x1F) == 5)),
-        CodecFormat::H265 => split_annexb_nalus(annexb)
+        CodecFormat::H265 => split_annexb_nalus(bitstream)
             .iter()
             .any(|n| n.len() >= 2 && (16..=21).contains(&((n[0] >> 1) & 0x3F))),
+        CodecFormat::Av1 => crate::video_codec::is_av1_obu_keyframe(bitstream),
         _ => false,
     }
 }
@@ -420,6 +421,32 @@ unsafe fn harvest_h264_seq_header_from_mft(
     if unsafe { mt.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut blob, None) }.is_ok() {
         let _ = crate::video_codec::normalize_h264_annexb_with_param_sets(
             &blob, false, cached_sps, cached_pps,
+        );
+    }
+}
+
+unsafe fn harvest_av1_seq_header_from_mft(mft: &IMFTransform, cached_seq_obu: &mut Vec<u8>) {
+    let Ok(mt) = (unsafe { mft.GetOutputCurrentType(0) }) else {
+        return;
+    };
+    let Ok(blob_len) = (unsafe { mt.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) }) else {
+        return;
+    };
+    if blob_len == 0 || blob_len > 16_384 {
+        return;
+    }
+    let mut blob = vec![0u8; blob_len as usize];
+    if unsafe { mt.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut blob, None) }.is_ok() {
+        // An AV1 MFT may expose raw OBUs or an ISOBMFF `av1C` record (4-byte header + configOBUs).
+        let candidate = if blob.len() > 4 && (blob[0] & 0x81) == 0x81 {
+            &blob[4..]
+        } else {
+            blob.as_slice()
+        };
+        let _ = crate::video_codec::normalize_av1_obus_with_seq_header(
+            candidate,
+            false,
+            cached_seq_obu,
         );
     }
 }
@@ -607,6 +634,8 @@ unsafe fn activate_and_configure_hw_encoder(
         CodecFormat::H264 => &[Some(66), Some(77), None],
         // HEVC Main 4:2:0 8-bit (1)
         CodecFormat::H265 => &[Some(1), None],
+        // AV1 Main 4:2:0 8-bit (0)
+        CodecFormat::Av1 => &[Some(0), None],
         _ => &[None],
     };
 
@@ -819,6 +848,7 @@ unsafe fn submit_mft_encoder_input(
     hevc_pps: &mut Vec<u8>,
     h264_sps: &mut Vec<u8>,
     h264_pps: &mut Vec<u8>,
+    av1_seq_obu: &mut Vec<u8>,
     input: MftEncInput<'_>,
     force_keyframe: bool,
 ) -> Result<(Vec<u8>, bool), String> {
@@ -862,6 +892,10 @@ unsafe fn submit_mft_encoder_input(
                                             h264_sps,
                                             h264_pps,
                                         );
+                                    }
+                                } else if codec == CodecFormat::Av1 {
+                                    unsafe {
+                                        harvest_av1_seq_header_from_mft(&active.mft, av1_seq_obu);
                                     }
                                 }
                             }
@@ -980,7 +1014,7 @@ unsafe fn submit_mft_encoder_input(
             collected
         };
 
-        let raw_idr = has_annexb_idr(codec, &raw_bytes);
+        let raw_idr = has_encoded_keyframe(codec, &raw_bytes);
         if force_keyframe && !raw_idr && attempt == 0 {
             continue;
         }
@@ -1003,6 +1037,10 @@ unsafe fn submit_mft_encoder_input(
                 unsafe {
                     harvest_h264_seq_header_from_mft(&active.mft, h264_sps, h264_pps);
                 }
+            } else if codec == CodecFormat::Av1 {
+                unsafe {
+                    harvest_av1_seq_header_from_mft(&active.mft, av1_seq_obu);
+                }
             }
             continue;
         }
@@ -1015,6 +1053,13 @@ unsafe fn submit_mft_encoder_input(
                 &raw_bytes, raw_idr, h264_sps, h264_pps,
             );
             Ok((patched, raw_idr))
+        } else if codec == CodecFormat::Av1 {
+            let (patched, av1_kf) = crate::video_codec::normalize_av1_obus_with_seq_header(
+                &raw_bytes,
+                raw_idr || force_keyframe,
+                av1_seq_obu,
+            );
+            Ok((patched, raw_idr || av1_kf))
         } else {
             Ok((raw_bytes, raw_idr))
         };
@@ -1179,9 +1224,14 @@ impl MftHardwareEncoder {
                 let mut hevc_pps: Vec<u8> = Vec::new();
                 let mut h264_sps: Vec<u8> = Vec::new();
                 let mut h264_pps: Vec<u8> = Vec::new();
+                let mut av1_seq_obu: Vec<u8> = Vec::new();
                 if codec == CodecFormat::H264 {
                     unsafe {
                         harvest_h264_seq_header_from_mft(&active.mft, &mut h264_sps, &mut h264_pps);
+                    }
+                } else if codec == CodecFormat::Av1 {
+                    unsafe {
+                        harvest_av1_seq_header_from_mft(&active.mft, &mut av1_seq_obu);
                     }
                 }
 
@@ -1224,6 +1274,7 @@ impl MftHardwareEncoder {
                                     &mut hevc_pps,
                                     &mut h264_sps,
                                     &mut h264_pps,
+                                    &mut av1_seq_obu,
                                     MftEncInput::CpuSlice(&nv12),
                                     force_keyframe,
                                 )
@@ -1253,6 +1304,7 @@ impl MftHardwareEncoder {
                                     &mut hevc_pps,
                                     &mut h264_sps,
                                     &mut h264_pps,
+                                    &mut av1_seq_obu,
                                     MftEncInput::DxgiSurface(&nv12_tex.0),
                                     force_keyframe,
                                 )
@@ -2010,6 +2062,55 @@ mod tests {
             .decode_to_rgba(CodecFormat::H264, w, h, kf2.keyframe, &kf2.bitstream)
             .expect("fresh software OpenH264 must decode forced keyframe #2 without Native:16");
         assert_eq!((out.width, out.height), (w, h));
+    }
+
+    #[test]
+    fn windows_mft_av1_forced_keyframe_and_software_cross_decode() {
+        let caps = probe_windows_mft_codecs();
+        let (w, h) = (1280u32, 720u32);
+        let mut bgrx = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                bgrx[idx] = 175;
+                bgrx[idx + 1] = ((y * 200) / h) as u8 + 25;
+                bgrx[idx + 2] = ((x * 200) / w) as u8 + 25;
+                bgrx[idx + 3] = 255;
+            }
+        }
+
+        let mut enc = UnifiedVideoEncoder::new(CodecFormat::Av1, 2_500);
+        let kf0 = enc.encode_bgrx(&bgrx, w, h, true).expect("AV1 encode kf0");
+        assert!(kf0.keyframe);
+        if caps.av1_hw_encoder {
+            assert!(enc.is_hardware_active(), "expected hardware AV1 encoder");
+        }
+        let _p1 = enc.encode_bgrx(&bgrx, w, h, false).expect("AV1 encode p1");
+        let kf2 = enc.encode_bgrx(&bgrx, w, h, true).expect("AV1 encode kf2");
+        assert!(kf2.keyframe);
+
+        let mut hw_dec = UnifiedVideoDecoder::new();
+        let out_native = hw_dec
+            .decode_native(CodecFormat::Av1, w, h, kf2.keyframe, &kf2.bitstream)
+            .expect("AV1 native decode forced keyframe #2");
+        assert_eq!(out_native.dimensions(), (w, h));
+        if caps.av1_hw_decoder {
+            assert!(
+                matches!(
+                    out_native,
+                    crate::video_codec::DecodedVideoOutput::I420 { .. }
+                ),
+                "expected D3D11VA AV1 hardware decoder to emit planar I420"
+            );
+        }
+
+        // Cross-verify that a pure-Rust software AV1 decoder (Linux/macOS peer joining mid-stream)
+        // decodes forced keyframe #2 cleanly with inline OBU_SEQUENCE_HEADER!
+        let mut fresh_sw_dec = UnifiedVideoDecoder::new().with_hardware_preference(false);
+        let sw_rgba = fresh_sw_dec
+            .decode_to_rgba(CodecFormat::Av1, w, h, kf2.keyframe, &kf2.bitstream)
+            .expect("fresh software AV1 decoder must decode forced keyframe #2");
+        assert_eq!((sw_rgba.width, sw_rgba.height), (w, h));
     }
 
     #[test]
