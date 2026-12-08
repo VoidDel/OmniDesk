@@ -95,6 +95,27 @@ function mapDomButton(button: number): MouseButtonWire | null {
   return null;
 }
 
+function placeLocalCursor(
+  img: HTMLImageElement | null,
+  cur: RemoteCursorSnapshot | null,
+  clientX: number,
+  clientY: number,
+  rect: DOMRect,
+) {
+  if (!img) return;
+  if (!cur?.visible || !cur.pngDataUrl || cur.width <= 0 || cur.height <= 0) {
+    img.style.display = 'none';
+    return;
+  }
+  const dpr = window.devicePixelRatio || 1;
+  const x = clientX - rect.left - cur.hotX / dpr;
+  const y = clientY - rect.top - cur.hotY / dpr;
+  img.style.display = 'block';
+  img.style.width = `${cur.width / dpr}px`;
+  img.style.height = `${cur.height / dpr}px`;
+  img.style.transform = `translate(${x}px, ${y}px)`;
+}
+
 function sameRemoteCursor(prev: RemoteCursorSnapshot | null, next: RemoteCursorSnapshot | null): boolean {
   if (prev === next) return true;
   if (!prev || !next) return false;
@@ -603,14 +624,13 @@ export function SessionView({
   const placeholderCapture = displays.some(
     (d) => d.name === 'Primary Virtual Display' || d.name === 'Virtual Display',
   );
+  const cursorImgRef = useRef<HTMLImageElement>(null);
+  const remoteCursorRef = useRef(remoteCursor);
+  remoteCursorRef.current = remoteCursor;
   const localCursor =
-    remoteCursor == null
-      ? undefined
-      : !remoteCursor.visible
-        ? 'none'
-        : remoteCursor.pngDataUrl
-          ? `url("${remoteCursor.pngDataUrl}") ${remoteCursor.hotX} ${remoteCursor.hotY}, auto`
-          : undefined;
+    remoteCursor?.visible === false || (remoteCursor?.visible && remoteCursor.pngDataUrl)
+      ? 'none'
+      : undefined;
 
   return (
     <div
@@ -938,7 +958,7 @@ export function SessionView({
           <div
             id="remote-viewport"
             ref={viewportRef}
-            className={`remote-viewport${wgpuBackend ? ' is-wgpu' : ''}`}
+            className={`remote-viewport${wgpuBackend ? ' is-wgpu' : ''}${localCursor === 'none' ? ' hide-system-cursor' : ''}`}
             tabIndex={0}
             role="application"
             style={(() => {
@@ -977,6 +997,13 @@ export function SessionView({
             aria-label={t('session.screen', { id: formatDeviceId(targetId) })}
             onContextMenu={(e) => e.preventDefault()}
             onPointerMove={(e) => {
+              placeLocalCursor(
+                cursorImgRef.current,
+                remoteCursorRef.current,
+                e.clientX,
+                e.clientY,
+                e.currentTarget.getBoundingClientRect(),
+              );
               if (whiteboardOn) {
                 if (!wbDrawingRef.current) return;
                 const rect = e.currentTarget.getBoundingClientRect();
@@ -1008,6 +1035,9 @@ export function SessionView({
               const x = Math.round(((e.clientX - rect.left) / Math.max(1, rect.width)) * w);
               const y = Math.round(((e.clientY - rect.top) / Math.max(1, rect.height)) * h);
               void api.sendSessionPointer(sessionId, x, y);
+            }}
+            onPointerLeave={() => {
+              if (cursorImgRef.current) cursorImgRef.current.style.display = 'none';
             }}
             onPointerDown={(e) => {
               e.currentTarget.focus();
@@ -1063,6 +1093,13 @@ export function SessionView({
               if (!viewOnly) forwardKey(e, false);
             }}
           >
+            <img
+              ref={cursorImgRef}
+              className="local-cursor"
+              alt=""
+              draggable={false}
+              src={remoteCursor?.visible ? (remoteCursor.pngDataUrl ?? undefined) : undefined}
+            />
             {!wgpuBackend && (
               <canvas
                 ref={canvasRef}

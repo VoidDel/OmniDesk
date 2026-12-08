@@ -272,7 +272,7 @@ button.card:focus-visible { outline-offset: 2px; }
   border: 1px solid var(--border-default);
   box-shadow: var(--shadow-1);
   background: var(--bg-surface);
-  cursor: crosshair;
+  cursor: default;
   outline: none;
   overflow: hidden;
 }
@@ -281,6 +281,16 @@ button.card:focus-visible { outline-offset: 2px; }
   box-shadow: none;
 }
 .remote-viewport:focus-visible { border-color: var(--border-focus); box-shadow: 0 0 0 2px var(--accent-subtle); }
+.local-cursor {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 6;
+  display: none;
+  pointer-events: none;
+  user-select: none;
+  image-rendering: pixelated;
+}
 .remote-viewport-status {
   position: absolute;
   inset: 0;
@@ -312,7 +322,11 @@ button.card:focus-visible { outline-offset: 2px; }
   word-break: break-word;
 }
 .stage-canvas canvas {
-  max-width: 100%; max-height: 100%; background: transparent; cursor: crosshair; outline: none;
+  max-width: 100%; max-height: 100%; background: transparent; outline: none;
+}
+.remote-viewport.hide-system-cursor,
+.remote-viewport.hide-system-cursor * {
+  cursor: none !important;
 }
 /* Native wgpu Surface transparent WebView cutout (doc/02-system-architecture.md §3) */
 :root[data-wgpu-session="true"],
