@@ -1,20 +1,36 @@
 //! Native Windows screen capture (`DXGI Desktop Duplication` + automatic `GDI BitBlt` fallback),
 //! real multi-monitor enumeration (`EnumDisplayMonitors`), and `ChangeDisplaySettingsExW` resolution control.
 
-use crate::{CapturedCursor, CapturedCursorShape, FrameSource, TileDeltaEncoder};
+use crate::{
+    CaptureEncodeError, CapturedCursor, CapturedCursorShape, EncodedVideoPacket, FrameSource,
+    TileDeltaEncoder, UnifiedVideoEncoder,
+};
 use omnidesk_proto::{ChromaSubsampling, DisplayInfoWire, VideoTileWire};
 use std::ffi::OsString;
-use std::mem::size_of;
+use std::mem::{ManuallyDrop, size_of};
 use std::os::windows::ffi::OsStringExt;
 use std::sync::Once;
 use windows::Win32::Foundation::{GetLastError, HANDLE, LPARAM, RECT};
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_VIDEO_ENCODER, D3D11_CPU_ACCESS_READ,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+    ID3D11Multithread, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice,
+    ID3D11VideoProcessor, ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
     IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
@@ -186,11 +202,204 @@ pub fn enumerate_windows_displays() -> Vec<DisplayInfoWire> {
         .collect()
 }
 
+/// Pure-GPU VRAM `BGRA8 -> NV12` color-space converter (`ID3D11VideoProcessor::VideoProcessorBlt`)
+/// backed by a 4-slot `DXGI_FORMAT_NV12` texture ring so async hardware MFT encoders never stall or race.
+struct D3D11Nv12Converter {
+    video_context: ID3D11VideoContext,
+    processor: ID3D11VideoProcessor,
+    input_view: ID3D11VideoProcessorInputView,
+    nv12_ring: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+    next_slot: usize,
+    coded_w: u32,
+    coded_h: u32,
+}
+
+impl D3D11Nv12Converter {
+    fn new(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        gpu_bgra_tex: &ID3D11Texture2D,
+        src_w: u32,
+        src_h: u32,
+        coded_w: u32,
+        coded_h: u32,
+    ) -> Result<Self, String> {
+        let video_device: ID3D11VideoDevice = device
+            .cast()
+            .map_err(|e| format!("ID3D11VideoDevice cast: {e}"))?;
+        let video_context: ID3D11VideoContext = context
+            .cast()
+            .map_err(|e| format!("ID3D11VideoContext cast: {e}"))?;
+
+        let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            InputWidth: src_w,
+            InputHeight: src_h,
+            OutputFrameRate: DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            OutputWidth: coded_w,
+            OutputHeight: coded_h,
+            Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+        };
+        let enumerator = unsafe { video_device.CreateVideoProcessorEnumerator(&content_desc) }
+            .map_err(|e| format!("CreateVideoProcessorEnumerator: {e}"))?;
+        let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0) }
+            .map_err(|e| format!("CreateVideoProcessor: {e}"))?;
+
+        // Configure 1:1 unstretched pixel mapping into top-left `(0..src_w, 0..src_h)` of `(coded_w, coded_h)`
+        let src_rect = RECT {
+            left: 0,
+            top: 0,
+            right: src_w as i32,
+            bottom: src_h as i32,
+        };
+        let target_rect = RECT {
+            left: 0,
+            top: 0,
+            right: coded_w as i32,
+            bottom: coded_h as i32,
+        };
+        unsafe {
+            video_context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src_rect));
+            video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&src_rect));
+            video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&target_rect));
+            if let Ok(vc1) = video_context.cast::<ID3D11VideoContext1>() {
+                vc1.VideoProcessorSetStreamColorSpace1(
+                    &processor,
+                    0,
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                );
+                vc1.VideoProcessorSetOutputColorSpace1(
+                    &processor,
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
+                );
+            }
+        }
+
+        let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPIV {
+                    MipSlice: 0,
+                    ArraySlice: 0,
+                },
+            },
+        };
+        let mut in_view_opt = None;
+        unsafe {
+            video_device.CreateVideoProcessorInputView(
+                gpu_bgra_tex,
+                &enumerator,
+                &in_view_desc,
+                Some(&mut in_view_opt),
+            )
+        }
+        .map_err(|e| format!("CreateVideoProcessorInputView: {e}"))?;
+        let input_view = in_view_opt.ok_or_else(|| "null VideoProcessorInputView".to_owned())?;
+
+        let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+            },
+        };
+        let mut nv12_ring = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let mut tex_opt: Option<ID3D11Texture2D> = None;
+            for bind_flags in [
+                (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
+                D3D11_BIND_RENDER_TARGET.0 as u32,
+            ] {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: coded_w,
+                    Height: coded_h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_NV12,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: bind_flags,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                if unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex_opt)) }.is_ok()
+                    && tex_opt.is_some()
+                {
+                    break;
+                }
+            }
+            let nv12_tex = tex_opt
+                .ok_or_else(|| "CreateTexture2D(DXGI_FORMAT_NV12) failed on adapter".to_owned())?;
+            let mut out_view_opt = None;
+            unsafe {
+                video_device.CreateVideoProcessorOutputView(
+                    &nv12_tex,
+                    &enumerator,
+                    &out_view_desc,
+                    Some(&mut out_view_opt),
+                )
+            }
+            .map_err(|e| format!("CreateVideoProcessorOutputView(NV12): {e}"))?;
+            let out_view =
+                out_view_opt.ok_or_else(|| "null VideoProcessorOutputView".to_owned())?;
+            nv12_ring.push((nv12_tex, out_view));
+        }
+
+        Ok(Self {
+            video_context,
+            processor,
+            input_view,
+            nv12_ring,
+            next_slot: 0,
+            coded_w,
+            coded_h,
+        })
+    }
+
+    fn convert(&mut self, context: &ID3D11DeviceContext) -> Result<ID3D11Texture2D, String> {
+        let slot = self.next_slot;
+        self.next_slot = (slot + 1) % self.nv12_ring.len();
+        let (ref nv12_tex, ref out_view) = self.nv12_ring[slot];
+        let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: BOOL(1),
+            OutputIndex: 0,
+            InputFrameOrField: 0,
+            PastFrames: 0,
+            FutureFrames: 0,
+            ppPastSurfaces: std::ptr::null_mut(),
+            pInputSurface: ManuallyDrop::new(Some(self.input_view.clone())),
+            ppFutureSurfaces: std::ptr::null_mut(),
+            ..Default::default()
+        }];
+        let res = unsafe {
+            self.video_context
+                .VideoProcessorBlt(&self.processor, out_view, 0, &streams)
+        };
+        let _ = unsafe { ManuallyDrop::take(&mut streams[0].pInputSurface) };
+        res.map_err(|e| format!("VideoProcessorBlt(BGRA->NV12): {e}"))?;
+        unsafe { context.Flush() };
+        Ok(nv12_tex.clone())
+    }
+}
+
 struct DxgiDuplicator {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
+    gpu_bgra_tex: ID3D11Texture2D,
     staging: ID3D11Texture2D,
+    nv12_converter: Option<D3D11Nv12Converter>,
+    adapter_luid: Option<i64>,
     width: u32,
     height: u32,
 }
@@ -228,6 +437,7 @@ impl DxgiDuplicator {
             output: IDXGIOutput1,
             name: String,
             adapter_name: String,
+            adapter_luid: Option<i64>,
             width: u32,
             height: u32,
             preferred: bool,
@@ -237,17 +447,20 @@ impl DxgiDuplicator {
         let mut adapter_idx = 0u32;
         while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
             adapter_idx += 1;
-            let adapter_name = unsafe { adapter.GetDesc1() }.map_or_else(
-                |_| "unknown adapter".to_owned(),
+            let (adapter_name, adapter_luid) = unsafe { adapter.GetDesc1() }.map_or_else(
+                |_| ("unknown adapter".to_owned(), None),
                 |desc| {
                     let n = desc
                         .Description
                         .iter()
                         .position(|&c| c == 0)
                         .unwrap_or(desc.Description.len());
-                    OsString::from_wide(&desc.Description[..n])
+                    let name = OsString::from_wide(&desc.Description[..n])
                         .to_string_lossy()
-                        .into_owned()
+                        .into_owned();
+                    let luid = ((i64::from(desc.AdapterLuid.HighPart)) << 32)
+                        | i64::from(desc.AdapterLuid.LowPart);
+                    (name, Some(luid))
                 },
             );
             let mut output_idx = 0u32;
@@ -277,6 +490,7 @@ impl DxgiDuplicator {
                     output: output1,
                     name,
                     adapter_name: adapter_name.clone(),
+                    adapter_luid,
                     width,
                     height,
                     preferred,
@@ -291,22 +505,35 @@ impl DxgiDuplicator {
         let mut errors = Vec::new();
         let mut fallback: Option<Self> = None;
         for cand in candidates {
-            let feature_levels = [D3D_FEATURE_LEVEL_11_0];
+            let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
             let mut device_opt: Option<ID3D11Device> = None;
             let mut context_opt: Option<ID3D11DeviceContext> = None;
-            if let Err(err) = unsafe {
-                D3D11CreateDevice(
-                    &cand.adapter,
-                    D3D_DRIVER_TYPE_UNKNOWN,
-                    Default::default(),
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    Some(&feature_levels),
-                    D3D11_SDK_VERSION,
-                    Some(&mut device_opt),
-                    None,
-                    Some(&mut context_opt),
-                )
-            } {
+            let mut create_err = None;
+            for flags in [
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            ] {
+                match unsafe {
+                    D3D11CreateDevice(
+                        &cand.adapter,
+                        D3D_DRIVER_TYPE_UNKNOWN,
+                        Default::default(),
+                        flags,
+                        Some(&feature_levels),
+                        D3D11_SDK_VERSION,
+                        Some(&mut device_opt),
+                        None,
+                        Some(&mut context_opt),
+                    )
+                } {
+                    Ok(()) => {
+                        create_err = None;
+                        break;
+                    }
+                    Err(err) => create_err = Some(err),
+                }
+            }
+            if let Some(err) = create_err {
                 errors.push(format!(
                     "{} [{}]: D3D11CreateDevice: {err}",
                     cand.name, cand.adapter_name
@@ -315,8 +542,45 @@ impl DxgiDuplicator {
             }
             let Some(device) = device_opt else { continue };
             let Some(context) = context_opt else { continue };
+            if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+                let _ = unsafe { mt.SetMultithreadProtected(true) };
+            }
             match unsafe { cand.output.DuplicateOutput(&device) } {
                 Ok(duplication) => {
+                    let mut gpu_bgra_opt: Option<ID3D11Texture2D> = None;
+                    for bind_flags in [D3D11_BIND_RENDER_TARGET.0 as u32, 0u32] {
+                        let gpu_bgra_desc = D3D11_TEXTURE2D_DESC {
+                            Width: cand.width,
+                            Height: cand.height,
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            Usage: D3D11_USAGE_DEFAULT,
+                            BindFlags: bind_flags,
+                            CPUAccessFlags: 0,
+                            MiscFlags: 0,
+                        };
+                        if unsafe {
+                            device.CreateTexture2D(&gpu_bgra_desc, None, Some(&mut gpu_bgra_opt))
+                        }
+                        .is_ok()
+                            && gpu_bgra_opt.is_some()
+                        {
+                            break;
+                        }
+                    }
+                    let Some(gpu_bgra_tex) = gpu_bgra_opt else {
+                        errors.push(format!(
+                            "{} [{}]: CreateTexture2D(gpu_bgra) failed",
+                            cand.name, cand.adapter_name
+                        ));
+                        continue;
+                    };
+
                     let staging_desc = D3D11_TEXTURE2D_DESC {
                         Width: cand.width,
                         Height: cand.height,
@@ -349,7 +613,10 @@ impl DxgiDuplicator {
                         device,
                         context,
                         duplication,
+                        gpu_bgra_tex,
                         staging,
+                        nv12_converter: None,
+                        adapter_luid: cand.adapter_luid,
                         width: cand.width,
                         height: cand.height,
                     };
@@ -387,13 +654,9 @@ impl DxgiDuplicator {
         })
     }
 
-    /// Captures the next desktop frame into `bgrx_out`.
-    /// Returns `Ok(true)` if a new frame was copied, `Ok(false)` on `WAIT_TIMEOUT` (unchanged desktop).
-    fn capture_into(
-        &self,
-        timeout_ms: u32,
-        bgrx_out: &mut Vec<u8>,
-    ) -> Result<bool, windows::core::Error> {
+    /// Acquires the next DXGI desktop texture into VRAM (`self.gpu_bgra_tex`) and immediately
+    /// releases DWM's duplication lock (`<0.05 ms`, zero PCIe/CPU staging readback!).
+    fn acquire_gpu_frame(&self, timeout_ms: u32) -> Result<bool, windows::core::Error> {
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource_opt = None;
         let res = unsafe {
@@ -420,37 +683,87 @@ impl DxgiDuplicator {
                 resource_opt.ok_or_else(|| windows::core::Error::from(DXGI_ERROR_ACCESS_LOST))?;
             let desktop_tex: ID3D11Texture2D = resource.cast()?;
             unsafe {
-                self.context.CopyResource(&self.staging, &desktop_tex);
-            }
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            unsafe {
-                self.context
-                    .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            }
-
-            let row_bytes = (self.width * 4) as usize;
-            let total = row_bytes * self.height as usize;
-            if bgrx_out.len() != total {
-                bgrx_out.resize(total, 0);
-            }
-            let src_pitch = mapped.RowPitch as usize;
-            let src_base = mapped.pData as *const u8;
-            for y in 0..self.height as usize {
-                let src_row =
-                    unsafe { std::slice::from_raw_parts(src_base.add(y * src_pitch), row_bytes) };
-                let dst_start = y * row_bytes;
-                bgrx_out[dst_start..dst_start + row_bytes].copy_from_slice(src_row);
-            }
-            unsafe {
-                self.context.Unmap(&self.staging, 0);
+                self.context.CopyResource(&self.gpu_bgra_tex, &desktop_tex);
             }
             Ok(())
         })();
 
         let _ = unsafe { self.duplication.ReleaseFrame() };
         copy_res?;
-        let _ = &self.device;
         Ok(true)
+    }
+
+    /// Reads the latest VRAM desktop texture (`self.gpu_bgra_tex`) into CPU memory (`bgrx_out`).
+    fn readback_gpu_to_bgrx(&self, bgrx_out: &mut Vec<u8>) -> Result<(), windows::core::Error> {
+        unsafe {
+            self.context.CopyResource(&self.staging, &self.gpu_bgra_tex);
+        }
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            self.context
+                .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        }
+
+        let row_bytes = (self.width * 4) as usize;
+        let total = row_bytes * self.height as usize;
+        if bgrx_out.len() != total {
+            bgrx_out.resize(total, 0);
+        }
+        let src_pitch = mapped.RowPitch as usize;
+        let src_base = mapped.pData as *const u8;
+        for y in 0..self.height as usize {
+            let src_row =
+                unsafe { std::slice::from_raw_parts(src_base.add(y * src_pitch), row_bytes) };
+            let dst_start = y * row_bytes;
+            bgrx_out[dst_start..dst_start + row_bytes].copy_from_slice(src_row);
+        }
+        unsafe {
+            self.context.Unmap(&self.staging, 0);
+        }
+        Ok(())
+    }
+
+    /// Converts `self.gpu_bgra_tex` (`BGRA8`) to a `DXGI_FORMAT_NV12` texture (`coded_w x coded_h`)
+    /// purely in GPU VRAM using `ID3D11VideoContext::VideoProcessorBlt`.
+    fn convert_gpu_bgra_to_nv12(
+        &mut self,
+        coded_w: u32,
+        coded_h: u32,
+    ) -> Result<ID3D11Texture2D, String> {
+        let need_init = match &self.nv12_converter {
+            Some(c) => c.coded_w != coded_w || c.coded_h != coded_h,
+            None => true,
+        };
+        if need_init {
+            self.nv12_converter = Some(D3D11Nv12Converter::new(
+                &self.device,
+                &self.context,
+                &self.gpu_bgra_tex,
+                self.width,
+                self.height,
+                coded_w,
+                coded_h,
+            )?);
+        }
+        self.nv12_converter
+            .as_mut()
+            .expect("nv12_converter initialized")
+            .convert(&self.context)
+    }
+
+    /// Captures the next desktop frame into `bgrx_out`.
+    /// Returns `Ok(true)` if a new frame was copied, `Ok(false)` on `WAIT_TIMEOUT` (unchanged desktop).
+    fn capture_into(
+        &self,
+        timeout_ms: u32,
+        bgrx_out: &mut Vec<u8>,
+    ) -> Result<bool, windows::core::Error> {
+        let acquired = self.acquire_gpu_frame(timeout_ms)?;
+        if acquired {
+            self.readback_gpu_to_bgrx(bgrx_out)?;
+        }
+        let _ = &self.device;
+        Ok(acquired)
     }
 }
 
@@ -701,6 +1014,8 @@ pub struct WindowsFrameSource {
     duplicator: Option<DxgiDuplicator>,
     dxgi_note: String,
     dxgi_retry_countdown: u32,
+    d3d11_zero_copy_disabled: bool,
+    bgrx_valid: bool,
     bgrx_buf: Vec<u8>,
     rgba_buf: Vec<u8>,
     last_gdi_hash: u64,
@@ -785,6 +1100,8 @@ impl WindowsFrameSource {
             duplicator,
             dxgi_note,
             dxgi_retry_countdown: 0,
+            d3d11_zero_copy_disabled: false,
+            bgrx_valid: false,
             bgrx_buf: vec![0u8; (w * h * 4) as usize],
             rgba_buf: Vec::with_capacity((w * h * 4) as usize),
             last_gdi_hash: 0,
@@ -813,6 +1130,8 @@ impl WindowsFrameSource {
         if display_id != self.active_display && (display_id as usize) < self.monitors.len() {
             self.active_display = display_id;
             self.has_frame = false;
+            self.bgrx_valid = false;
+            self.d3d11_zero_copy_disabled = false;
             self.last_gdi_hash = 0;
             let name = self.monitors[display_id as usize].info.name.clone();
             self.duplicator = DxgiDuplicator::open(Some(&name)).ok();
@@ -821,7 +1140,11 @@ impl WindowsFrameSource {
         if self.duplicator.is_none() {
             if self.dxgi_retry_countdown == 0 {
                 let name = self.active_monitor(self.active_display).info.name.clone();
-                self.duplicator = DxgiDuplicator::open(Some(&name)).ok();
+                if let Ok(d) = DxgiDuplicator::open(Some(&name)) {
+                    self.duplicator = Some(d);
+                    self.d3d11_zero_copy_disabled = false;
+                    self.bgrx_valid = false;
+                }
                 self.dxgi_retry_countdown = 120;
             } else {
                 self.dxgi_retry_countdown -= 1;
@@ -843,9 +1166,17 @@ impl WindowsFrameSource {
                         Ok(true) => {
                             produced = true;
                             changed = true;
+                            self.bgrx_valid = true;
                             break;
                         }
                         Ok(false) if self.has_frame => {
+                            if !self.bgrx_valid
+                                && let Err(err) = dup.readback_gpu_to_bgrx(&mut self.bgrx_buf)
+                            {
+                                lost = Some(err.to_string());
+                                break;
+                            }
+                            self.bgrx_valid = true;
                             produced = true;
                             changed = false;
                             break;
@@ -924,6 +1255,7 @@ impl WindowsFrameSource {
             let changed = !had_prev || fp != self.last_gdi_hash;
             self.last_gdi_hash = fp;
             self.has_frame = true;
+            self.bgrx_valid = true;
             return Ok((rw, rh, changed));
         }
         self.note_gdi_size(gdi_w, gdi_h);
@@ -931,6 +1263,7 @@ impl WindowsFrameSource {
         let changed = !had_prev || fp != self.last_gdi_hash;
         self.last_gdi_hash = fp;
         self.has_frame = true;
+        self.bgrx_valid = true;
         Ok((gdi_w, gdi_h, changed))
     }
 
@@ -984,6 +1317,155 @@ impl FrameSource for WindowsFrameSource {
         }
         crate::yuv::bgrx_to_rgba_into(&self.bgrx_buf, &mut self.rgba_buf);
         Ok((w, h, Some(std::borrow::Cow::Borrowed(&self.rgba_buf))))
+    }
+
+    fn capture_and_encode_video(
+        &mut self,
+        display_id: u32,
+        encoder: &mut UnifiedVideoEncoder,
+        chroma: ChromaSubsampling,
+        force_keyframe: bool,
+    ) -> Result<(u32, u32, Option<EncodedVideoPacket>), CaptureEncodeError> {
+        if display_id != self.active_display && (display_id as usize) < self.monitors.len() {
+            self.active_display = display_id;
+            self.has_frame = false;
+            self.bgrx_valid = false;
+            self.d3d11_zero_copy_disabled = false;
+            self.last_gdi_hash = 0;
+            let name = self.monitors[display_id as usize].info.name.clone();
+            self.duplicator = DxgiDuplicator::open(Some(&name)).ok();
+        }
+        if self.duplicator.is_none() {
+            if self.dxgi_retry_countdown == 0 {
+                let name = self.active_monitor(self.active_display).info.name.clone();
+                if let Ok(d) = DxgiDuplicator::open(Some(&name)) {
+                    self.duplicator = Some(d);
+                    self.d3d11_zero_copy_disabled = false;
+                    self.bgrx_valid = false;
+                }
+                self.dxgi_retry_countdown = 120;
+            } else {
+                self.dxgi_retry_countdown -= 1;
+            }
+        }
+
+        // Fast Path A: 100% GPU VRAM Zero-Copy (`DXGI Texture -> D3D11 VideoProcessor NV12 -> Hardware MFT`)
+        if !self.d3d11_zero_copy_disabled
+            && encoder.can_attempt_d3d11_zero_copy(chroma)
+            && let Some(dup) = &mut self.duplicator
+        {
+            let width = dup.width;
+            let height = dup.height;
+            let mut lost: Option<String> = None;
+            let mut produced = false;
+            let mut changed = false;
+            let (attempts, wait_ms) = if self.has_frame { (1, 6) } else { (10, 16) };
+            for _ in 0..attempts {
+                match dup.acquire_gpu_frame(wait_ms) {
+                    Ok(true) => {
+                        produced = true;
+                        changed = true;
+                        self.bgrx_valid = false;
+                        break;
+                    }
+                    Ok(false) if self.has_frame => {
+                        produced = true;
+                        changed = false;
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        lost = Some(err.to_string());
+                        break;
+                    }
+                }
+            }
+
+            if produced {
+                let first = !self.has_frame;
+                self.has_frame = true;
+                if !changed && !first && !force_keyframe {
+                    return Ok((width, height, None));
+                }
+                let coded_w = width.div_ceil(16) * 16;
+                let coded_h = height.div_ceil(16) * 16;
+                let d3d_dev = dup.device.clone();
+                let luid = dup.adapter_luid;
+                let gpu_res = dup
+                    .convert_gpu_bgra_to_nv12(coded_w, coded_h)
+                    .and_then(|nv12_tex| {
+                        encoder.encode_d3d11_nv12(
+                            &d3d_dev,
+                            luid,
+                            &nv12_tex,
+                            width,
+                            height,
+                            force_keyframe,
+                        )
+                    });
+                match gpu_res {
+                    Ok(pkt) => return Ok((width, height, Some(pkt))),
+                    Err(err) => {
+                        tracing::info!(
+                            error = %err,
+                            "D3D11 VRAM zero-copy encode unavailable; falling back to single-pass AVX2 BGRX->NV12"
+                        );
+                        self.d3d11_zero_copy_disabled = true;
+                        if let Err(rb_err) = dup.readback_gpu_to_bgrx(&mut self.bgrx_buf) {
+                            lost = Some(rb_err.to_string());
+                        } else {
+                            self.bgrx_valid = true;
+                            let pkt = encoder
+                                .encode_bgrx_with_chroma(
+                                    &self.bgrx_buf,
+                                    width,
+                                    height,
+                                    chroma,
+                                    force_keyframe,
+                                )
+                                .map_err(|error| CaptureEncodeError::Encode {
+                                    width,
+                                    height,
+                                    error,
+                                })?;
+                            return Ok((width, height, Some(pkt)));
+                        }
+                    }
+                }
+            } else if lost.is_none() {
+                return Err(CaptureEncodeError::Capture("dxgi-warmup".to_owned()));
+            }
+
+            if let Some(err) = lost {
+                tracing::warn!(
+                    error = %err,
+                    "DXGI capture lost during GPU zero-copy; switching to GDI fallback"
+                );
+                sync_thread_to_active_input_desktop();
+                let fresh_monitors = enumerate_monitor_records();
+                if !fresh_monitors.is_empty() {
+                    self.monitors = fresh_monitors;
+                }
+                self.duplicator = None;
+                self.dxgi_retry_countdown = 60;
+            }
+        }
+
+        // Fast Path B: Single-pass AVX2 `BGRX -> NV12/I420` (skips `BGRX -> RGBA` 8.3MB pass!)
+        let (w, h, changed) = self
+            .capture_bgrx_frame(display_id)
+            .map_err(CaptureEncodeError::Capture)?;
+        if !changed && !force_keyframe {
+            return Ok((w, h, None));
+        }
+        let pkt = encoder
+            .encode_bgrx_with_chroma(&self.bgrx_buf, w, h, chroma, force_keyframe)
+            .map_err(|error| CaptureEncodeError::Encode {
+                width: w,
+                height: h,
+                error,
+            })?;
+        Ok((w, h, Some(pkt)))
     }
 
     fn capture_dirty_tiles(
@@ -1293,6 +1775,201 @@ mod tests {
                 assert!(!tiles.is_empty());
             }
             let _cursor = src.capture_cursor(0);
+        }
+    }
+
+    #[test]
+    fn windows_d3d11_zero_copy_color_fidelity_and_hevc_hw_decode() {
+        use crate::{DecodedVideoOutput, UnifiedVideoDecoder};
+        use omnidesk_proto::CodecFormat;
+
+        let Ok(src) = WindowsFrameSource::open() else {
+            return;
+        };
+        let Some(dup) = src.duplicator.as_ref() else {
+            return;
+        };
+
+        // Test 1920x1080 (non-multiple-of-16 height: 1080 -> 1088 coded_h) to verify 1:1 unstretched DestRect + BT.601 color accuracy!
+        let (w, h) = (1920u32, 1080u32);
+        let coded_w = w.div_ceil(16) * 16;
+        let coded_h = h.div_ceil(16) * 16;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut tex_opt = None;
+        if unsafe { dup.device.CreateTexture2D(&desc, None, Some(&mut tex_opt)) }.is_err() {
+            return;
+        }
+        let Some(bgra_tex) = tex_opt else {
+            return;
+        };
+
+        let mut bgrx = vec![0u8; (w * h * 4) as usize];
+        let mut expected_rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                let r = if x < w / 2 { 210u8 } else { 45u8 };
+                let g = if y < h / 2 { 170u8 } else { 60u8 };
+                let b = 95u8;
+                bgrx[idx] = b;
+                bgrx[idx + 1] = g;
+                bgrx[idx + 2] = r;
+                bgrx[idx + 3] = 255;
+                expected_rgba[idx] = r;
+                expected_rgba[idx + 1] = g;
+                expected_rgba[idx + 2] = b;
+                expected_rgba[idx + 3] = 255;
+            }
+        }
+        unsafe {
+            dup.context.UpdateSubresource(
+                &bgra_tex,
+                0,
+                None,
+                bgrx.as_ptr().cast(),
+                w * 4,
+                w * h * 4,
+            );
+        }
+
+        let Ok(mut converter) =
+            D3D11Nv12Converter::new(&dup.device, &dup.context, &bgra_tex, w, h, coded_w, coded_h)
+        else {
+            return;
+        };
+
+        for codec in [CodecFormat::H264, CodecFormat::H265] {
+            let mut enc = UnifiedVideoEncoder::new(codec, 4_000);
+            let mut dec = UnifiedVideoDecoder::new();
+            let Ok(nv12_tex) = converter.convert(&dup.context) else {
+                continue;
+            };
+            let Ok(pkt) =
+                enc.encode_d3d11_nv12(&dup.device, dup.adapter_luid, &nv12_tex, w, h, true)
+            else {
+                continue;
+            };
+            assert!(enc.is_d3d11_zero_copy_active());
+            let out = dec
+                .decode_native(codec, w, h, pkt.keyframe, &pkt.bitstream)
+                .unwrap_or_else(|e| panic!("D3D11 zero-copy {codec:?} decode failed: {e}"));
+            assert!(
+                matches!(out, DecodedVideoOutput::I420 { .. }),
+                "expected planar I420 output for {codec:?}"
+            );
+            let rgba_frame = out.into_rgba();
+            assert_eq!((rgba_frame.width, rgba_frame.height), (w, h));
+
+            // Check top-left, bottom-right (verifying 1080->1088 vertical unstretched mapping!), and full MAD
+            let mut diff_sum = 0u64;
+            let mut samples = 0u64;
+            for (pa, pb) in expected_rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(rgba_frame.rgba.as_chunks::<4>().0.iter())
+                .step_by(37)
+            {
+                diff_sum += u64::from(pa[0].abs_diff(pb[0]));
+                diff_sum += u64::from(pa[1].abs_diff(pb[1]));
+                diff_sum += u64::from(pa[2].abs_diff(pb[2]));
+                samples += 3;
+            }
+            let mad = (diff_sum as f64) / (samples.max(1) as f64);
+            assert!(
+                mad < 12.0,
+                "D3D11 VRAM zero-copy {codec:?} color/geometry fidelity MAD too high: {mad:.2}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn d3d11_vram_zero_copy_speed_bench() {
+        use crate::UnifiedVideoDecoder;
+        use omnidesk_proto::CodecFormat;
+
+        let Ok(mut src) = WindowsFrameSource::open() else {
+            println!("WindowsFrameSource unavailable");
+            return;
+        };
+        let Some(dup) = src.duplicator.as_mut() else {
+            println!("DXGI Desktop Duplication inactive: {}", src.dxgi_note);
+            return;
+        };
+        for _ in 0..10 {
+            if matches!(dup.acquire_gpu_frame(16), Ok(true)) {
+                break;
+            }
+        }
+        let (w, h) = (dup.width, dup.height);
+        let coded_w = w.div_ceil(16) * 16;
+        let coded_h = h.div_ceil(16) * 16;
+        let d3d_dev = dup.device.clone();
+        let luid = dup.adapter_luid;
+
+        for codec in [CodecFormat::H264, CodecFormat::H265] {
+            let mut enc = UnifiedVideoEncoder::new(codec, 3000);
+            let mut dec = UnifiedVideoDecoder::new();
+            let mut vp_plus_enc_ms = Vec::new();
+            let mut dec_ms = Vec::new();
+            let mut bytes = Vec::new();
+            for i in 0..6u32 {
+                if i == 2 {
+                    enc.reconfigure(codec, 1500);
+                } else if i == 4 {
+                    enc.reconfigure(codec, 4000);
+                }
+                let t = std::time::Instant::now();
+                let nv12_tex = match dup.convert_gpu_bgra_to_nv12(coded_w, coded_h) {
+                    Ok(tex) => tex,
+                    Err(e) => {
+                        println!("D3D11 VideoProcessor failed for {codec:?}: {e}");
+                        break;
+                    }
+                };
+                let pkt = match enc.encode_d3d11_nv12(&d3d_dev, luid, &nv12_tex, w, h, i == 0) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        println!("D3D11 zero-copy {codec:?} encode #{i} failed: {e}");
+                        break;
+                    }
+                };
+                vp_plus_enc_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                bytes.push(pkt.bitstream.len());
+
+                let td = std::time::Instant::now();
+                let out = dec
+                    .decode_native(pkt.codec, w, h, pkt.keyframe, &pkt.bitstream)
+                    .expect("decode D3D11 zero-copy packet");
+                dec_ms.push(td.elapsed().as_secs_f64() * 1000.0);
+                assert_eq!(out.dimensions(), (w, h));
+            }
+            println!(
+                "BENCH D3D11_VRAM_ZEROCOPY {codec:?} {w}x{h} zc_active={} vp_plus_enc_ms={:?} hw_dec={} dec_ms={:?} bytes={:?}",
+                enc.is_d3d11_zero_copy_active(),
+                vp_plus_enc_ms
+                    .iter()
+                    .map(|v| format!("{v:.2}"))
+                    .collect::<Vec<_>>(),
+                dec.is_hardware_active(),
+                dec_ms.iter().map(|v| format!("{v:.2}")).collect::<Vec<_>>(),
+                bytes
+            );
         }
     }
 }

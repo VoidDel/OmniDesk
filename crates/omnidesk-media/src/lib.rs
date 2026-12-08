@@ -76,7 +76,10 @@ pub fn session_switch_refusal(_target: u32) -> Option<String> {
 pub use win_mft::{
     MftHardwareDecoder, MftHardwareEncoder, WindowsMftCapabilities, probe_windows_mft_codecs,
 };
-pub use yuv::{I420Frame, I444Frame, Nv12Frame, bgrx_to_rgba_into, rgba_to_nv12_into};
+pub use yuv::{
+    I420Frame, I444Frame, Nv12Frame, bgrx_to_i420, bgrx_to_nv12_into, bgrx_to_rgba_into,
+    rgba_to_nv12_into,
+};
 
 /// Hardware cursor RGBA8 bitmap and hotspot captured out-of-band from the desktop surface.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +103,17 @@ pub struct CapturedCursor {
 /// Borrowed-or-owned RGBA frame returned when desktop pixels changed (`None` when static).
 pub type CapturedRgbaFrame<'a> = (u32, u32, Option<std::borrow::Cow<'a, [u8]>>);
 
+/// Structured error distinguishing display capture failure from bitstream video encoder failure.
+#[derive(Debug, Clone)]
+pub enum CaptureEncodeError {
+    Capture(String),
+    Encode {
+        width: u32,
+        height: u32,
+        error: String,
+    },
+}
+
 pub trait FrameSource: Send {
     fn displays(&self) -> Vec<DisplayInfoWire>;
     fn capture_rgba(&mut self, display_id: u32) -> Result<(u32, u32, Vec<u8>), String>;
@@ -112,6 +126,31 @@ pub trait FrameSource: Send {
     ) -> Result<CapturedRgbaFrame<'_>, String> {
         let (w, h, rgba) = self.capture_rgba(display_id)?;
         Ok((w, h, Some(std::borrow::Cow::Owned(rgba))))
+    }
+    /// Captures and encodes a video frame directly (enabling GPU VRAM zero-copy `DXGI -> D3D11 NV12 -> MFT`
+    /// and single-pass `BGRX -> NV12` on Windows without materializing an intermediate `RGBA8` buffer).
+    /// Returns `Ok((width, height, None))` when the desktop is static and `!force_keyframe`.
+    fn capture_and_encode_video(
+        &mut self,
+        display_id: u32,
+        encoder: &mut UnifiedVideoEncoder,
+        chroma: ChromaSubsampling,
+        force_keyframe: bool,
+    ) -> Result<(u32, u32, Option<EncodedVideoPacket>), CaptureEncodeError> {
+        let (w, h, rgba_opt) = self
+            .capture_rgba_if_changed(display_id, force_keyframe)
+            .map_err(CaptureEncodeError::Capture)?;
+        let Some(rgba) = rgba_opt else {
+            return Ok((w, h, None));
+        };
+        let pkt = encoder
+            .encode_rgba_with_chroma(&rgba, w, h, chroma, force_keyframe)
+            .map_err(|error| CaptureEncodeError::Encode {
+                width: w,
+                height: h,
+                error,
+            })?;
+        Ok((w, h, Some(pkt)))
     }
     /// Captures current OS hardware cursor position and RGBA bitmap/hotspot out-of-band.
     fn capture_cursor(&mut self, _display_id: u32) -> Option<CapturedCursor> {

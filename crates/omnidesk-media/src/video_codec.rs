@@ -10,8 +10,8 @@
 
 use crate::codec::PeerCodecSupport;
 use crate::yuv::{
-    I420Frame, I444Frame, crop_rgba, i420_to_rgba, i444_to_rgba, i444_to_stacked_i420,
-    pad_rgba_to_multiple, rgba_to_i420, rgba_to_i444, stacked_i420_to_i444,
+    I420Frame, I444Frame, bgrx_to_i420, bgrx_to_rgba_into, crop_rgba, i420_to_rgba, i444_to_rgba,
+    i444_to_stacked_i420, pad_rgba_to_multiple, rgba_to_i420, rgba_to_i444, stacked_i420_to_i444,
 };
 use omnidesk_proto::{ChromaSubsampling, CodecFormat};
 use openh264::OpenH264API;
@@ -491,7 +491,9 @@ fn default_prefer_hardware_mft_encoder() -> bool {
 fn default_prefer_hardware_mft() -> bool {
     #[cfg(target_os = "windows")]
     {
-        std::env::var("OMNIDESK_WIN_MFT_HW").ok().as_deref() == Some("1")
+        // Enable D3D11VA hardware MFT decoding (H.264 & HEVC -> planar NV12/I420) by default
+        // with automatic per-codec fallback to OpenH264 / zvidlib; opt out via OMNIDESK_WIN_MFT_HW=0.
+        std::env::var("OMNIDESK_WIN_MFT_HW").ok().as_deref() != Some("0")
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -524,6 +526,33 @@ impl UnifiedVideoEncoder {
         }
         #[cfg(not(target_os = "windows"))]
         {
+            false
+        }
+    }
+
+    pub fn is_d3d11_zero_copy_active(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            matches!(&self.inner, Some(ActiveEncoder::MftHw(hw)) if hw.is_d3d11_zero_copy())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
+    pub fn can_attempt_d3d11_zero_copy(&self, chroma: ChromaSubsampling) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.prefer_hardware
+                && !self.hw_disabled
+                && chroma == ChromaSubsampling::Yuv420
+                && matches!(self.codec, CodecFormat::H264 | CodecFormat::H265)
+                && std::env::var("OMNIDESK_WIN_D3D11_ZEROCOPY").ok().as_deref() != Some("0")
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = chroma;
             false
         }
     }
@@ -634,6 +663,151 @@ impl UnifiedVideoEncoder {
         }
     }
 
+    /// Encodes a packed `BGRX8`/`BGRA8` desktop capture buffer directly (single-pass AVX2 `BGRX -> NV12/I420`),
+    /// eliminating the `BGRX -> RGBA` full-frame pass on Windows CPU fallback paths.
+    pub fn encode_bgrx(
+        &mut self,
+        bgrx: &[u8],
+        width: u32,
+        height: u32,
+        force_keyframe: bool,
+    ) -> Result<EncodedVideoPacket, String> {
+        self.encode_bgrx_with_chroma(bgrx, width, height, self.chroma, force_keyframe)
+    }
+
+    pub fn encode_bgrx_with_chroma(
+        &mut self,
+        bgrx: &[u8],
+        width: u32,
+        height: u32,
+        chroma: ChromaSubsampling,
+        force_keyframe: bool,
+    ) -> Result<EncodedVideoPacket, String> {
+        if width == 0 || height == 0 {
+            return Err("video frame dimensions must be nonzero".to_owned());
+        }
+        if self.chroma != chroma {
+            self.chroma = chroma;
+            self.inner = None;
+        }
+        if chroma == ChromaSubsampling::Yuv444 {
+            let mut rgba = Vec::with_capacity(bgrx.len());
+            bgrx_to_rgba_into(bgrx, &mut rgba);
+            return self.encode_yuv444(&rgba, width, height, force_keyframe);
+        }
+        match self.codec {
+            CodecFormat::H265 => self.encode_h265_bgrx(bgrx, width, height, force_keyframe),
+            CodecFormat::H264 => self.encode_h264_bgrx(bgrx, width, height, force_keyframe),
+            CodecFormat::Av1 => {
+                let i420 = bgrx_to_i420(bgrx, width, height)?;
+                self.encode_av1_i420(&i420, width, height, force_keyframe)
+            }
+            CodecFormat::Vp9 => {
+                let i420 = bgrx_to_i420(bgrx, width, height)?;
+                self.encode_vp9_i420(&i420, width, height, force_keyframe)
+            }
+            CodecFormat::TileLz4 => Err(
+                "TileLz4 uses TileDeltaEncoder instead of bitstream UnifiedVideoEncoder".to_owned(),
+            ),
+        }
+    }
+
+    /// Zero-copy Windows D3D11 VRAM path: encodes a GPU-resident `DXGI_FORMAT_NV12` texture directly
+    /// via `IMFDXGIDeviceManager` + `MFCreateDXGISurfaceBuffer` without touching CPU RAM.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn encode_d3d11_nv12(
+        &mut self,
+        d3d_device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+        adapter_luid: Option<i64>,
+        nv12_tex: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        width: u32,
+        height: u32,
+        force_keyframe: bool,
+    ) -> Result<EncodedVideoPacket, String> {
+        use windows::core::Interface as _;
+        if width == 0 || height == 0 || width > 4096 || height > 4096 {
+            return Err(format!(
+                "unsupported D3D11 zero-copy dimensions {width}x{height}"
+            ));
+        }
+        if !self.can_attempt_d3d11_zero_copy(ChromaSubsampling::Yuv420) {
+            return Err("hardware D3D11 zero-copy disabled on encoder".to_owned());
+        }
+        if self.chroma != ChromaSubsampling::Yuv420 {
+            self.chroma = ChromaSubsampling::Yuv420;
+            self.inner = None;
+        }
+        let codec = self.codec;
+        let coded_w = width.div_ceil(16) * 16;
+        let coded_h = height.div_ceil(16) * 16;
+        let dev_key = d3d_device.as_raw() as usize;
+
+        let need_init = match &self.inner {
+            Some(ActiveEncoder::MftHw(hw)) => {
+                hw.codec != codec
+                    || hw.coded_w != coded_w
+                    || hw.coded_h != coded_h
+                    || hw.bitrate_kbps != self.target_bitrate_kbps
+                    || hw.d3d11_device_key() != dev_key
+            }
+            _ => true,
+        };
+        if need_init {
+            self.hw_verified = false;
+            let hw = crate::win_mft::MftHardwareEncoder::try_new_with_d3d11(
+                codec,
+                coded_w,
+                coded_h,
+                self.target_bitrate_kbps,
+                d3d_device.clone(),
+                adapter_luid,
+            )?;
+            self.inner = Some(ActiveEncoder::MftHw(hw));
+        }
+
+        let Some(ActiveEncoder::MftHw(hw)) = &self.inner else {
+            return Err("D3D11 MFT hardware encoder not initialized".to_owned());
+        };
+        let (bitstream, keyframe) = match hw.encode_d3d11_nv12(nv12_tex, force_keyframe) {
+            Ok(v) => v,
+            Err(e) => {
+                // Reset inner so caller's immediate CPU BGRX->NV12 fallback can create a standard MFT encoder
+                self.inner = None;
+                return Err(e);
+            }
+        };
+
+        if codec == CodecFormat::H265 && !self.hw_verified {
+            let mut probe_dec = UnifiedVideoDecoder::new().with_hardware_preference(false);
+            if probe_dec
+                .decode_native(CodecFormat::H265, width, height, keyframe, &bitstream)
+                .is_err()
+            {
+                self.hw_disabled = true;
+                self.inner = None;
+                return Err(
+                    "D3D11 MFT H.265 stream failed universal decoder verification".to_owned(),
+                );
+            }
+        }
+        if !self.hw_verified {
+            tracing::info!(
+                codec = ?codec,
+                width,
+                height,
+                "D3D11 VRAM zero-copy hardware encoder active"
+            );
+        }
+        self.hw_verified = true;
+        Ok(EncodedVideoPacket {
+            codec,
+            width,
+            height,
+            keyframe,
+            bitstream,
+        })
+    }
+
     fn encode_yuv444(
         &mut self,
         rgba: &[u8],
@@ -710,6 +884,7 @@ impl UnifiedVideoEncoder {
                         || hw.coded_w != coded_w
                         || hw.coded_h != coded_h
                         || hw.bitrate_kbps != self.target_bitrate_kbps
+                        || hw.is_d3d11_zero_copy()
                 }
                 _ => true,
             };
@@ -811,6 +986,103 @@ impl UnifiedVideoEncoder {
         })
     }
 
+    #[allow(unused_variables)]
+    fn encode_h265_bgrx(
+        &mut self,
+        bgrx: &[u8],
+        width: u32,
+        height: u32,
+        force_keyframe: bool,
+    ) -> Result<EncodedVideoPacket, String> {
+        #[cfg(target_os = "windows")]
+        if self.prefer_hardware && !self.hw_disabled && width <= 4096 && height <= 4096 {
+            let coded_w = width.div_ceil(16) * 16;
+            let coded_h = height.div_ceil(16) * 16;
+            let need_init = match &self.inner {
+                Some(ActiveEncoder::MftHw(hw)) => {
+                    hw.codec != CodecFormat::H265
+                        || hw.coded_w != coded_w
+                        || hw.coded_h != coded_h
+                        || hw.bitrate_kbps != self.target_bitrate_kbps
+                        || hw.is_d3d11_zero_copy()
+                }
+                _ => true,
+            };
+            let init_ok = if need_init {
+                self.hw_verified = false;
+                match crate::win_mft::MftHardwareEncoder::try_new(
+                    CodecFormat::H265,
+                    coded_w,
+                    coded_h,
+                    self.target_bitrate_kbps,
+                ) {
+                    Ok(hw) => {
+                        self.inner = Some(ActiveEncoder::MftHw(hw));
+                        true
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "MFT H.265 hardware encoder unavailable, falling back to software HEVC: {e}"
+                        );
+                        self.hw_disabled = true;
+                        self.inner = None;
+                        false
+                    }
+                }
+            } else {
+                true
+            };
+
+            if init_ok && let Some(ActiveEncoder::MftHw(hw)) = &self.inner {
+                match hw.encode_bgrx(bgrx, width, height, force_keyframe) {
+                    Ok((bitstream, keyframe)) => {
+                        let compat_ok = if !self.hw_verified {
+                            let mut probe_dec =
+                                UnifiedVideoDecoder::new().with_hardware_preference(false);
+                            probe_dec
+                                .decode_native(
+                                    CodecFormat::H265,
+                                    width,
+                                    height,
+                                    keyframe,
+                                    &bitstream,
+                                )
+                                .is_ok()
+                        } else {
+                            true
+                        };
+                        if compat_ok {
+                            self.hw_verified = true;
+                            return Ok(EncodedVideoPacket {
+                                codec: CodecFormat::H265,
+                                width,
+                                height,
+                                keyframe,
+                                bitstream,
+                            });
+                        }
+                        self.hw_disabled = true;
+                        self.inner = None;
+                    }
+                    Err(e) => {
+                        tracing::debug!("MFT H.265 BGRX encode fallback to software HEVC: {e}");
+                        self.hw_disabled = true;
+                        self.inner = None;
+                    }
+                }
+            }
+        }
+
+        if u64::from(width) * u64::from(height) > MAX_SOFTWARE_HEVC_PIXELS {
+            return Err(format!(
+                "no hardware HEVC encoder available; software H.265 too slow for {width}x{height}"
+            ));
+        }
+        let mut rgba = Vec::with_capacity(bgrx.len());
+        bgrx_to_rgba_into(bgrx, &mut rgba);
+        self.encode_h265(&rgba, width, height, force_keyframe)
+    }
+
     fn encode_h264(
         &mut self,
         rgba: &[u8],
@@ -828,6 +1100,7 @@ impl UnifiedVideoEncoder {
                         || hw.coded_w != coded_w
                         || hw.coded_h != coded_h
                         || hw.bitrate_kbps != self.target_bitrate_kbps
+                        || hw.is_d3d11_zero_copy()
                 }
                 _ => true,
             };
@@ -886,6 +1159,84 @@ impl UnifiedVideoEncoder {
         }
 
         let i420 = rgba_to_i420(rgba, width, height)?;
+        self.encode_h264_i420_sw(&i420, width, height, force_keyframe)
+    }
+
+    fn encode_h264_bgrx(
+        &mut self,
+        bgrx: &[u8],
+        width: u32,
+        height: u32,
+        force_keyframe: bool,
+    ) -> Result<EncodedVideoPacket, String> {
+        #[cfg(target_os = "windows")]
+        if self.prefer_hardware && !self.hw_disabled && width <= 4096 && height <= 4096 {
+            let coded_w = width.div_ceil(16) * 16;
+            let coded_h = height.div_ceil(16) * 16;
+            let need_init = match &self.inner {
+                Some(ActiveEncoder::MftHw(hw)) => {
+                    hw.codec != CodecFormat::H264
+                        || hw.coded_w != coded_w
+                        || hw.coded_h != coded_h
+                        || hw.bitrate_kbps != self.target_bitrate_kbps
+                        || hw.is_d3d11_zero_copy()
+                }
+                _ => true,
+            };
+            let init_ok = if need_init {
+                self.hw_verified = false;
+                match crate::win_mft::MftHardwareEncoder::try_new(
+                    CodecFormat::H264,
+                    coded_w,
+                    coded_h,
+                    self.target_bitrate_kbps,
+                ) {
+                    Ok(hw) => {
+                        self.inner = Some(ActiveEncoder::MftHw(hw));
+                        true
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "MFT H.264 hardware encoder unavailable, falling back to OpenH264: {e}"
+                        );
+                        self.hw_disabled = true;
+                        self.inner = None;
+                        false
+                    }
+                }
+            } else {
+                true
+            };
+
+            if init_ok && let Some(ActiveEncoder::MftHw(hw)) = &self.inner {
+                match hw.encode_bgrx(bgrx, width, height, force_keyframe) {
+                    Ok((bitstream, keyframe)) => {
+                        if !self.hw_verified {
+                            tracing::info!(
+                                width,
+                                height,
+                                "H.264 hardware encoder active (single-pass BGRX->NV12)"
+                            );
+                        }
+                        self.hw_verified = true;
+                        return Ok(EncodedVideoPacket {
+                            codec: CodecFormat::H264,
+                            width,
+                            height,
+                            keyframe,
+                            bitstream,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::info!("MFT H.264 BGRX hardware encode fallback to OpenH264: {e}");
+                        self.hw_disabled = true;
+                        self.inner = None;
+                    }
+                }
+            }
+        }
+
+        let i420 = bgrx_to_i420(bgrx, width, height)?;
         self.encode_h264_i420_sw(&i420, width, height, force_keyframe)
     }
 
@@ -1125,10 +1476,18 @@ enum ActiveDecoder {
 pub struct UnifiedVideoDecoder {
     prefer_hardware: bool,
     #[allow(dead_code)]
-    hw_disabled: bool,
+    hw_h264_disabled: bool,
+    #[allow(dead_code)]
+    hw_h265_disabled: bool,
     cached_h264_sps: Vec<u8>,
     cached_h264_pps: Vec<u8>,
     cached_h264_dims: (u32, u32),
+    #[allow(dead_code)]
+    cached_hevc_hvcc: Vec<u8>,
+    #[allow(dead_code)]
+    cached_hevc_param_annexb: Vec<u8>,
+    #[allow(dead_code)]
+    cached_hevc_dims: (u32, u32),
     inner: Option<ActiveDecoder>,
 }
 
@@ -1225,14 +1584,107 @@ pub(crate) fn normalize_h264_annexb_with_param_sets(
     }
 }
 
+/// Unpacks OmniDesk's `ODHV` (`[b"ODHV"][hvcc_len_be][hvcC][length-prefixed NALUs]`) container
+/// into standard ITU-T H.265 Annex-B (`00 00 00 01 <VPS/SPS/PPS> ... 00 00 00 01 <slice>`)
+/// for hardware decoders (`Windows D3D11VA MFT`, `VideoToolbox`, `VAAPI`).
+#[cfg(target_os = "windows")]
+fn odhv_to_annexb_hevc(
+    bitstream: &[u8],
+    force_param_sets: bool,
+    cached_hvcc: &mut Vec<u8>,
+    cached_param_annexb: &mut Vec<u8>,
+) -> Result<Vec<u8>, String> {
+    if bitstream.len() < 8 || &bitstream[0..4] != ODHV_MAGIC {
+        return Ok(bitstream.to_vec());
+    }
+    let hvcc_len =
+        u32::from_be_bytes([bitstream[4], bitstream[5], bitstream[6], bitstream[7]]) as usize;
+    if bitstream.len() < 8 + hvcc_len {
+        return Err("truncated ODHV hvcC header".to_owned());
+    }
+    let hvcc = &bitstream[8..8 + hvcc_len];
+    let sample_bytes = &bitstream[8 + hvcc_len..];
+    if hvcc.len() < 23 {
+        return Err("invalid hvcC configuration record (< 23 bytes)".to_owned());
+    }
+
+    let length_size = ((hvcc[21] & 0x03) as usize) + 1;
+    let hvcc_changed = hvcc != cached_hvcc.as_slice();
+    if hvcc_changed || cached_param_annexb.is_empty() {
+        cached_hvcc.clear();
+        cached_hvcc.extend_from_slice(hvcc);
+        cached_param_annexb.clear();
+        let num_arrays = hvcc[22] as usize;
+        let mut pos = 23usize;
+        for _ in 0..num_arrays {
+            if pos + 3 > hvcc.len() {
+                return Err("truncated hvcC parameter array header".to_owned());
+            }
+            let num_nalus = u16::from_be_bytes([hvcc[pos + 1], hvcc[pos + 2]]) as usize;
+            pos += 3;
+            for _ in 0..num_nalus {
+                if pos + 2 > hvcc.len() {
+                    return Err("truncated hvcC NALU length".to_owned());
+                }
+                let nlen = u16::from_be_bytes([hvcc[pos], hvcc[pos + 1]]) as usize;
+                pos += 2;
+                if pos + nlen > hvcc.len() {
+                    return Err("truncated hvcC NALU payload".to_owned());
+                }
+                if nlen > 0 {
+                    cached_param_annexb.extend_from_slice(&[0, 0, 0, 1]);
+                    cached_param_annexb.extend_from_slice(&hvcc[pos..pos + nlen]);
+                }
+                pos += nlen;
+            }
+        }
+    }
+
+    let include_params = force_param_sets || hvcc_changed;
+    let extra = if include_params {
+        cached_param_annexb.len()
+    } else {
+        0
+    };
+    let mut annexb = Vec::with_capacity(extra + sample_bytes.len() + 16);
+    if include_params {
+        annexb.extend_from_slice(cached_param_annexb);
+    }
+
+    let mut spos = 0usize;
+    while spos + length_size <= sample_bytes.len() {
+        let mut nlen = 0usize;
+        for &b in &sample_bytes[spos..spos + length_size] {
+            nlen = (nlen << 8) | usize::from(b);
+        }
+        spos += length_size;
+        if spos + nlen > sample_bytes.len() {
+            return Err("truncated ODHV sample NALU".to_owned());
+        }
+        if nlen > 0 {
+            annexb.extend_from_slice(&[0, 0, 0, 1]);
+            annexb.extend_from_slice(&sample_bytes[spos..spos + nlen]);
+        }
+        spos += nlen;
+    }
+    if annexb.is_empty() {
+        return Err("ODHV sample contained no NAL units".to_owned());
+    }
+    Ok(annexb)
+}
+
 impl UnifiedVideoDecoder {
     pub fn new() -> Self {
         Self {
             prefer_hardware: default_prefer_hardware_mft(),
-            hw_disabled: false,
+            hw_h264_disabled: false,
+            hw_h265_disabled: false,
             cached_h264_sps: Vec::new(),
             cached_h264_pps: Vec::new(),
             cached_h264_dims: (0, 0),
+            cached_hevc_hvcc: Vec::new(),
+            cached_hevc_param_annexb: Vec::new(),
+            cached_hevc_dims: (0, 0),
             inner: None,
         }
     }
@@ -1240,6 +1692,17 @@ impl UnifiedVideoDecoder {
     pub fn with_hardware_preference(mut self, prefer_hardware: bool) -> Self {
         self.prefer_hardware = prefer_hardware;
         self
+    }
+
+    pub fn is_hardware_active(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            matches!(self.inner, Some(ActiveDecoder::MftHw(_)))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
     }
 
     /// Returns `true` if this decoder has already observed and cached H.264 `SPS` + `PPS` parameter sets.
@@ -1319,9 +1782,7 @@ impl UnifiedVideoDecoder {
         bitstream: &[u8],
     ) -> Result<DecodedVideoOutput, String> {
         match codec {
-            CodecFormat::H265 => self
-                .decode_h265(width, height, keyframe, bitstream)
-                .map(DecodedVideoOutput::Rgba),
+            CodecFormat::H265 => self.decode_h265_native(width, height, keyframe, bitstream),
             CodecFormat::H264 => self.decode_h264_i420(width, height, keyframe, bitstream),
             CodecFormat::Av1 => self
                 .decode_av1(width, height, keyframe, bitstream)
@@ -1346,7 +1807,84 @@ impl UnifiedVideoDecoder {
             .map(DecodedVideoOutput::into_rgba)
     }
 
-    fn decode_h265(
+    fn decode_h265_native(
+        &mut self,
+        width: u32,
+        height: u32,
+        keyframe: bool,
+        bitstream: &[u8],
+    ) -> Result<DecodedVideoOutput, String> {
+        #[cfg(target_os = "windows")]
+        if self.prefer_hardware && !self.hw_h265_disabled {
+            if self.cached_hevc_dims != (0, 0) && self.cached_hevc_dims != (width, height) {
+                self.cached_hevc_hvcc.clear();
+                self.cached_hevc_param_annexb.clear();
+            }
+            self.cached_hevc_dims = (width, height);
+            let coded_w = width.div_ceil(16) * 16;
+            let coded_h = height.div_ceil(16) * 16;
+            let need_init = !matches!(
+                &self.inner,
+                Some(ActiveDecoder::MftHw(hw))
+                    if hw.codec == CodecFormat::H265
+                        && hw.coded_w == coded_w
+                        && hw.coded_h == coded_h
+            );
+            let force_params = keyframe || need_init;
+            if let Ok(annexb) = odhv_to_annexb_hevc(
+                bitstream,
+                force_params,
+                &mut self.cached_hevc_hvcc,
+                &mut self.cached_hevc_param_annexb,
+            ) {
+                let init_ok = if need_init {
+                    match crate::win_mft::MftHardwareDecoder::try_new(
+                        CodecFormat::H265,
+                        coded_w,
+                        coded_h,
+                    ) {
+                        Ok(hw) => {
+                            self.inner = Some(ActiveDecoder::MftHw(hw));
+                            true
+                        }
+                        Err(e) => {
+                            tracing::debug!(
+                                "MFT H.265 hardware decoder unavailable, falling back to zvidlib: {e}"
+                            );
+                            self.hw_h265_disabled = true;
+                            self.inner = None;
+                            false
+                        }
+                    }
+                } else {
+                    true
+                };
+                if init_ok && let Some(ActiveDecoder::MftHw(hw)) = &self.inner {
+                    match hw.decode_i420(&annexb, width, height) {
+                        Ok(frame) => {
+                            return Ok(DecodedVideoOutput::I420 {
+                                display_width: width,
+                                display_height: height,
+                                frame,
+                            });
+                        }
+                        Err(e) => {
+                            tracing::debug!(
+                                "MFT H.265 hardware decode fallback to software zvidlib: {e}"
+                            );
+                            self.hw_h265_disabled = true;
+                            self.inner = None;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.decode_h265_sw(width, height, keyframe, bitstream)
+            .map(DecodedVideoOutput::Rgba)
+    }
+
+    fn decode_h265_sw(
         &mut self,
         width: u32,
         height: u32,
@@ -1480,7 +2018,7 @@ impl UnifiedVideoDecoder {
         let bitstream = effective_bs.as_slice();
 
         #[cfg(target_os = "windows")]
-        if self.prefer_hardware && !self.hw_disabled {
+        if self.prefer_hardware && !self.hw_h264_disabled {
             let coded_w = width.div_ceil(16) * 16;
             let coded_h = height.div_ceil(16) * 16;
             let need_init = !matches!(
@@ -1504,7 +2042,7 @@ impl UnifiedVideoDecoder {
                         tracing::debug!(
                             "MFT H.264 hardware decoder unavailable, falling back to OpenH264: {e}"
                         );
-                        self.hw_disabled = true;
+                        self.hw_h264_disabled = true;
                         self.inner = None;
                         false
                     }
@@ -1523,7 +2061,7 @@ impl UnifiedVideoDecoder {
                     }
                     Err(e) => {
                         tracing::debug!("MFT H.264 hardware decode fallback to OpenH264: {e}");
-                        self.hw_disabled = true;
+                        self.hw_h264_disabled = true;
                         self.inner = None;
                     }
                 }
@@ -1543,7 +2081,7 @@ impl UnifiedVideoDecoder {
                 // On Windows, if the stream carries SPS+PPS in Main/High CABAC profile (rejected
                 // by OpenH264's Constrained-Baseline decoder), fall back to Media Foundation H.264 MFT.
                 #[cfg(target_os = "windows")]
-                if self.has_h264_param_sets() && !self.hw_disabled {
+                if self.has_h264_param_sets() && !self.hw_h264_disabled {
                     let coded_w = width.div_ceil(16) * 16;
                     let coded_h = height.div_ceil(16) * 16;
                     if let Ok(hw) = crate::win_mft::MftHardwareDecoder::try_new(
@@ -1561,7 +2099,7 @@ impl UnifiedVideoDecoder {
                             });
                         }
                     } else {
-                        self.hw_disabled = true;
+                        self.hw_h264_disabled = true;
                     }
                 }
                 return Err(format!("openh264 decode: {sw_err}"));
@@ -1846,13 +2384,19 @@ mod tests {
         // Warm up buffers once
         crate::yuv::bgrx_to_rgba_into(&sample_bgrx, &mut rgba_reuse);
         let _ = crate::yuv::rgba_to_nv12_into(&rgba_reuse, w, h, 16, &mut nv12_reuse);
+        let _ = crate::yuv::bgrx_to_nv12_into(&sample_bgrx, w, h, 16, &mut nv12_reuse);
         let t_bgrx = std::time::Instant::now();
         crate::yuv::bgrx_to_rgba_into(&sample_bgrx, &mut rgba_reuse);
         let bgrx_ms = t_bgrx.elapsed().as_secs_f64() * 1000.0;
         let t_nv12 = std::time::Instant::now();
         let _ = crate::yuv::rgba_to_nv12_into(&rgba_reuse, w, h, 16, &mut nv12_reuse);
         let nv12_ms = t_nv12.elapsed().as_secs_f64() * 1000.0;
-        println!("BENCH YUV_1080P bgrx_to_rgba_ms={bgrx_ms:.2} rgba_to_nv12_ms={nv12_ms:.2}");
+        let t_direct = std::time::Instant::now();
+        let _ = crate::yuv::bgrx_to_nv12_into(&sample_bgrx, w, h, 16, &mut nv12_reuse);
+        let direct_bgrx_nv12_ms = t_direct.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "BENCH YUV_1080P bgrx_to_rgba_ms={bgrx_ms:.2} rgba_to_nv12_ms={nv12_ms:.2} direct_bgrx_to_nv12_ms={direct_bgrx_nv12_ms:.2}"
+        );
 
         for (codec, prefer_hw) in [
             (CodecFormat::H264, true),
@@ -1865,7 +2409,9 @@ mod tests {
             let mut enc_ms = Vec::new();
             let mut dec_ms = Vec::new();
             let mut bytes = Vec::new();
-            let mut hw = false;
+            let mut hw_enc = false;
+            let mut hw_dec = false;
+            let mut dec_i420 = false;
             for i in 0..6u32 {
                 // Exercise dynamic QoS bitrate updates on frames #2 and #4!
                 if i == 2 {
@@ -1875,7 +2421,7 @@ mod tests {
                 }
                 let src = synthetic_test_rgba(w, h, i * 24);
                 let t = std::time::Instant::now();
-                let pkt = match enc.encode_rgba(&src, w, h, i == 0) {
+                let pkt = match enc.encode_bgrx(&src, w, h, i == 0) {
                     Ok(p) => p,
                     Err(e) => {
                         println!("{codec:?} encode #{i} FAILED: {e}");
@@ -1883,20 +2429,76 @@ mod tests {
                     }
                 };
                 enc_ms.push(t.elapsed().as_secs_f64() * 1000.0);
-                hw |= enc.is_hardware_active();
+                hw_enc |= enc.is_hardware_active();
                 bytes.push(pkt.bitstream.len());
                 let t = std::time::Instant::now();
-                if let Err(e) = dec.decode_native(pkt.codec, w, h, pkt.keyframe, &pkt.bitstream) {
-                    println!("{codec:?} decode #{i} FAILED: {e}");
+                match dec.decode_native(pkt.codec, w, h, pkt.keyframe, &pkt.bitstream) {
+                    Ok(out) => {
+                        dec_i420 |= matches!(out, DecodedVideoOutput::I420 { .. });
+                    }
+                    Err(e) => println!("{codec:?} decode #{i} FAILED: {e}"),
                 }
+                hw_dec |= dec.is_hardware_active();
                 dec_ms.push(t.elapsed().as_secs_f64() * 1000.0);
             }
             println!(
-                "BENCH {codec:?} hw_enc={hw} enc_ms={:?} dec_ms={:?} bytes={:?}",
+                "BENCH {codec:?} hw_enc={hw_enc} hw_dec={hw_dec} out_i420={dec_i420} enc_ms={:?} dec_ms={:?} bytes={:?}",
                 enc_ms.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>(),
                 dec_ms.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>(),
                 bytes
             );
+        }
+
+        #[cfg(target_os = "windows")]
+        if let Ok(mut win_src) = crate::win_capture::WindowsFrameSource::open() {
+            use crate::FrameSource as _;
+            for codec in [CodecFormat::H264, CodecFormat::H265] {
+                let mut enc = UnifiedVideoEncoder::new(codec, 3000);
+                let mut dec = UnifiedVideoDecoder::new();
+                let mut cap_enc_ms = Vec::new();
+                let mut dec_ms = Vec::new();
+                let mut zero_copy = false;
+                let mut dims = (0, 0);
+                for frame_idx in 0..4u32 {
+                    let t = std::time::Instant::now();
+                    match win_src.capture_and_encode_video(
+                        0,
+                        &mut enc,
+                        ChromaSubsampling::Yuv420,
+                        frame_idx == 0 || cap_enc_ms.is_empty(),
+                    ) {
+                        Ok((cw, ch, Some(pkt))) => {
+                            cap_enc_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                            zero_copy |= enc.is_d3d11_zero_copy_active();
+                            dims = (cw, ch);
+                            let td = std::time::Instant::now();
+                            let out = dec
+                                .decode_native(pkt.codec, cw, ch, pkt.keyframe, &pkt.bitstream)
+                                .expect("live D3D11 zero-copy packet must decode");
+                            dec_ms.push(td.elapsed().as_secs_f64() * 1000.0);
+                            assert_eq!(out.dimensions(), (cw, ch));
+                        }
+                        Ok((cw, ch, None)) => {
+                            dims = (cw, ch);
+                            cap_enc_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                        }
+                        Err(e) => {
+                            println!("BENCH D3D11_ZEROCOPY {codec:?} skipped/err: {e:?}");
+                            break;
+                        }
+                    }
+                }
+                println!(
+                    "BENCH LIVE_DXGI_{codec:?} dims={:?} d3d11_zero_copy={zero_copy} cap_plus_enc_ms={:?} hw_dec={} dec_ms={:?}",
+                    dims,
+                    cap_enc_ms
+                        .iter()
+                        .map(|v| format!("{v:.1}"))
+                        .collect::<Vec<_>>(),
+                    dec.is_hardware_active(),
+                    dec_ms.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>(),
+                );
+            }
         }
     }
 

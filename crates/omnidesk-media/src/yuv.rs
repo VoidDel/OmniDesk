@@ -171,27 +171,34 @@ unsafe fn bgrx_to_rgba_avx2(bgrx: &[u8], rgba_out: &mut [u8]) {
 }
 
 #[inline(always)]
-fn rgba_px_to_y(px: &[u8]) -> u8 {
-    let r = i32::from(px[0]);
-    let g = i32::from(px[1]);
-    let b = i32::from(px[2]);
+fn px_to_y<const BGRX: bool>(px: &[u8]) -> u8 {
+    let (r, g, b) = if BGRX {
+        (i32::from(px[2]), i32::from(px[1]), i32::from(px[0]))
+    } else {
+        (i32::from(px[0]), i32::from(px[1]), i32::from(px[2]))
+    };
     (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8
 }
 
-fn convert_rgba_row_to_luma(rgba_row: &[u8], width: usize, padded_width: usize, y_row: &mut [u8]) {
+fn convert_row_to_luma<const BGRX: bool>(
+    row: &[u8],
+    width: usize,
+    padded_width: usize,
+    y_row: &mut [u8],
+) {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 checked at runtime; slices have at least `width * 4` and `padded_width` bytes.
-        unsafe { convert_rgba_row_to_luma_avx2(rgba_row, width, y_row) };
+        unsafe { convert_row_to_luma_avx2::<BGRX>(row, width, y_row) };
     } else {
         for col in 0..width {
-            y_row[col] = rgba_px_to_y(&rgba_row[col * 4..col * 4 + 4]);
+            y_row[col] = px_to_y::<BGRX>(&row[col * 4..col * 4 + 4]);
         }
     }
 
     #[cfg(not(target_arch = "x86_64"))]
     for col in 0..width {
-        y_row[col] = rgba_px_to_y(&rgba_row[col * 4..col * 4 + 4]);
+        y_row[col] = px_to_y::<BGRX>(&row[col * 4..col * 4 + 4]);
     }
 
     if padded_width > width && width > 0 {
@@ -202,22 +209,29 @@ fn convert_rgba_row_to_luma(rgba_row: &[u8], width: usize, padded_width: usize, 
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn convert_rgba_row_to_luma_avx2(rgba_row: &[u8], width: usize, y_row: &mut [u8]) {
+unsafe fn convert_row_to_luma_avx2<const BGRX: bool>(row: &[u8], width: usize, y_row: &mut [u8]) {
     use std::arch::x86_64::*;
-    // Map [R, G, B, A] -> [R, G, B, G] and dot with [66, 60, 25, 69] (60 + 69 = 129):
+    // Map RGBA [R,G,B,A] or BGRX [B,G,R,X] -> [R, G, B, G] and dot with [66, 60, 25, 69] (60 + 69 = 129):
     // Pair0 = 66*R + 60*G <= 32,130 (no i16 saturation), Pair1 = 25*B + 69*G <= 23,970.
     // 16-bit unsigned sum + 128 <= 56,228 <= 65,535 -> exact BT.601 studio-swing Y!
-    let shuf = _mm256_setr_epi8(
-        0, 1, 2, 1, 4, 5, 6, 5, 8, 9, 10, 9, 12, 13, 14, 13, 0, 1, 2, 1, 4, 5, 6, 5, 8, 9, 10, 9,
-        12, 13, 14, 13,
-    );
+    let shuf = if BGRX {
+        _mm256_setr_epi8(
+            2, 1, 0, 1, 6, 5, 4, 5, 10, 9, 8, 9, 14, 13, 12, 13, 2, 1, 0, 1, 6, 5, 4, 5, 10, 9, 8,
+            9, 14, 13, 12, 13,
+        )
+    } else {
+        _mm256_setr_epi8(
+            0, 1, 2, 1, 4, 5, 6, 5, 8, 9, 10, 9, 12, 13, 14, 13, 0, 1, 2, 1, 4, 5, 6, 5, 8, 9, 10,
+            9, 12, 13, 14, 13,
+        )
+    };
     let weights = _mm256_set1_epi32(i32::from_le_bytes([66, 60, 25, 69]));
     let round128 = _mm256_set1_epi16(128);
     let off16 = _mm256_set1_epi16(16);
 
     let mut col = 0usize;
     while col + 16 <= width {
-        let ptr = unsafe { rgba_row.as_ptr().add(col * 4) };
+        let ptr = unsafe { row.as_ptr().add(col * 4) };
         let v0 = unsafe { _mm256_loadu_si256(ptr.cast::<__m256i>()) };
         let v1 = unsafe { _mm256_loadu_si256(ptr.add(32).cast::<__m256i>()) };
         let p0 = _mm256_maddubs_epi16(_mm256_shuffle_epi8(v0, shuf), weights);
@@ -232,9 +246,67 @@ unsafe fn convert_rgba_row_to_luma_avx2(rgba_row: &[u8], width: usize, y_row: &m
         col += 16;
     }
     while col < width {
-        y_row[col] = rgba_px_to_y(&rgba_row[col * 4..col * 4 + 4]);
+        y_row[col] = px_to_y::<BGRX>(&row[col * 4..col * 4 + 4]);
         col += 1;
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn convert_row_pair_to_nv12_uv_avx2<const BGRX: bool>(
+    row0: &[u8],
+    row1: &[u8],
+    interior_cx: usize,
+    uv_row: &mut [u8],
+) -> usize {
+    use std::arch::x86_64::*;
+    // Group 4 pixels per 128-bit lane into [R0,R1, G0,G1, B0,B1, 0,0, R2,R3, G2,G3, B2,B3, 0,0]
+    let shuf_uv = if BGRX {
+        _mm256_setr_epi8(
+            2, 6, 1, 5, 0, 4, -1, -1, 10, 14, 9, 13, 8, 12, -1, -1, 2, 6, 1, 5, 0, 4, -1, -1, 10,
+            14, 9, 13, 8, 12, -1, -1,
+        )
+    } else {
+        _mm256_setr_epi8(
+            0, 4, 1, 5, 2, 6, -1, -1, 8, 12, 9, 13, 10, 14, -1, -1, 0, 4, 1, 5, 2, 6, -1, -1, 8,
+            12, 9, 13, 10, 14, -1, -1,
+        )
+    };
+    let ones = _mm256_set1_epi8(1);
+    let round2 = _mm256_set1_epi16(2);
+    let word3_one = _mm256_setr_epi16(0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1);
+    let weights_u = _mm256_setr_epi16(
+        -38, -74, 112, 128, -38, -74, 112, 128, -38, -74, 112, 128, -38, -74, 112, 128,
+    );
+    let weights_v = _mm256_setr_epi16(
+        112, -94, -18, 128, 112, -94, -18, 128, 112, -94, -18, 128, 112, -94, -18, 128,
+    );
+    let off128 = _mm256_set1_epi32(128);
+
+    let mut cx = 0usize;
+    while cx + 4 <= interior_cx {
+        let byte_off = cx * 8;
+        let v0 = unsafe { _mm256_loadu_si256(row0.as_ptr().add(byte_off).cast::<__m256i>()) };
+        let v1 = unsafe { _mm256_loadu_si256(row1.as_ptr().add(byte_off).cast::<__m256i>()) };
+        let s0 = _mm256_maddubs_epi16(_mm256_shuffle_epi8(v0, shuf_uv), ones);
+        let s1 = _mm256_maddubs_epi16(_mm256_shuffle_epi8(v1, shuf_uv), ones);
+        let avg = _mm256_srli_epi16(_mm256_add_epi16(_mm256_add_epi16(s0, s1), round2), 2);
+        let rg_b1 = _mm256_or_si256(avg, word3_one);
+        let u_pairs = _mm256_madd_epi16(rg_b1, weights_u);
+        let v_pairs = _mm256_madd_epi16(rg_b1, weights_v);
+        let uv32 = _mm256_add_epi32(
+            _mm256_srai_epi32(_mm256_hadd_epi32(u_pairs, v_pairs), 8),
+            off128,
+        );
+        let interleaved = _mm256_shuffle_epi32(uv32, 0xD8);
+        let lo = _mm256_castsi256_si128(interleaved);
+        let hi = _mm256_extracti128_si256(interleaved, 1);
+        let p16 = _mm_packs_epi32(lo, hi);
+        let p8 = _mm_packus_epi16(p16, p16);
+        unsafe { _mm_storel_epi64(uv_row.as_mut_ptr().add(cx * 2).cast::<__m128i>(), p8) };
+        cx += 4;
+    }
+    cx
 }
 
 /// Converts packed RGBA8 into planar I420 (8-bit 4:2:0, BT.601 studio swing).
@@ -267,7 +339,7 @@ pub fn rgba_to_i420(rgba: &[u8], width: u32, height: u32) -> Result<I420Frame, S
     for row in 0..h {
         let row_off = row * w * 4;
         let y_off = row * w;
-        convert_rgba_row_to_luma(
+        convert_row_to_luma::<false>(
             &src[row_off..row_off + w * 4],
             w,
             w,
@@ -409,17 +481,97 @@ pub fn stacked_i420_to_i444(stacked: &I420Frame, orig_h: u32) -> Result<I444Fram
     })
 }
 
-/// Single-pass zero-intermediate-allocation `RGBA8 -> NV12` converter (`align` = 16 for GPU MFT).
-/// Reuses `nv12_out`'s capacity across frames, eliminating full-frame `pad_rgba_to_multiple` and
-/// `I420Frame` intermediate buffers (~19 MB/frame saved at 1080p, ~78 MB/frame saved at 4K).
-pub fn rgba_to_nv12_into(
-    rgba: &[u8],
+/// Converts packed `BGRX8`/`BGRA8` directly into planar `I420` (BT.601 studio swing) without an
+/// intermediate `BGRX -> RGBA` full-frame pass.
+pub fn bgrx_to_i420(bgrx: &[u8], width: u32, height: u32) -> Result<I420Frame, String> {
+    validate_rgba_len(bgrx, width, height)?;
+
+    let (ew, eh, owned);
+    let src = if width.is_multiple_of(2) && height.is_multiple_of(2) {
+        ew = width;
+        eh = height;
+        bgrx
+    } else {
+        let (pw, ph, buf) = pad_rgba_to_multiple(bgrx, width, height, 2);
+        ew = pw;
+        eh = ph;
+        owned = buf;
+        &owned
+    };
+
+    let w = ew as usize;
+    let h = eh as usize;
+    let cw = w / 2;
+    let ch = h / 2;
+
+    let mut y_plane = vec![16u8; w * h];
+    let mut u_plane = vec![128u8; cw * ch];
+    let mut v_plane = vec![128u8; cw * ch];
+
+    for row in 0..h {
+        let row_off = row * w * 4;
+        let y_off = row * w;
+        convert_row_to_luma::<true>(
+            &src[row_off..row_off + w * 4],
+            w,
+            w,
+            &mut y_plane[y_off..y_off + w],
+        );
+    }
+
+    for cy in 0..ch {
+        let r0 = (cy * 2) * w * 4;
+        let r1 = (cy * 2 + 1) * w * 4;
+        let uv_off = cy * cw;
+        for cx in 0..cw {
+            let x0 = cx * 8;
+            let x1 = x0 + 4;
+            let b = (i32::from(src[r0 + x0])
+                + i32::from(src[r0 + x1])
+                + i32::from(src[r1 + x0])
+                + i32::from(src[r1 + x1])
+                + 2)
+                >> 2;
+            let g = (i32::from(src[r0 + x0 + 1])
+                + i32::from(src[r0 + x1 + 1])
+                + i32::from(src[r1 + x0 + 1])
+                + i32::from(src[r1 + x1 + 1])
+                + 2)
+                >> 2;
+            let r = (i32::from(src[r0 + x0 + 2])
+                + i32::from(src[r0 + x1 + 2])
+                + i32::from(src[r1 + x0 + 2])
+                + i32::from(src[r1 + x1 + 2])
+                + 2)
+                >> 2;
+
+            let u_val = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+            let v_val = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+            u_plane[uv_off + cx] = u_val.clamp(0, 255) as u8;
+            v_plane[uv_off + cx] = v_val.clamp(0, 255) as u8;
+        }
+    }
+
+    Ok(I420Frame {
+        width: ew,
+        height: eh,
+        y: y_plane,
+        u: u_plane,
+        v: v_plane,
+        y_stride: w,
+        u_stride: cw,
+        v_stride: cw,
+    })
+}
+
+fn pixels_to_nv12_into<const BGRX: bool>(
+    pixels: &[u8],
     width: u32,
     height: u32,
     align: u32,
     nv12_out: &mut Vec<u8>,
 ) -> Result<(u32, u32), String> {
-    validate_rgba_len(rgba, width, height)?;
+    validate_rgba_len(pixels, width, height)?;
     let align = align.max(2).div_ceil(2) * 2;
     let pw = width.div_ceil(align) * align;
     let ph = height.div_ceil(align) * align;
@@ -436,44 +588,57 @@ pub fn rgba_to_nv12_into(
     let cw = pw_u / 2;
     let ch = ph_u / 2;
     let interior_cx = w / 2;
+    let (r_off, g_off, b_off) = if BGRX { (2, 1, 0) } else { (0, 1, 2) };
+    #[cfg(target_arch = "x86_64")]
+    let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
 
     for cy in 0..ch {
         let r0_idx = (cy * 2).min(h - 1);
         let r1_idx = (cy * 2 + 1).min(h - 1);
-        let row0 = &rgba[r0_idx * src_stride..(r0_idx + 1) * src_stride];
-        let row1 = &rgba[r1_idx * src_stride..(r1_idx + 1) * src_stride];
+        let row0 = &pixels[r0_idx * src_stride..(r0_idx + 1) * src_stride];
+        let row1 = &pixels[r1_idx * src_stride..(r1_idx + 1) * src_stride];
 
         // 1. Luma (`Y`) for even & odd rows in this pair (replicates bottom row if padded)
         let y0_off = (cy * 2) * pw_u;
-        convert_rgba_row_to_luma(row0, w, pw_u, &mut y_plane[y0_off..y0_off + pw_u]);
+        convert_row_to_luma::<BGRX>(row0, w, pw_u, &mut y_plane[y0_off..y0_off + pw_u]);
         let y1_off = (cy * 2 + 1) * pw_u;
         if r1_idx == r0_idx {
             let (top, bot) = y_plane.split_at_mut(y1_off);
             bot[..pw_u].copy_from_slice(&top[y0_off..y0_off + pw_u]);
         } else {
-            convert_rgba_row_to_luma(row1, w, pw_u, &mut y_plane[y1_off..y1_off + pw_u]);
+            convert_row_to_luma::<BGRX>(row1, w, pw_u, &mut y_plane[y1_off..y1_off + pw_u]);
         }
 
         // 2. Interleaved Chroma (`UV`) while `row0` and `row1` are hot in L1 cache!
         let uv_row = &mut uv_plane[cy * pw_u..(cy + 1) * pw_u];
-        for cx in 0..interior_cx {
+        #[cfg(target_arch = "x86_64")]
+        let start_cx = if has_avx2 {
+            // SAFETY: AVX2 checked at runtime; `interior_cx * 8 <= w * 4` and `interior_cx * 2 <= pw_u`.
+            unsafe { convert_row_pair_to_nv12_uv_avx2::<BGRX>(row0, row1, interior_cx, uv_row) }
+        } else {
+            0
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let start_cx = 0usize;
+
+        for cx in start_cx..interior_cx {
             let x0 = cx * 8;
-            let r = (i32::from(row0[x0])
-                + i32::from(row0[x0 + 4])
-                + i32::from(row1[x0])
-                + i32::from(row1[x0 + 4])
+            let r = (i32::from(row0[x0 + r_off])
+                + i32::from(row0[x0 + 4 + r_off])
+                + i32::from(row1[x0 + r_off])
+                + i32::from(row1[x0 + 4 + r_off])
                 + 2)
                 >> 2;
-            let g = (i32::from(row0[x0 + 1])
-                + i32::from(row0[x0 + 5])
-                + i32::from(row1[x0 + 1])
-                + i32::from(row1[x0 + 5])
+            let g = (i32::from(row0[x0 + g_off])
+                + i32::from(row0[x0 + 4 + g_off])
+                + i32::from(row1[x0 + g_off])
+                + i32::from(row1[x0 + 4 + g_off])
                 + 2)
                 >> 2;
-            let b = (i32::from(row0[x0 + 2])
-                + i32::from(row0[x0 + 6])
-                + i32::from(row1[x0 + 2])
-                + i32::from(row1[x0 + 6])
+            let b = (i32::from(row0[x0 + b_off])
+                + i32::from(row0[x0 + 4 + b_off])
+                + i32::from(row1[x0 + b_off])
+                + i32::from(row1[x0 + 4 + b_off])
                 + 2)
                 >> 2;
             let u_val = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
@@ -485,22 +650,22 @@ pub fn rgba_to_nv12_into(
         for cx in interior_cx..cw {
             let px0_col = (cx * 2).min(w - 1) * 4;
             let px1_col = (cx * 2 + 1).min(w - 1) * 4;
-            let r = (i32::from(row0[px0_col])
-                + i32::from(row0[px1_col])
-                + i32::from(row1[px0_col])
-                + i32::from(row1[px1_col])
+            let r = (i32::from(row0[px0_col + r_off])
+                + i32::from(row0[px1_col + r_off])
+                + i32::from(row1[px0_col + r_off])
+                + i32::from(row1[px1_col + r_off])
                 + 2)
                 >> 2;
-            let g = (i32::from(row0[px0_col + 1])
-                + i32::from(row0[px1_col + 1])
-                + i32::from(row1[px0_col + 1])
-                + i32::from(row1[px1_col + 1])
+            let g = (i32::from(row0[px0_col + g_off])
+                + i32::from(row0[px1_col + g_off])
+                + i32::from(row1[px0_col + g_off])
+                + i32::from(row1[px1_col + g_off])
                 + 2)
                 >> 2;
-            let b = (i32::from(row0[px0_col + 2])
-                + i32::from(row0[px1_col + 2])
-                + i32::from(row1[px0_col + 2])
-                + i32::from(row1[px1_col + 2])
+            let b = (i32::from(row0[px0_col + b_off])
+                + i32::from(row0[px1_col + b_off])
+                + i32::from(row1[px0_col + b_off])
+                + i32::from(row1[px1_col + b_off])
                 + 2)
                 >> 2;
             let u_val = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
@@ -513,10 +678,48 @@ pub fn rgba_to_nv12_into(
     Ok((pw, ph))
 }
 
+/// Single-pass zero-intermediate-allocation `RGBA8 -> NV12` converter (`align` = 16 for GPU MFT).
+/// Reuses `nv12_out`'s capacity across frames, eliminating full-frame `pad_rgba_to_multiple` and
+/// `I420Frame` intermediate buffers (~19 MB/frame saved at 1080p, ~78 MB/frame saved at 4K).
+pub fn rgba_to_nv12_into(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    align: u32,
+    nv12_out: &mut Vec<u8>,
+) -> Result<(u32, u32), String> {
+    pixels_to_nv12_into::<false>(rgba, width, height, align, nv12_out)
+}
+
+/// Single-pass zero-intermediate-allocation `BGRX8`/`BGRA8 -> NV12` converter (`align` = 16 for GPU MFT).
+/// Directly converts Windows DXGI/GDI `BGRX` buffers into `NV12` in a single memory scan, skipping
+/// `bgrx_to_rgba_into` (`8.3 MB` at 1080p / `33.2 MB` at 4K) altogether.
+pub fn bgrx_to_nv12_into(
+    bgrx: &[u8],
+    width: u32,
+    height: u32,
+    align: u32,
+    nv12_out: &mut Vec<u8>,
+) -> Result<(u32, u32), String> {
+    pixels_to_nv12_into::<true>(bgrx, width, height, align, nv12_out)
+}
+
 /// Converts packed RGBA8 into semi-planar `NV12` (`align` = 16 for hardware MFT/NVENC/QSV/AMF).
 pub fn rgba_to_nv12(rgba: &[u8], width: u32, height: u32, align: u32) -> Result<Nv12Frame, String> {
     let mut data = Vec::new();
     let (pw, ph) = rgba_to_nv12_into(rgba, width, height, align, &mut data)?;
+    Ok(Nv12Frame {
+        width: pw,
+        height: ph,
+        data,
+        stride: pw as usize,
+    })
+}
+
+/// Converts packed `BGRX8`/`BGRA8` into semi-planar `NV12` (`align` = 16).
+pub fn bgrx_to_nv12(bgrx: &[u8], width: u32, height: u32, align: u32) -> Result<Nv12Frame, String> {
+    let mut data = Vec::new();
+    let (pw, ph) = bgrx_to_nv12_into(bgrx, width, height, align, &mut data)?;
     Ok(Nv12Frame {
         width: pw,
         height: ph,
@@ -771,8 +974,20 @@ mod tests {
             assert_eq!(*d, [s[2], s[1], s[0], 255]);
         }
 
-        // Compare single-pass `rgba_to_nv12` against reference `pad_rgba_to_multiple` + scalar formula
+        // Compare single-pass `rgba_to_nv12` AND direct `bgrx_to_nv12` against reference `pad_rgba_to_multiple` + scalar Y & UV formula!
         let fast = rgba_to_nv12(&rgba, w, h, 16).expect("fast nv12");
+        let direct_bgrx = bgrx_to_nv12(&bgrx, w, h, 16).expect("direct bgrx nv12");
+        assert_eq!(
+            fast.data, direct_bgrx.data,
+            "bgrx_to_nv12 must be bit-exact with bgrx->rgba->nv12"
+        );
+
+        let i420_from_rgba = rgba_to_i420(&rgba, w, h).expect("rgba_to_i420");
+        let i420_from_bgrx = bgrx_to_i420(&bgrx, w, h).expect("bgrx_to_i420");
+        assert_eq!(i420_from_rgba.y, i420_from_bgrx.y);
+        assert_eq!(i420_from_rgba.u, i420_from_bgrx.u);
+        assert_eq!(i420_from_rgba.v, i420_from_bgrx.v);
+
         let (pw, ph, padded) = pad_rgba_to_multiple(&rgba, w, h, 16);
         assert_eq!((fast.width, fast.height), (pw, ph));
         let pw_u = pw as usize;
@@ -785,6 +1000,39 @@ mod tests {
                 let b = i32::from(padded[p + 2]);
                 let expected_y = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
                 assert_eq!(fast.data[row * pw_u + col], expected_y);
+            }
+        }
+        let uv_base = pw_u * ph_u;
+        for cy in 0..(ph_u / 2) {
+            for cx in 0..(pw_u / 2) {
+                let p00 = ((cy * 2) * pw_u + cx * 2) * 4;
+                let p01 = p00 + 4;
+                let p10 = ((cy * 2 + 1) * pw_u + cx * 2) * 4;
+                let p11 = p10 + 4;
+                let r = (i32::from(padded[p00])
+                    + i32::from(padded[p01])
+                    + i32::from(padded[p10])
+                    + i32::from(padded[p11])
+                    + 2)
+                    >> 2;
+                let g = (i32::from(padded[p00 + 1])
+                    + i32::from(padded[p01 + 1])
+                    + i32::from(padded[p10 + 1])
+                    + i32::from(padded[p11 + 1])
+                    + 2)
+                    >> 2;
+                let b = (i32::from(padded[p00 + 2])
+                    + i32::from(padded[p01 + 2])
+                    + i32::from(padded[p10 + 2])
+                    + i32::from(padded[p11 + 2])
+                    + 2)
+                    >> 2;
+                let expected_u =
+                    (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                let expected_v =
+                    (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                assert_eq!(fast.data[uv_base + cy * pw_u + cx * 2], expected_u);
+                assert_eq!(fast.data[uv_base + cy * pw_u + cx * 2 + 1], expected_v);
             }
         }
     }

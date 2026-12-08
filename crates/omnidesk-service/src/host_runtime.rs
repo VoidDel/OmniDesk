@@ -1496,7 +1496,12 @@ fn spawn_host_video_worker(
                                 }
                             }
                         } else {
-                            match source.capture_rgba_if_changed(active_display_id, is_kf) {
+                            match source.capture_and_encode_video(
+                                active_display_id,
+                                &mut video_encoder,
+                                active_chroma,
+                                is_kf,
+                            ) {
                                 Ok((w, h, None)) => {
                                     // Static desktop: emit a 60-byte idle VideoFrame with 0 CPU
                                     // color-space conversion, 0 GPU/CPU encode, and 0 IPC pixels!
@@ -1517,92 +1522,91 @@ fn spawn_host_video_worker(
                                         break;
                                     }
                                 }
-                                Ok((w, h, Some(rgba_cow))) => {
-                                    let rgba: &[u8] = &rgba_cow;
-                                    match video_encoder.encode_rgba_with_chroma(
-                                        rgba,
-                                        w,
-                                        h,
-                                        active_chroma,
-                                        is_kf,
-                                    ) {
-                                        Ok(pkt) => {
-                                            let msg = SessionMessage::VideoFrame {
-                                                seq: frame_seq,
-                                                pts_us: frame_seq * 33_333,
-                                                display_id: active_display_id,
-                                                width: pkt.width,
-                                                height: pkt.height,
-                                                codec: pkt.codec,
-                                                chroma: active_chroma,
-                                                keyframe: pkt.keyframe,
-                                                tiles: Vec::new(),
-                                                bitstream: pkt.bitstream,
-                                            };
-                                            frame_seq += 1;
-                                            if out_tx.send(msg).is_err() {
-                                                break;
-                                            }
-                                        }
-                                        Err(e) if active_codec != CodecFormat::H264 => {
-                                            tracing::warn!(
-                                                from_codec = ?active_codec,
-                                                error = %e,
-                                                "Requested video codec unavailable on host; switching session to H.264"
-                                            );
-                                            active_codec = CodecFormat::H264;
-                                            video_encoder.reconfigure_with_chroma(
-                                                CodecFormat::H264,
-                                                active_chroma,
-                                                video_encoder.target_bitrate_kbps(),
-                                            );
-                                            if let Ok(pkt) = video_encoder.encode_rgba_with_chroma(
-                                                rgba,
-                                                w,
-                                                h,
-                                                active_chroma,
-                                                true,
-                                            ) {
-                                                let msg = SessionMessage::VideoFrame {
-                                                    seq: frame_seq,
-                                                    pts_us: frame_seq * 33_333,
-                                                    display_id: active_display_id,
-                                                    width: pkt.width,
-                                                    height: pkt.height,
-                                                    codec: pkt.codec,
-                                                    chroma: active_chroma,
-                                                    keyframe: pkt.keyframe,
-                                                    tiles: Vec::new(),
-                                                    bitstream: pkt.bitstream,
-                                                };
-                                                frame_seq += 1;
-                                                let _ = out_tx.send(msg);
-                                            }
-                                        }
-                                        Err(e) => {
-                                            tracing::warn!(codec = ?active_codec, error = %e, "Video bitstream encode failed, falling back to TileLz4 for this frame");
-                                            if let Ok(tiles) =
-                                                encoder.encode_rgba(rgba, true, active_chroma)
-                                            {
-                                                let msg = SessionMessage::VideoFrame {
-                                                    seq: frame_seq,
-                                                    pts_us: frame_seq * 33_333,
-                                                    display_id: active_display_id,
-                                                    width: w,
-                                                    height: h,
-                                                    codec: CodecFormat::TileLz4,
-                                                    chroma: active_chroma,
-                                                    keyframe: true,
-                                                    tiles,
-                                                    bitstream: Vec::new(),
-                                                };
-                                                frame_seq += 1;
-                                                let _ = out_tx.send(msg);
-                                            }
-                                        }
+                                Ok((_w, _h, Some(pkt))) => {
+                                    let msg = SessionMessage::VideoFrame {
+                                        seq: frame_seq,
+                                        pts_us: frame_seq * 33_333,
+                                        display_id: active_display_id,
+                                        width: pkt.width,
+                                        height: pkt.height,
+                                        codec: pkt.codec,
+                                        chroma: active_chroma,
+                                        keyframe: pkt.keyframe,
+                                        tiles: Vec::new(),
+                                        bitstream: pkt.bitstream,
+                                    };
+                                    frame_seq += 1;
+                                    if out_tx.send(msg).is_err() {
+                                        break;
                                     }
                                 }
-                                Err(e) => {
+                                Err(omnidesk_media::CaptureEncodeError::Encode {
+                                    error: e, ..
+                                }) if active_codec != CodecFormat::H264 => {
+                                    tracing::warn!(
+                                        from_codec = ?active_codec,
+                                        error = %e,
+                                        "Requested video codec unavailable on host; switching session to H.264"
+                                    );
+                                    active_codec = CodecFormat::H264;
+                                    video_encoder.reconfigure_with_chroma(
+                                        CodecFormat::H264,
+                                        active_chroma,
+                                        video_encoder.target_bitrate_kbps(),
+                                    );
+                                    if let Ok((_rw, _rh, Some(pkt))) = source
+                                        .capture_and_encode_video(
+                                            active_display_id,
+                                            &mut video_encoder,
+                                            active_chroma,
+                                            true,
+                                        )
+                                    {
+                                        let msg = SessionMessage::VideoFrame {
+                                            seq: frame_seq,
+                                            pts_us: frame_seq * 33_333,
+                                            display_id: active_display_id,
+                                            width: pkt.width,
+                                            height: pkt.height,
+                                            codec: pkt.codec,
+                                            chroma: active_chroma,
+                                            keyframe: pkt.keyframe,
+                                            tiles: Vec::new(),
+                                            bitstream: pkt.bitstream,
+                                        };
+                                        frame_seq += 1;
+                                        let _ = out_tx.send(msg);
+                                    }
+                                }
+                                Err(omnidesk_media::CaptureEncodeError::Encode {
+                                    width: w,
+                                    height: h,
+                                    error: e,
+                                }) => {
+                                    tracing::warn!(codec = ?active_codec, error = %e, "Video bitstream encode failed, falling back to TileLz4 for this frame");
+                                    if let Ok((_, _, tiles)) = source.capture_dirty_tiles(
+                                        active_display_id,
+                                        &mut encoder,
+                                        true,
+                                        active_chroma,
+                                    ) {
+                                        let msg = SessionMessage::VideoFrame {
+                                            seq: frame_seq,
+                                            pts_us: frame_seq * 33_333,
+                                            display_id: active_display_id,
+                                            width: w,
+                                            height: h,
+                                            codec: CodecFormat::TileLz4,
+                                            chroma: active_chroma,
+                                            keyframe: true,
+                                            tiles,
+                                            bitstream: Vec::new(),
+                                        };
+                                        frame_seq += 1;
+                                        let _ = out_tx.send(msg);
+                                    }
+                                }
+                                Err(omnidesk_media::CaptureEncodeError::Capture(e)) => {
                                     tracing::warn!(error = %e, "RGBA frame capture failed");
                                     #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
                                     let mut recovered = false;
