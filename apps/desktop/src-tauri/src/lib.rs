@@ -911,6 +911,36 @@ async fn get_network_status(
     })
 }
 
+/// Whether this process's host has completed `RegisterPeer`. The status-bar
+/// "ready" label used to ignore this and stay green as soon as the window opened.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostListenStatusPayload {
+    pub registered: bool,
+    pub signal_server: String,
+    pub observed_addr: Option<String>,
+}
+
+#[tauri::command]
+async fn host_listen_status() -> HostListenStatusPayload {
+    match send_daemon_ipc_request(&DaemonIpcRequest::GetStatus).await {
+        Ok(DaemonIpcResponse::Status { snapshot }) => {
+            let registered = snapshot.observed_public_addr.is_some()
+                && snapshot.signal_server != "resolving";
+            HostListenStatusPayload {
+                registered,
+                signal_server: snapshot.signal_server,
+                observed_addr: snapshot.observed_public_addr,
+            }
+        }
+        _ => HostListenStatusPayload {
+            registered: false,
+            signal_server: String::new(),
+            observed_addr: None,
+        },
+    }
+}
+
 #[tauri::command]
 fn load_account_session(
     state: State<'_, Arc<AppState>>,
@@ -5706,6 +5736,7 @@ pub fn run() {
             save_settings,
             rotate_one_time_code,
             get_network_status,
+            host_listen_status,
             load_account_session,
             save_account_session,
             begin_browser_auth,

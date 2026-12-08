@@ -1,7 +1,8 @@
 {
   "app": {
     "name": "OmniDesk",
-    "ready": "Ready"
+    "ready": "Ready",
+    "registering": "Registering"
   },
   "shell": {
     "nav": {

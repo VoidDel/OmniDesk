@@ -1259,6 +1259,9 @@ pub async fn run_host_daemon_with_reload(
                             error = %err,
                             "Failed to resolve Console SignedNetMap for host; retrying in 5s"
                         );
+                        eprintln!(
+                            "OMNIDESK_HOST_REGISTER_FAILED device_id={device_id} stage=netmap error={err}"
+                        );
                         tokio::select! {
                             changed = reload_rx.changed() => {
                                 if changed.is_ok() {

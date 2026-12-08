@@ -179,6 +179,8 @@ export interface AppStore {
   directPort: number;
   natKind: string;
   observedAddr: string | null;
+  /** True only after this device's host gets RegisterAck from a signal node. */
+  hostRegistered: boolean;
   section: NavSection;
   settingsTab: SettingsTab;
   quickTarget: string;
@@ -230,6 +232,7 @@ export interface AppStore {
   setAccountUser: (user: AccountUserProfile) => void;
   syncAccountNodes: () => Promise<void>;
   refreshNetworkStatus: () => Promise<void>;
+  refreshHostRegistration: () => Promise<void>;
   handleAccountWsEvent: (evt: AccountWsEvent) => void;
   setAccountWsConnected: (connected: boolean) => void;
   signOutAccount: () => void;
@@ -272,6 +275,7 @@ export const useApp = create<AppStore>((set, get) => ({
   directPort: 36588,
   natKind: 'lan_ready',
   observedAddr: null,
+  hostRegistered: false,
   section: 'remote',
   settingsTab: 'general',
   quickTarget: '',
@@ -755,6 +759,15 @@ export const useApp = create<AppStore>((set, get) => ({
       }
     } catch {
       // Ignore transient network errors when offline
+    }
+  },
+
+  refreshHostRegistration: async () => {
+    try {
+      const snap = await api.getHostListenStatus();
+      set({ hostRegistered: snap.registered });
+    } catch {
+      set({ hostRegistered: false });
     }
   },
 

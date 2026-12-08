@@ -30,6 +30,7 @@ export function App({ platform }: { platform: Platform }) {
   const markUserActivity = useApp((s) => s.markUserActivity);
   const syncAccountNodes = useApp((s) => s.syncAccountNodes);
   const refreshNetworkStatus = useApp((s) => s.refreshNetworkStatus);
+  const refreshHostRegistration = useApp((s) => s.refreshHostRegistration);
   const handleAccountWsEvent = useApp((s) => s.handleAccountWsEvent);
   const setAccountWsConnected = useApp((s) => s.setAccountWsConnected);
   const toasts = useApp((s) => s.toasts);
@@ -68,6 +69,12 @@ export function App({ platform }: { platform: Platform }) {
     const timer = window.setInterval(() => void refreshNetworkStatus(), 10_000);
     return () => window.clearInterval(timer);
   }, [refreshNetworkStatus]);
+
+  useEffect(() => {
+    void refreshHostRegistration();
+    const timer = window.setInterval(() => void refreshHostRegistration(), 2_000);
+    return () => window.clearInterval(timer);
+  }, [refreshHostRegistration]);
 
   useEffect(() => {
     let disposed = false;

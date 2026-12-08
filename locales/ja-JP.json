@@ -1,7 +1,8 @@
 {
   "app": {
     "name": "OmniDesk",
-    "ready": "準備完了"
+    "ready": "準備完了",
+    "registering": "登録中"
   },
   "shell": {
     "nav": {

@@ -353,15 +353,18 @@ export function StatusBar() {
   const { t } = useTranslation();
   const version = useApp((s) => s.version);
   const activeSession = useApp((s) => s.activeSession);
+  const hostRegistered = useApp((s) => s.hostRegistered);
 
   return (
     <footer className="statusbar">
       <div className="lft">
-        <span className="desk-dot ok" />
+        <span className={hostRegistered || activeSession ? 'desk-dot ok' : 'desk-dot'} />
         <span>
           {activeSession
             ? t('status.inSession', { id: formatDeviceId(activeSession.targetId) })
-            : t('app.ready')}
+            : hostRegistered
+              ? t('app.ready')
+              : t('app.registering')}
         </span>
       </div>
       <div className="mid" />

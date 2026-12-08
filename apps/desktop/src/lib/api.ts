@@ -385,6 +385,17 @@ export const api = {
     return invoke<string>('rotate_one_time_code');
   },
 
+  async getHostListenStatus(): Promise<{
+    registered: boolean;
+    signalServer: string;
+    observedAddr: string | null;
+  }> {
+    if (!isTauri()) {
+      return { registered: false, signalServer: '', observedAddr: null };
+    }
+    return invoke('host_listen_status');
+  },
+
   async getNetworkStatus(): Promise<NetworkStatusPayload> {
     if (!isTauri()) {
       return {

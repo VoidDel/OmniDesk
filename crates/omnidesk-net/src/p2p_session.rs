@@ -397,8 +397,32 @@ pub fn is_routed_via_tun_proxy(peer: SocketAddr) -> bool {
 fn filter_direct_punch_candidates(candidates: Vec<SocketAddr>) -> Vec<SocketAddr> {
     candidates
         .into_iter()
-        .filter(|&cand| !is_routed_via_tun_proxy(cand))
+        .filter(|&cand| {
+            let ip = cand.ip();
+            // A WebSocket `/ws/session` registration is observed as 127.0.0.1 on the
+            // server. Punching that address hits the *local* machine, not the peer.
+            !ip.is_loopback() && !ip.is_unspecified() && !is_routed_via_tun_proxy(cand)
+        })
         .collect()
+}
+
+/// Both ends must use this. Keying the budget off `ws_bridge.is_some()` made the
+/// WebSocket host give up at 850ms while the controller kept punching for 2.4s,
+/// so one side committed to direct UDP and the other waited on the relay.
+fn auto_punch_budget(peer: &NatProfile) -> Duration {
+    let routable = |addr: SocketAddr| {
+        let ip = addr.ip();
+        !ip.is_loopback() && !ip.is_unspecified()
+    };
+    let has_target = peer.public_v4.is_some_and(routable)
+        || peer.public_v6.is_some_and(routable)
+        || peer.upnp_mapped_v4.is_some_and(routable)
+        || peer.lan_addrs.iter().any(|addr| routable(*addr));
+    if has_target {
+        Duration::from_millis(2400)
+    } else {
+        Duration::from_millis(400)
+    }
 }
 
 fn direct_candidates(peer: &NatProfile) -> Vec<SocketAddr> {
@@ -1940,11 +1964,7 @@ async fn connect_to_remote_host_inner(
             }
         }
         ConnectionMode::Auto => {
-            let punch_budget = if ws_bridge.is_some() || host_profile.public_v4.is_none() {
-                Duration::from_millis(850)
-            } else {
-                Duration::from_millis(2400)
-            };
+            let punch_budget = auto_punch_budget(&host_profile);
             match punch_direct(
                 Arc::clone(&socket),
                 session_id,
@@ -1973,7 +1993,33 @@ async fn connect_to_remote_host_inner(
     // Complete mutual Ed25519 + X25519 E2EE handshake!
     let server_vk = VerifyingKey::from_bytes(&server_node.node_pubkey)
         .map_err(|_| "invalid server node_pubkey in SignedNetMap".to_owned())?;
-    let hello = recv_handshake_msg(&socket, &path, Duration::from_secs(6)).await?;
+    let mut path = path;
+    let hello = match recv_handshake_msg(&socket, &path, hello_wait_for(&path)).await {
+        Ok(msg) => msg,
+        Err(err)
+            if err.contains("E2EE handshake timed out")
+                && matches!(path, P2pTransportPath::DirectUdp(_))
+                && effective_mode == ConnectionMode::Auto =>
+        {
+            // The host can lose the direct punch (one dropped Pong) and already be
+            // waiting on PeerRelayReady. Follow it instead of failing the session.
+            tracing::warn!(
+                error = %err,
+                "No SignedHello on the direct path; falling back to blind relay"
+            );
+            path = request_blind_relay_path(
+                &socket,
+                effective_server_addr,
+                session_id,
+                &my_device_id,
+                target_device_id,
+                group_hash,
+            )
+            .await?;
+            recv_handshake_msg(&socket, &path, Duration::from_secs(6)).await?
+        }
+        Err(err) => return Err(err),
+    };
     let (client_keys, kx_reply) = client_complete_handshake_with_identity(
         Some(&server_vk),
         target_device_id,
@@ -2051,7 +2097,8 @@ pub async fn connect_to_remote_host_across_nodes(
         return Ok((sess, first.clone()));
     }
 
-    let mut preferred_err: Option<String> = None;
+    let mut offline_err: Option<String> = None;
+    let mut other_err: Option<String> = None;
     for (idx, node) in candidate_nodes.iter().enumerate() {
         match connect_to_remote_host_with_mode(node, client_sk, target_device_id, group_hash, mode)
             .await
@@ -2070,8 +2117,15 @@ pub async fn connect_to_remote_host_across_nodes(
             Err(err) => {
                 let can_failover =
                     idx + 1 < candidate_nodes.len() && should_failover_signal_node(&err);
-                if err.contains("PEER_OFFLINE") && preferred_err.is_none() {
-                    preferred_err = Some(err.clone());
+                if err.contains("PEER_OFFLINE") {
+                    if offline_err.is_none() {
+                        offline_err = Some(err.clone());
+                    }
+                } else if other_err.is_none() {
+                    // A node that actually had the peer (handshake / relay / punch
+                    // failure) must not be replaced by PEER_OFFLINE from a node
+                    // the host was never registered on.
+                    other_err = Some(err.clone());
                 }
                 if can_failover {
                     tracing::info!(
@@ -2083,13 +2137,22 @@ pub async fn connect_to_remote_host_across_nodes(
                     );
                     continue;
                 }
-                return Err(preferred_err.unwrap_or(err));
+                return Err(other_err.or(offline_err).unwrap_or(err));
             }
         }
     }
-    Err(preferred_err.unwrap_or_else(|| {
+    Err(other_err.or(offline_err).unwrap_or_else(|| {
         "ConnectIntent rejected (PEER_OFFLINE): Target device is offline".to_owned()
     }))
+}
+
+fn hello_wait_for(path: &P2pTransportPath) -> Duration {
+    match path {
+        // Host retransmits SignedHello every 400ms. Two seconds covers a late
+        // punch without burning the whole budget before the relay fallback.
+        P2pTransportPath::DirectUdp(_) => Duration::from_secs(2),
+        P2pTransportPath::BlindRelay { .. } => Duration::from_secs(6),
+    }
 }
 
 /// Controller-side convenience wrapper using `ConnectionMode::Auto`.
@@ -2380,6 +2443,10 @@ pub async fn accept_incoming_p2p_session_multi_node(
                                             error = %ws_reg_err,
                                             "Host WebSocket RegisterPeer failed; retrying in 5s"
                                         );
+                                        eprintln!(
+                                            "OMNIDESK_HOST_REGISTER_FAILED device_id={dev_id} node={} error={ws_reg_err}",
+                                            node.node_id
+                                        );
                                         tokio::time::sleep(Duration::from_secs(5)).await;
                                         continue;
                                     }
@@ -2391,6 +2458,10 @@ pub async fn accept_incoming_p2p_session_multi_node(
                                     node_id = %node.node_id,
                                     error = %ws_err,
                                     "Host WebSocket fallback connect failed; retrying in 5s"
+                                );
+                                eprintln!(
+                                    "OMNIDESK_HOST_REGISTER_FAILED device_id={dev_id} node={} error={ws_err}",
+                                    node.node_id
                                 );
                                 tokio::time::sleep(Duration::from_secs(5)).await;
                                 continue;
@@ -2577,11 +2648,7 @@ pub async fn accept_incoming_p2p_session_with_keepalive(
         }
         ConnectionMode::Auto => {
             let candidates = direct_candidates(&controller_profile);
-            let punch_budget = if ws_bridge.is_some() || controller_profile.public_v4.is_none() {
-                Duration::from_millis(850)
-            } else {
-                Duration::from_millis(2400)
-            };
+            let punch_budget = auto_punch_budget(&controller_profile);
             punch_or_accept_host_relay(
                 Arc::clone(&socket),
                 server_addr,
@@ -2594,15 +2661,21 @@ pub async fn accept_incoming_p2p_session_with_keepalive(
         }
     };
 
-    // Host initiates E2EE SignedHello and waits for ClientKeyExchange
-    // Fast 350ms retransmission interval (up to 10 attempts = 3.5s) recovers immediately if
-    // the initial SignedHello arrives at a BlindRelay server 10ms before the client's prime packet.
+    // Host initiates E2EE SignedHello and waits for ClientKeyExchange.
+    // Retransmit for 8s (controller listens up to 6s, and may start late). If the
+    // controller abandons a one-sided direct punch, PeerRelayReady arrives here and
+    // the same SignedHello moves onto the relay instead of dying on the direct path.
     let (responder, hello) = HostHandshake::begin(host_sk, host_cert, None);
-    for _ in 0..10 {
+    let mut path = path;
+    let hello_deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if Instant::now() >= hello_deadline {
+            break;
+        }
         send_framed_on_path(&socket, &path, &hello).await?;
-        if let Ok(reply) = recv_handshake_msg(&socket, &path, Duration::from_millis(350)).await
-            && matches!(reply, SessionMessage::ClientKeyExchange { .. })
-        {
+        let slice = Duration::from_millis(400).min(hello_deadline.saturating_duration_since(Instant::now()));
+        match recv_host_handshake_step(&socket, &path, server_addr, session_id, slice).await {
+            Ok(HostHandshakeStep::KeyExchange(reply)) => {
             let (host_keys, verified_client_id) =
                 responder.finish(&reply).map_err(|e| e.to_string())?;
             let keep_ws_bridge = if matches!(path, P2pTransportPath::DirectUdp(_)) {
@@ -2633,9 +2706,112 @@ pub async fn accept_incoming_p2p_session_with_keepalive(
                 pending_kx_reply: None,
                 _ws_bridge: keep_ws_bridge,
             });
+            }
+            Ok(HostHandshakeStep::SwitchedToRelay(relay_path)) => {
+                tracing::info!("Controller left the direct path; sending SignedHello via blind relay");
+                path = relay_path;
+            }
+            Ok(HostHandshakeStep::Ignored) | Err(_) => {}
         }
     }
     Err("Host E2EE handshake timed out waiting for ClientKeyExchange".into())
+}
+
+enum HostHandshakeStep {
+    KeyExchange(SessionMessage),
+    SwitchedToRelay(P2pTransportPath),
+    Ignored,
+}
+
+/// One slice of the host handshake wait. A `PeerRelayReady` for this session, while
+/// we are still on a direct path, means the controller gave up punching.
+async fn recv_host_handshake_step(
+    socket: &UdpSocket,
+    path: &P2pTransportPath,
+    server_addr: SocketAddr,
+    session_id: Uuid,
+    timeout: Duration,
+) -> Result<HostHandshakeStep, String> {
+    let mut buf = vec![0u8; 65_536];
+    let deadline = Instant::now() + timeout;
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err("E2EE handshake timed out".into());
+        }
+        let (n, src) = match tokio::time::timeout(rem, socket.recv_from(&mut buf))
+            .await
+            .map_err(|_| "E2EE handshake timed out".to_owned())?
+        {
+            Ok(v) => v,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        let raw = &buf[..n];
+        if src == server_addr
+            && matches!(path, P2pTransportPath::DirectUdp(_))
+            && let Ok((
+                SignalEnvelope::PeerRelayReady {
+                    session_id: sid,
+                    relay_addr,
+                    session_tag,
+                    ..
+                },
+                _,
+            )) = decode_frame::<SignalEnvelope>(raw)
+            && sid == session_id
+        {
+            let prime = encode_blind_relay_packet(&session_tag, b"prime-host");
+            let _ = socket.send_to(&prime, relay_addr).await;
+            return Ok(HostHandshakeStep::SwitchedToRelay(
+                P2pTransportPath::BlindRelay {
+                    relay_addr,
+                    session_tag,
+                },
+            ));
+        }
+        if raw.len() <= 128
+            && let Ok((
+                DiscoPacket::Ping {
+                    tx_id,
+                    session_id: sid,
+                    sent_at_us,
+                    ..
+                },
+                _,
+            )) = decode_frame::<DiscoPacket>(raw)
+            && sid == session_id
+        {
+            let pong = DiscoPacket::Pong {
+                tx_id,
+                session_id: sid,
+                observed_sender_addr: src,
+                sent_at_us,
+            };
+            if let Ok(b) = encode_frame(&pong) {
+                let _ = socket.send_to(&b, src).await;
+            }
+            continue;
+        }
+        let inner = match *path {
+            P2pTransportPath::DirectUdp(_) => raw,
+            P2pTransportPath::BlindRelay { session_tag, .. } => {
+                if let Ok((tag, body)) = decode_blind_relay_packet(raw)
+                    && tag == session_tag
+                {
+                    body
+                } else {
+                    continue;
+                }
+            }
+        };
+        if let Ok((msg, _)) = decode_frame::<SessionMessage>(inner) {
+            return Ok(match msg {
+                SessionMessage::ClientKeyExchange { .. } => HostHandshakeStep::KeyExchange(msg),
+                _ => HostHandshakeStep::Ignored,
+            });
+        }
+    }
 }
 
 /// Host-side: accepts one incoming `WakeAndPunch` (or `PeerRelayReady`) on a registered UDP socket,
