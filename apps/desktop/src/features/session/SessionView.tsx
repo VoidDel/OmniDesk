@@ -95,6 +95,18 @@ function mapDomButton(button: number): MouseButtonWire | null {
   return null;
 }
 
+function sameRemoteCursor(prev: RemoteCursorSnapshot | null, next: RemoteCursorSnapshot | null): boolean {
+  if (prev === next) return true;
+  if (!prev || !next) return false;
+  return (
+    prev.cursorId === next.cursorId &&
+    prev.visible === next.visible &&
+    prev.hotX === next.hotX &&
+    prev.hotY === next.hotY &&
+    prev.pngDataUrl === next.pngDataUrl
+  );
+}
+
 type ScaleMode = 'hidpi' | 'fit' | '75' | '100' | '125' | '150' | '200';
 type ResolutionPreset =
   | 'native'
@@ -288,12 +300,10 @@ export function SessionView({
                 hud.messages.length !== prev.length ? hud.messages : prev,
               );
               if (hud.remoteCursor !== undefined) {
-                setRemoteCursor((prev) =>
-                  prev?.cursorId === hud.remoteCursor?.cursorId &&
-                  prev?.visible === hud.remoteCursor?.visible
-                    ? prev
-                    : (hud.remoteCursor ?? null),
-                );
+                setRemoteCursor((prev) => {
+                  const next = hud.remoteCursor ?? null;
+                  return sameRemoteCursor(prev, next) ? prev : next;
+                });
               }
             } catch {
               // Transient snapshot error
@@ -347,12 +357,10 @@ export function SessionView({
             frame.messages.length !== prev.length ? frame.messages : prev,
           );
           if (frame.remoteCursor !== undefined) {
-            setRemoteCursor((prev) =>
-              prev?.cursorId === frame.remoteCursor?.cursorId &&
-              prev?.visible === frame.remoteCursor?.visible
-                ? prev
-                : (frame.remoteCursor ?? null),
-            );
+            setRemoteCursor((prev) => {
+              const next = frame.remoteCursor ?? null;
+              return sameRemoteCursor(prev, next) ? prev : next;
+            });
           }
           const targetDelayMs = drewSomething
             ? Math.max(8, Math.round(1000 / Math.max(15, frame.telemetry.targetFps || 60)))
@@ -592,6 +600,17 @@ export function SessionView({
         : 'danger';
 
   const hudShown = !fullscreen || hudPinned || hudHover;
+  const placeholderCapture = displays.some(
+    (d) => d.name === 'Primary Virtual Display' || d.name === 'Virtual Display',
+  );
+  const localCursor =
+    remoteCursor == null
+      ? undefined
+      : !remoteCursor.visible
+        ? 'none'
+        : remoteCursor.pngDataUrl
+          ? `url("${remoteCursor.pngDataUrl}") ${remoteCursor.hotX} ${remoteCursor.hotY}, auto`
+          : undefined;
 
   return (
     <div
@@ -639,6 +658,11 @@ export function SessionView({
                 {(netRttMs ?? telemetry.rttMs).toFixed(0)} ms
                 {frameMs !== null ? ` · 帧 ${frameMs.toFixed(0)} ms` : ''}
               </span>
+            </Pill>
+          )}
+          {placeholderCapture && (
+            <Pill tone="warn" dot>
+              未采集到桌面
             </Pill>
           )}
           {hudNotice && <Pill tone="accent">{hudNotice}</Pill>}
@@ -922,20 +946,13 @@ export function SessionView({
               const fh = telemetry?.height ?? 720;
               const sw = Math.max(100, stageSize.w);
               const sh = Math.max(100, stageSize.h);
-              const cursorCss =
-                remoteCursor === null
-                  ? undefined
-                  : !remoteCursor.visible
-                    ? 'none'
-                    : remoteCursor.pngDataUrl
-                      ? `url("${remoteCursor.pngDataUrl}") ${remoteCursor.hotX} ${remoteCursor.hotY}, auto`
-                      : undefined;
+              const cursor = localCursor;
               if (scaleMode === 'fit') {
                 const factor = Math.min(sw / fw, sh / fh);
                 return {
                   width: `${Math.max(1, Math.round(fw * factor))}px`,
                   height: `${Math.max(1, Math.round(fh * factor))}px`,
-                  cursor: cursorCss,
+                  cursor,
                 };
               }
               if (scaleMode === 'hidpi') {
@@ -945,7 +962,7 @@ export function SessionView({
                 return {
                   width: `${Math.max(1, Math.round(lw * factor))}px`,
                   height: `${Math.max(1, Math.round(lh * factor))}px`,
-                  cursor: cursorCss,
+                  cursor,
                 };
               }
               const pct = Number(scaleMode) / 100;
@@ -954,7 +971,7 @@ export function SessionView({
                 height: `${Math.max(1, Math.round((fh * pct) / dpr))}px`,
                 maxWidth: 'none',
                 maxHeight: 'none',
-                cursor: cursorCss,
+                cursor,
               };
             })()}
             aria-label={t('session.screen', { id: formatDeviceId(targetId) })}

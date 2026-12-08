@@ -375,23 +375,39 @@ fn spawn_console_device_agent(
 fn open_host_capture_and_input() -> (Box<dyn FrameSource>, Box<dyn InputSink>, u32, u32, bool) {
     #[cfg(target_os = "windows")]
     {
-        if let Ok(mut win_src) = omnidesk_media::WindowsFrameSource::open()
-            && win_src.capture_rgba(0).is_ok()
-        {
-            let displays = win_src.displays();
-            let (w, h) = displays
-                .first()
-                .map_or((1920, 1080), |d| (d.width, d.height));
-            let dxgi_active = win_src.is_dxgi_active();
-            tracing::info!(
-                width = w,
-                height = h,
-                displays = displays.len(),
-                dxgi = dxgi_active,
-                "Opened live Windows desktop capture (DXGI Desktop Duplication + GDI fallback)"
-            );
-            let input: Box<dyn InputSink> = Box::new(omnidesk_input::WindowsInputSink::open(w, h));
-            return (Box::new(win_src), input, w, h, true);
+        match omnidesk_media::WindowsFrameSource::open() {
+            Ok(mut win_src) => {
+                // DXGI's first AcquireNextFrame often times out, and the GDI seed can fail
+                // once before this worker is attached to the input desktop. Discarding the
+                // capturer here pinned the whole session on the synthetic bar.
+                if let Err(err) = win_src.capture_rgba(0) {
+                    tracing::warn!(
+                        error = %err,
+                        "First Windows capture probe failed; keeping the live capturer"
+                    );
+                }
+                let displays = win_src.displays();
+                let (w, h) = displays
+                    .first()
+                    .map_or((1920, 1080), |d| (d.width, d.height));
+                let dxgi_active = win_src.is_dxgi_active();
+                tracing::info!(
+                    width = w,
+                    height = h,
+                    displays = displays.len(),
+                    dxgi = dxgi_active,
+                    "Opened live Windows desktop capture (DXGI Desktop Duplication + GDI fallback)"
+                );
+                let input: Box<dyn InputSink> =
+                    Box::new(omnidesk_input::WindowsInputSink::open(w, h));
+                return (Box::new(win_src), input, w, h, true);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Windows desktop capture unavailable; this process has no interactive monitors (often a Session 0 service)"
+                );
+            }
         }
     }
     #[cfg(target_os = "macos")]
@@ -452,6 +468,9 @@ fn open_host_capture_and_input() -> (Box<dyn FrameSource>, Box<dyn InputSink>, u
             return (Box::new(wl_src), input, w, h, true);
         }
     }
+    tracing::warn!(
+        "No live desktop capturer; streaming the 1920x1080 synthetic placeholder (dark field, moving blue bar)"
+    );
     let src = SyntheticFrameSource::new(1920, 1080);
     (
         Box::new(src),
