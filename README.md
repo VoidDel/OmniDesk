@@ -1,73 +1,114 @@
 # OmniDesk
 
-Cross-platform, low-latency peer-to-peer remote desktop, RDP, SSH/SFTP terminal, and high-speed file transfer client built with **Rust**, **Tauri 2**, **React 19**, and the shared [**omni-ui**](https://github.com/VoidDel/omni-ui) design system.
+Cross-platform remote desktop client: low-latency peer-to-peer desktop control, RDP, SSH/SFTP, and file transfer. **Rust 2024**, **Tauri 2**, **React 19**, and the shared [**omni-ui**](https://github.com/VoidDel/omni-ui) design system. Current release is **v0.2.0**.
 
-Part of the Omni desktop family alongside [OmniZip](https://github.com/VoidDel/OmniZip) and [Omni Download](https://github.com/VoidDel/OmniDownloadeManager). For self-hosting the multi-node signaling, dual-port STUN, and signed `NetMap` coordinator cluster, see [**OmniDesk-Server**](https://github.com/VoidDel/OmniDesk-Server).
+Part of the Omni desktop family with [OmniZip](https://github.com/VoidDel/OmniZip) and [Omni Download](https://github.com/VoidDel/OmniDownloadeManager). Signaling, STUN, and the signed `NetMap` live in [**OmniDesk-Server**](https://github.com/VoidDel/OmniDesk-Server). The account console is a separate tree; see [doc/09](doc/09-web-console-plan.md). Design notes are in Chinese under [doc/](doc/README.md).
+
+The session wire is **bincode**, not Protobuf: `OD` magic, version byte, big-endian length, then the payload (`WIRE_MAGIC` / `WIRE_VERSION` in `omnidesk-proto`). `omnidesk-proto` and `omnidesk-crypto` are copied into the server and console trees and checked by `scripts/check-shared-crates.mjs`.
+
+## Status
+
+v0.2.0 is the desktop client and its session stack, not the v1.0 in [doc/08](doc/08-development-plan.md). Punch, E2EE, codecs, input, privacy controllers, RDP, SSH, and file transfer are in the crates. Two milestone gates are tests you can run; they do not cover every line of that plan.
+
+**M0** (engineering checks, not a full lab):
+
+- Userspace UDP punch trials, including the symmetric-NAT birthday budget. This is not a Docker or iptables NAT lab.
+- Privacy engage and watchdog restore timing. Under `cfg(test)` the Windows capture curtain is not actually engaged.
+- 4K `wgpu` present under 2 ms on a real GPU. Software adapters only have to stay under 50 ms.
+- CI compiles `omnidesk-proto` and `omnidesk-crypto` for `aarch64-linux-android` and `aarch64-apple-ios`. That is not a mobile app. Cold start and tray RSS are not measured.
+
+**M1** (`m1_1080p60_udp_session_roundtrip`): real X25519 + ChaCha20-Poly1305 handshake, chunked E2EE UDP, H.264, `decode_native` (the I420 path the renderer uploads), then key, pointer, and clipboard back. On a **release** build whose encoder is actually hardware, the median of encode + encrypted UDP + decode must be under **25 ms**. Debug builds and software encoders only have to stay usable. The sample does not include waiting for the next captured frame, presenting it, or a multi-hour soak.
+
+```bash
+cargo test -p omnidesk-net --lib punch
+cargo test -p omnidesk-privacy --lib
+cargo test -p omnidesk-desktop --lib m0_4k_present_under_2ms_on_real_gpu
+cargo test --release -p omnidesk-core --lib m1_1080p60_udp_session_roundtrip -- --nocapture
+```
 
 ## Features
 
-- **Cross-Platform & Web Ready**: Native desktop support for **Windows**, **macOS**, and **Linux** (X11 & Wayland), plus a browser-based **Web Client** powered by WebRTC and WebCodecs.
-- **Multi-Server Dynamic Discovery (`NetMap`)**: Cryptographically signed (`Ed25519`) server topology synchronization enables adding, draining, or migrating signaling nodes without updating clients, with automatic node selection based on RTT, jitter, packet loss, available bandwidth, and active load.
-- **Advanced UDP NAT Traversal & Blind Peer Relay**:
-  - 5-stage UDP hole-punching pipeline: LAN direct discovery, dual-stack IPv6 & UPnP/PCP port mapping, RFC 5780 STUN cone punch, linear port-stepping prediction, and Birthday Paradox symmetric-NAT traversal.
-  - Syncthing-inspired **Client-to-Client Blind UDP Relay (`PeerRelay`)**: Peers behind restrictive symmetric NATs can route over trusted self-hosted or opt-in idle peer nodes using blinded `session_tag` packet splicing. End-to-end `X25519 + ChaCha20-Poly1305` encryption with `Ed25519` identity pinning ensures relay nodes cannot decrypt, inspect, or tamper with traffic.
-- **Privacy Desktop Mode**: Physical screen blackout and local HID input locking on Windows, macOS, and Linux, backed by automatic disconnect watchdog recovery and a local `Ctrl+Alt+P` emergency exit shortcut.
-- **Adaptive Media & Display Control**: Dynamic resolution adjustment, multi-monitor switching, `4:4:4` lossless text chroma mode, hardware/software codec negotiation, and queuing-delay-driven `VideoQoS` adaptive frame rate and bitrate control.
-- **Unified Remote Protocols (RDP, SSH & File Transfer)**:
-  - Dual-mode **RDP** and **SSH/SFTP** (direct standard connections or P2P-tunneled sessions) plus persistent host PTY terminals.
-  - **Congestion-Yielding File Transfer (`ScavengerPacer` + `DualPlaneTransport`)**: Automatically yields bandwidth within `< 30 ms` when screen motion or input activity occurs, and isolates bulk file transfers onto an independent UDP plane when relayed.
-- **Omni Family UI**: 12 built-in light/dark themes, native Windows 11 Mica and macOS Sidebar Vibrancy, WCAG AA contrast guards, and full keyboard accessibility.
+- **Desktop and browser clients.** Windows, macOS, and Linux (X11 and Wayland) via Tauri. `apps/web` talks to a host with WebRTC ICE and falls back to a WSS blind relay, and decodes with WebCodecs.
+- **Signed `NetMap`.** Ed25519 topology so signaling nodes can be added or drained without shipping a new client. `NodeScheduler` ranks nodes by RTT, jitter, loss, bandwidth, and load.
+- **UDP punch and blind relay.** LAN, IPv6, UPnP/PCP, RFC 5780 cone punch, linear port prediction, and a birthday-paradox spray for random symmetric NAT. `PeerRelay` splices datagrams by a blinded `session_tag`. The relay sees ciphertext: X25519 + ChaCha20-Poly1305, with the host identity pinned by Ed25519.
+- **Privacy desktop.** Screen blackout and local input lock on Windows, macOS, and Linux, with a disconnect watchdog and a local emergency exit.
+- **Capture, codecs, and `VideoQoS`.** DXGI (GDI fallback), ScreenCaptureKit, and X11/Wayland/PipeWire capture. H.264, H.265, AV1, and VP9, plus 4:4:4 text chroma. Windows uses a Media Foundation hardware encoder unless `OMNIDESK_WIN_MFT_HW=0`. Queuing delay drives frame rate and bitrate.
+- **RDP, SSH, and file transfer.** Direct or P2P-tunneled `ironrdp` and `russh` sessions, a host PTY, and chunked file transfer that yields when the desktop is busy (`ScavengerPacer`) and can move bulk bytes on a separate UDP plane.
+- **omni-ui shell.** Twelve built-in themes, Windows 11 Mica, macOS vibrancy, and catalogs for zh-CN, zh-TW, en-US, and ja-JP.
 
-## Repository Structure
+## Repository
 
 ```text
 omnidesk/
 ├─ apps/
-│  ├─ desktop/              # Tauri 2 + React 19 desktop client
-│  └─ web/                  # Browser WebRTC + WebCodecs web client
+│  ├─ desktop/          # Tauri 2 + React 19
+│  └─ web/              # Browser client (WebRTC / WSS + WebCodecs)
 ├─ packages/
-│  └─ ui-shared/            # Shared React views, terminal, file browser & HUD
+│  └─ ui-shared/        # Shared React session, terminal, files, and wire codec
 ├─ crates/
-│  ├─ omnidesk-proto/       # Wire protocol frames, NetMap & session messages
-│  ├─ omnidesk-crypto/      # Ed25519 identity, X25519 ECDH, ChaCha20-Poly1305, Argon2id, TOTP
-│  ├─ omnidesk-net/         # NetMap sync, 4D NodeScheduler, 5-stage UDP punch, PeerRelay & DualPlane
-│  ├─ omnidesk-media/       # Screen capture, codecs, VideoQoS & cursor sync
-│  ├─ omnidesk-input/       # Cross-platform keyboard/mouse injection & keymap modes
-│  ├─ omnidesk-privacy/     # Windows, macOS & Linux privacy desktop controllers
-│  ├─ omnidesk-fs/          # Resumable chunked file transfer, ScavengerPacer & CLIPRDR clipboard
-│  ├─ omnidesk-ssh/         # SSHv2/SFTP client & persistent host PTY service
-│  ├─ omnidesk-rdp/         # Dual-mode RDP session bridge & multiplexed port forwarding
-│  ├─ omnidesk-core/        # Host runtime, session manager, encrypted address book & LAN discovery
-│  ├─ omnidesk-service/     # Privileged OS daemon (systemd / Session 0 / LaunchDaemon)
-│  └─ omnidesk-ffi/         # UI-agnostic mobile interface contracts
-├─ themes/                  # Built-in theme JSONs synced from omni-ui
-└─ locales/                 # Localization catalogs (zh-CN, en-US, zh-TW, ja-JP)
+│  ├─ omnidesk-proto/   # bincode frames, NetMap, session messages
+│  ├─ omnidesk-crypto/  # Ed25519, X25519, ChaCha20-Poly1305, Argon2id, TOTP
+│  ├─ omnidesk-net/     # NetMap, scheduler, punch, PeerRelay, E2EE UDP
+│  ├─ omnidesk-media/   # Capture, codecs, VideoQoS, cursor
+│  ├─ omnidesk-input/   # Key injection (Map / Translate / Legacy / Auto)
+│  ├─ omnidesk-privacy/ # Privacy desktop controllers
+│  ├─ omnidesk-fs/      # Chunked transfer and clipboard files
+│  ├─ omnidesk-ssh/     # SSH/SFTP and host PTY
+│  ├─ omnidesk-rdp/     # RDP bridge and port forwards
+│  ├─ omnidesk-core/    # Session orchestration, address book, LAN, WoL
+│  ├─ omnidesk-service/ # Privileged helper (systemd / Session 0 / LaunchDaemon)
+│  └─ omnidesk-ffi/     # C ABI sketches for a future mobile shell
+├─ themes/builtin/      # 12 themes synced from omni-ui
+├─ locales/             # zh-CN, en-US, zh-TW, ja-JP
+├─ doc/                 # Architecture and the M0–M6 plan
+└─ scripts/             # Theme sync, locale check, shared-crate hash check
 ```
-
-> **Server Repository**: The signaling, dual-port RFC 5780 STUN, and `SignedNetMap` server is maintained separately at [`VoidDel/OmniDesk-Server`](https://github.com/VoidDel/OmniDesk-Server).
 
 ## Development
 
-### Prerequisites
-
-- **Rust** stable toolchain (`1.85+`, Edition 2024)
-- **Node.js** `22+` and **pnpm** `10+`
-- On Ubuntu/Debian Linux: `libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev`
-
-### Quick Start
+- Rust **1.89+** (edition 2024, `rust-version` in the workspace)
+- Node.js **22+** and pnpm **12** (the repo pins `pnpm@12.23.0`)
+- Windows: MSVC build tools and the WebView2 runtime
+- macOS: Xcode command-line tools
+- Linux (Ubuntu/Debian), same set CI installs:
 
 ```bash
-# Install frontend dependencies and sync omni-ui themes
+sudo apt-get install -y \
+  libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev \
+  libasound2-dev libx11-dev libxrandr-dev libxfixes-dev libxtst-dev \
+  libvpx-dev cmake nasm
+```
+
+```bash
 pnpm install
 pnpm sync:omni-ui
 
-# Run workspace unit & integration tests
 cargo test --workspace
 pnpm test
 
-# Launch desktop client in development mode
-pnpm dev
+pnpm dev          # desktop
+pnpm dev:web      # browser client
+pnpm build:desktop
 ```
+
+`pnpm check:locales` and `node scripts/check-shared-crates.mjs` match what CI runs. Clippy is `-D warnings`.
+
+## Docs
+
+| | |
+|---|---|
+| [doc/README.md](doc/README.md) | Index and requirement map |
+| [01](doc/01-technical-evaluation.md) | Stack and architecture decisions |
+| [02](doc/02-system-architecture.md) | Processes and layout |
+| [03](doc/03-network-p2p-vip-relay.md) | NetMap, punch, VIP relay |
+| [04](doc/04-media-capture-codec-privacy.md) | Capture, codecs, privacy desktop |
+| [05](doc/05-rdp-ssh-file-transfer.md) | RDP, SSH, file transfer |
+| [06](doc/06-ui-web-mobile-design.md) | UI, web, mobile FFI |
+| [07](doc/07-missing-features-and-security.md) | Gaps and security model |
+| [08](doc/08-development-plan.md) | M0–M6 plan and acceptance bars |
+| [09](doc/09-web-console-plan.md) | Web console |
+
+Those documents describe the target. Where they disagree with this file or with a test, the test is what the tree actually checks.
 
 ## License
 
