@@ -70,6 +70,11 @@ jobs:
       - run: pnpm build
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Mobile target compile gate
+        run: |
+          rustup target add aarch64-linux-android aarch64-apple-ios
+          cargo check -p omnidesk-proto -p omnidesk-crypto --target aarch64-linux-android
+          cargo check -p omnidesk-proto -p omnidesk-crypto --target aarch64-apple-ios
 
   test:
     needs: lint

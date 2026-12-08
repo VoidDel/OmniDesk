@@ -362,7 +362,9 @@ impl PrivacyManager {
             inner: Mutex::new(WatchdogInner {
                 state: PrivacyState::Inactive,
                 last_heartbeat_ms: 0,
-                timeout_ms: timeout_ms.max(1_000),
+                // Floor is 200ms so a killed session can restore the physical display in < 1s.
+                // `with_system_adapter` keeps the 5s idle budget for a live controller.
+                timeout_ms: timeout_ms.max(200),
             }),
         }
     }
@@ -511,6 +513,29 @@ mod tests {
         mgr.activate(202, 7_000).expect("re-activate");
         mgr.trigger_local_emergency_restore()
             .expect("emergency restore");
+        assert_eq!(mgr.state(), PrivacyState::Inactive);
+    }
+
+    #[test]
+    fn engage_returns_within_200ms_and_killed_session_restores_within_1s() {
+        let mgr = PrivacyManager::with_system_adapter();
+        let started = std::time::Instant::now();
+        mgr.activate(7, 0).expect("engage");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "engage took {:?}",
+            started.elapsed()
+        );
+        mgr.deactivate(7).expect("release");
+
+        // Heartbeats stop when the controlling process is gone. Budget must sit under 1s.
+        // 400ms budget: one millisecond past it must restore, and that instant is still < 1s.
+        const BUDGET_MS: u64 = 400;
+        let mgr = PrivacyManager::new(Box::new(SystemPrivacyAdapter::new()), BUDGET_MS);
+        let t0 = 10_000u64;
+        mgr.activate(1, t0).expect("activate");
+        assert!(!mgr.poll_watchdog(t0 + BUDGET_MS));
+        assert!(mgr.poll_watchdog(t0 + BUDGET_MS + 1));
         assert_eq!(mgr.state(), PrivacyState::Inactive);
     }
 

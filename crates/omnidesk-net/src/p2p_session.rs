@@ -4,9 +4,10 @@
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use futures_util::{SinkExt, StreamExt};
 use omnidesk_crypto::{
-    AeadSessionCipher, HostHandshake, client_complete_handshake_with_identity, compute_auth_proof,
-    derive_device_id, derive_password_verifier, generate_identity_keypair, generate_one_time_code,
-    sign_connect_intent, sign_register_pop,
+    AeadSessionCipher, HostHandshake, client_complete_handshake,
+    client_complete_handshake_with_identity, compute_auth_proof, derive_device_id,
+    derive_password_verifier, generate_identity_keypair, generate_one_time_code,
+    issue_host_certificate, sign_connect_intent, sign_register_pop,
 };
 use omnidesk_proto::{
     CodecFormat, ConnectionMode, DiscoPacket, DisplayInfoWire, HostCertificateWire, NatMappingKind,
@@ -30,7 +31,8 @@ use uuid::Uuid;
 use crate::netmap::NetMapStore;
 use crate::peer_relay::BlindPeerRelayNode;
 use crate::punch::{
-    build_punch_candidates, classify_nat_mapping, gather_lan_candidates, punch_udp_pair,
+    build_punch_candidates, classify_nat_mapping, gather_lan_candidates, probe_budget_for_mapping,
+    punch_udp_pair,
 };
 use crate::scheduler::{ClientProbeSample, NodeScheduler, evaluate_node_cost};
 
@@ -397,6 +399,33 @@ fn filter_direct_punch_candidates(candidates: Vec<SocketAddr>) -> Vec<SocketAddr
         .into_iter()
         .filter(|&cand| !is_routed_via_tun_proxy(cand))
         .collect()
+}
+
+fn direct_candidates(peer: &NatProfile) -> Vec<SocketAddr> {
+    let mut seed_bytes = [0u8; 8];
+    OsRng.fill_bytes(&mut seed_bytes);
+    filter_direct_punch_candidates(build_punch_candidates(
+        peer,
+        probe_budget_for_mapping(peer.mapping),
+        u64::from_le_bytes(seed_bytes),
+    ))
+}
+
+/// Sprays [`probe_budget_for_mapping`] from the session socket.
+/// Symmetric multi-socket mappings stay on [`crate::punch::serve_hard_sockets`]; the live
+/// handshake still finishes on this socket, which is the one the signal server already knows.
+async fn punch_direct(
+    socket: Arc<UdpSocket>,
+    session_id: Uuid,
+    device_id: String,
+    peer: &NatProfile,
+    budget: Duration,
+) -> Result<SocketAddr, String> {
+    let candidates = direct_candidates(peer);
+    if candidates.is_empty() {
+        return Err("no direct punch candidates".to_owned());
+    }
+    punch_udp_pair(socket, session_id, device_id, candidates, budget).await
 }
 
 /// Probes one signal node: native UDP STUN echo first (skipped when routed via a local TUN
@@ -1136,6 +1165,74 @@ pub struct EncryptedUdpPeerSession {
 type FragmentReassemblyMap = HashMap<u32, (u16, Vec<Option<Vec<u8>>>)>;
 
 impl EncryptedUdpPeerSession {
+    /// Host and client on `127.0.0.1` after the real X25519 + ChaCha20-Poly1305 handshake.
+    /// Used by the M1 loopback gate; the sockets are the same type the live session sends on.
+    pub async fn establish_loopback_pair() -> Result<(Self, Self), String> {
+        let (root_sk, root_vk) = generate_identity_keypair();
+        let (host_sk, host_vk) = generate_identity_keypair();
+        let (client_sk, _client_vk) = generate_identity_keypair();
+        let host_id = derive_device_id(host_vk.as_bytes());
+        let client_id = derive_device_id(_client_vk.as_bytes());
+        let cert = issue_host_certificate(&root_sk, &host_id, host_vk.to_bytes(), 1_750_000_000);
+        let (responder, hello) = HostHandshake::begin(&host_sk, cert, None);
+        let (client_keys, kx_reply) =
+            client_complete_handshake(&root_vk, &host_id, &client_sk, &hello, None)
+                .map_err(|e| e.to_string())?;
+        let (host_keys, verified_client) =
+            responder.finish(&kx_reply).map_err(|e| e.to_string())?;
+        let peer_id = if verified_client.is_empty() {
+            client_id
+        } else {
+            verified_client
+        };
+
+        let host_sock = Arc::new(bind_tuned_udp_socket("127.0.0.1:0")?);
+        let client_sock = Arc::new(bind_tuned_udp_socket("127.0.0.1:0")?);
+        let host_addr = host_sock.local_addr().map_err(|e| e.to_string())?;
+        let client_addr = client_sock.local_addr().map_err(|e| e.to_string())?;
+        let session_id = Uuid::new_v4();
+
+        let host = Self {
+            session_id,
+            local_device_id: host_id.clone(),
+            peer_device_id: peer_id.clone(),
+            path: P2pTransportPath::DirectUdp(client_addr),
+            handshake_rtt_ms: 0,
+            transcript_hash: host_keys.transcript_hash,
+            bulk_channel_token: host_keys.bulk_channel_token,
+            socket: host_sock,
+            cipher: AeadSessionCipher::new(&host_keys.tx_rt_key, &host_keys.rx_rt_key),
+            bulk_cipher: Some(AeadSessionCipher::new(
+                &host_keys.tx_bulk_key,
+                &host_keys.rx_bulk_key,
+            )),
+            next_msg_id: 1,
+            reassembly: HashMap::new(),
+            pending_kx_reply: None,
+            _ws_bridge: None,
+        };
+        let client = Self {
+            session_id,
+            local_device_id: peer_id,
+            peer_device_id: host_id,
+            path: P2pTransportPath::DirectUdp(host_addr),
+            handshake_rtt_ms: 0,
+            transcript_hash: client_keys.transcript_hash,
+            bulk_channel_token: client_keys.bulk_channel_token,
+            socket: client_sock,
+            cipher: AeadSessionCipher::new(&client_keys.tx_rt_key, &client_keys.rx_rt_key),
+            bulk_cipher: Some(AeadSessionCipher::new(
+                &client_keys.tx_bulk_key,
+                &client_keys.rx_bulk_key,
+            )),
+            next_msg_id: 1,
+            reassembly: HashMap::new(),
+            pending_kx_reply: None,
+            _ws_bridge: None,
+        };
+        Ok((host, client))
+    }
+
     /// Attaches an optional `LocalWsUdpBridge` so the TCP/WS tunnel stays alive for the session's lifetime.
     pub fn attach_ws_bridge(&mut self, bridge: Option<Arc<LocalWsUdpBridge>>) {
         self._ws_bridge = bridge;
@@ -1824,13 +1921,11 @@ async fn connect_to_remote_host_inner(
             .await?
         }
         ConnectionMode::ForceDirect => {
-            let candidates =
-                filter_direct_punch_candidates(build_punch_candidates(&host_profile, 64, 42));
-            match punch_udp_pair(
+            match punch_direct(
                 Arc::clone(&socket),
                 session_id,
                 my_device_id.clone(),
-                candidates,
+                &host_profile,
                 Duration::from_secs(4),
             )
             .await
@@ -1845,45 +1940,31 @@ async fn connect_to_remote_host_inner(
             }
         }
         ConnectionMode::Auto => {
-            let candidates =
-                filter_direct_punch_candidates(build_punch_candidates(&host_profile, 64, 42));
             let punch_budget = if ws_bridge.is_some() || host_profile.public_v4.is_none() {
                 Duration::from_millis(850)
             } else {
                 Duration::from_millis(2400)
             };
-            if candidates.is_empty() {
-                request_blind_relay_path(
-                    &socket,
-                    effective_server_addr,
-                    session_id,
-                    &my_device_id,
-                    target_device_id,
-                    group_hash,
-                )
-                .await?
-            } else {
-                match punch_udp_pair(
-                    Arc::clone(&socket),
-                    session_id,
-                    my_device_id.clone(),
-                    candidates,
-                    punch_budget,
-                )
-                .await
-                {
-                    Ok(peer_addr) => P2pTransportPath::DirectUdp(peer_addr),
-                    Err(_) => {
-                        request_blind_relay_path(
-                            &socket,
-                            effective_server_addr,
-                            session_id,
-                            &my_device_id,
-                            target_device_id,
-                            group_hash,
-                        )
-                        .await?
-                    }
+            match punch_direct(
+                Arc::clone(&socket),
+                session_id,
+                my_device_id.clone(),
+                &host_profile,
+                punch_budget,
+            )
+            .await
+            {
+                Ok(peer_addr) => P2pTransportPath::DirectUdp(peer_addr),
+                Err(_) => {
+                    request_blind_relay_path(
+                        &socket,
+                        effective_server_addr,
+                        session_id,
+                        &my_device_id,
+                        target_device_id,
+                        group_hash,
+                    )
+                    .await?
                 }
             }
         }
@@ -2484,21 +2565,18 @@ pub async fn accept_incoming_p2p_session_with_keepalive(
     let path = match requested_mode {
         ConnectionMode::PeerRelay => wait_for_host_relay(&socket, server_addr, session_id).await?,
         ConnectionMode::ForceDirect => {
-            let candidates =
-                filter_direct_punch_candidates(build_punch_candidates(&controller_profile, 64, 42));
-            let peer_addr = punch_udp_pair(
+            let peer_addr = punch_direct(
                 Arc::clone(&socket),
                 session_id,
                 host_device_id.to_owned(),
-                candidates,
+                &controller_profile,
                 Duration::from_secs(4),
             )
             .await?;
             P2pTransportPath::DirectUdp(peer_addr)
         }
         ConnectionMode::Auto => {
-            let candidates =
-                filter_direct_punch_candidates(build_punch_candidates(&controller_profile, 64, 42));
+            let candidates = direct_candidates(&controller_profile);
             let punch_budget = if ws_bridge.is_some() || controller_profile.public_v4.is_none() {
                 Duration::from_millis(850)
             } else {
