@@ -1459,6 +1459,8 @@ pub async fn run_host_daemon_with_reload(
                     }
                 }
 
+                // `input_sink` is only reassigned by the Windows session-switch path.
+                #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
                 let (mut source, mut input_sink, cap_w, cap_h, is_real_capture) =
                     open_host_capture_and_input();
                 let mut displays = source.displays();
@@ -2116,6 +2118,7 @@ pub async fn run_host_daemon_with_reload(
                                     }
                                     Err(e) => {
                                         tracing::warn!(error = %e, "RGBA frame capture failed");
+                                        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
                                         let mut recovered = false;
                                         #[cfg(target_os = "windows")]
                                         {

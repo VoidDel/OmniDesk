@@ -224,6 +224,7 @@ mod tests {
     }
 
     /// Top-left 1920×1080 of a packed RGBA capture. Smaller desktops are padded.
+    #[cfg(target_os = "windows")]
     fn fit_1080p(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
         let need = (width as usize)
             .checked_mul(height as usize)?
