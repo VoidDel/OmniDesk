@@ -1217,18 +1217,88 @@ pub struct EncryptedUdpPeerSession {
     bulk_cipher: Option<AeadSessionCipher>,
     next_msg_id: u32,
     reassembly: FragmentReassemblyMap,
+    sent_cache: SentChunkRing,
     pending_kx_reply: Option<SessionMessage>,
     _ws_bridge: Option<Arc<LocalWsUdpBridge>>,
 }
 
 type FragmentReassemblyMap = HashMap<u32, FragmentEntry>;
 
-/// One message being reassembled: data chunks plus optional XOR parity chunks.
+/// One message being reassembled: data chunks, optional XOR parity chunks, and selective NACK tracking.
 struct FragmentEntry {
     got: u16,
     slots: Vec<Option<Vec<u8>>>,
     parity: Vec<Option<Vec<u8>>>,
+    highest_wire_idx: usize,
+    last_rx_at: Instant,
+    last_nack_at: Option<Instant>,
+    nack_rounds: u8,
 }
+
+impl FragmentEntry {
+    fn new(total_chunks: usize, groups: usize) -> Self {
+        Self {
+            got: 0,
+            slots: vec![None; total_chunks],
+            parity: vec![None; groups],
+            highest_wire_idx: 0,
+            last_rx_at: Instant::now(),
+            last_nack_at: None,
+            nack_rounds: 0,
+        }
+    }
+}
+
+struct SentCacheEntry {
+    msg_id: u32,
+    total_chunks: u16,
+    byte_len: usize,
+    chunks: Vec<Vec<u8>>,
+}
+
+/// Bounded ring of recently sent multi-chunk UDP messages so selective NACKs (`chunk_idx = 0xFFFF`)
+/// retransmit only missing chunks instead of dropping an entire 100–400 chunk keyframe.
+#[derive(Default)]
+struct SentChunkRing {
+    entries: std::collections::VecDeque<SentCacheEntry>,
+    total_bytes: usize,
+    retransmitted_chunks: u64,
+}
+
+impl SentChunkRing {
+    fn record(&mut self, msg_id: u32, total_chunks: u16, chunks: &[&[u8]], byte_len: usize) {
+        while self.entries.len() >= SENT_CACHE_MAX_MSGS
+            || (self.total_bytes + byte_len > SENT_CACHE_MAX_BYTES && !self.entries.is_empty())
+        {
+            if let Some(old) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(old.byte_len);
+            }
+        }
+        self.total_bytes += byte_len;
+        self.entries.push_back(SentCacheEntry {
+            msg_id,
+            total_chunks,
+            byte_len,
+            chunks: chunks.iter().map(|c| c.to_vec()).collect(),
+        });
+    }
+
+    fn find(&self, msg_id: u32) -> Option<&SentCacheEntry> {
+        self.entries.iter().rev().find(|e| e.msg_id == msg_id)
+    }
+}
+
+/// Sentinel `chunk_idx` (`0xFFFF`) encoding a selective NACK inside an E2EE frame (`total_chunks >= 2`).
+/// Backwards-compatible: v0.2.0 and v0.2.1 peers treat `chunk_idx >= total_chunks + groups` as an
+/// out-of-range parity index and silently `continue` without error.
+const NACK_CHUNK_IDX: u16 = u16::MAX;
+const SENT_CACHE_MAX_MSGS: usize = 16;
+const SENT_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+const NACK_MIN_INTERVAL: Duration = Duration::from_millis(18);
+const NACK_TAIL_STALL: Duration = Duration::from_millis(20);
+const NACK_REORDER_WINDOW: usize = 4;
+const NACK_MAX_ROUNDS_PER_MSG: u8 = 3;
+const NACK_MAX_INDICES_PER_PKT: usize = 64;
 
 /// Data chunks per XOR parity chunk (~10% redundancy).
 const FEC_GROUP_SIZE: usize = 10;
@@ -1364,6 +1434,7 @@ impl EncryptedUdpPeerSession {
             )),
             next_msg_id: 1,
             reassembly: HashMap::new(),
+            sent_cache: SentChunkRing::default(),
             pending_kx_reply: None,
             _ws_bridge: None,
         };
@@ -1383,6 +1454,7 @@ impl EncryptedUdpPeerSession {
             )),
             next_msg_id: 1,
             reassembly: HashMap::new(),
+            sent_cache: SentChunkRing::default(),
             pending_kx_reply: None,
             _ws_bridge: None,
         };
@@ -1433,6 +1505,140 @@ impl EncryptedUdpPeerSession {
         best
     }
 
+    /// Returns total chunks retransmitted in response to peer selective NACK packets.
+    pub fn nack_retransmitted_chunks(&self) -> u64 {
+        self.sent_cache.retransmitted_chunks
+    }
+
+    async fn send_encrypted_plain_packet(&mut self, plain: &[u8]) -> Result<usize, String> {
+        let sealed = self.cipher.seal_packet(plain).map_err(|e| e.to_string())?;
+        match self.path {
+            P2pTransportPath::DirectUdp(peer_addr) => {
+                let mut pkt = Vec::with_capacity(1 + sealed.len());
+                pkt.push(DIRECT_E2EE_MAGIC);
+                pkt.extend_from_slice(&sealed);
+                self.socket
+                    .send_to(&pkt, peer_addr)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(pkt.len())
+            }
+            P2pTransportPath::BlindRelay {
+                relay_addr,
+                session_tag,
+            } => {
+                let wire = encode_blind_relay_packet(&session_tag, &sealed);
+                self.socket
+                    .send_to(&wire, relay_addr)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(wire.len())
+            }
+        }
+    }
+
+    async fn send_selective_nack(
+        &mut self,
+        msg_id: u32,
+        total_chunks: u16,
+        missing: &[u16],
+    ) -> Result<(), String> {
+        if missing.is_empty() || total_chunks < 2 || self.is_ws_bridged() {
+            return Ok(());
+        }
+        let count = missing.len().min(NACK_MAX_INDICES_PER_PKT);
+        let mut plain = Vec::with_capacity(8 + count * 2);
+        plain.extend_from_slice(&msg_id.to_be_bytes());
+        plain.extend_from_slice(&NACK_CHUNK_IDX.to_be_bytes());
+        plain.extend_from_slice(&total_chunks.to_be_bytes());
+        for &idx in &missing[..count] {
+            plain.extend_from_slice(&idx.to_be_bytes());
+        }
+        let _ = self.send_encrypted_plain_packet(&plain).await?;
+        Ok(())
+    }
+
+    async fn handle_incoming_nack(&mut self, msg_id: u32, payload: &[u8]) {
+        if payload.len() < 2 || self.is_ws_bridged() {
+            return;
+        }
+        let requested: Vec<u16> = payload
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take(NACK_MAX_INDICES_PER_PKT)
+            .copied()
+            .map(u16::from_be_bytes)
+            .collect();
+        let Some((total_chunks, chunks_to_resend)) = self.sent_cache.find(msg_id).map(|entry| {
+            let mut out = Vec::with_capacity(requested.len());
+            for idx in requested {
+                if let Some(c) = entry.chunks.get(usize::from(idx)) {
+                    out.push((idx, c.clone()));
+                }
+            }
+            (entry.total_chunks, out)
+        }) else {
+            return;
+        };
+
+        for (idx, chunk) in chunks_to_resend {
+            let mut plain = Vec::with_capacity(8 + chunk.len());
+            plain.extend_from_slice(&msg_id.to_be_bytes());
+            plain.extend_from_slice(&idx.to_be_bytes());
+            plain.extend_from_slice(&total_chunks.to_be_bytes());
+            plain.extend_from_slice(&chunk);
+            if self.send_encrypted_plain_packet(&plain).await.is_ok() {
+                self.sent_cache.retransmitted_chunks += 1;
+            }
+        }
+    }
+
+    fn collect_gap_nack_candidates(entry: &FragmentEntry, total_chunks: u16) -> Vec<u16> {
+        let total = usize::from(total_chunks);
+        let groups = entry.parity.len();
+        if entry.got >= total_chunks || entry.highest_wire_idx < NACK_REORDER_WINDOW {
+            return Vec::new();
+        }
+        let safe_limit = entry
+            .highest_wire_idx
+            .saturating_sub(NACK_REORDER_WINDOW)
+            .min(total);
+        let mut out = Vec::new();
+        if groups == 0 {
+            for i in 0..safe_limit {
+                if entry.slots[i].is_none() {
+                    out.push(i as u16);
+                    if out.len() >= NACK_MAX_INDICES_PER_PKT {
+                        break;
+                    }
+                }
+            }
+            return out;
+        }
+
+        // With 10% interleaved XOR FEC, single-chunk loss in a group is recovered by parity;
+        // only NACK early when >=2 chunks in a group were skipped OR wire progress already passed that group's parity!
+        for g in 0..groups {
+            let parity_passed = entry.highest_wire_idx > total + g;
+            let mut group_missing = Vec::new();
+            for i in (g..total).step_by(groups) {
+                if entry.slots[i].is_none() && (parity_passed || i < safe_limit) {
+                    group_missing.push(i as u16);
+                }
+            }
+            if parity_passed || group_missing.len() >= 2 {
+                for idx in group_missing {
+                    out.push(idx);
+                    if out.len() >= NACK_MAX_INDICES_PER_PKT {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub async fn send_message(&mut self, msg: &SessionMessage) -> Result<usize, String> {
         let framed = encode_frame(msg).map_err(|e| e.to_string())?;
         let msg_id = self.next_msg_id;
@@ -1448,7 +1654,7 @@ impl EncryptedUdpPeerSession {
         } else {
             framed.chunks(max_chunk).collect()
         };
-        // Lossless TCP WebSocket bridges never need parity.
+        // Lossless TCP WebSocket bridges never need parity or NACK caching.
         let parity = if self.is_ws_bridged() {
             Vec::new()
         } else {
@@ -1456,8 +1662,12 @@ impl EncryptedUdpPeerSession {
         };
         let total_chunks = u16::try_from(chunks.len())
             .ok()
-            .filter(|&t| usize::from(t) + parity.len() <= usize::from(u16::MAX))
+            .filter(|&t| usize::from(t) + parity.len() < usize::from(NACK_CHUNK_IDX))
             .ok_or_else(|| "message too large for UDP chunking".to_owned())?;
+        if total_chunks > 1 && !self.is_ws_bridged() {
+            self.sent_cache
+                .record(msg_id, total_chunks, &chunks, framed.len());
+        }
 
         // Token-bucket pacing on raw UDP multi-chunk frames (>12 chunks) so WAN routers do not
         // drop 100-400 packet I-frame micro-bursts. Sleeps instead of spinning; if the OS timer
@@ -1485,30 +1695,7 @@ impl EncryptedUdpPeerSession {
             plain.extend_from_slice(&total_chunks.to_be_bytes());
             plain.extend_from_slice(chunk);
 
-            let sealed = self.cipher.seal_packet(&plain).map_err(|e| e.to_string())?;
-            match self.path {
-                P2pTransportPath::DirectUdp(peer_addr) => {
-                    let mut pkt = Vec::with_capacity(1 + sealed.len());
-                    pkt.push(DIRECT_E2EE_MAGIC);
-                    pkt.extend_from_slice(&sealed);
-                    self.socket
-                        .send_to(&pkt, peer_addr)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    total_wire_bytes += pkt.len();
-                }
-                P2pTransportPath::BlindRelay {
-                    relay_addr,
-                    session_tag,
-                } => {
-                    let wire = encode_blind_relay_packet(&session_tag, &sealed);
-                    self.socket
-                        .send_to(&wire, relay_addr)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    total_wire_bytes += wire.len();
-                }
-            }
+            total_wire_bytes += self.send_encrypted_plain_packet(&plain).await?;
             if let Some(rate) = pace_rate {
                 let sent = (idx + 1) as f64;
                 let elapsed_ms = pace_start.elapsed().as_secs_f64() * 1000.0;
@@ -1531,22 +1718,63 @@ impl EncryptedUdpPeerSession {
             if rem.is_zero() {
                 return Err("timed out waiting for encrypted peer message".into());
             }
-            let (n, _src) = match tokio::time::timeout(rem, self.socket.recv_from(&mut buf))
-                .await
-                .map_err(|_| "timed out waiting for encrypted peer message".to_owned())?
-            {
-                Ok(v) => v,
-                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
-                Err(e) => return Err(e.to_string()),
+            let wait_slice = if !self.is_ws_bridged() && !self.reassembly.is_empty() {
+                rem.min(NACK_TAIL_STALL)
+            } else {
+                rem
             };
+            let (n, _src) =
+                match tokio::time::timeout(wait_slice, self.socket.recv_from(&mut buf)).await {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                    Ok(Err(e)) => return Err(e.to_string()),
+                    Err(_) => {
+                        if Instant::now() >= deadline {
+                            return Err("timed out waiting for encrypted peer message".to_owned());
+                        }
+                        // Tail-stall NACK sweep: if the end of a multi-chunk frame was dropped in transit,
+                        // request all remaining missing chunks after 20ms of silence instead of timing out!
+                        if !self.is_ws_bridged() {
+                            let now = Instant::now();
+                            let mut pending_nacks: Vec<(u32, u16, Vec<u16>)> = Vec::new();
+                            for (&mid, entry) in &mut self.reassembly {
+                                let total = entry.slots.len() as u16;
+                                if total >= 2
+                                    && entry.got < total
+                                    && entry.nack_rounds < NACK_MAX_ROUNDS_PER_MSG
+                                    && now.saturating_duration_since(entry.last_rx_at)
+                                        >= NACK_TAIL_STALL
+                                    && entry.last_nack_at.is_none_or(|t| {
+                                        now.saturating_duration_since(t) >= NACK_MIN_INTERVAL
+                                    })
+                                {
+                                    let missing: Vec<u16> = entry
+                                        .slots
+                                        .iter()
+                                        .enumerate()
+                                        .filter_map(|(i, s)| s.is_none().then_some(i as u16))
+                                        .take(NACK_MAX_INDICES_PER_PKT)
+                                        .collect();
+                                    if !missing.is_empty() {
+                                        entry.last_nack_at = Some(now);
+                                        entry.nack_rounds += 1;
+                                        pending_nacks.push((mid, total, missing));
+                                    }
+                                }
+                            }
+                            for (mid, total, missing) in pending_nacks {
+                                let _ = self.send_selective_nack(mid, total, &missing).await;
+                            }
+                        }
+                        continue;
+                    }
+                };
             let pkt = &buf[..n];
             let ciphertext = match self.path {
                 P2pTransportPath::DirectUdp(_) => {
                     if pkt.first() == Some(&DIRECT_E2EE_MAGIC) {
                         &pkt[1..]
                     } else {
-                        // If the host retransmits `SignedHello`, our `ClientKeyExchange` was
-                        // dropped in transit; immediately retransmit it so the host finishes handshake!
                         if let Some(ref kx) = self.pending_kx_reply
                             && matches!(
                                 decode_frame::<SessionMessage>(pkt),
@@ -1569,8 +1797,6 @@ impl EncryptedUdpPeerSession {
                     }
                 }
             };
-            // Silently ignore stray, replayed, or unauthenticated UDP datagrams (WireGuard/DTLS rule)
-            // so a single stale/duplicate packet never aborts reassembly or terminates an active session.
             let Ok(plain) = self.cipher.open_packet(ciphertext) else {
                 if let Some(ref kx) = self.pending_kx_reply
                     && matches!(
@@ -1587,7 +1813,8 @@ impl EncryptedUdpPeerSession {
                 continue;
             }
             let msg_id = u32::from_be_bytes([plain[0], plain[1], plain[2], plain[3]]);
-            let chunk_idx = u16::from_be_bytes([plain[4], plain[5]]) as usize;
+            let raw_chunk_u16 = u16::from_be_bytes([plain[4], plain[5]]);
+            let chunk_idx = usize::from(raw_chunk_u16);
             let total_chunks = u16::from_be_bytes([plain[6], plain[7]]);
             let chunk_data = &plain[8..];
 
@@ -1596,6 +1823,12 @@ impl EncryptedUdpPeerSession {
                     decode_frame::<SessionMessage>(chunk_data).map_err(|e| e.to_string())?;
                 return Ok(msg);
             }
+            if raw_chunk_u16 == NACK_CHUNK_IDX {
+                self.handle_incoming_nack(msg_id, chunk_data).await;
+                continue;
+            }
+            let is_ws = self.is_ws_bridged();
+            let mut immediate_nack: Option<Vec<u16>> = None;
             if chunk_idx >= usize::from(total_chunks) {
                 // XOR parity chunk (older peers skip these).
                 let groups = fec_group_count(usize::from(total_chunks));
@@ -1610,17 +1843,29 @@ impl EncryptedUdpPeerSession {
                 let entry = self
                     .reassembly
                     .entry(msg_id)
-                    .or_insert_with(|| FragmentEntry {
-                        got: 0,
-                        slots: vec![None; usize::from(total_chunks)],
-                        parity: vec![None; groups],
-                    });
+                    .or_insert_with(|| FragmentEntry::new(usize::from(total_chunks), groups));
+                entry.highest_wire_idx = entry.highest_wire_idx.max(chunk_idx);
+                entry.last_rx_at = Instant::now();
                 if entry.parity.len() != groups || entry.parity[group].is_some() {
                     continue;
                 }
                 entry.parity[group] = Some(chunk_data.to_vec());
                 if fec_try_recover(&mut entry.slots, &entry.parity, group).is_some() {
                     entry.got += 1;
+                }
+                if !is_ws
+                    && entry.got < total_chunks
+                    && entry.nack_rounds < NACK_MAX_ROUNDS_PER_MSG
+                    && entry
+                        .last_nack_at
+                        .is_none_or(|t| t.elapsed() >= NACK_MIN_INTERVAL)
+                {
+                    let cands = Self::collect_gap_nack_candidates(entry, total_chunks);
+                    if !cands.is_empty() {
+                        entry.last_nack_at = Some(Instant::now());
+                        entry.nack_rounds += 1;
+                        immediate_nack = Some(cands);
+                    }
                 }
             } else {
                 if self.reassembly.len() > 256 {
@@ -1631,11 +1876,9 @@ impl EncryptedUdpPeerSession {
                 let entry = self
                     .reassembly
                     .entry(msg_id)
-                    .or_insert_with(|| FragmentEntry {
-                        got: 0,
-                        slots: vec![None; usize::from(total_chunks)],
-                        parity: vec![None; groups],
-                    });
+                    .or_insert_with(|| FragmentEntry::new(usize::from(total_chunks), groups));
+                entry.highest_wire_idx = entry.highest_wire_idx.max(chunk_idx);
+                entry.last_rx_at = Instant::now();
                 if entry.slots.len() != usize::from(total_chunks)
                     || entry.slots[chunk_idx].is_some()
                 {
@@ -1649,6 +1892,25 @@ impl EncryptedUdpPeerSession {
                 {
                     entry.got += 1;
                 }
+                if !is_ws
+                    && entry.got < total_chunks
+                    && entry.nack_rounds < NACK_MAX_ROUNDS_PER_MSG
+                    && entry
+                        .last_nack_at
+                        .is_none_or(|t| t.elapsed() >= NACK_MIN_INTERVAL)
+                {
+                    let cands = Self::collect_gap_nack_candidates(entry, total_chunks);
+                    if !cands.is_empty() {
+                        entry.last_nack_at = Some(Instant::now());
+                        entry.nack_rounds += 1;
+                        immediate_nack = Some(cands);
+                    }
+                }
+            }
+            if let Some(missing) = immediate_nack {
+                let _ = self
+                    .send_selective_nack(msg_id, total_chunks, &missing)
+                    .await;
             }
             if self
                 .reassembly
@@ -2263,6 +2525,7 @@ async fn connect_to_remote_host_inner(
         )),
         next_msg_id: 1,
         reassembly: HashMap::new(),
+        sent_cache: SentChunkRing::default(),
         pending_kx_reply: Some(kx_reply),
         _ws_bridge: keep_ws_bridge,
     })
@@ -2911,6 +3174,7 @@ pub async fn accept_incoming_p2p_session_with_keepalive(
                     )),
                     next_msg_id: 1,
                     reassembly: HashMap::new(),
+                    sent_cache: SentChunkRing::default(),
                     pending_kx_reply: None,
                     _ws_bridge: keep_ws_bridge,
                 });
@@ -3831,6 +4095,7 @@ mod auth_tests {
             handshake_rtt_ms: 1,
             next_msg_id: 1,
             reassembly: HashMap::new(),
+            sent_cache: SentChunkRing::default(),
             pending_kx_reply: None,
             _ws_bridge: None,
         };
@@ -3847,6 +4112,7 @@ mod auth_tests {
             handshake_rtt_ms: 1,
             next_msg_id: 1,
             reassembly: HashMap::new(),
+            sent_cache: SentChunkRing::default(),
             pending_kx_reply: None,
             _ws_bridge: None,
         };
@@ -3923,6 +4189,7 @@ mod auth_tests {
             handshake_rtt_ms: 1,
             next_msg_id: 1,
             reassembly: HashMap::new(),
+            sent_cache: SentChunkRing::default(),
             pending_kx_reply: None,
             _ws_bridge: None,
         };
@@ -3939,6 +4206,7 @@ mod auth_tests {
             handshake_rtt_ms: 1,
             next_msg_id: 1,
             reassembly: HashMap::new(),
+            sent_cache: SentChunkRing::default(),
             pending_kx_reply: None,
             _ws_bridge: None,
         };
@@ -4232,5 +4500,94 @@ mod fec_tests {
                 .expect("recv");
             assert_eq!(got, msg);
         }
+    }
+
+    #[tokio::test]
+    async fn nack_recovers_heavy_burst_and_tail_drops_beyond_fec() {
+        // Insert a lossy UDP proxy between `host` and `client` that drops:
+        // - 5 chunks belonging to the SAME FEC group (unrecoverable by single-parity XOR FEC!), plus
+        // - the last 6 datagrams of the initial burst (tail + parity drop -> exercises 20ms tail-stall NACK!).
+        let (mut host, mut client) = EncryptedUdpPeerSession::establish_loopback_pair()
+            .await
+            .expect("pair");
+        let proxy_for_host = bind_tuned_udp_socket("127.0.0.1:0").expect("proxy_for_host");
+        let proxy_for_client = bind_tuned_udp_socket("127.0.0.1:0").expect("proxy_for_client");
+        let proxy_h_addr = proxy_for_host.local_addr().unwrap();
+        let proxy_c_addr = proxy_for_client.local_addr().unwrap();
+        let real_client_addr = match host.path {
+            P2pTransportPath::DirectUdp(a) => a,
+            _ => unreachable!(),
+        };
+        let real_host_addr = match client.path {
+            P2pTransportPath::DirectUdp(a) => a,
+            _ => unreachable!(),
+        };
+        host.path = P2pTransportPath::DirectUdp(proxy_h_addr);
+        client.path = P2pTransportPath::DirectUdp(proxy_c_addr);
+
+        let proxy_task = tokio::spawn(async move {
+            let mut h_buf = vec![0u8; 65_536];
+            let mut c_buf = vec![0u8; 65_536];
+            let mut h2c_idx = 0usize;
+            loop {
+                tokio::select! {
+                    Ok((n, _)) = proxy_for_host.recv_from(&mut h_buf) => {
+                        let idx = h2c_idx;
+                        h2c_idx += 1;
+                        // Total initial packets for ~88 KB frame: 81 data + 9 parity = 90 packets (0..90).
+                        // Drop 5 packets in group 0 (0, 9, 18, 27, 36) AND tail packets 82..90!
+                        // Allow all retransmitted packets (`idx >= 90`) through!
+                        let drop_same_group = matches!(idx, 0 | 9 | 18 | 27 | 36);
+                        let drop_tail = (82..90).contains(&idx);
+                        if !drop_same_group && !drop_tail {
+                            let _ = proxy_for_client.send_to(&h_buf[..n], real_client_addr).await;
+                        }
+                    }
+                    Ok((n, _)) = proxy_for_client.recv_from(&mut c_buf) => {
+                        // Forward selective NACKs from client back to host
+                        let _ = proxy_for_host.send_to(&c_buf[..n], real_host_addr).await;
+                    }
+                }
+            }
+        });
+
+        let msg = SessionMessage::VideoFrame {
+            seq: 42,
+            pts_us: 123_456,
+            display_id: 0,
+            width: 1920,
+            height: 1080,
+            codec: omnidesk_proto::CodecFormat::H264,
+            chroma: omnidesk_proto::ChromaSubsampling::Yuv420,
+            keyframe: true,
+            tiles: Vec::new(),
+            bitstream: make_frame(88_000),
+        };
+
+        let msg_for_send = msg.clone();
+        let host_task = tokio::spawn(async move {
+            host.send_message(&msg_for_send).await.expect("send");
+            // Keep host in `recv_message` briefly so it services incoming NACKs just like `host_runtime`
+            let _ = host.recv_message(Duration::from_millis(250)).await;
+            host.nack_retransmitted_chunks()
+        });
+
+        let t0 = Instant::now();
+        let got = client
+            .recv_message(Duration::from_secs(2))
+            .await
+            .expect("client must recover frame via selective NACK");
+        let elapsed = t0.elapsed();
+        assert_eq!(got, msg);
+        let retransmitted = host_task.await.expect("host_task");
+        proxy_task.abort();
+        assert!(
+            retransmitted >= 5,
+            "expected selective NACK retransmission, got {retransmitted}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "NACK recovery took too long: {elapsed:?}"
+        );
     }
 }

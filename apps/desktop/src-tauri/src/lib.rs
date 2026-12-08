@@ -188,6 +188,39 @@ impl LiveP2pGuiSession {
             .await;
     }
 
+    /// Flushes queued outbound commands in FIFO order while coalescing consecutive absolute
+    /// `PointerMove` events so high-rate mouse bursts never build standing input lag.
+    pub async fn flush_cmd_queue(&mut self, first: Option<SessionMessage>) {
+        let mut pending_move: Option<SessionMessage> = None;
+        let mut iter_first = first;
+        loop {
+            let next = match iter_first.take() {
+                Some(c) => Some(c),
+                None => self.cmd_rx.try_recv().ok(),
+            };
+            let Some(cmd) = next else {
+                break;
+            };
+            if matches!(
+                cmd,
+                SessionMessage::PointerMove {
+                    relative: false,
+                    ..
+                }
+            ) {
+                pending_move = Some(cmd);
+            } else {
+                if let Some(mv) = pending_move.take() {
+                    let _ = self.session.send_message(&mv).await;
+                }
+                let _ = self.session.send_message(&cmd).await;
+            }
+        }
+        if let Some(mv) = pending_move {
+            let _ = self.session.send_message(&mv).await;
+        }
+    }
+
     /// Demultiplexes interleaved Opus audio, remote PTY output, PortForwardMux TCP tunnel data,
     /// Dual-Plane control, and chat frames while waiting for a message matching `pred`.
     pub async fn recv_matching<F>(
@@ -202,16 +235,22 @@ impl LiveP2pGuiSession {
     {
         let deadline = Instant::now() + timeout;
         loop {
-            while let Ok(cmd) = self.cmd_rx.try_recv() {
-                let _ = self.session.send_message(&cmd).await;
-            }
+            self.flush_cmd_queue(None).await;
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 return Err("timed out waiting for expected P2P session message".to_owned());
             }
-            // Short slices so queued PTY input is sent while a frame wait still holds the lock.
-            let slice = rem.min(Duration::from_millis(15));
-            let msg = match self.session.recv_message(slice).await {
+            // Instantaneous zero-latency wakeup for outbound mouse/keyboard/PTY commands while
+            // keeping `recv_message` uninterrupted so 20ms tail-stall NACK sweeps fire reliably!
+            let recv_res = tokio::select! {
+                biased;
+                Some(cmd) = self.cmd_rx.recv() => {
+                    self.flush_cmd_queue(Some(cmd)).await;
+                    continue;
+                }
+                res = self.session.recv_message(rem) => res,
+            };
+            let msg = match recv_res {
                 Ok(msg) => msg,
                 Err(err) if err.contains("timed out") => continue,
                 Err(err) => return Err(err),
@@ -513,9 +552,30 @@ fn enqueue_session_cmd(state: &AppState, p2p_sid: &str, msg: SessionMessage) -> 
         .lock()
         .get(p2p_sid)
         .cloned()
-        .ok_or_else(|| "P2P session is not accepting terminal input".to_owned())?;
+        .ok_or_else(|| "P2P session is not accepting input commands".to_owned())?;
     tx.send(msg)
         .map_err(|_| "P2P session command queue closed".to_owned())
+}
+
+/// Zero-lock P2P input fast-path: transmits immediately if the session mutex is free, or wakes
+/// `recv_matching`'s `tokio::select!` in 0.00 ms via `session_cmd_tx` when a frame wait holds the lock.
+async fn try_dispatch_p2p_input_fast(
+    state: &AppState,
+    session_id: &str,
+    msg: SessionMessage,
+) -> Option<Result<(), String>> {
+    let tx = state.session_cmd_tx.lock().get(session_id).cloned()?;
+    let handle = state.sessions.lock().get(session_id).cloned()?;
+    if let Ok(mut guard) = handle.try_lock()
+        && let ActiveRemoteSession::P2p(live) = &mut *guard
+    {
+        live.flush_cmd_queue(None).await;
+        return Some(live.session.send_message(&msg).await.map(|_| ()));
+    }
+    Some(
+        tx.send(msg)
+            .map_err(|_| "P2P session command queue closed".to_owned()),
+    )
 }
 
 pub struct WgpuSessionController {
@@ -546,8 +606,10 @@ pub struct AppState {
     pub ssh_manager: SshSessionManager,
     pub remote_pty_map: Mutex<HashMap<String, (String, String)>>,
     pub(crate) remote_pty_rings: Mutex<HashMap<String, Arc<SharedPtyBuffer>>>,
-    /// Cloned senders so terminal input can be queued without the session lock.
+    /// Cloned senders so mouse/keyboard/clipboard/terminal input can be queued without waiting on the session lock.
     pub(crate) session_cmd_tx: Mutex<HashMap<String, mpsc::UnboundedSender<SessionMessage>>>,
+    /// Cached keyboard mode per P2P session so `send_session_key` never blocks on the frame poller lock.
+    pub(crate) session_kb_modes: Mutex<HashMap<String, KeyboardMode>>,
     pub(crate) ssh_tunnel_leases: Mutex<HashMap<String, SshTunnelLease>>,
     /// P2P sessions opened only to carry SSH. Closed when the last SSH lease
     /// using them ends. Remote-control sessions are not in this set.
@@ -707,6 +769,7 @@ impl AppState {
             remote_pty_map: Mutex::new(HashMap::new()),
             remote_pty_rings: Mutex::new(HashMap::new()),
             session_cmd_tx: Mutex::new(HashMap::new()),
+            session_kb_modes: Mutex::new(HashMap::new()),
             ssh_tunnel_leases: Mutex::new(HashMap::new()),
             ssh_created_p2p: Mutex::new(HashSet::new()),
             ssh_dial: tokio::sync::Mutex::new(()),
@@ -1248,6 +1311,7 @@ fn cleanup_session_resources(state: &Arc<AppState>, session_id: &str) {
     }
     state.hud_snapshots.lock().remove(session_id);
     state.session_cmd_tx.lock().remove(session_id);
+    state.session_kb_modes.lock().remove(session_id);
     let stale_ptys: Vec<String> = state
         .remote_pty_map
         .lock()
@@ -1626,6 +1690,10 @@ async fn establish_remote_session_internal(
         .session_cmd_tx
         .lock()
         .insert(session_id.clone(), cmd_tx);
+    state
+        .session_kb_modes
+        .lock()
+        .insert(session_id.clone(), KeyboardMode::Auto);
     state.sessions.lock().insert(
         session_id.clone(),
         Arc::new(tokio::sync::Mutex::new(ActiveRemoteSession::P2p(Box::new(
@@ -2110,19 +2178,14 @@ async fn send_session_whiteboard_stroke(
     clear_all: bool,
 ) -> Result<(), String> {
     let _ = width_px;
-    let session_arc = state.sessions.lock().get(&session_id).cloned();
-    if let Some(arc) = session_arc {
-        let mut guard = arc.lock().await;
-        if let ActiveRemoteSession::P2p(live) = &mut *guard {
-            live.session
-                .send_message(&SessionMessage::WhiteboardStroke {
-                    stroke_id,
-                    color_rgba,
-                    points_norm: points,
-                    clear_all,
-                })
-                .await?;
-        }
+    let msg = SessionMessage::WhiteboardStroke {
+        stroke_id,
+        color_rgba,
+        points_norm: points,
+        clear_all,
+    };
+    if let Some(res) = try_dispatch_p2p_input_fast(&state, &session_id, msg).await {
+        return res;
     }
     Ok(())
 }
@@ -2215,6 +2278,8 @@ async fn disconnect_controlled_peer(
         .map(|m| m.peer_device_id)
         .unwrap_or_else(|| session_id.clone());
     state.session_chats.lock().remove(&session_id);
+    state.session_cmd_tx.lock().remove(&session_id);
+    state.session_kb_modes.lock().remove(&session_id);
     if removed || daemon_kicked {
         state.audit.record(
             now_epoch_ms(),
@@ -2239,6 +2304,8 @@ async fn disconnect_all_controlled_peers(state: State<'_, Arc<AppState>>) -> Res
         state.sessions.lock().remove(sid);
         state.session_meta.lock().remove(sid);
         state.session_chats.lock().remove(sid);
+        state.session_cmd_tx.lock().remove(sid);
+        state.session_kb_modes.lock().remove(sid);
     }
     let active_ptys: Vec<String> = state
         .ssh_records
@@ -2338,6 +2405,10 @@ async fn send_session_clipboard(
     session_id: String,
     text: String,
 ) -> Result<(), String> {
+    let msg = SessionMessage::ClipboardText { text };
+    if let Some(res) = try_dispatch_p2p_input_fast(&state, &session_id, msg.clone()).await {
+        return res;
+    }
     let handle = state
         .sessions
         .lock()
@@ -2345,7 +2416,6 @@ async fn send_session_clipboard(
         .cloned()
         .ok_or_else(|| "session not found".to_owned())?;
     let mut guard = handle.lock().await;
-    let msg = SessionMessage::ClipboardText { text };
     match &mut *guard {
         ActiveRemoteSession::Loopback(pipe) => pipe.send_input(&msg).map(|_| ()),
         ActiveRemoteSession::P2p(live) => live.session.send_message(&msg).await.map(|_| ()),
@@ -3313,9 +3383,16 @@ async fn poll_session_frame_binary(
         },
     );
 
+    enum PlanarPack {
+        I420(omnidesk_media::I420Frame),
+        I444(omnidesk_media::I444Frame),
+    }
+
     let mut tiles: Vec<(u32, u32, u32, u32, Vec<u8>)> = Vec::new();
+    let mut planar_source: Option<PlanarPack> = None;
     let mut planar_meta: Option<BinaryPlanarYuvMeta> = None;
-    let mut planar_bytes: Vec<u8> = Vec::new();
+    let mut planar_len: usize = 0;
+
     match raw.pixels {
         NativeFramePixels::Decoded(DecodedVideoOutput::I420 {
             display_width,
@@ -3326,11 +3403,7 @@ async fn poll_session_frame_binary(
             let y_h = frame.height.max(2);
             let uv_w = y_w.div_ceil(2);
             let uv_h = y_h.div_ceil(2);
-            planar_bytes
-                .reserve((y_w as usize) * (y_h as usize) + 2 * (uv_w as usize) * (uv_h as usize));
-            pack_strided_plane(&mut planar_bytes, &frame.y, y_w, y_h, frame.y_stride);
-            pack_strided_plane(&mut planar_bytes, &frame.u, uv_w, uv_h, frame.u_stride);
-            pack_strided_plane(&mut planar_bytes, &frame.v, uv_w, uv_h, frame.v_stride);
+            planar_len = (y_w as usize) * (y_h as usize) + 2 * (uv_w as usize) * (uv_h as usize);
             planar_meta = Some(BinaryPlanarYuvMeta {
                 display_width: display_width.max(1),
                 display_height: display_height.max(1),
@@ -3339,6 +3412,7 @@ async fn poll_session_frame_binary(
                 uv_width: uv_w,
                 uv_height: uv_h,
             });
+            planar_source = Some(PlanarPack::I420(frame));
         }
         NativeFramePixels::Decoded(DecodedVideoOutput::I444 {
             display_width,
@@ -3347,10 +3421,7 @@ async fn poll_session_frame_binary(
         }) => {
             let y_w = frame.width.max(2);
             let y_h = frame.height.max(2);
-            planar_bytes.reserve(3 * (y_w as usize) * (y_h as usize));
-            pack_strided_plane(&mut planar_bytes, &frame.y, y_w, y_h, frame.stride);
-            pack_strided_plane(&mut planar_bytes, &frame.u, y_w, y_h, frame.stride);
-            pack_strided_plane(&mut planar_bytes, &frame.v, y_w, y_h, frame.stride);
+            planar_len = 3 * (y_w as usize) * (y_h as usize);
             planar_meta = Some(BinaryPlanarYuvMeta {
                 display_width: display_width.max(1),
                 display_height: display_height.max(1),
@@ -3359,6 +3430,7 @@ async fn poll_session_frame_binary(
                 uv_width: y_w,
                 uv_height: y_h,
             });
+            planar_source = Some(PlanarPack::I444(frame));
         }
         NativeFramePixels::Decoded(DecodedVideoOutput::Rgba(rgba_frame)) => {
             tiles.push((0, 0, rgba_frame.width, rgba_frame.height, rgba_frame.rgba));
@@ -3389,8 +3461,10 @@ async fn poll_session_frame_binary(
     };
     let header_bytes = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
 
+    // Single exact-capacity allocation: pack Y/U/V planes directly into `out` without an
+    // intermediate 3.1 MB (1080p) / 12.4 MB (4K) buffer!
     let pixel_bytes: usize = tiles.iter().map(|(_, _, _, _, b)| 20 + b.len()).sum();
-    let mut out = Vec::with_capacity(8 + header_bytes.len() + pixel_bytes + planar_bytes.len());
+    let mut out = Vec::with_capacity(8 + header_bytes.len() + pixel_bytes + planar_len);
     out.extend_from_slice(&(header_bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(&header_bytes);
     out.extend_from_slice(&(tiles.len() as u32).to_le_bytes());
@@ -3402,8 +3476,24 @@ async fn poll_session_frame_binary(
         out.extend_from_slice(&(buf.len() as u32).to_le_bytes());
         out.extend_from_slice(&buf);
     }
-    if !planar_bytes.is_empty() {
-        out.extend_from_slice(&planar_bytes);
+    match planar_source {
+        Some(PlanarPack::I420(frame)) => {
+            let y_w = frame.width.max(2);
+            let y_h = frame.height.max(2);
+            let uv_w = y_w.div_ceil(2);
+            let uv_h = y_h.div_ceil(2);
+            pack_strided_plane(&mut out, &frame.y, y_w, y_h, frame.y_stride);
+            pack_strided_plane(&mut out, &frame.u, uv_w, uv_h, frame.u_stride);
+            pack_strided_plane(&mut out, &frame.v, uv_w, uv_h, frame.v_stride);
+        }
+        Some(PlanarPack::I444(frame)) => {
+            let y_w = frame.width.max(2);
+            let y_h = frame.height.max(2);
+            pack_strided_plane(&mut out, &frame.y, y_w, y_h, frame.stride);
+            pack_strided_plane(&mut out, &frame.u, y_w, y_h, frame.stride);
+            pack_strided_plane(&mut out, &frame.v, y_w, y_h, frame.stride);
+        }
+        None => {}
     }
     Ok(tauri::ipc::Response::new(out))
 }
@@ -3430,6 +3520,10 @@ async fn configure_session_media(
             pipe.keyboard_mode = keyboard_mode;
         }
         ActiveRemoteSession::P2p(live) => {
+            state
+                .session_kb_modes
+                .lock()
+                .insert(session_id.clone(), keyboard_mode);
             live.negotiated_codec = codec;
             live.requested_codec = codec;
             live.requested_codec_confirmed = false;
@@ -3491,6 +3585,14 @@ async fn send_session_pointer(
     x: i32,
     y: i32,
 ) -> Result<(), String> {
+    let msg = SessionMessage::PointerMove {
+        x,
+        y,
+        relative: false,
+    };
+    if let Some(res) = try_dispatch_p2p_input_fast(&state, &session_id, msg.clone()).await {
+        return res;
+    }
     let handle = state
         .sessions
         .lock()
@@ -3498,11 +3600,6 @@ async fn send_session_pointer(
         .cloned()
         .ok_or_else(|| "session not found".to_owned())?;
     let mut guard = handle.lock().await;
-    let msg = SessionMessage::PointerMove {
-        x,
-        y,
-        relative: false,
-    };
     match &mut *guard {
         ActiveRemoteSession::Loopback(pipe) => pipe.send_input(&msg).map(|_| ()),
         ActiveRemoteSession::P2p(live) => live.session.send_message(&msg).await.map(|_| ()),
@@ -3547,6 +3644,10 @@ async fn send_session_button(
     button: MouseButtonWire,
     pressed: bool,
 ) -> Result<(), String> {
+    let msg = SessionMessage::PointerButton { button, pressed };
+    if let Some(res) = try_dispatch_p2p_input_fast(&state, &session_id, msg.clone()).await {
+        return res;
+    }
     let handle = state
         .sessions
         .lock()
@@ -3554,7 +3655,6 @@ async fn send_session_button(
         .cloned()
         .ok_or_else(|| "session not found".to_owned())?;
     let mut guard = handle.lock().await;
-    let msg = SessionMessage::PointerButton { button, pressed };
     match &mut *guard {
         ActiveRemoteSession::Loopback(pipe) => pipe.send_input(&msg).map(|_| ()),
         ActiveRemoteSession::P2p(live) => live.session.send_message(&msg).await.map(|_| ()),
@@ -3581,6 +3681,10 @@ async fn send_session_wheel(
     delta_x: i32,
     delta_y: i32,
 ) -> Result<(), String> {
+    let msg = SessionMessage::PointerWheel { delta_x, delta_y };
+    if let Some(res) = try_dispatch_p2p_input_fast(&state, &session_id, msg.clone()).await {
+        return res;
+    }
     let handle = state
         .sessions
         .lock()
@@ -3588,7 +3692,6 @@ async fn send_session_wheel(
         .cloned()
         .ok_or_else(|| "session not found".to_owned())?;
     let mut guard = handle.lock().await;
-    let msg = SessionMessage::PointerWheel { delta_x, delta_y };
     match &mut *guard {
         ActiveRemoteSession::Loopback(pipe) => pipe.send_input(&msg).map(|_| ()),
         ActiveRemoteSession::P2p(live) => live.session.send_message(&msg).await.map(|_| ()),
@@ -3610,6 +3713,19 @@ async fn send_session_key(
     session_id: String,
     key: KeyInputPayload,
 ) -> Result<(), String> {
+    let kb_mode_opt = state.session_kb_modes.lock().get(&session_id).copied();
+    if let Some(kb_mode) = kb_mode_opt {
+        let msg = build_key_message(
+            kb_mode,
+            key.scancode,
+            key.keysym,
+            key.text.clone(),
+            key.pressed,
+        );
+        if let Some(res) = try_dispatch_p2p_input_fast(&state, &session_id, msg).await {
+            return res;
+        }
+    }
     let handle = state
         .sessions
         .lock()

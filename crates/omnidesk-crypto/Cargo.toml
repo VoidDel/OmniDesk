@@ -28,3 +28,6 @@ thiserror.workspace = true
 uuid.workspace = true
 x25519-dalek.workspace = true
 zeroize.workspace = true
+
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+blake3 = { workspace = true, features = ["pure"] }

@@ -1,5 +1,26 @@
 # OmniDesk Release Notes
 
+## v0.2.2
+
+对标一线远控软件的三阶段全链路性能跃升版本，深度重构 D3D11 显存零拷贝采集与硬件编解码、E2EE 选择性分片 NACK 重传及零阻塞操控渲染管线。
+
+### ⚡ 显存零拷贝采集与 GPU 硬件编解码
+- **Windows D3D11 VRAM 零拷贝采集编码管线**：`DxgiDuplicator` 捕获的桌面纹理全程驻留 GPU 显存，经 `ID3D11VideoContext::VideoProcessorBlt` 在显存内完成 `BGRA → NV12` 转换（4 槽环形纹理缓冲）并由 `IMFDXGIDeviceManager` + `MFCreateDXGISurfaceBuffer` 直喂 GPU 硬件编码器，消除 CPU 像素回读与色彩转换开销；实测 4K（`3840×2160`）实时采集+硬编仅需 `6.7 ms`（H.264，**140+ FPS**）与 `8.8 ms`（H.265，**110+ FPS**）。
+- **D3D11VA 硬件解码直出平面 `I420`**：Windows 主控端默认启用 Media Foundation D3D11VA GPU 硬件解码（同时覆盖 H.265/HEVC 与 H.264）并直接输出平面 `I420` 交由 WebGL2 着色器渲染，1080p HEVC 解码耗时从软解 `23.5 ~ 32.0 ms` 降至 **`2.0 ~ 2.5 ms`**（提速 **12x+**），4K HEVC 解码仅需 **`7.0 ~ 8.1 ms`**。
+- **零重建动态调码率（`ICodecAPI` 原地更新）**：网络拥塞控制动态调节目标码率时通过 `CODECAPI_AVEncCommonMeanBitRate` 原地热更新，消除重建 MFT 编码会话造成的约 `1.3 s` 画面冻结与 IDR 流量尖峰。
+- **单趟 AVX2 向量化色彩转换与零拷贝内存池**：CPU 回退路径新增单趟 AVX2 `BGRX/RGBA → NV12`（亮度与 2×2 UV 色度同步向量化，1080p 耗时降至 **`0.40 ms`**，提速 **50x**），复用 `NV12` 编码缓冲池。
+- **独立采集编码 OS 线程与静止画面 0 字节保活帧**：被控端屏幕采集与编码迁移至独立高优先级系统线程 `omnidesk-host-video`，与 Tokio 网络收发彻底解耦；DXGI 桌面无变化时发送 0 字节 `unchanged` 帧，静止桌面带宽与编码负载趋近于零。
+
+### 🛡️ 传输抗丢包：FEC + 选择性分片 NACK 重传
+- **E2EE 选择性分片 NACK 重传**：在 10% 交错 XOR FEC 基础上，新增端到端加密的按分片精确补包机制（`NACK_CHUNK_IDX = 0xFFFF` 控制帧 + 16 帧 / 4 MiB 发送侧加密分片环形缓存 `SentChunkRing`）：
+  - **乱序安全早触发 NACK**：后续分片超前缺口 ≥ 4 片时立即精准请求重传缺失分片；
+  - **尾包超时兜底 NACK**：帧重组停滞 `20 ms` 自动补齐尾部丢失分片，每分片限重传 2 次，大幅减少跨公网连续突发丢包导致的关键帧整帧作废与卡顿，且与 `v0.2.0`/`v0.2.1` 节点双向兼容。
+
+### 🎯 零阻塞操控与 VSync 渲染管线
+- **零锁即时输入派发（`0.00 ms` 阻塞）**：主控端鼠标移动、点击、滚轮、键盘、剪贴板与白板指令剥离会话互斥锁，通过独立控制通道即时加密发出；会话后台循环采用 `tokio::select! { biased; ... }` 优先消费操控队列并自动合并积压的绝对坐标 `PointerMove`，消除弱网等帧期间的鼠标粘滞感。
+- **125 Hz 跟手指针与点击前精确坐标对齐**：前端指针采样提升至 `125 Hz`（含尾部静止定时刷新），并在 `onPointerDown` / `onPointerUp` 点击前强制同步精确落点坐标。
+- **单次分配二进制 IPC 与 WebGL2 `requestAnimationFrame` 渲染**：`poll_session_frame_binary` 将平面 `Y/U/V` 直接打包进单块 IPC 传输缓冲（省去每帧 3.1 MB ~ 12.4 MB 中间拷贝），`WebGlCanvasRenderer` 剥离 4K `33.2 MB` 冗余 `RGBA8` 纹理分配并对齐浏览器 VSync 逐帧流畅上屏。
+
 ## v0.2.1
 
 聚焦跨公网 / 中继远控的画面稳定性、帧率与会话生命周期可靠性的修复版本。

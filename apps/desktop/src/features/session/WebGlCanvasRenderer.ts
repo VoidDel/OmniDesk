@@ -93,6 +93,9 @@ export class WebGlTileRenderer {
   private yTexHeight = 0;
   private uvTexWidth = 0;
   private uvTexHeight = 0;
+  private lastMode = -1;
+  private lastUvMaxX = -1;
+  private lastUvMaxY = -1;
   private swImageData: ImageData | null = null;
 
   constructor(private readonly canvas: HTMLCanvasElement) {
@@ -175,19 +178,29 @@ export class WebGlTileRenderer {
     return this.gl !== null;
   }
 
+  /** Resizes the HTML canvas & GL viewport without allocating the 33 MB 4K RGBA tile texture. */
+  private ensureCanvasSize(width: number, height: number): boolean {
+    const safeW = Math.max(1, width);
+    const safeH = Math.max(1, height);
+    if (this.canvas.width === safeW && this.canvas.height === safeH) {
+      return false;
+    }
+    this.canvas.width = safeW;
+    this.canvas.height = safeH;
+    if (this.gl) {
+      this.gl.viewport(0, 0, safeW, safeH);
+    }
+    return true;
+  }
+
   /** Ensures backing canvas and RGBA GPU texture match `(width, height)`. Returns `true` if resized. */
   ensureSize(width: number, height: number): boolean {
     const safeW = Math.max(1, width);
     const safeH = Math.max(1, height);
-    const resized =
-      this.canvas.width !== safeW ||
-      this.canvas.height !== safeH ||
-      this.texWidth !== safeW ||
-      this.texHeight !== safeH;
-    if (!resized) return false;
+    const canvasResized = this.ensureCanvasSize(safeW, safeH);
+    const texResized = this.texWidth !== safeW || this.texHeight !== safeH;
+    if (!canvasResized && !texResized) return false;
 
-    this.canvas.width = safeW;
-    this.canvas.height = safeH;
     this.texWidth = safeW;
     this.texHeight = safeH;
 
@@ -228,7 +241,7 @@ export class WebGlTileRenderer {
       return false;
     }
 
-    this.ensureSize(displayWidth, displayHeight);
+    this.ensureCanvasSize(displayWidth, displayHeight);
 
     if (this.gl && this.program && this.yTex && this.uTex && this.vTex && this.vao) {
       const gl = this.gl;
@@ -264,10 +277,18 @@ export class WebGlTileRenderer {
         gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, uvWidth, uvHeight, gl.RED, gl.UNSIGNED_BYTE, v);
       }
 
-      gl.viewport(0, 0, displayWidth, displayHeight);
       gl.useProgram(this.program);
-      gl.uniform1i(this.uModeLoc, 1);
-      gl.uniform2f(this.uUvMaxLoc, displayWidth / yWidth, displayHeight / yHeight);
+      if (this.lastMode !== 1) {
+        gl.uniform1i(this.uModeLoc, 1);
+        this.lastMode = 1;
+      }
+      const uvMaxX = displayWidth / yWidth;
+      const uvMaxY = displayHeight / yHeight;
+      if (this.lastUvMaxX !== uvMaxX || this.lastUvMaxY !== uvMaxY) {
+        gl.uniform2f(this.uUvMaxLoc, uvMaxX, uvMaxY);
+        this.lastUvMaxX = uvMaxX;
+        this.lastUvMaxY = uvMaxY;
+      }
       gl.bindVertexArray(this.vao);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       return true;
@@ -339,8 +360,15 @@ export class WebGlTileRenderer {
         );
       }
       gl.useProgram(this.program);
-      gl.uniform1i(this.uModeLoc, 0);
-      gl.uniform2f(this.uUvMaxLoc, 1.0, 1.0);
+      if (this.lastMode !== 0) {
+        gl.uniform1i(this.uModeLoc, 0);
+        this.lastMode = 0;
+      }
+      if (this.lastUvMaxX !== 1.0 || this.lastUvMaxY !== 1.0) {
+        gl.uniform2f(this.uUvMaxLoc, 1.0, 1.0);
+        this.lastUvMaxX = 1.0;
+        this.lastUvMaxY = 1.0;
+      }
       gl.bindVertexArray(this.vao);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       return true;

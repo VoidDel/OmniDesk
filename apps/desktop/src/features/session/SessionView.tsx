@@ -159,6 +159,9 @@ export function SessionView({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const chatLogRef = useRef<HTMLDivElement>(null);
   const lastMoveSentRef = useRef<number>(0);
+  const lastSentCoordsRef = useRef<{ x: number; y: number } | null>(null);
+  const pendingMoveTimerRef = useRef<number | null>(null);
+  const remoteDimRef = useRef<{ w: number; h: number }>({ w: 1280, h: 720 });
 
   const [wgpuBackend, setWgpuBackend] = useState<string | null>(null);
   const [telemetry, setTelemetry] = useState<SessionTelemetry | null>(null);
@@ -353,6 +356,7 @@ export function SessionView({
               const hud = await api.getSessionHudSnapshot(sessionId);
               if (!active) return;
               if (hud.telemetry) {
+                remoteDimRef.current = { w: hud.telemetry.width, h: hud.telemetry.height };
                 setTelemetry(hud.telemetry);
                 setHasFrame(true);
                 setFrameError(null);
@@ -396,6 +400,9 @@ export function SessionView({
         try {
           const frame = await api.pollSessionFrameBinary(sessionId);
           if (!active) return;
+          if (frame.telemetry.width > 0 && frame.telemetry.height > 0) {
+            remoteDimRef.current = { w: frame.telemetry.width, h: frame.telemetry.height };
+          }
           const canvas = canvasRef.current;
           let drewSomething = false;
           if (canvas) {
@@ -447,16 +454,21 @@ export function SessionView({
               return sameRemoteCursor(prev, next) ? prev : next;
             });
           }
-          // Frame-deadline pacing: subtract actual poll + decode + WebGL upload time instead of
-          // sleeping a full extra frame interval on top of work already completed.
+          // VSync-aligned frame pacing: sync active motion frames to `requestAnimationFrame`
+          // instead of coarse `setTimeout` sleeps so Rust's UDP socket stays polled continuously
+          // for Opus audio, selective NACKs, and instant input dispatch.
           const cycleElapsedMs = performance.now() - cycleStart;
           const budgetMs = drewSomething
             ? 1000 / Math.max(15, frame.telemetry.targetFps || 60)
-            : 16;
+            : 12;
           const remainMs = budgetMs - cycleElapsedMs;
-          if (remainMs > 1.5) {
+          if (drewSomething) {
+            if (remainMs > 2) {
+              await new Promise<void>((r) => window.requestAnimationFrame(() => r()));
+            }
+          } else if (remainMs > 1.5) {
             await new Promise((r) => window.setTimeout(r, Math.round(remainMs)));
-          } else if (!drewSomething) {
+          } else {
             await new Promise((r) => window.setTimeout(r, 4));
           }
         } catch (err) {
@@ -485,6 +497,10 @@ export function SessionView({
     void pump();
     return () => {
       active = false;
+      if (pendingMoveTimerRef.current !== null) {
+        window.clearTimeout(pendingMoveTimerRef.current);
+        pendingMoveTimerRef.current = null;
+      }
       if (attachedWgpu) {
         void api.detachSessionWgpu(sessionId).catch(() => {});
       }
@@ -1125,15 +1141,33 @@ export function SessionView({
                 return;
               }
               if (viewOnly) return;
-              const now = performance.now();
-              if (now - lastMoveSentRef.current < 16) return;
-              lastMoveSentRef.current = now;
               const rect = e.currentTarget.getBoundingClientRect();
-              const w = telemetry?.width ?? 800;
-              const h = telemetry?.height ?? 450;
+              const { w, h } = remoteDimRef.current;
               const x = Math.round(((e.clientX - rect.left) / Math.max(1, rect.width)) * w);
               const y = Math.round(((e.clientY - rect.top) / Math.max(1, rect.height)) * h);
-              void api.sendSessionPointer(sessionId, x, y);
+              const prev = lastSentCoordsRef.current;
+              if (prev && prev.x === x && prev.y === y) return;
+              const now = performance.now();
+              const elapsed = now - lastMoveSentRef.current;
+              if (elapsed >= 8) {
+                if (pendingMoveTimerRef.current !== null) {
+                  window.clearTimeout(pendingMoveTimerRef.current);
+                  pendingMoveTimerRef.current = null;
+                }
+                lastMoveSentRef.current = now;
+                lastSentCoordsRef.current = { x, y };
+                void api.sendSessionPointer(sessionId, x, y);
+              } else {
+                if (pendingMoveTimerRef.current !== null) {
+                  window.clearTimeout(pendingMoveTimerRef.current);
+                }
+                pendingMoveTimerRef.current = window.setTimeout(() => {
+                  pendingMoveTimerRef.current = null;
+                  lastMoveSentRef.current = performance.now();
+                  lastSentCoordsRef.current = { x, y };
+                  void api.sendSessionPointer(sessionId, x, y);
+                }, Math.max(1, Math.round(8 - elapsed)));
+              }
             }}
             onPointerLeave={() => {
               if (cursorImgRef.current) cursorImgRef.current.style.display = 'none';
@@ -1155,7 +1189,23 @@ export function SessionView({
               }
               if (viewOnly) return;
               const btn = mapDomButton(e.button);
-              if (btn) void api.sendSessionButton(sessionId, btn, true);
+              if (btn) {
+                if (pendingMoveTimerRef.current !== null) {
+                  window.clearTimeout(pendingMoveTimerRef.current);
+                  pendingMoveTimerRef.current = null;
+                }
+                const rect = e.currentTarget.getBoundingClientRect();
+                const { w, h } = remoteDimRef.current;
+                const x = Math.round(((e.clientX - rect.left) / Math.max(1, rect.width)) * w);
+                const y = Math.round(((e.clientY - rect.top) / Math.max(1, rect.height)) * h);
+                const prev = lastSentCoordsRef.current;
+                if (!prev || prev.x !== x || prev.y !== y) {
+                  lastMoveSentRef.current = performance.now();
+                  lastSentCoordsRef.current = { x, y };
+                  void api.sendSessionPointer(sessionId, x, y);
+                }
+                void api.sendSessionButton(sessionId, btn, true);
+              }
             }}
             onPointerUp={(e) => {
               if (whiteboardOn) {
@@ -1175,7 +1225,23 @@ export function SessionView({
               }
               if (viewOnly) return;
               const btn = mapDomButton(e.button);
-              if (btn) void api.sendSessionButton(sessionId, btn, false);
+              if (btn) {
+                if (pendingMoveTimerRef.current !== null) {
+                  window.clearTimeout(pendingMoveTimerRef.current);
+                  pendingMoveTimerRef.current = null;
+                }
+                const rect = e.currentTarget.getBoundingClientRect();
+                const { w, h } = remoteDimRef.current;
+                const x = Math.round(((e.clientX - rect.left) / Math.max(1, rect.width)) * w);
+                const y = Math.round(((e.clientY - rect.top) / Math.max(1, rect.height)) * h);
+                const prev = lastSentCoordsRef.current;
+                if (!prev || prev.x !== x || prev.y !== y) {
+                  lastMoveSentRef.current = performance.now();
+                  lastSentCoordsRef.current = { x, y };
+                  void api.sendSessionPointer(sessionId, x, y);
+                }
+                void api.sendSessionButton(sessionId, btn, false);
+              }
             }}
             onWheel={(e) => {
               if (viewOnly || whiteboardOn) return;
