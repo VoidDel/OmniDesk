@@ -659,6 +659,75 @@ impl SystemAudioPlayer {
     }
 }
 
+/// Shared monotonic session clock generating aligned microsecond presentation timestamps (`pts_us`)
+/// for audio and video packets without system wall-clock jumps.
+#[derive(Debug, Clone)]
+pub struct AvSyncClock {
+    origin: std::time::Instant,
+}
+
+impl Default for AvSyncClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AvSyncClock {
+    pub fn new() -> Self {
+        Self {
+            origin: std::time::Instant::now(),
+        }
+    }
+
+    pub fn now_pts_us(&self) -> u64 {
+        self.origin.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
+    }
+
+    pub fn reset(&mut self) {
+        self.origin = std::time::Instant::now();
+    }
+}
+
+/// Client-side A/V synchronization tracker comparing incoming video and audio `pts_us`.
+#[derive(Debug, Default)]
+pub struct AvSyncTracker {
+    last_audio_pts_us: Option<u64>,
+    last_video_pts_us: Option<u64>,
+}
+
+impl AvSyncTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_audio_pts(&mut self, pts_us: u64) {
+        self.last_audio_pts_us = Some(pts_us);
+    }
+
+    pub fn record_video_pts(&mut self, pts_us: u64) {
+        self.last_video_pts_us = Some(pts_us);
+    }
+
+    /// Positive values mean video is ahead of audio; negative values mean video is behind audio.
+    pub fn drift_ms(&self) -> i64 {
+        match (self.last_video_pts_us, self.last_audio_pts_us) {
+            (Some(v), Some(a)) => (v as i128 - a as i128) as i64 / 1000,
+            _ => 0,
+        }
+    }
+
+    /// Returns a brief pacing delay when video leads audio by 40ms..=500ms so playback stays aligned.
+    pub fn should_hold_video_frame(&self, video_pts_us: u64) -> Option<std::time::Duration> {
+        let audio_pts = self.last_audio_pts_us?;
+        let lead_us = video_pts_us.checked_sub(audio_pts)?;
+        if (40_000..=500_000).contains(&lead_us) {
+            Some(std::time::Duration::from_micros(lead_us - 20_000))
+        } else {
+            None
+        }
+    }
+}
+
 impl Drop for SystemAudioPlayer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -719,5 +788,26 @@ mod tests {
         // 10 ms at 48 kHz stereo = 480 frames * 2 = 960 samples
         assert!((out.len() as isize - 960).abs() <= 4);
         assert!((out[10] - 0.25).abs() < 1e-4);
+    }
+
+    #[test]
+    fn av_sync_clock_and_tracker_hold_early_video() {
+        let mut clock = AvSyncClock::new();
+        let t0 = clock.now_pts_us();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let t1 = clock.now_pts_us();
+        assert!(t1 > t0);
+        clock.reset();
+        assert!(clock.now_pts_us() < t1);
+
+        let mut tracker = AvSyncTracker::new();
+        tracker.record_audio_pts(100_000);
+        tracker.record_video_pts(180_000);
+        assert_eq!(tracker.drift_ms(), 80);
+        assert_eq!(
+            tracker.should_hold_video_frame(180_000),
+            Some(std::time::Duration::from_micros(60_000))
+        );
+        assert_eq!(tracker.should_hold_video_frame(115_000), None);
     }
 }

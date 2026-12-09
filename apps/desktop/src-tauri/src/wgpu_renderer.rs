@@ -13,6 +13,7 @@
 
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder};
+use omnidesk_media::yuv::Nv12Frame;
 use omnidesk_media::{DecodedVideoOutput, I420Frame, I444Frame};
 use serde::{Deserialize, Serialize};
 use std::sync::mpsc;
@@ -21,6 +22,9 @@ use tauri::{AppHandle, WebviewWindow};
 const MODE_RGBA: u32 = 0;
 const MODE_I420_BT601: u32 = 1;
 const MODE_I420_BT709: u32 = 2;
+const MODE_NV12_BT601: u32 = 3;
+const MODE_NV12_BT709: u32 = 4;
+const MODE_HDR_PQ: u32 = 5;
 
 const REMOTE_DESKTOP_WGSL: &str = r#"
 struct Uniforms {
@@ -28,6 +32,10 @@ struct Uniforms {
     output_is_srgb: u32,
     uv_max_x: f32,
     uv_max_y: f32,
+    sharp_scaling: u32,
+    tex_width: f32,
+    tex_height: f32,
+    _pad: u32,
 };
 
 @group(0) @binding(0) var<uniform> u_cfg: Uniforms;
@@ -36,6 +44,7 @@ struct Uniforms {
 @group(0) @binding(3) var t_y: texture_2d<f32>;
 @group(0) @binding(4) var t_u: texture_2d<f32>;
 @group(0) @binding(5) var t_v: texture_2d<f32>;
+@group(0) @binding(6) var t_nv12_uv: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -60,6 +69,14 @@ fn srgb_channel_to_linear(c: f32) -> f32 {
     return pow((c + 0.055) / 1.055, 2.4);
 }
 
+fn linear_channel_to_srgb(c: f32) -> f32 {
+    let clamped = max(0.0, c);
+    if (clamped <= 0.0031308) {
+        return clamped * 12.92;
+    }
+    return 1.055 * pow(clamped, 1.0 / 2.4) - 0.055;
+}
+
 fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(
         srgb_channel_to_linear(rgb.r),
@@ -68,33 +85,140 @@ fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
     );
 }
 
+fn linear_to_srgb(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        linear_channel_to_srgb(rgb.r),
+        linear_channel_to_srgb(rgb.g),
+        linear_channel_to_srgb(rgb.b),
+    );
+}
+
+// SMPTE ST.2084 PQ EOTF -> linear [0, 10] normalized HDR luminance -> ACES filmic tone map -> sRGB.
+fn pq_to_linear_channel(v: f32) -> f32 {
+    let m1 = 2610.0 / 16384.0;
+    let m2 = (2523.0 / 4096.0) * 128.0;
+    let c1 = 3424.0 / 4096.0;
+    let c2 = (2413.0 / 4096.0) * 32.0;
+    let c3 = (2392.0 / 4096.0) * 32.0;
+    let p = pow(clamp(v, 0.0, 1.0), 1.0 / m2);
+    let num = max(p - c1, 0.0);
+    let den = max(c2 - c3 * p, 1e-6);
+    // 10000 nits peak scaled to ~80 nits SDR paper white (~125x normalized).
+    return pow(num / den, 1.0 / m1) * 100.0;
+}
+
+fn aces_filmic_tonemap(x: vec3<f32>) -> vec3<f32> {
+    let a = 2.51;
+    let b = 0.03;
+    let c = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn catmull_rom_weights(f: vec2<f32>) -> mat4x2<f32> {
+    let f2 = f * f;
+    let f3 = f2 * f;
+    let w0 = -0.5 * f + f2 - 0.5 * f3;
+    let w1 = 1.0 - 2.5 * f2 + 1.5 * f3;
+    let w2 = 0.5 * f + 2.0 * f2 - 1.5 * f3;
+    let w3 = -0.5 * f2 + 0.5 * f3;
+    return mat4x2<f32>(w0, w1, w2, w3);
+}
+
+fn sample_bicubic_rgba(tex: texture_2d<f32>, uv: vec2<f32>, dims: vec2<f32>) -> vec3<f32> {
+    let texel = uv * dims - 0.5;
+    let i = floor(texel);
+    let f = texel - i;
+    let inv = 1.0 / max(dims, vec2<f32>(1.0));
+    let wx_wy = catmull_rom_weights(f);
+    var acc = vec3<f32>(0.0);
+    for (var dy: i32 = -1; dy <= 2; dy = dy + 1) {
+        let wy = wx_wy[u32(dy + 1)].y;
+        let py = (i.y + f32(dy) + 0.5) * inv.y;
+        for (var dx: i32 = -1; dx <= 2; dx = dx + 1) {
+            let wx = wx_wy[u32(dx + 1)].x;
+            let px = (i.x + f32(dx) + 0.5) * inv.x;
+            let c = textureSampleLevel(tex, s_linear, vec2<f32>(px, py), 0.0).rgb;
+            acc = acc + c * (wx * wy);
+        }
+    }
+    return clamp(acc, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn sample_bicubic_r(tex: texture_2d<f32>, uv: vec2<f32>, dims: vec2<f32>) -> f32 {
+    let texel = uv * dims - 0.5;
+    let i = floor(texel);
+    let f = texel - i;
+    let inv = 1.0 / max(dims, vec2<f32>(1.0));
+    let wx_wy = catmull_rom_weights(f);
+    var acc: f32 = 0.0;
+    for (var dy: i32 = -1; dy <= 2; dy = dy + 1) {
+        let wy = wx_wy[u32(dy + 1)].y;
+        let py = (i.y + f32(dy) + 0.5) * inv.y;
+        for (var dx: i32 = -1; dx <= 2; dx = dx + 1) {
+            let wx = wx_wy[u32(dx + 1)].x;
+            let px = (i.x + f32(dx) + 0.5) * inv.x;
+            let s = textureSampleLevel(tex, s_linear, vec2<f32>(px, py), 0.0).r;
+            acc = acc + s * (wx * wy);
+        }
+    }
+    return clamp(acc, 0.0, 1.0);
+}
+
+fn yuv_to_rgb(y_raw: f32, u_raw: f32, v_raw: f32, bt709: bool) -> vec3<f32> {
+    let y = max(0.0, (y_raw * 255.0 - 16.0) / 219.0);
+    let u = (u_raw * 255.0 - 128.0) / 224.0;
+    let v = (v_raw * 255.0 - 128.0) / 224.0;
+    if (bt709) {
+        let r = y + 1.5748 * v;
+        let g = y - 0.1873 * u - 0.4681 * v;
+        let b = y + 1.8556 * u;
+        return clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    let r = y + 1.4020 * v;
+    let g = y - 0.344136 * u - 0.714136 * v;
+    let b = y + 1.7720 * u;
+    return clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let dims = vec2<f32>(max(u_cfg.tex_width, 1.0), max(u_cfg.tex_height, 1.0));
+    let use_sharp = u_cfg.sharp_scaling == 1u;
     var rgb: vec3<f32>;
-    if (u_cfg.mode == 0u) {
-        rgb = textureSample(t_rgba, s_linear, in.uv).rgb;
-    } else {
-        let y_raw = textureSample(t_y, s_linear, in.uv).r;
-        let u_raw = textureSample(t_u, s_linear, in.uv).r;
-        let v_raw = textureSample(t_v, s_linear, in.uv).r;
 
-        let y = max(0.0, (y_raw * 255.0 - 16.0) / 219.0);
-        let u = (u_raw * 255.0 - 128.0) / 224.0;
-        let v = (v_raw * 255.0 - 128.0) / 224.0;
-
-        if (u_cfg.mode == 2u) {
-            // ITU-R BT.709 studio-swing
-            let r = y + 1.5748 * v;
-            let g = y - 0.1873 * u - 0.4681 * v;
-            let b = y + 1.8556 * u;
-            rgb = clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
+    if (u_cfg.mode == 0u || u_cfg.mode == 5u) {
+        if (use_sharp) {
+            rgb = sample_bicubic_rgba(t_rgba, in.uv, dims);
         } else {
-            // ITU-R BT.601 studio-swing (matches omnidesk-media studio-swing encoder input)
-            let r = y + 1.4020 * v;
-            let g = y - 0.344136 * u - 0.714136 * v;
-            let b = y + 1.7720 * u;
-            rgb = clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
+            rgb = textureSampleLevel(t_rgba, s_linear, in.uv, 0.0).rgb;
         }
+        if (u_cfg.mode == 5u) {
+            let lin = vec3<f32>(
+                pq_to_linear_channel(rgb.r),
+                pq_to_linear_channel(rgb.g),
+                pq_to_linear_channel(rgb.b),
+            );
+            rgb = linear_to_srgb(aces_filmic_tonemap(lin));
+        }
+    } else if (u_cfg.mode == 3u || u_cfg.mode == 4u) {
+        let y_raw = select(
+            textureSampleLevel(t_y, s_linear, in.uv, 0.0).r,
+            sample_bicubic_r(t_y, in.uv, dims),
+            use_sharp
+        );
+        let uv_raw = textureSampleLevel(t_nv12_uv, s_linear, in.uv, 0.0).rg;
+        rgb = yuv_to_rgb(y_raw, uv_raw.r, uv_raw.g, u_cfg.mode == 4u);
+    } else {
+        let y_raw = select(
+            textureSampleLevel(t_y, s_linear, in.uv, 0.0).r,
+            sample_bicubic_r(t_y, in.uv, dims),
+            use_sharp
+        );
+        let u_raw = textureSampleLevel(t_u, s_linear, in.uv, 0.0).r;
+        let v_raw = textureSampleLevel(t_v, s_linear, in.uv, 0.0).r;
+        rgb = yuv_to_rgb(y_raw, u_raw, v_raw, u_cfg.mode == 2u);
     }
 
     if (u_cfg.output_is_srgb == 1u) {
@@ -147,15 +271,23 @@ struct ShaderUniforms {
     output_is_srgb: u32,
     uv_max_x: f32,
     uv_max_y: f32,
+    sharp_scaling: u32,
+    tex_width: f32,
+    tex_height: f32,
+    _pad: u32,
 }
 
 impl ShaderUniforms {
-    fn to_bytes(self) -> [u8; 16] {
-        let mut out = [0u8; 16];
+    fn to_bytes(self) -> [u8; 32] {
+        let mut out = [0u8; 32];
         out[0..4].copy_from_slice(&self.mode.to_ne_bytes());
         out[4..8].copy_from_slice(&self.output_is_srgb.to_ne_bytes());
         out[8..12].copy_from_slice(&self.uv_max_x.to_ne_bytes());
         out[12..16].copy_from_slice(&self.uv_max_y.to_ne_bytes());
+        out[16..20].copy_from_slice(&self.sharp_scaling.to_ne_bytes());
+        out[20..24].copy_from_slice(&self.tex_width.to_ne_bytes());
+        out[24..28].copy_from_slice(&self.tex_height.to_ne_bytes());
+        out[28..32].copy_from_slice(&self._pad.to_ne_bytes());
         out
     }
 }
@@ -176,10 +308,12 @@ pub struct WgpuVideoCore {
     y_tex: wgpu::Texture,
     u_tex: wgpu::Texture,
     v_tex: wgpu::Texture,
+    nv12_uv_tex: wgpu::Texture,
     yuv_size: (u32, u32),
     uv_size: (u32, u32),
     bind_group: wgpu::BindGroup,
     current_mode: u32,
+    sharp_scaling: bool,
     display_size: (u32, u32),
     has_frame: bool,
 }
@@ -220,6 +354,7 @@ impl WgpuVideoCore {
                 tex_layout_entry(3),
                 tex_layout_entry(4),
                 tex_layout_entry(5),
+                tex_layout_entry(6),
             ],
         });
 
@@ -271,7 +406,7 @@ impl WgpuVideoCore {
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("omnidesk-video-uniforms"),
-            size: 16,
+            size: 32,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -280,6 +415,8 @@ impl WgpuVideoCore {
         let y_tex = create_2d_tex(&device, "y-tex", 4, 4, wgpu::TextureFormat::R8Unorm);
         let u_tex = create_2d_tex(&device, "u-tex", 2, 2, wgpu::TextureFormat::R8Unorm);
         let v_tex = create_2d_tex(&device, "v-tex", 2, 2, wgpu::TextureFormat::R8Unorm);
+        let nv12_uv_tex =
+            create_2d_tex(&device, "nv12-uv-tex", 2, 2, wgpu::TextureFormat::Rg8Unorm);
 
         let bind_group = build_bind_group(
             &device,
@@ -290,6 +427,7 @@ impl WgpuVideoCore {
             &y_tex,
             &u_tex,
             &v_tex,
+            &nv12_uv_tex,
         );
 
         Self {
@@ -307,10 +445,12 @@ impl WgpuVideoCore {
             y_tex,
             u_tex,
             v_tex,
+            nv12_uv_tex,
             yuv_size: (4, 4),
             uv_size: (2, 2),
             bind_group,
             current_mode: MODE_RGBA,
+            sharp_scaling: false,
             display_size: (4, 4),
             has_frame: false,
         }
@@ -334,7 +474,21 @@ impl WgpuVideoCore {
             &self.y_tex,
             &self.u_tex,
             &self.v_tex,
+            &self.nv12_uv_tex,
         );
+    }
+
+    pub fn set_sharp_scaling(&mut self, enabled: bool) {
+        if self.sharp_scaling != enabled {
+            self.sharp_scaling = enabled;
+            let (tw, th) = if self.current_mode == MODE_RGBA || self.current_mode == MODE_HDR_PQ {
+                self.rgba_size
+            } else {
+                self.yuv_size
+            };
+            let (dw, dh) = self.display_size;
+            self.sync_uniforms(tw, th, dw, dh);
+        }
     }
 
     fn sync_uniforms(&self, tex_w: u32, tex_h: u32, disp_w: u32, disp_h: u32) {
@@ -343,12 +497,16 @@ impl WgpuVideoCore {
             output_is_srgb: u32::from(self.target_format.is_srgb()),
             uv_max_x: (disp_w as f32 / tex_w.max(1) as f32).clamp(0.01, 1.0),
             uv_max_y: (disp_h as f32 / tex_h.max(1) as f32).clamp(0.01, 1.0),
+            sharp_scaling: u32::from(self.sharp_scaling),
+            tex_width: tex_w.max(1) as f32,
+            tex_height: tex_h.max(1) as f32,
+            _pad: 0,
         };
         self.queue
             .write_buffer(&self.uniform_buf, 0, &uniforms.to_bytes());
     }
 
-    /// Uploads a decoded video frame (`I420` 4:2:0, `I444` 4:4:4, or `Rgba` packed) directly into GPU textures.
+    /// Uploads a decoded video frame (`I420`, `NV12`, `I444`, or `Rgba`) directly into GPU textures.
     pub fn upload_decoded_video(&mut self, output: &DecodedVideoOutput) {
         match output {
             DecodedVideoOutput::I420 {
@@ -357,6 +515,14 @@ impl WgpuVideoCore {
                 frame,
             } => {
                 self.upload_i420(*display_width, *display_height, frame);
+            }
+            DecodedVideoOutput::Nv12 {
+                display_width,
+                display_height,
+                frame,
+                bt709,
+            } => {
+                self.upload_nv12(*display_width, *display_height, frame, *bt709);
             }
             DecodedVideoOutput::I444 {
                 display_width,
@@ -371,6 +537,72 @@ impl WgpuVideoCore {
         }
     }
 
+    /// Uploads semi-planar `NV12` (`Y` `R8Unorm` + interleaved `UV` `Rg8Unorm`) directly to GPU textures.
+    pub fn upload_nv12(&mut self, disp_w: u32, disp_h: u32, frame: &Nv12Frame, bt709: bool) {
+        let tw = frame.width.max(2);
+        let th = frame.height.max(2);
+        let cw = (tw / 2).max(1);
+        let ch = (th / 2).max(1);
+        let y_bytes = frame.stride.saturating_mul(th as usize);
+        let uv_bytes = frame.stride.saturating_mul(ch as usize);
+        if frame.data.len() < y_bytes.saturating_add(uv_bytes) {
+            return;
+        }
+
+        if self.yuv_size != (tw, th) || self.uv_size != (cw, ch) {
+            self.y_tex = create_2d_tex(&self.device, "y-tex", tw, th, wgpu::TextureFormat::R8Unorm);
+            self.u_tex = create_2d_tex(&self.device, "u-tex", cw, ch, wgpu::TextureFormat::R8Unorm);
+            self.v_tex = create_2d_tex(&self.device, "v-tex", cw, ch, wgpu::TextureFormat::R8Unorm);
+            self.nv12_uv_tex = create_2d_tex(
+                &self.device,
+                "nv12-uv-tex",
+                cw,
+                ch,
+                wgpu::TextureFormat::Rg8Unorm,
+            );
+            self.yuv_size = (tw, th);
+            self.uv_size = (cw, ch);
+            self.rebuild_bind_group();
+        }
+
+        write_plane(
+            &self.queue,
+            &self.y_tex,
+            0,
+            0,
+            tw,
+            th,
+            &frame.data[..y_bytes],
+            frame.stride as u32,
+        );
+        write_plane(
+            &self.queue,
+            &self.nv12_uv_tex,
+            0,
+            0,
+            cw,
+            ch,
+            &frame.data[y_bytes..y_bytes + uv_bytes],
+            frame.stride as u32,
+        );
+
+        self.current_mode = if bt709 {
+            MODE_NV12_BT709
+        } else {
+            MODE_NV12_BT601
+        };
+        self.display_size = (disp_w.max(1), disp_h.max(1));
+        self.has_frame = true;
+        self.sync_uniforms(tw, th, self.display_size.0, self.display_size.1);
+    }
+
+    /// Uploads an HDR PQ (SMPTE ST.2084) RGBA8 frame and renders with ACES filmic tone mapping.
+    pub fn upload_hdr_pq_rgba(&mut self, width: u32, height: u32, rgba: &[u8]) {
+        self.upload_full_rgba(width, height, rgba);
+        self.current_mode = MODE_HDR_PQ;
+        self.sync_uniforms(width.max(1), height.max(1), width.max(1), height.max(1));
+    }
+
     /// Uploads planar 8-bit 4:2:0 (`Y`, `U`, `V`) directly into three `R8Unorm` GPU textures.
     pub fn upload_i420(&mut self, disp_w: u32, disp_h: u32, frame: &I420Frame) {
         let tw = frame.width.max(2);
@@ -382,6 +614,13 @@ impl WgpuVideoCore {
             self.y_tex = create_2d_tex(&self.device, "y-tex", tw, th, wgpu::TextureFormat::R8Unorm);
             self.u_tex = create_2d_tex(&self.device, "u-tex", cw, ch, wgpu::TextureFormat::R8Unorm);
             self.v_tex = create_2d_tex(&self.device, "v-tex", cw, ch, wgpu::TextureFormat::R8Unorm);
+            self.nv12_uv_tex = create_2d_tex(
+                &self.device,
+                "nv12-uv-tex",
+                cw,
+                ch,
+                wgpu::TextureFormat::Rg8Unorm,
+            );
             self.yuv_size = (tw, th);
             self.uv_size = (cw, ch);
             self.rebuild_bind_group();
@@ -667,7 +906,7 @@ impl WgpuVideoCore {
         };
 
         // Temporarily ensure output_is_srgb = 0 for linear-exact Rgba8Unorm readback.
-        let (tex_w, tex_h) = if self.current_mode == MODE_RGBA {
+        let (tex_w, tex_h) = if self.current_mode == MODE_RGBA || self.current_mode == MODE_HDR_PQ {
             self.rgba_size
         } else {
             self.yuv_size
@@ -677,6 +916,10 @@ impl WgpuVideoCore {
             output_is_srgb: 0,
             uv_max_x: (w as f32 / tex_w.max(1) as f32).clamp(0.01, 1.0),
             uv_max_y: (h as f32 / tex_h.max(1) as f32).clamp(0.01, 1.0),
+            sharp_scaling: u32::from(self.sharp_scaling),
+            tex_width: tex_w.max(1) as f32,
+            tex_height: tex_h.max(1) as f32,
+            _pad: 0,
         };
         self.queue
             .write_buffer(&self.uniform_buf, 0, &readback_uniforms.to_bytes());
@@ -792,17 +1035,126 @@ impl WgpuVideoCore {
     }
 }
 
+#[cfg(target_os = "windows")]
+struct WindowsDcompHost {
+    _d3d_device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    _dcomp_device: windows::Win32::Graphics::DirectComposition::IDCompositionDevice,
+    _dcomp_target: windows::Win32::Graphics::DirectComposition::IDCompositionTarget,
+    dcomp_visual: windows::Win32::Graphics::DirectComposition::IDCompositionVisual,
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsDcompHost {
+    /// Creates a child DirectComposition visual layered BEHIND WebView2 (`topmost = false`) on `hwnd`
+    /// so Tauri's transparent WebView2 HUD renders cleanly on top of the DXGI/wgpu swapchain.
+    fn attach(window: &WebviewWindow) -> Result<Self, String> {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
+        };
+        use windows::Win32::Graphics::DirectComposition::{
+            DCompositionCreateDevice, IDCompositionDevice,
+        };
+        use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+        use windows::core::Interface as _;
+
+        let handle = window
+            .window_handle()
+            .map_err(|e| format!("HWND extract failed: {e}"))?;
+        let hwnd = match handle.as_raw() {
+            RawWindowHandle::Win32(h) => HWND(h.hwnd.get() as *mut std::ffi::c_void),
+            other => return Err(format!("expected Win32 HWND, got {other:?}")),
+        };
+
+        let mut d3d_dev = None;
+        // SAFETY: Standard D3D11 device creation with BGRA support for DirectComposition interop.
+        let hr = unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                Default::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut d3d_dev),
+                None,
+                None,
+            )
+        };
+        if hr.is_err() || d3d_dev.is_none() {
+            d3d_dev = None;
+            // SAFETY: WARP fallback when hardware D3D11 adapter is unavailable.
+            unsafe {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_WARP,
+                    Default::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut d3d_dev),
+                    None,
+                    None,
+                )
+            }
+            .map_err(|e| format!("D3D11CreateDevice(WARP) failed: {e}"))?;
+        }
+        let d3d_dev = d3d_dev.ok_or_else(|| "D3D11CreateDevice returned null".to_owned())?;
+        let dxgi_dev: IDXGIDevice = d3d_dev
+            .cast()
+            .map_err(|e| format!("ID3D11Device -> IDXGIDevice cast failed: {e}"))?;
+        // SAFETY: `dxgi_dev` is a valid BGRA-capable IDXGIDevice; `DCompositionCreateDevice` returns retained device.
+        let dcomp_device: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi_dev) }
+            .map_err(|e| format!("DCompositionCreateDevice failed: {e}"))?;
+        // SAFETY: `topmost = false` places this visual below the WebView2 HWND surface hierarchy.
+        let dcomp_target = unsafe { dcomp_device.CreateTargetForHwnd(hwnd, false) }
+            .map_err(|e| format!("CreateTargetForHwnd failed: {e}"))?;
+        // SAFETY: Allocates child visual node.
+        let dcomp_visual = unsafe { dcomp_device.CreateVisual() }
+            .map_err(|e| format!("CreateVisual failed: {e}"))?;
+        // SAFETY: Attaches visual as root and commits composition graph.
+        unsafe {
+            dcomp_target
+                .SetRoot(&dcomp_visual)
+                .map_err(|e| format!("IDCompositionTarget::SetRoot failed: {e}"))?;
+            dcomp_device
+                .Commit()
+                .map_err(|e| format!("IDCompositionDevice::Commit failed: {e}"))?;
+        }
+
+        Ok(Self {
+            _d3d_device: d3d_dev,
+            _dcomp_device: dcomp_device,
+            _dcomp_target: dcomp_target,
+            dcomp_visual,
+        })
+    }
+
+    fn visual_raw(&self) -> *mut std::ffi::c_void {
+        use windows::core::Interface as _;
+        self.dcomp_visual.as_raw()
+    }
+}
+
+// SAFETY: DirectComposition COM interfaces held purely for lifetime retention until drop.
+#[cfg(target_os = "windows")]
+unsafe impl Send for WindowsDcompHost {}
+
 /// Window-bound `wgpu::Surface<'static>` presenter attached to a Tauri `WebviewWindow`.
 pub struct WgpuWindowPresenter {
     surface: wgpu::Surface<'static>,
     surface_config: wgpu::SurfaceConfiguration,
     pub core: WgpuVideoCore,
     viewport: ViewportRect,
+    #[cfg(target_os = "windows")]
+    _dcomp_host: Option<WindowsDcompHost>,
 }
 
 impl WgpuWindowPresenter {
-    /// Creates a `wgpu::Surface` safely on the OS main thread (satisfying macOS `CAMetalLayer`
-    /// AppKit main-thread requirements as well as Windows DX12/DX11 and Linux Vulkan/GLES).
+    /// Creates a `wgpu::Surface` safely on the OS main thread (satisfying macOS `CAMetalLayer`,
+    /// Windows DirectComposition `CompositionVisual`, and Linux Vulkan/GLES).
     pub async fn attach(
         app: &AppHandle,
         window: WebviewWindow,
@@ -815,6 +1167,26 @@ impl WgpuWindowPresenter {
                 backends: wgpu::Backends::PRIMARY | wgpu::Backends::GL,
                 ..Default::default()
             });
+            #[cfg(target_os = "windows")]
+            let res = {
+                match WindowsDcompHost::attach(&win_for_surface) {
+                    Ok(host) => {
+                        let target = wgpu::SurfaceTargetUnsafe::CompositionVisual(host.visual_raw());
+                        // SAFETY: `host` retains the live `IDCompositionVisual` alongside `surface`.
+                        unsafe { instance.create_surface_unsafe(target) }
+                            .map(|surface| (instance, surface, Some(host)))
+                            .map_err(|e| format!("wgpu create_surface_unsafe(DirectComposition) failed: {e}"))
+                    }
+                    Err(dcomp_err) => {
+                        tracing::warn!("DirectComposition attach failed ({dcomp_err}), falling back to HWND surface");
+                        instance
+                            .create_surface(win_for_surface)
+                            .map(|surface| (instance, surface, None))
+                            .map_err(|e| format!("wgpu create_surface failed: {e}"))
+                    }
+                }
+            };
+            #[cfg(not(target_os = "windows"))]
             let res = instance
                 .create_surface(win_for_surface)
                 .map(|surface| (instance, surface))
@@ -823,6 +1195,11 @@ impl WgpuWindowPresenter {
         })
         .map_err(|e| format!("run_on_main_thread failed: {e}"))?;
 
+        #[cfg(target_os = "windows")]
+        let (instance, surface, dcomp_host) = surf_rx
+            .recv()
+            .map_err(|_| "main-thread surface creation channel closed".to_owned())??;
+        #[cfg(not(target_os = "windows"))]
         let (instance, surface) = surf_rx
             .recv()
             .map_err(|_| "main-thread surface creation channel closed".to_owned())??;
@@ -916,6 +1293,8 @@ impl WgpuWindowPresenter {
             surface_config,
             core,
             viewport: initial_viewport,
+            #[cfg(target_os = "windows")]
+            _dcomp_host: dcomp_host,
         };
         presenter.present();
         Ok(presenter)
@@ -1018,11 +1397,13 @@ fn build_bind_group(
     y_tex: &wgpu::Texture,
     u_tex: &wgpu::Texture,
     v_tex: &wgpu::Texture,
+    nv12_uv_tex: &wgpu::Texture,
 ) -> wgpu::BindGroup {
     let rgba_view = rgba_tex.create_view(&wgpu::TextureViewDescriptor::default());
     let y_view = y_tex.create_view(&wgpu::TextureViewDescriptor::default());
     let u_view = u_tex.create_view(&wgpu::TextureViewDescriptor::default());
     let v_view = v_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let nv12_uv_view = nv12_uv_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("omnidesk-video-bg"),
@@ -1051,6 +1432,10 @@ fn build_bind_group(
             wgpu::BindGroupEntry {
                 binding: 5,
                 resource: wgpu::BindingResource::TextureView(&v_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(&nv12_uv_view),
             },
         ],
     })
@@ -1281,5 +1666,39 @@ mod tests {
                 core.adapter_name
             );
         }
+    }
+
+    #[tokio::test]
+    async fn wgpu_uploads_nv12_bt709_hdr_pq_and_sharp_scaling_cleanly() {
+        use omnidesk_media::yuv::rgba_to_nv12;
+
+        let Some(mut core) = create_headless_core().await else {
+            return;
+        };
+
+        let (w, h) = (64u32, 48u32);
+        let mut src = vec![0u8; (w * h * 4) as usize];
+        for px in src.as_chunks_mut::<4>().0 {
+            px[0] = 190;
+            px[1] = 100;
+            px[2] = 65;
+            px[3] = 255;
+        }
+        let nv12 = rgba_to_nv12(&src, w, h, 2).expect("rgba_to_nv12");
+        core.set_sharp_scaling(true);
+        core.upload_nv12(w, h, &nv12, false);
+        let (rw, rh, bt601) = core.readback_rgba().expect("NV12 BT601 readback");
+        assert_eq!((rw, rh), (w, h));
+        let mid = ((24 * w + 32) * 4) as usize;
+        assert!(bt601[mid].abs_diff(190) <= 10, "NV12 R={}", bt601[mid]);
+
+        core.upload_nv12(w, h, &nv12, true);
+        let (_, _, bt709) = core.readback_rgba().expect("NV12 BT709 readback");
+        assert_ne!(&bt709[mid..mid + 3], &[0, 0, 0]);
+
+        core.upload_hdr_pq_rgba(w, h, &src);
+        let (_, _, pq_out) = core.readback_rgba().expect("HDR PQ readback");
+        assert!(pq_out[mid] > 50, "HDR PQ R too dark: {}", pq_out[mid]);
+        core.set_sharp_scaling(false);
     }
 }

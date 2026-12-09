@@ -247,12 +247,24 @@ impl InputSink for X11InputSink {
                 conn.flush().map_err(|e| e.to_string())?;
             }
             SessionMessage::KeyEvent {
-                scancode, pressed, ..
-            } if *scancode > 0 => {
-                if let Some(evdev) = xt_scancode_to_linux_evdev(*scancode)
+                scancode,
+                keysym,
+                text,
+                pressed,
+                ..
+            } => {
+                let resolved = if *scancode > 0 {
+                    xt_scancode_to_linux_evdev(*scancode).map(|code| (code, false))
+                } else {
+                    linux_uinput::resolve_translate_evdev(*keysym, text.as_deref())
+                };
+                if let Some((evdev, needs_shift)) = resolved
                     && evdev > 0
                 {
                     let x11_keycode = evdev.saturating_add(8).min(255) as u8;
+                    if needs_shift && *pressed {
+                        let _ = conn.xtest_fake_input(KEY_PRESS_EVENT, 50, 0, self.root, 0, 0, 0);
+                    }
                     let ev_type = if *pressed {
                         KEY_PRESS_EVENT
                     } else {
@@ -260,6 +272,9 @@ impl InputSink for X11InputSink {
                     };
                     conn.xtest_fake_input(ev_type, x11_keycode, 0, self.root, 0, 0, 0)
                         .map_err(|e| e.to_string())?;
+                    if needs_shift && *pressed {
+                        let _ = conn.xtest_fake_input(KEY_RELEASE_EVENT, 50, 0, self.root, 0, 0, 0);
+                    }
                     conn.flush().map_err(|e| e.to_string())?;
                 }
             }

@@ -1,5 +1,29 @@
 # OmniDesk Release Notes
 
+## v0.2.4
+
+全栈 QUIC 传输与五级 UDP 打洞升级、多节点智能调度及跨平台硬件编解码 / `wgpu` 渲染画质闭环版本。
+
+### 🌐 全栈 QUIC 双平面与五级 UDP 打洞引擎
+- **全栈 `quinn` QUIC 双平面传输**：迁移至基于 QUIC 加密流/数据报的实时控制面与批量文件传输面，支持多路复用隧道与链路平滑迁移。
+- **L0–L4 五级 UDP 打洞与 800ms 竞速切换**：
+  - 解除硬编码 `0.0.0.0:0` 限制，打通双栈 IPv6 与纯 Rust IGD/UPnP + PCP/NAT-PMP 端口映射及租期续约；
+  - 支持双节点三端点 RFC 5780 精确 NAT 画像与 `ConnectionMode` 四档模式（`Auto` / `ForceDirect` / `PeerRelay` / `ForceRelay`）；
+  - L4 生日悖论对称穿透（256 临时 UDP Socket 并发碰撞 + `<= 120 pkt/s` 令牌桶限速保护），`Auto` 模式下 800ms 并发竞速后秒开中继同时后台持续探测穿透；
+  - **Make-Before-Break 无感切回 P2P**：打洞验证命中后通过 QUIC 路径迁移在 `< 50 ms` 内热切换回直连并自动释放中继槽位。
+- **多节点 4D 角色调度与流式文件 I/O**：按 RTT、丢包、负载与地理角色四维综合优选信号/中继节点，文件分块与 BLAKE3 校验全链路流式化。
+
+### 🎞️ macOS VideoToolbox 硬件编解码、`wgpu` 渲染与画质同步
+- **macOS Apple VideoToolbox 硬编硬解**：新增原生 `VideoToolbox` FFI 实现实时低延迟 H.264 / H.265 编码及原生 `NV12` 解码输出，提供 `--probe-hwcodec` 启动探测与 `get_hardware_accel_report` 运行时偏好协商。
+- **`wgpu` 着色器增强与 Windows DirectComposition 同窗合成**：
+  - WGSL 着色器原生支持 `NV12`（`Rg8Unorm` 平面，BT.601 / BT.709）、SMPTE ST.2084 HDR PQ → ACES Filmic 色调映射与 16-tap Catmull-Rom 双三次锐化缩放；
+  - 为 Windows 引入 `WindowsDcompHost`（`CompositionVisual`、`topmost = false` 置于透明 WebView2 HUD 下层，异常驱动保留 WebGL2 自动回退），解除全平台 `spawn_wgpu_render_pump` 平台屏蔽。
+- **15–144 FPS 画质档位与单调时钟音画同步**：新增 `Ultra` / `Balanced` / `LowLatency` / `Custom`（`15–144 FPS` / `0.5–100 Mbps`）控制、`AvSyncClock` / `AvSyncTracker` 单调 `pts_us` 音画对齐，以及 500ms 防抖「自动适配窗口」分辨率开关与 macOS `CGDisplaySetDisplayMode` 分辨率切换及退出自动还原。
+
+### 🖱️ macOS 与 Linux 输入精准度修复
+- **macOS Retina 逻辑点与多屏坐标映射**：改用 `CGDisplayBounds` 逻辑坐标系处理 Retina 倍率与副屏原点偏移，补齐 `set_monitor_origin`、`*_MOUSE_DRAGGED` 拖拽事件及 `CGEventSetFlags` 修饰键透传。
+- **Linux `Translate` / Keysym 输入回退**：为 `LinuxUinputSink` 与 `X11InputSink` 补齐 `scancode == 0` 时基于 `keysym` / `text` 的 `evdev` 键值及自动 `Shift` 组合映射。
+
 ## v0.2.3
 
 专项打通 AV1 显存零拷贝 GPU 硬件编解码与多核极速软编管线的性能升级版本。

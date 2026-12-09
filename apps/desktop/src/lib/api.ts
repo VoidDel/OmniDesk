@@ -4,9 +4,22 @@ import type { Platform } from 'omni-ui';
 
 export type CodecFormat = 'h265' | 'av1' | 'h264' | 'vp9' | 'tilelz4';
 export type ChromaSubsampling = 'yuv420' | 'yuv444';
+export type VideoQualityPreset = 'ultra' | 'balanced' | 'low_latency' | 'custom';
 export type KeyboardMode = 'auto' | 'map' | 'translate' | 'legacy';
 export type VaultProtocol = 'desk' | 'rdp' | 'ssh';
 export type MouseButtonWire = 'left' | 'right' | 'middle' | 'back' | 'forward';
+
+export interface HardwareAccelReport {
+  backend: string;
+  hw_encode_h264: boolean;
+  hw_decode_h264: boolean;
+  hw_encode_h265: boolean;
+  hw_decode_h265: boolean;
+  hw_encode_av1: boolean;
+  hw_decode_av1: boolean;
+  hw_encode_vp9: boolean;
+  hw_decode_vp9: boolean;
+}
 
 export interface DisplayInfoWire {
   id: number;
@@ -649,6 +662,26 @@ export const api = {
   ): Promise<void> {
     if (!isTauri()) return;
     return invoke<void>('configure_session_media', { sessionId, codec, chroma, keyboardMode });
+  },
+
+  async getHardwareAccelReport(): Promise<HardwareAccelReport | null> {
+    if (!isTauri()) return null;
+    return invoke<HardwareAccelReport>('get_hardware_accel_report');
+  },
+
+  async setSessionQuality(
+    sessionId: string,
+    preset: VideoQualityPreset,
+    maxFps?: number,
+    maxBitrateKbps?: number,
+  ): Promise<void> {
+    if (!isTauri()) return;
+    return invoke<void>('set_session_quality', {
+      sessionId,
+      preset,
+      maxFps,
+      maxBitrateKbps,
+    });
   },
 
   async setSessionAudioMuted(sessionId: string, muted: boolean): Promise<boolean> {

@@ -1719,11 +1719,11 @@ async fn establish_remote_session_internal(
     // LAN keeps the resolution-based bitrate; relayed / public paths start at 1.5 Mbps so the
     // first keyframe is ~3x smaller (fewer UDP chunks to lose) and are capped below link limits.
     let qos = if p2p.is_lan_path() {
-        VideoQosController::new(init_w, init_h, 60)
+        VideoQosController::new(init_w, init_h, 144)
     } else if matches!(p2p.path, P2pTransportPath::BlindRelay { .. }) {
-        VideoQosController::new(init_w, init_h, 60).with_bitrate_limits(1_500, 4_000)
+        VideoQosController::new(init_w, init_h, 144).with_bitrate_limits(1_500, 4_000)
     } else {
-        VideoQosController::new(init_w, init_h, 60).with_bitrate_limits(1_500, 8_000)
+        VideoQosController::new(init_w, init_h, 144).with_bitrate_limits(1_500, 8_000)
     };
     let initial_bitrate_kbps = qos.current_bitrate_kbps();
     state
@@ -2711,7 +2711,7 @@ async fn poll_session_frame_native(
             // cover the round trip at the target frame rate (~RTT / frame interval + 1), so the
             // frame rate is no longer capped at pipeline/RTT (e.g. 15 fps at 200 ms). Shrink the
             // window when frames start queuing so we never build a standing queue.
-            let interval_ms = 1000.0 / f64::from(live.last_target_fps.clamp(10, 60));
+            let interval_ms = 1000.0 / f64::from(live.last_target_fps.clamp(10, 144));
             let rtt_est_ms = if live.session.is_lan_path() {
                 live.net_rtt_ms
             } else {
@@ -3162,7 +3162,6 @@ async fn poll_session_frame_native(
     }
 }
 
-#[cfg(not(target_os = "windows"))]
 fn spawn_wgpu_render_pump(
     state: Arc<AppState>,
     session_id: String,
@@ -3227,7 +3226,7 @@ fn spawn_wgpu_render_pump(
                     );
 
                     let budget_ms = if drew {
-                        (1000 / u64::from(target_fps)).clamp(8, 33)
+                        (1000 / u64::from(target_fps)).clamp(6, 66)
                     } else {
                         16
                     };
@@ -3271,42 +3270,41 @@ async fn attach_session_wgpu(
         }
     }
 
-    // On Windows, Tauri hosts Edge WebView2 inside a child HWND (`Chrome_WidgetWin_0`)
-    // backed by DirectComposition that completely occludes a `wgpu::Surface` (`CreateSwapChainForHwnd`)
-    // bound to the parent HWND, causing a solid black viewport. Route Windows directly to
-    // WebView2's hardware-accelerated WebGL2 (ANGLE D3D11) planar-YUV pipeline instead.
     #[cfg(target_os = "windows")]
-    {
-        let _ = (&app, &window, &viewport);
-        Ok(WgpuAttachInfo {
-            active: false,
-            backend: "WebGL2 (ANGLE D3D)".to_owned(),
-            adapter_name: "WebView2 GPU".to_owned(),
-        })
-    }
-
+    let presenter = match WgpuWindowPresenter::attach(&app, window, viewport).await {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(
+                "Windows wgpu DirectComposition attach failed ({e}), falling back to WebGL2"
+            );
+            return Ok(WgpuAttachInfo {
+                active: false,
+                backend: "WebGL2 (ANGLE D3D)".to_owned(),
+                adapter_name: format!("WebView2 GPU ({e})"),
+            });
+        }
+    };
     #[cfg(not(target_os = "windows"))]
-    {
-        let presenter = WgpuWindowPresenter::attach(&app, window, viewport).await?;
-        let info = presenter.attach_info();
-        let backend_label = info.backend.clone();
-        let controller = Arc::new(WgpuSessionController {
-            presenter: Mutex::new(presenter),
-            stop: AtomicBool::new(false),
-        });
-        state
-            .wgpu_sessions
-            .lock()
-            .insert(session_id.clone(), Arc::clone(&controller));
+    let presenter = WgpuWindowPresenter::attach(&app, window, viewport).await?;
 
-        spawn_wgpu_render_pump(
-            Arc::clone(state.inner()),
-            session_id,
-            controller,
-            backend_label,
-        );
-        Ok(info)
-    }
+    let info = presenter.attach_info();
+    let backend_label = info.backend.clone();
+    let controller = Arc::new(WgpuSessionController {
+        presenter: Mutex::new(presenter),
+        stop: AtomicBool::new(false),
+    });
+    state
+        .wgpu_sessions
+        .lock()
+        .insert(session_id.clone(), Arc::clone(&controller));
+
+    spawn_wgpu_render_pump(
+        Arc::clone(state.inner()),
+        session_id,
+        controller,
+        backend_label,
+    );
+    Ok(info)
 }
 
 #[tauri::command]
@@ -3463,6 +3461,37 @@ async fn poll_session_frame_binary(
             });
             planar_source = Some(PlanarPack::I420(frame));
         }
+        NativeFramePixels::Decoded(DecodedVideoOutput::Nv12 {
+            display_width,
+            display_height,
+            frame,
+            ..
+        }) => {
+            if let Ok(i420) = omnidesk_media::yuv::nv12_to_i420(
+                &frame.data,
+                frame.stride,
+                frame.width,
+                frame.height,
+                display_width,
+                display_height,
+            ) {
+                let y_w = i420.width.max(2);
+                let y_h = i420.height.max(2);
+                let uv_w = y_w.div_ceil(2);
+                let uv_h = y_h.div_ceil(2);
+                planar_len =
+                    (y_w as usize) * (y_h as usize) + 2 * (uv_w as usize) * (uv_h as usize);
+                planar_meta = Some(BinaryPlanarYuvMeta {
+                    display_width: display_width.max(1),
+                    display_height: display_height.max(1),
+                    y_width: y_w,
+                    y_height: y_h,
+                    uv_width: uv_w,
+                    uv_height: uv_h,
+                });
+                planar_source = Some(PlanarPack::I420(i420));
+            }
+        }
         NativeFramePixels::Decoded(DecodedVideoOutput::I444 {
             display_width,
             display_height,
@@ -3594,6 +3623,64 @@ async fn configure_session_media(
             live.session.send_message(&msg).await?;
         }
         ActiveRemoteSession::Rdp(_) => {}
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn get_hardware_accel_report() -> omnidesk_media::HardwareAccelReport {
+    omnidesk_media::probe_hardware_acceleration_cached()
+}
+
+#[tauri::command]
+async fn set_session_quality(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    preset: String,
+    max_fps: Option<u32>,
+    max_bitrate_kbps: Option<u32>,
+) -> Result<(), String> {
+    let preset_enum = match preset.as_str() {
+        "ultra" => omnidesk_media::VideoQualityPreset::Ultra,
+        "low_latency" => omnidesk_media::VideoQualityPreset::LowLatency,
+        "custom" => omnidesk_media::VideoQualityPreset::Custom,
+        _ => omnidesk_media::VideoQualityPreset::Balanced,
+    };
+
+    if let Some(ctrl) = state.wgpu_sessions.lock().get(&session_id).cloned() {
+        let mut presenter = ctrl.presenter.lock();
+        presenter.core.set_sharp_scaling(matches!(
+            preset_enum,
+            omnidesk_media::VideoQualityPreset::Ultra
+        ));
+    }
+
+    let handle = state
+        .sessions
+        .lock()
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "session not found".to_owned())?;
+    let mut guard = handle.lock().await;
+    if let ActiveRemoteSession::P2p(live) = &mut *guard {
+        live.qos.apply_quality_preset(preset_enum);
+        if matches!(preset_enum, omnidesk_media::VideoQualityPreset::Custom) {
+            if let Some(fps) = max_fps {
+                live.qos.set_max_fps(fps);
+            }
+            if let Some(kbps) = max_bitrate_kbps {
+                live.qos.set_max_bitrate_kbps(kbps);
+            }
+        }
+        live.last_target_fps = live.qos.max_fps().clamp(15, 144);
+        let target_kbps = live.qos.current_bitrate_kbps();
+        live.last_sent_bitrate_kbps = target_kbps;
+        let msg = SessionMessage::SetVideoCodec {
+            codec: live.requested_codec,
+            chroma: live.chroma,
+            target_bitrate_kbps: target_kbps,
+        };
+        live.session.send_message(&msg).await?;
     }
     Ok(())
 }
@@ -6421,6 +6508,8 @@ pub fn run() {
             capture_session_screenshot_png,
             poll_session_frame_binary,
             configure_session_media,
+            get_hardware_accel_report,
+            set_session_quality,
             set_session_audio_muted,
             select_session_display,
             send_session_pointer,

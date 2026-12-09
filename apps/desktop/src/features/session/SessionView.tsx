@@ -16,6 +16,7 @@ import {
   type MouseButtonWire,
   type RemoteCursorSnapshot,
   type SessionTelemetry,
+  type VideoQualityPreset,
   type ViewportRect,
   type WindowsSessionInfo,
 } from '../../lib/api';
@@ -178,6 +179,10 @@ export function SessionView({
   const [audioMuted, setAudioMuted] = useState(false);
   const [kbMode, setKbMode] = useState<KeyboardMode>('auto');
   const [resPreset, setResPreset] = useState<ResolutionPreset>('native');
+  const [autoFitResolution, setAutoFitResolution] = useState(false);
+  const [qualityPreset, setQualityPreset] = useState<VideoQualityPreset>('balanced');
+  const [customFps, setCustomFps] = useState<number>(60);
+  const [customBitrateMbps, setCustomBitrateMbps] = useState<number>(12);
   const [scaleMode, setScaleMode] = useState<ScaleMode>('hidpi');
   const [dpr, setDpr] = useState<number>(() => window.devicePixelRatio || 1);
   const [stageSize, setStageSize] = useState<{ w: number; h: number }>({ w: 1200, h: 700 });
@@ -543,6 +548,51 @@ export function SessionView({
     }
   };
 
+  useEffect(() => {
+    if (!autoFitResolution) return;
+    let timer: number | null = null;
+    const syncToWindow = () => {
+      const rect = stageRef.current?.getBoundingClientRect();
+      const scale = window.devicePixelRatio || 1;
+      const w = Math.max(640, Math.round((rect?.width ?? 1280) * scale));
+      const h = Math.max(400, Math.round((rect?.height ?? 720) * scale));
+      void api.setSessionResolution(sessionId, w, h, scale);
+    };
+    const scheduleSync = () => {
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(syncToWindow, 500);
+    };
+    scheduleSync();
+    window.addEventListener('resize', scheduleSync);
+    return () => {
+      if (timer !== null) window.clearTimeout(timer);
+      window.removeEventListener('resize', scheduleSync);
+    };
+  }, [autoFitResolution, sessionId]);
+
+  const applyQuality = async (
+    nextPreset: VideoQualityPreset,
+    nextFps = customFps,
+    nextMbps = customBitrateMbps,
+  ) => {
+    setQualityPreset(nextPreset);
+    const fps = Math.max(15, Math.min(144, Math.round(nextFps)));
+    const mbps = Math.max(0.5, Math.min(100, nextMbps));
+    setCustomFps(fps);
+    setCustomBitrateMbps(mbps);
+    try {
+      await api.setSessionQuality(
+        sessionId,
+        nextPreset,
+        nextPreset === 'custom' ? fps : undefined,
+        nextPreset === 'custom' ? Math.round(mbps * 1000) : undefined,
+      );
+      flashNotice(`画质模式已切换 (${nextPreset})`);
+    } catch {
+      flashNotice('画质设置请求失败');
+    }
+  };
+
   const applyMedia = (
     nextCodec: CodecFormat,
     nextChroma: ChromaSubsampling,
@@ -806,7 +856,10 @@ export function SessionView({
           <Select<ResolutionPreset>
             label="分辨率"
             value={resPreset}
-            onChange={(v) => void applyResolution(v)}
+            onChange={(v) => {
+              if (autoFitResolution && v !== 'window') setAutoFitResolution(false);
+              void applyResolution(v);
+            }}
             options={[
               ['native', '跟随被控端 (原生)'],
               ['window', '适配当前窗口 (HiDPI)'],
@@ -819,6 +872,23 @@ export function SessionView({
               ['1024x768', '1024 × 768'],
             ]}
           />
+          <button
+            type="button"
+            className={`btn sm ${autoFitResolution ? 'primary' : ''}`}
+            onClick={() => {
+              const next = !autoFitResolution;
+              setAutoFitResolution(next);
+              if (!next) {
+                void applyResolution('native');
+              } else {
+                setResPreset('window');
+                flashNotice('已开启窗口尺寸自适应分辨率 (500ms 防抖)');
+              }
+            }}
+            title="窗口缩放后自动调整被控端分辨率 (500ms 防抖)"
+          >
+            <span>{autoFitResolution ? '自动适配: 开' : '自动适配窗口'}</span>
+          </button>
           <Select<ScaleMode>
             label="HiDPI 缩放"
             value={scaleMode}
@@ -848,6 +918,51 @@ export function SessionView({
               ['tilelz4', 'TileLZ4'],
             ]}
           />
+          <Select<VideoQualityPreset>
+            label="画质档位"
+            value={qualityPreset}
+            onChange={(v) => void applyQuality(v)}
+            options={[
+              ['balanced', '均衡画质 (60fps)'],
+              ['ultra', '极清锐化 (144fps/100M)'],
+              ['low_latency', '低延迟模式 (120fps)'],
+              ['custom', '自定义帧率/码率'],
+            ]}
+          />
+          {qualityPreset === 'custom' && (
+            <div className="hud-group" style={{ gap: '6px' }}>
+              <label style={{ fontSize: '12px', opacity: 0.85 }}>
+                FPS
+                <input
+                  type="number"
+                  min={15}
+                  max={144}
+                  step={5}
+                  value={customFps}
+                  onChange={(e) => {
+                    const v = Number(e.target.value) || 60;
+                    void applyQuality('custom', v, customBitrateMbps);
+                  }}
+                  style={{ width: '52px', marginLeft: '4px' }}
+                />
+              </label>
+              <label style={{ fontSize: '12px', opacity: 0.85 }}>
+                Mbps
+                <input
+                  type="number"
+                  min={0.5}
+                  max={100}
+                  step={0.5}
+                  value={customBitrateMbps}
+                  onChange={(e) => {
+                    const v = Number(e.target.value) || 12;
+                    void applyQuality('custom', customFps, v);
+                  }}
+                  style={{ width: '58px', marginLeft: '4px' }}
+                />
+              </label>
+            </div>
+          )}
           <Select<ChromaSubsampling>
             label={t('session.quality')}
             value={chroma}

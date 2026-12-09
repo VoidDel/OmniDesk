@@ -10,9 +10,9 @@
 
 use crate::codec::PeerCodecSupport;
 use crate::yuv::{
-    I420Frame, I444Frame, bgrx_to_i420, bgrx_to_i420_planes, bgrx_to_rgba_into, crop_rgba,
-    i420_to_rgba, i444_to_rgba, i444_to_stacked_i420, pad_rgba_to_multiple, rgba_to_i420,
-    rgba_to_i420_planes, rgba_to_i444, stacked_i420_to_i444,
+    I420Frame, I444Frame, Nv12Frame, bgrx_to_i420, bgrx_to_i420_planes, bgrx_to_rgba_into,
+    crop_rgba, i420_to_rgba, i444_to_rgba, i444_to_stacked_i420, nv12_to_i420,
+    pad_rgba_to_multiple, rgba_to_i420, rgba_to_i420_planes, rgba_to_i444, stacked_i420_to_i444,
 };
 use omnidesk_proto::{ChromaSubsampling, CodecFormat};
 use openh264::OpenH264API;
@@ -81,6 +81,12 @@ pub enum DecodedVideoOutput {
         display_height: u32,
         frame: I420Frame,
     },
+    Nv12 {
+        display_width: u32,
+        display_height: u32,
+        frame: Nv12Frame,
+        bt709: bool,
+    },
     I444 {
         display_width: u32,
         display_height: u32,
@@ -97,6 +103,11 @@ impl DecodedVideoOutput {
                 display_height,
                 ..
             }
+            | Self::Nv12 {
+                display_width,
+                display_height,
+                ..
+            }
             | Self::I444 {
                 display_width,
                 display_height,
@@ -109,6 +120,53 @@ impl DecodedVideoOutput {
     pub fn into_rgba(self) -> DecodedRgbaFrame {
         match self {
             Self::Rgba(f) => f,
+            Self::Nv12 {
+                display_width,
+                display_height,
+                frame,
+                ..
+            } => {
+                let i420 = nv12_to_i420(
+                    &frame.data,
+                    frame.stride,
+                    frame.width,
+                    frame.height,
+                    display_width,
+                    display_height,
+                )
+                .unwrap_or_else(|_| I420Frame {
+                    width: display_width.max(2),
+                    height: display_height.max(2),
+                    y: vec![16; (display_width.max(2) * display_height.max(2)) as usize],
+                    u: vec![
+                        128;
+                        ((display_width.max(2) / 2) * (display_height.max(2) / 2)) as usize
+                    ],
+                    v: vec![
+                        128;
+                        ((display_width.max(2) / 2) * (display_height.max(2) / 2)) as usize
+                    ],
+                    y_stride: display_width.max(2) as usize,
+                    u_stride: (display_width.max(2) / 2) as usize,
+                    v_stride: (display_width.max(2) / 2) as usize,
+                });
+                let raw = i420_to_rgba(
+                    &i420.y,
+                    i420.y_stride,
+                    &i420.u,
+                    i420.u_stride,
+                    &i420.v,
+                    i420.v_stride,
+                    i420.width,
+                    i420.height,
+                );
+                let rgba = crop_rgba(&raw, i420.width, i420.height, display_width, display_height);
+                DecodedRgbaFrame {
+                    width: display_width,
+                    height: display_height,
+                    rgba,
+                }
+            }
             Self::I444 {
                 display_width,
                 display_height,
@@ -557,6 +615,8 @@ impl Av1EncoderState {
 enum ActiveEncoder {
     #[cfg(target_os = "windows")]
     MftHw(crate::win_mft::MftHardwareEncoder),
+    #[cfg(target_os = "macos")]
+    MacVt(crate::mac_vt::MacVtEncoder),
     H265(HevcWorkerEncoder),
     H264 {
         encoder: Box<OpenH264Encoder>,
@@ -580,6 +640,7 @@ pub struct UnifiedVideoEncoder {
     codec: CodecFormat,
     chroma: ChromaSubsampling,
     target_bitrate_kbps: u32,
+    target_fps: u32,
     prefer_hardware: bool,
     hw_disabled: bool,
     #[allow(dead_code)]
@@ -602,7 +663,11 @@ fn default_prefer_hardware_mft_encoder() -> bool {
         // self-verification and zero-drop software fallback; opt out via OMNIDESK_WIN_MFT_HW=0.
         std::env::var("OMNIDESK_WIN_MFT_HW").ok().as_deref() != Some("0")
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var("OMNIDESK_MAC_VT_HW").ok().as_deref() != Some("0")
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         true
     }
@@ -615,7 +680,11 @@ fn default_prefer_hardware_mft() -> bool {
         // with automatic per-codec fallback to OpenH264 / zvidlib; opt out via OMNIDESK_WIN_MFT_HW=0.
         std::env::var("OMNIDESK_WIN_MFT_HW").ok().as_deref() != Some("0")
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var("OMNIDESK_MAC_VT_HW").ok().as_deref() != Some("0")
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         true
     }
@@ -626,7 +695,8 @@ impl UnifiedVideoEncoder {
         Self {
             codec,
             chroma: ChromaSubsampling::Yuv420,
-            target_bitrate_kbps: target_bitrate_kbps.clamp(250, 60_000),
+            target_bitrate_kbps: target_bitrate_kbps.clamp(250, 100_000),
+            target_fps: 60,
             prefer_hardware: default_prefer_hardware_mft_encoder(),
             hw_disabled: false,
             d3d11_zero_copy_disabled: false,
@@ -640,12 +710,33 @@ impl UnifiedVideoEncoder {
         self
     }
 
+    pub fn with_target_fps(mut self, fps: u32) -> Self {
+        self.target_fps = fps.clamp(15, 144);
+        self
+    }
+
+    pub fn set_framerate(&mut self, fps: u32) {
+        let clamped = fps.clamp(15, 144);
+        if self.target_fps == clamped {
+            return;
+        }
+        self.target_fps = clamped;
+        #[cfg(target_os = "macos")]
+        if let Some(ActiveEncoder::MacVt(vt)) = &mut self.inner {
+            let _ = vt.set_bitrate_and_fps(self.target_bitrate_kbps, clamped);
+        }
+    }
+
     pub fn is_hardware_active(&self) -> bool {
         #[cfg(target_os = "windows")]
         {
             matches!(self.inner, Some(ActiveEncoder::MftHw(_)))
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            matches!(self.inner, Some(ActiveEncoder::MacVt(_)))
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
             false
         }
@@ -707,7 +798,7 @@ impl UnifiedVideoEncoder {
         chroma: ChromaSubsampling,
         target_bitrate_kbps: u32,
     ) {
-        let clamped = target_bitrate_kbps.clamp(250, 60_000);
+        let clamped = target_bitrate_kbps.clamp(250, 100_000);
         if self.codec != codec || self.chroma != chroma {
             if self.codec != codec {
                 self.hw_disabled = false;
@@ -726,6 +817,10 @@ impl UnifiedVideoEncoder {
                 #[cfg(target_os = "windows")]
                 Some(ActiveEncoder::MftHw(hw)) => {
                     hw.set_bitrate(clamped);
+                }
+                #[cfg(target_os = "macos")]
+                Some(ActiveEncoder::MacVt(vt)) => {
+                    let _ = vt.set_bitrate_and_fps(clamped, self.target_fps);
                 }
                 Some(ActiveEncoder::H264 { bitrate_kbps, .. }) => {
                     // Avoid tearing down software OpenH264 on minor QoS steps (<35%); only reinit on major shifts.
@@ -755,6 +850,22 @@ impl UnifiedVideoEncoder {
         force_keyframe: bool,
     ) -> Result<EncodedVideoPacket, String> {
         self.encode_rgba_with_chroma(rgba, width, height, self.chroma, force_keyframe)
+    }
+
+    /// Encodes a high-clarity static idle refresh keyframe at temporarily doubled bitrate budget.
+    pub fn encode_rgba_quality_boost(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        chroma: ChromaSubsampling,
+    ) -> Result<EncodedVideoPacket, String> {
+        let orig = self.target_bitrate_kbps;
+        let boosted = orig.saturating_mul(2).clamp(1_000, 100_000);
+        self.reconfigure_with_chroma(self.codec, chroma, boosted);
+        let res = self.encode_rgba_with_chroma(rgba, width, height, chroma, true);
+        self.reconfigure_with_chroma(self.codec, chroma, orig);
+        res
     }
 
     /// Encodes a full RGBA8 desktop frame into a real compressed bitstream (`Yuv420` or `Yuv444`).
@@ -829,6 +940,68 @@ impl UnifiedVideoEncoder {
             CodecFormat::H264 => self.encode_h264_bgrx(bgrx, width, height, force_keyframe),
             CodecFormat::Av1 => self.encode_av1_bgrx(bgrx, width, height, force_keyframe),
             CodecFormat::Vp9 => {
+                #[cfg(target_os = "macos")]
+                if self.prefer_hardware && !self.hw_disabled && width <= 4096 && height <= 4096 {
+                    let coded_w = width.div_ceil(16) * 16;
+                    let coded_h = height.div_ceil(16) * 16;
+                    let need_init = match &self.inner {
+                        Some(ActiveEncoder::MacVt(vt)) => {
+                            vt.codec != CodecFormat::H264
+                                || vt.coded_w != coded_w
+                                || vt.coded_h != coded_h
+                                || vt.bitrate_kbps != self.target_bitrate_kbps
+                                || vt.fps != self.target_fps
+                        }
+                        _ => true,
+                    };
+                    let init_ok = if need_init {
+                        self.hw_verified = false;
+                        match crate::mac_vt::MacVtEncoder::try_new(
+                            CodecFormat::H264,
+                            coded_w,
+                            coded_h,
+                            self.target_bitrate_kbps,
+                            self.target_fps,
+                        ) {
+                            Ok(vt) => {
+                                self.inner = Some(ActiveEncoder::MacVt(vt));
+                                true
+                            }
+                            Err(e) => {
+                                tracing::debug!(
+                                    "VideoToolbox H.264 BGRX encoder unavailable, falling back to OpenH264: {e}"
+                                );
+                                self.hw_disabled = true;
+                                self.inner = None;
+                                false
+                            }
+                        }
+                    } else {
+                        true
+                    };
+                    if init_ok && let Some(ActiveEncoder::MacVt(vt)) = &mut self.inner {
+                        match vt.encode_bgrx(bgrx, width, height, force_keyframe) {
+                            Ok((bitstream, keyframe)) => {
+                                self.hw_verified = true;
+                                return Ok(EncodedVideoPacket {
+                                    codec: CodecFormat::H264,
+                                    width,
+                                    height,
+                                    keyframe,
+                                    bitstream,
+                                });
+                            }
+                            Err(e) => {
+                                tracing::debug!(
+                                    "VideoToolbox H.264 BGRX encode failed, falling back to OpenH264: {e}"
+                                );
+                                self.hw_disabled = true;
+                                self.inner = None;
+                            }
+                        }
+                    }
+                }
+
                 let i420 = bgrx_to_i420(bgrx, width, height)?;
                 self.encode_vp9_i420(&i420, width, height, force_keyframe)
             }
@@ -1093,6 +1266,75 @@ impl UnifiedVideoEncoder {
             }
         }
 
+        #[cfg(target_os = "macos")]
+        if self.prefer_hardware && !self.hw_disabled && width <= 4096 && height <= 4096 {
+            let coded_w = width.div_ceil(16) * 16;
+            let coded_h = height.div_ceil(16) * 16;
+            let need_init = match &self.inner {
+                Some(ActiveEncoder::MacVt(vt)) => {
+                    vt.codec != CodecFormat::H265
+                        || vt.coded_w != coded_w
+                        || vt.coded_h != coded_h
+                        || vt.bitrate_kbps != self.target_bitrate_kbps
+                        || vt.fps != self.target_fps
+                }
+                _ => true,
+            };
+            let init_ok = if need_init {
+                self.hw_verified = false;
+                match crate::mac_vt::MacVtEncoder::try_new(
+                    CodecFormat::H265,
+                    coded_w,
+                    coded_h,
+                    self.target_bitrate_kbps,
+                    self.target_fps,
+                ) {
+                    Ok(vt) => {
+                        self.inner = Some(ActiveEncoder::MacVt(vt));
+                        true
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "VideoToolbox H.265 encoder unavailable, falling back to software HEVC: {e}"
+                        );
+                        self.hw_disabled = true;
+                        self.inner = None;
+                        false
+                    }
+                }
+            } else {
+                true
+            };
+            if init_ok && let Some(ActiveEncoder::MacVt(vt)) = &mut self.inner {
+                match vt.encode_rgba(rgba, width, height, force_keyframe) {
+                    Ok((bitstream, keyframe)) => {
+                        if !self.hw_verified {
+                            tracing::info!(
+                                width,
+                                height,
+                                "VideoToolbox H.265 hardware encoder active"
+                            );
+                        }
+                        self.hw_verified = true;
+                        return Ok(EncodedVideoPacket {
+                            codec: CodecFormat::H265,
+                            width,
+                            height,
+                            keyframe,
+                            bitstream,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "VideoToolbox H.265 encode failed, falling back to software HEVC: {e}"
+                        );
+                        self.hw_disabled = true;
+                        self.inner = None;
+                    }
+                }
+            }
+        }
+
         // Software HEVC (zvidlib) measures 1-18s per 1080p frame: unusable for live remote desktop.
         // Refuse it above thumbnail sizes so hosts switch to H.264 instead of stalling the session.
         if u64::from(width) * u64::from(height) > MAX_SOFTWARE_HEVC_PIXELS {
@@ -1210,6 +1452,68 @@ impl UnifiedVideoEncoder {
             }
         }
 
+        #[cfg(target_os = "macos")]
+        if self.prefer_hardware && !self.hw_disabled && width <= 4096 && height <= 4096 {
+            let coded_w = width.div_ceil(16) * 16;
+            let coded_h = height.div_ceil(16) * 16;
+            let need_init = match &self.inner {
+                Some(ActiveEncoder::MacVt(vt)) => {
+                    vt.codec != CodecFormat::H265
+                        || vt.coded_w != coded_w
+                        || vt.coded_h != coded_h
+                        || vt.bitrate_kbps != self.target_bitrate_kbps
+                        || vt.fps != self.target_fps
+                }
+                _ => true,
+            };
+            let init_ok = if need_init {
+                self.hw_verified = false;
+                match crate::mac_vt::MacVtEncoder::try_new(
+                    CodecFormat::H265,
+                    coded_w,
+                    coded_h,
+                    self.target_bitrate_kbps,
+                    self.target_fps,
+                ) {
+                    Ok(vt) => {
+                        self.inner = Some(ActiveEncoder::MacVt(vt));
+                        true
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "VideoToolbox H.265 BGRX encoder unavailable, falling back to software HEVC: {e}"
+                        );
+                        self.hw_disabled = true;
+                        self.inner = None;
+                        false
+                    }
+                }
+            } else {
+                true
+            };
+            if init_ok && let Some(ActiveEncoder::MacVt(vt)) = &mut self.inner {
+                match vt.encode_bgrx(bgrx, width, height, force_keyframe) {
+                    Ok((bitstream, keyframe)) => {
+                        self.hw_verified = true;
+                        return Ok(EncodedVideoPacket {
+                            codec: CodecFormat::H265,
+                            width,
+                            height,
+                            keyframe,
+                            bitstream,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "VideoToolbox H.265 BGRX encode failed, falling back to software HEVC: {e}"
+                        );
+                        self.hw_disabled = true;
+                        self.inner = None;
+                    }
+                }
+            }
+        }
+
         if u64::from(width) * u64::from(height) > MAX_SOFTWARE_HEVC_PIXELS {
             return Err(format!(
                 "no hardware HEVC encoder available; software H.265 too slow for {width}x{height}"
@@ -1295,6 +1599,75 @@ impl UnifiedVideoEncoder {
             }
         }
 
+        #[cfg(target_os = "macos")]
+        if self.prefer_hardware && !self.hw_disabled && width <= 4096 && height <= 4096 {
+            let coded_w = width.div_ceil(16) * 16;
+            let coded_h = height.div_ceil(16) * 16;
+            let need_init = match &self.inner {
+                Some(ActiveEncoder::MacVt(vt)) => {
+                    vt.codec != CodecFormat::H264
+                        || vt.coded_w != coded_w
+                        || vt.coded_h != coded_h
+                        || vt.bitrate_kbps != self.target_bitrate_kbps
+                        || vt.fps != self.target_fps
+                }
+                _ => true,
+            };
+            let init_ok = if need_init {
+                self.hw_verified = false;
+                match crate::mac_vt::MacVtEncoder::try_new(
+                    CodecFormat::H264,
+                    coded_w,
+                    coded_h,
+                    self.target_bitrate_kbps,
+                    self.target_fps,
+                ) {
+                    Ok(vt) => {
+                        self.inner = Some(ActiveEncoder::MacVt(vt));
+                        true
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "VideoToolbox H.264 encoder unavailable, falling back to OpenH264: {e}"
+                        );
+                        self.hw_disabled = true;
+                        self.inner = None;
+                        false
+                    }
+                }
+            } else {
+                true
+            };
+            if init_ok && let Some(ActiveEncoder::MacVt(vt)) = &mut self.inner {
+                match vt.encode_rgba(rgba, width, height, force_keyframe) {
+                    Ok((bitstream, keyframe)) => {
+                        if !self.hw_verified {
+                            tracing::info!(
+                                width,
+                                height,
+                                "VideoToolbox H.264 hardware encoder active"
+                            );
+                        }
+                        self.hw_verified = true;
+                        return Ok(EncodedVideoPacket {
+                            codec: CodecFormat::H264,
+                            width,
+                            height,
+                            keyframe,
+                            bitstream,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "VideoToolbox H.264 encode failed, falling back to OpenH264: {e}"
+                        );
+                        self.hw_disabled = true;
+                        self.inner = None;
+                    }
+                }
+            }
+        }
+
         let i420 = rgba_to_i420(rgba, width, height)?;
         self.encode_h264_i420_sw(&i420, width, height, force_keyframe)
     }
@@ -1373,6 +1746,68 @@ impl UnifiedVideoEncoder {
             }
         }
 
+        #[cfg(target_os = "macos")]
+        if self.prefer_hardware && !self.hw_disabled && width <= 4096 && height <= 4096 {
+            let coded_w = width.div_ceil(16) * 16;
+            let coded_h = height.div_ceil(16) * 16;
+            let need_init = match &self.inner {
+                Some(ActiveEncoder::MacVt(vt)) => {
+                    vt.codec != CodecFormat::H264
+                        || vt.coded_w != coded_w
+                        || vt.coded_h != coded_h
+                        || vt.bitrate_kbps != self.target_bitrate_kbps
+                        || vt.fps != self.target_fps
+                }
+                _ => true,
+            };
+            let init_ok = if need_init {
+                self.hw_verified = false;
+                match crate::mac_vt::MacVtEncoder::try_new(
+                    CodecFormat::H264,
+                    coded_w,
+                    coded_h,
+                    self.target_bitrate_kbps,
+                    self.target_fps,
+                ) {
+                    Ok(vt) => {
+                        self.inner = Some(ActiveEncoder::MacVt(vt));
+                        true
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "VideoToolbox H.264 BGRX encoder unavailable, falling back to OpenH264: {e}"
+                        );
+                        self.hw_disabled = true;
+                        self.inner = None;
+                        false
+                    }
+                }
+            } else {
+                true
+            };
+            if init_ok && let Some(ActiveEncoder::MacVt(vt)) = &mut self.inner {
+                match vt.encode_bgrx(bgrx, width, height, force_keyframe) {
+                    Ok((bitstream, keyframe)) => {
+                        self.hw_verified = true;
+                        return Ok(EncodedVideoPacket {
+                            codec: CodecFormat::H264,
+                            width,
+                            height,
+                            keyframe,
+                            bitstream,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "VideoToolbox H.264 BGRX encode failed, falling back to OpenH264: {e}"
+                        );
+                        self.hw_disabled = true;
+                        self.inner = None;
+                    }
+                }
+            }
+        }
+
         let i420 = bgrx_to_i420(bgrx, width, height)?;
         self.encode_h264_i420_sw(&i420, width, height, force_keyframe)
     }
@@ -1387,7 +1822,7 @@ impl UnifiedVideoEncoder {
         let eff_kbps = if self.chroma == ChromaSubsampling::Yuv444 {
             self.target_bitrate_kbps
                 .saturating_mul(2)
-                .clamp(500, 80_000)
+                .clamp(500, 100_000)
         } else {
             self.target_bitrate_kbps
         };
@@ -1408,7 +1843,9 @@ impl UnifiedVideoEncoder {
                 .usage_type(UsageType::ScreenContentRealTime)
                 .rate_control_mode(RateControlMode::Bitrate)
                 .bitrate(BitRate::from_bps(bps))
-                .max_frame_rate(OpenH264FrameRate::from_hz(30.0))
+                .max_frame_rate(OpenH264FrameRate::from_hz(
+                    self.target_fps.clamp(15, 144) as f32
+                ))
                 .complexity(Complexity::Low)
                 .adaptive_quantization(false)
                 .background_detection(false)
@@ -1820,6 +2257,8 @@ impl UnifiedVideoEncoder {
 enum ActiveDecoder {
     #[cfg(target_os = "windows")]
     MftHw(crate::win_mft::MftHardwareDecoder),
+    #[cfg(target_os = "macos")]
+    MacVt(crate::mac_vt::MacVtDecoder),
     H265 {
         decoder: Box<dyn ZVideoDecoder>,
         coded_w: u32,
@@ -1960,7 +2399,7 @@ pub(crate) fn normalize_h264_annexb_with_param_sets(
 /// Unpacks OmniDesk's `ODHV` (`[b"ODHV"][hvcc_len_be][hvcC][length-prefixed NALUs]`) container
 /// into standard ITU-T H.265 Annex-B (`00 00 00 01 <VPS/SPS/PPS> ... 00 00 00 01 <slice>`)
 /// for hardware decoders (`Windows D3D11VA MFT`, `VideoToolbox`, `VAAPI`).
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn odhv_to_annexb_hevc(
     bitstream: &[u8],
     force_param_sets: bool,
@@ -2338,7 +2777,11 @@ impl UnifiedVideoDecoder {
         {
             matches!(self.inner, Some(ActiveDecoder::MftHw(_)))
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            matches!(self.inner, Some(ActiveDecoder::MacVt(_)))
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
             false
         }
@@ -2378,6 +2821,17 @@ impl UnifiedVideoDecoder {
             let inner = self.decode_raw(codec, stacked_w, stacked_h, keyframe, &bitstream[8..])?;
             let i444 = match inner {
                 DecodedVideoOutput::I420 { frame, .. } => stacked_i420_to_i444(&frame, height)?,
+                DecodedVideoOutput::Nv12 { frame, .. } => {
+                    let i420 = nv12_to_i420(
+                        &frame.data,
+                        frame.stride,
+                        frame.width,
+                        frame.height,
+                        stacked_w,
+                        stacked_h,
+                    )?;
+                    stacked_i420_to_i444(&i420, height)?
+                }
                 DecodedVideoOutput::I444 { frame, .. } => frame,
                 DecodedVideoOutput::Rgba(rgba_f) => {
                     let w = (rgba_f.width as usize).max(2);
@@ -2508,6 +2962,64 @@ impl UnifiedVideoDecoder {
                         Err(e) => {
                             tracing::debug!(
                                 "MFT H.265 hardware decode fallback to software zvidlib: {e}"
+                            );
+                            self.hw_h265_disabled = true;
+                            self.inner = None;
+                        }
+                    }
+                }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        if self.prefer_hardware && !self.hw_h265_disabled {
+            if self.cached_hevc_dims != (0, 0) && self.cached_hevc_dims != (width, height) {
+                self.cached_hevc_hvcc.clear();
+                self.cached_hevc_param_annexb.clear();
+            }
+            self.cached_hevc_dims = (width, height);
+            let need_init = !matches!(
+                &self.inner,
+                Some(ActiveDecoder::MacVt(vt)) if vt.codec == CodecFormat::H265
+            );
+            let force_params = keyframe || need_init;
+            if let Ok(annexb) = odhv_to_annexb_hevc(
+                bitstream,
+                force_params,
+                &mut self.cached_hevc_hvcc,
+                &mut self.cached_hevc_param_annexb,
+            ) {
+                let init_ok = if need_init {
+                    match crate::mac_vt::MacVtDecoder::try_new(CodecFormat::H265) {
+                        Ok(vt) => {
+                            self.inner = Some(ActiveDecoder::MacVt(vt));
+                            true
+                        }
+                        Err(e) => {
+                            tracing::debug!(
+                                "VideoToolbox H.265 decoder unavailable, falling back to zvidlib: {e}"
+                            );
+                            self.hw_h265_disabled = true;
+                            self.inner = None;
+                            false
+                        }
+                    }
+                } else {
+                    true
+                };
+                if init_ok && let Some(ActiveDecoder::MacVt(vt)) = &mut self.inner {
+                    match vt.decode_nv12(&annexb) {
+                        Ok(frame) => {
+                            return Ok(DecodedVideoOutput::Nv12 {
+                                display_width: width,
+                                display_height: height,
+                                frame,
+                                bt709: true,
+                            });
+                        }
+                        Err(e) => {
+                            tracing::debug!(
+                                "VideoToolbox H.265 decode failed, falling back to zvidlib: {e}"
                             );
                             self.hw_h265_disabled = true;
                             self.inner = None;
@@ -2698,6 +3210,51 @@ impl UnifiedVideoDecoder {
                     }
                     Err(e) => {
                         tracing::debug!("MFT H.264 hardware decode fallback to OpenH264: {e}");
+                        self.hw_h264_disabled = true;
+                        self.inner = None;
+                    }
+                }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        if self.prefer_hardware && !self.hw_h264_disabled {
+            let need_init = !matches!(
+                &self.inner,
+                Some(ActiveDecoder::MacVt(vt)) if vt.codec == CodecFormat::H264
+            );
+            let init_ok = if need_init {
+                match crate::mac_vt::MacVtDecoder::try_new(CodecFormat::H264) {
+                    Ok(vt) => {
+                        self.inner = Some(ActiveDecoder::MacVt(vt));
+                        true
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "VideoToolbox H.264 decoder unavailable, falling back to OpenH264: {e}"
+                        );
+                        self.hw_h264_disabled = true;
+                        self.inner = None;
+                        false
+                    }
+                }
+            } else {
+                true
+            };
+            if init_ok && let Some(ActiveDecoder::MacVt(vt)) = &mut self.inner {
+                match vt.decode_nv12(bitstream) {
+                    Ok(frame) => {
+                        return Ok(DecodedVideoOutput::Nv12 {
+                            display_width: width,
+                            display_height: height,
+                            frame,
+                            bt709: true,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "VideoToolbox H.264 decode failed, falling back to OpenH264: {e}"
+                        );
                         self.hw_h264_disabled = true;
                         self.inner = None;
                     }
@@ -3157,7 +3714,10 @@ mod tests {
                 let t = std::time::Instant::now();
                 match dec.decode_native(pkt.codec, w, h, pkt.keyframe, &pkt.bitstream) {
                     Ok(out) => {
-                        dec_i420 |= matches!(out, DecodedVideoOutput::I420 { .. });
+                        dec_i420 |= matches!(
+                            out,
+                            DecodedVideoOutput::I420 { .. } | DecodedVideoOutput::Nv12 { .. }
+                        );
                     }
                     Err(e) => println!("{codec:?} decode #{i} FAILED: {e}"),
                 }
@@ -3327,5 +3887,65 @@ mod tests {
                 "{codec:?} Yuv444 reconstruction error too high: MAD={mad:.2}"
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn videotoolbox_h264_encodes_and_decodes_nv12() {
+        let (w, h) = (320u32, 180u32);
+        let mut enc = UnifiedVideoEncoder::new(CodecFormat::H264, 4000)
+            .with_hardware_preference(true)
+            .with_target_fps(60);
+        let mut dec = UnifiedVideoDecoder::new().with_hardware_preference(true);
+        let src = synthetic_test_rgba(w, h, 0);
+        let pkt = enc
+            .encode_rgba(&src, w, h, true)
+            .expect("VideoToolbox H.264 encode");
+        assert!(
+            enc.is_hardware_active(),
+            "expected macOS VideoToolbox H.264 encoder active"
+        );
+        let out = dec
+            .decode_native(CodecFormat::H264, w, h, pkt.keyframe, &pkt.bitstream)
+            .expect("VideoToolbox H.264 decode_native");
+        assert!(dec.is_hardware_active());
+        assert!(
+            matches!(out, DecodedVideoOutput::Nv12 { .. }),
+            "expected VideoToolbox NV12 output"
+        );
+        let rgba = out.into_rgba();
+        assert_eq!((rgba.width, rgba.height), (w, h));
+        let mad = mean_abs_diff(&src, &rgba.rgba);
+        assert!(mad < 35.0, "VideoToolbox H.264 MAD too high: {mad:.2}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn videotoolbox_h265_encodes_and_decodes_nv12() {
+        let (w, h) = (320u32, 180u32);
+        let mut enc = UnifiedVideoEncoder::new(CodecFormat::H265, 4000)
+            .with_hardware_preference(true)
+            .with_target_fps(120);
+        let mut dec = UnifiedVideoDecoder::new().with_hardware_preference(true);
+        let src = synthetic_test_rgba(w, h, 24);
+        let pkt = enc
+            .encode_rgba(&src, w, h, true)
+            .expect("VideoToolbox H.265 encode");
+        assert!(
+            enc.is_hardware_active(),
+            "expected macOS VideoToolbox H.265 encoder active"
+        );
+        let out = dec
+            .decode_native(CodecFormat::H265, w, h, pkt.keyframe, &pkt.bitstream)
+            .expect("VideoToolbox H.265 decode_native");
+        assert!(dec.is_hardware_active());
+        assert!(
+            matches!(out, DecodedVideoOutput::Nv12 { .. }),
+            "expected VideoToolbox NV12 output"
+        );
+        let rgba = out.into_rgba();
+        assert_eq!((rgba.width, rgba.height), (w, h));
+        let mad = mean_abs_diff(&src, &rgba.rgba);
+        assert!(mad < 35.0, "VideoToolbox H.265 MAD too high: {mad:.2}");
     }
 }

@@ -4,6 +4,16 @@ use std::collections::VecDeque;
 
 const WINDOW_SAMPLES: usize = 20;
 
+/// Interactive stream quality preset selecting FPS/bitrate caps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VideoQualityPreset {
+    Ultra,
+    #[default]
+    Balanced,
+    LowLatency,
+    Custom,
+}
+
 #[derive(Debug, Clone)]
 pub struct VideoQosSnapshot {
     pub base_rtt_ms: f64,
@@ -25,6 +35,7 @@ pub struct VideoQosController {
     idle_ms: u64,
     refreshed_since_idle: bool,
     max_bitrate_kbps: u32,
+    preset: VideoQualityPreset,
 }
 
 impl VideoQosController {
@@ -34,14 +45,69 @@ impl VideoQosController {
             rtt_samples_ms: VecDeque::with_capacity(WINDOW_SAMPLES),
             ratio: 1.0,
             max_fps: clamped_max,
-            current_fps: clamped_max.min(30),
+            current_fps: clamped_max.min(60),
             width: width.max(320),
             height: height.max(240),
             consecutive_congested: 0,
             idle_ms: 0,
             refreshed_since_idle: true,
             max_bitrate_kbps: 100_000,
+            preset: VideoQualityPreset::Balanced,
         }
+    }
+
+    pub fn preset(&self) -> VideoQualityPreset {
+        self.preset
+    }
+
+    pub fn max_fps(&self) -> u32 {
+        self.max_fps
+    }
+
+    pub fn max_bitrate_kbps(&self) -> u32 {
+        self.max_bitrate_kbps
+    }
+
+    /// Applies an interactive quality preset (`Ultra` 144fps/100Mbps, `Balanced` 60fps/30Mbps,
+    /// `LowLatency` 120fps/15Mbps, or keeps custom bounds on `Custom`).
+    pub fn apply_quality_preset(&mut self, preset: VideoQualityPreset) {
+        self.preset = preset;
+        match preset {
+            VideoQualityPreset::Ultra => {
+                self.max_fps = 144;
+                self.current_fps = self.current_fps.clamp(60, 144);
+                self.max_bitrate_kbps = 100_000;
+                self.ratio = self.ratio.max(3.5);
+            }
+            VideoQualityPreset::Balanced => {
+                self.max_fps = 60;
+                self.current_fps = self.current_fps.min(60);
+                self.max_bitrate_kbps = 30_000;
+                self.ratio = self.ratio.clamp(0.5, 2.0);
+            }
+            VideoQualityPreset::LowLatency => {
+                self.max_fps = 120;
+                self.current_fps = self.current_fps.clamp(60, 120);
+                self.max_bitrate_kbps = 15_000;
+                self.ratio = self.ratio.clamp(0.4, 1.5);
+            }
+            VideoQualityPreset::Custom => {}
+        }
+    }
+
+    pub fn set_max_fps(&mut self, fps: u32) {
+        let clamped = fps.clamp(15, 144);
+        self.max_fps = clamped;
+        self.current_fps = clamped.min(self.current_fps.max(15));
+        self.preset = VideoQualityPreset::Custom;
+    }
+
+    pub fn set_max_bitrate_kbps(&mut self, kbps: u32) {
+        let clamped = kbps.clamp(500, 100_000);
+        self.max_bitrate_kbps = clamped;
+        let base = f64::from(self.base_bitrate_kbps().max(1));
+        self.ratio = (f64::from(clamped) / base).clamp(0.15, 8.0);
+        self.preset = VideoQualityPreset::Custom;
     }
 
     /// Starts at `initial_kbps` and never targets more than `max_kbps`. Used for relayed and WAN

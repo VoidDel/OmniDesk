@@ -99,12 +99,29 @@ mod imp {
         fn CGImageGetBytesPerRow(image: *const c_void) -> usize;
         fn CGImageGetDataProvider(image: *const c_void) -> *const c_void;
         fn CGDataProviderCopyData(provider: *const c_void) -> *mut c_void;
+        fn CGDisplayCopyDisplayMode(display: CGDirectDisplayID) -> *mut c_void;
+        fn CGDisplayCopyAllDisplayModes(
+            display: CGDirectDisplayID,
+            options: *const c_void,
+        ) -> *const c_void;
+        fn CGDisplaySetDisplayMode(
+            display: CGDirectDisplayID,
+            mode: *const c_void,
+            options: *const c_void,
+        ) -> CGError;
+        fn CGDisplayModeGetWidth(mode: *const c_void) -> usize;
+        fn CGDisplayModeGetHeight(mode: *const c_void) -> usize;
+        fn CGDisplayModeGetPixelWidth(mode: *const c_void) -> usize;
+        fn CGDisplayModeGetPixelHeight(mode: *const c_void) -> usize;
+        fn CGDisplayModeRelease(mode: *mut c_void);
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         fn CFDataGetBytePtr(the_data: *const c_void) -> *const u8;
         fn CFDataGetLength(the_data: *const c_void) -> isize;
+        fn CFArrayGetCount(the_array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
         fn CFRelease(cf: *const c_void);
     }
 
@@ -142,7 +159,11 @@ mod imp {
     /// Real macOS desktop frame capturer backed by `CGDisplayCreateImage` (Retina-aware).
     pub struct MacOsFrameSource {
         displays: Vec<DisplayInfoWire>,
+        original_mode: Option<(CGDirectDisplayID, *mut c_void)>,
     }
+
+    // SAFETY: `original_mode` is a retained `CGDisplayModeRef` only mutated via `&mut self` / `Drop`.
+    unsafe impl Send for MacOsFrameSource {}
 
     impl MacOsFrameSource {
         pub fn open() -> Result<Self, String> {
@@ -159,7 +180,26 @@ mod imp {
                 );
             }
             unsafe { CFRelease(img) };
-            Ok(Self { displays })
+            Ok(Self {
+                displays,
+                original_mode: None,
+            })
+        }
+
+        fn restore_original_mode(&mut self) {
+            if let Some((cg_id, mode)) = self.original_mode.take() {
+                // SAFETY: Restores saved CoreGraphics display mode and releases our retain count.
+                unsafe {
+                    let _ = CGDisplaySetDisplayMode(cg_id, mode, std::ptr::null());
+                    CGDisplayModeRelease(mode);
+                }
+            }
+        }
+    }
+
+    impl Drop for MacOsFrameSource {
+        fn drop(&mut self) {
+            self.restore_original_mode();
         }
     }
 
@@ -214,6 +254,87 @@ mod imp {
 
             unsafe { CFRelease(image) };
             res
+        }
+
+        fn set_target_resolution(&mut self, width: u32, height: u32) -> Result<(u32, u32), String> {
+            if width == 0 || height == 0 {
+                self.restore_original_mode();
+                self.displays = enumerate_macos_displays();
+                let d = self
+                    .displays
+                    .first()
+                    .map_or((1280, 720), |x| (x.width, x.height));
+                return Ok(d);
+            }
+            let target_cg_id = self
+                .displays
+                .first()
+                .map_or(unsafe { CGMainDisplayID() }, |d| d.id);
+
+            let modes = unsafe { CGDisplayCopyAllDisplayModes(target_cg_id, std::ptr::null()) };
+            if modes.is_null() {
+                return Err("CGDisplayCopyAllDisplayModes returned null".to_owned());
+            }
+
+            let mut best_mode: *const c_void = std::ptr::null();
+            let mut best_score = u64::MAX;
+            let mut best_dims = (width, height);
+            let count = unsafe { CFArrayGetCount(modes) };
+            for i in 0..count {
+                let m = unsafe { CFArrayGetValueAtIndex(modes, i) };
+                if m.is_null() {
+                    continue;
+                }
+                let pw = unsafe { CGDisplayModeGetPixelWidth(m) as u32 };
+                let ph = unsafe { CGDisplayModeGetPixelHeight(m) as u32 };
+                let lw = unsafe { CGDisplayModeGetWidth(m) as u32 };
+                let lh = unsafe { CGDisplayModeGetHeight(m) as u32 };
+                let (mw, mh) = if pw > 0 && ph > 0 { (pw, ph) } else { (lw, lh) };
+                if mw == 0 || mh == 0 {
+                    continue;
+                }
+                let dw = u64::from(mw.abs_diff(width));
+                let dh = u64::from(mh.abs_diff(height));
+                let score = dw * dw + dh * dh;
+                if score < best_score {
+                    best_score = score;
+                    best_mode = m;
+                    best_dims = (mw, mh);
+                }
+                // Prefer logical match too if pixel dims didn't match exact requested logical size.
+                if lw > 0 && lh > 0 {
+                    let ldw = u64::from(lw.abs_diff(width));
+                    let ldh = u64::from(lh.abs_diff(height));
+                    let lscore = ldw * ldw + ldh * ldh + 1;
+                    if lscore < best_score {
+                        best_score = lscore;
+                        best_mode = m;
+                        best_dims = (mw, mh);
+                    }
+                }
+            }
+
+            if best_mode.is_null() {
+                unsafe { CFRelease(modes) };
+                return Err(format!(
+                    "no compatible macOS display mode for {width}x{height}"
+                ));
+            }
+
+            if self.original_mode.is_none() {
+                let current = unsafe { CGDisplayCopyDisplayMode(target_cg_id) };
+                if !current.is_null() {
+                    self.original_mode = Some((target_cg_id, current));
+                }
+            }
+
+            let err = unsafe { CGDisplaySetDisplayMode(target_cg_id, best_mode, std::ptr::null()) };
+            unsafe { CFRelease(modes) };
+            if err != 0 {
+                return Err(format!("CGDisplaySetDisplayMode failed with CGError {err}"));
+            }
+            self.displays = enumerate_macos_displays();
+            Ok(best_dims)
         }
     }
 }

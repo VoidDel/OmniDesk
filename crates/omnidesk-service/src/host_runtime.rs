@@ -1248,6 +1248,10 @@ enum HostVideoCmd {
     SetBitrate {
         target_bitrate_kbps: u32,
     },
+    #[allow(dead_code)]
+    SetFramerate {
+        fps: u32,
+    },
     SetCodec {
         codec: CodecFormat,
         chroma: ChromaSubsampling,
@@ -1274,6 +1278,7 @@ enum HostVideoCmd {
 /// Spawns a dedicated OS thread owning `FrameSource` + `UnifiedVideoEncoder` + `TileDeltaEncoder`
 /// so blocking DXGI/GDI screen capture, SIMD color conversion, and video encoding never stall
 /// mouse/keyboard input dispatch or inflate `FrameTimingProbe` RTT on the Tokio session task.
+#[allow(clippy::too_many_arguments)]
 fn spawn_host_video_worker(
     mut source: Box<dyn FrameSource>,
     init_w: u32,
@@ -1281,6 +1286,7 @@ fn spawn_host_video_worker(
     initial_bitrate_kbps: u32,
     is_real_capture: bool,
     shared_dims: Arc<RwLock<(u32, u32)>>,
+    av_clock: omnidesk_media::AvSyncClock,
     out_tx: mpsc::UnboundedSender<SessionMessage>,
 ) -> std::sync::mpsc::Sender<HostVideoCmd> {
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<HostVideoCmd>();
@@ -1290,10 +1296,16 @@ fn spawn_host_video_worker(
             let mut active_display_id: u32 = 0;
             let mut enc_w = init_w;
             let mut enc_h = init_h;
-            let mut active_codec = CodecFormat::H264;
+            let hw_report = omnidesk_media::probe_hardware_acceleration_cached();
+            let mut active_codec = omnidesk_media::report_to_preferred_codec(&hw_report);
             let mut active_chroma = ChromaSubsampling::Yuv420;
             let mut encoder = TileDeltaEncoder::new(enc_w, enc_h);
             let mut video_encoder = UnifiedVideoEncoder::new(active_codec, initial_bitrate_kbps);
+            tracing::info!(
+                codec = ?active_codec,
+                backend = %hw_report.backend,
+                "Initialized host video worker with hardware codec probe"
+            );
             let mut frame_seq: u64 = 0;
             let mut cursor_cache = CursorShapeCache::default();
             let mut last_cursor_state: Option<(u64, i32, i32, bool)> = None;
@@ -1318,6 +1330,9 @@ fn spawn_host_video_worker(
                         if active_codec != CodecFormat::TileLz4 && target_bitrate_kbps > 0 {
                             video_encoder.reconfigure(active_codec, target_bitrate_kbps);
                         }
+                    }
+                    HostVideoCmd::SetFramerate { fps } => {
+                        video_encoder.set_framerate(fps);
                     }
                     HostVideoCmd::SetCodec {
                         codec,
@@ -1500,7 +1515,7 @@ fn spawn_host_video_worker(
                                 Ok((w, h, tiles)) => {
                                     let msg = SessionMessage::VideoFrame {
                                         seq: frame_seq,
-                                        pts_us: frame_seq * 33_333,
+                                        pts_us: av_clock.now_pts_us(),
                                         display_id: active_display_id,
                                         width: w,
                                         height: h,
@@ -1531,7 +1546,7 @@ fn spawn_host_video_worker(
                                     // color-space conversion, 0 GPU/CPU encode, and 0 IPC pixels!
                                     let msg = SessionMessage::VideoFrame {
                                         seq: frame_seq,
-                                        pts_us: frame_seq * 33_333,
+                                        pts_us: av_clock.now_pts_us(),
                                         display_id: active_display_id,
                                         width: w,
                                         height: h,
@@ -1549,7 +1564,7 @@ fn spawn_host_video_worker(
                                 Ok((_w, _h, Some(pkt))) => {
                                     let msg = SessionMessage::VideoFrame {
                                         seq: frame_seq,
-                                        pts_us: frame_seq * 33_333,
+                                        pts_us: av_clock.now_pts_us(),
                                         display_id: active_display_id,
                                         width: pkt.width,
                                         height: pkt.height,
@@ -1588,7 +1603,7 @@ fn spawn_host_video_worker(
                                     {
                                         let msg = SessionMessage::VideoFrame {
                                             seq: frame_seq,
-                                            pts_us: frame_seq * 33_333,
+                                            pts_us: av_clock.now_pts_us(),
                                             display_id: active_display_id,
                                             width: pkt.width,
                                             height: pkt.height,
@@ -1616,7 +1631,7 @@ fn spawn_host_video_worker(
                                     ) {
                                         let msg = SessionMessage::VideoFrame {
                                             seq: frame_seq,
-                                            pts_us: frame_seq * 33_333,
+                                            pts_us: av_clock.now_pts_us(),
                                             display_id: active_display_id,
                                             width: w,
                                             height: h,
@@ -1657,7 +1672,7 @@ fn spawn_host_video_worker(
                                     {
                                         let msg = SessionMessage::VideoFrame {
                                             seq: frame_seq,
-                                            pts_us: frame_seq * 33_333,
+                                            pts_us: av_clock.now_pts_us(),
                                             display_id: active_display_id,
                                             width: pkt.width,
                                             height: pkt.height,
@@ -1720,7 +1735,7 @@ fn spawn_host_video_worker(
                                         {
                                             let msg = SessionMessage::VideoFrame {
                                                 seq: frame_seq,
-                                                pts_us: frame_seq * 33_333,
+                                                pts_us: av_clock.now_pts_us(),
                                                 display_id: active_display_id,
                                                 width: pkt.width,
                                                 height: pkt.height,
@@ -2175,6 +2190,7 @@ pub async fn run_host_daemon_with_reload(
                 // The controller raises the target via FrameTimingProbe when the link allows.
                 let initial_bitrate_kbps = if session.is_lan_path() { 4_000 } else { 1_500 };
                 let shared_capture_dims = Arc::new(RwLock::new((enc_w, enc_h)));
+                let av_clock = omnidesk_media::AvSyncClock::new();
                 let (video_out_tx, mut video_out_rx) = mpsc::unbounded_channel::<SessionMessage>();
                 let video_cmd_tx = spawn_host_video_worker(
                     source,
@@ -2183,6 +2199,7 @@ pub async fn run_host_daemon_with_reload(
                     initial_bitrate_kbps,
                     is_real_capture,
                     Arc::clone(&shared_capture_dims),
+                    av_clock.clone(),
                     video_out_tx,
                 );
                 let audio_capture = match SystemAudioCapture::start(96) {
@@ -2575,7 +2592,7 @@ pub async fn run_host_daemon_with_reload(
                                 for pkt in cap.drain_packets(8) {
                                     let audio_msg = SessionMessage::AudioFrame {
                                         seq: pkt.seq,
-                                        pts_us: pkt.pts_us,
+                                        pts_us: av_clock.now_pts_us(),
                                         sample_rate: pkt.sample_rate,
                                         channels: pkt.channels,
                                         opus_packet: pkt.opus_packet,

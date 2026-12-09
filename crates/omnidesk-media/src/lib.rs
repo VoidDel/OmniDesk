@@ -4,6 +4,8 @@ pub mod audio;
 pub mod codec;
 pub mod hw_probe;
 pub mod mac_capture;
+#[cfg(target_os = "macos")]
+pub mod mac_vt;
 pub mod qos;
 pub mod video_codec;
 pub mod wayland_capture;
@@ -21,17 +23,21 @@ use omnidesk_proto::{ChromaSubsampling, DisplayInfoWire, VideoTileWire};
 use std::collections::HashMap;
 
 pub use audio::{
-    CapturedAudioPacket, OPUS_CHANNELS, OPUS_FRAME_PCM_LEN, OPUS_FRAME_SAMPLES_PER_CH,
-    OPUS_SAMPLE_RATE, OpusAudioDecoder, OpusAudioEncoder, SystemAudioCapture, SystemAudioPlayer,
+    AvSyncClock, AvSyncTracker, CapturedAudioPacket, OPUS_CHANNELS, OPUS_FRAME_PCM_LEN,
+    OPUS_FRAME_SAMPLES_PER_CH, OPUS_SAMPLE_RATE, OpusAudioDecoder, OpusAudioEncoder,
+    SystemAudioCapture, SystemAudioPlayer,
 };
 pub use codec::{
     MediaCodecError, PeerCodecSupport, TILE_SIZE, TileDeltaDecoder, TileDeltaEncoder,
     negotiate_codec,
 };
-pub use hw_probe::{HardwareAccelReport, probe_hardware_acceleration};
+pub use hw_probe::{
+    HardwareAccelReport, probe_hardware_acceleration, probe_hardware_acceleration_cached,
+    report_to_preferred_codec,
+};
 #[cfg(target_os = "macos")]
 pub use mac_capture::{MacOsFrameSource, enumerate_macos_displays};
-pub use qos::{VideoQosController, VideoQosSnapshot};
+pub use qos::{VideoQosController, VideoQosSnapshot, VideoQualityPreset};
 
 /// Raises the process timer resolution to 1 ms on Windows (default 15.6 ms) so the UDP frame
 /// pacer's short `tokio::time::sleep`s wake on time instead of stretching keyframe bursts.

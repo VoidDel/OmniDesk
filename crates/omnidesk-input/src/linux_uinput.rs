@@ -295,7 +295,11 @@ mod imp {
                     }
                 }
                 SessionMessage::KeyEvent {
-                    scancode, pressed, ..
+                    scancode,
+                    keysym,
+                    text,
+                    pressed,
+                    ..
                 } => {
                     if let Some(ev_code) = xt_scancode_to_linux_evdev(*scancode) {
                         Self::emit(
@@ -305,6 +309,19 @@ mod imp {
                                 (EV_SYN, SYN_REPORT, 0),
                             ],
                         )?;
+                    } else if let Some((ev_code, needs_shift)) =
+                        resolve_translate_evdev(*keysym, text.as_deref())
+                    {
+                        let mut batch = Vec::with_capacity(4);
+                        if needs_shift && *pressed {
+                            batch.push((EV_KEY, 42, 1)); // KEY_LEFTSHIFT down
+                        }
+                        batch.push((EV_KEY, ev_code, i32::from(*pressed)));
+                        if needs_shift && *pressed {
+                            batch.push((EV_KEY, 42, 0)); // KEY_LEFTSHIFT up
+                        }
+                        batch.push((EV_SYN, SYN_REPORT, 0));
+                        Self::emit(&mut g.file, &batch)?;
                     }
                 }
                 _ => {}
@@ -317,6 +334,142 @@ mod imp {
 #[cfg(target_os = "linux")]
 pub use imp::LinuxUinputSink;
 
+/// Maps a printable ASCII character to `(linux_evdev_keycode, requires_shift)` for
+/// `KeyboardMode::Translate` / Unicode fallback injection.
+pub fn ascii_char_to_linux_evdev(ch: char) -> Option<(u16, bool)> {
+    match ch {
+        'a' => Some((30, false)),
+        'b' => Some((48, false)),
+        'c' => Some((46, false)),
+        'd' => Some((32, false)),
+        'e' => Some((18, false)),
+        'f' => Some((33, false)),
+        'g' => Some((34, false)),
+        'h' => Some((35, false)),
+        'i' => Some((23, false)),
+        'j' => Some((36, false)),
+        'k' => Some((37, false)),
+        'l' => Some((38, false)),
+        'm' => Some((50, false)),
+        'n' => Some((49, false)),
+        'o' => Some((24, false)),
+        'p' => Some((25, false)),
+        'q' => Some((16, false)),
+        'r' => Some((19, false)),
+        's' => Some((31, false)),
+        't' => Some((20, false)),
+        'u' => Some((22, false)),
+        'v' => Some((47, false)),
+        'w' => Some((17, false)),
+        'x' => Some((45, false)),
+        'y' => Some((21, false)),
+        'z' => Some((44, false)),
+        'A'..='Z' => ascii_char_to_linux_evdev(ch.to_ascii_lowercase()).map(|(k, _)| (k, true)),
+        '1' => Some((2, false)),
+        '2' => Some((3, false)),
+        '3' => Some((4, false)),
+        '4' => Some((5, false)),
+        '5' => Some((6, false)),
+        '6' => Some((7, false)),
+        '7' => Some((8, false)),
+        '8' => Some((9, false)),
+        '9' => Some((10, false)),
+        '0' => Some((11, false)),
+        '!' => Some((2, true)),
+        '@' => Some((3, true)),
+        '#' => Some((4, true)),
+        '$' => Some((5, true)),
+        '%' => Some((6, true)),
+        '^' => Some((7, true)),
+        '&' => Some((8, true)),
+        '*' => Some((9, true)),
+        '(' => Some((10, true)),
+        ')' => Some((11, true)),
+        '-' => Some((12, false)),
+        '_' => Some((12, true)),
+        '=' => Some((13, false)),
+        '+' => Some((13, true)),
+        '[' => Some((26, false)),
+        '{' => Some((26, true)),
+        ']' => Some((27, false)),
+        '}' => Some((27, true)),
+        ';' => Some((39, false)),
+        ':' => Some((39, true)),
+        '\'' => Some((40, false)),
+        '"' => Some((40, true)),
+        '`' => Some((41, false)),
+        '~' => Some((41, true)),
+        '\\' => Some((43, false)),
+        '|' => Some((43, true)),
+        ',' => Some((51, false)),
+        '<' => Some((51, true)),
+        '.' => Some((52, false)),
+        '>' => Some((52, true)),
+        '/' => Some((53, false)),
+        '?' => Some((53, true)),
+        ' ' => Some((57, false)),
+        '\n' | '\r' => Some((28, false)),
+        '\t' => Some((15, false)),
+        '\x08' => Some((14, false)),
+        '\x1b' => Some((1, false)),
+        _ => None,
+    }
+}
+
+/// Maps an X11 keysym (`0x0020..=0x007E` or `0xFF00..`) to `(linux_evdev_keycode, requires_shift)`.
+pub fn keysym_to_linux_evdev(keysym: u32) -> Option<(u16, bool)> {
+    if (0x20..=0x7E).contains(&keysym)
+        && let Some(ch) = char::from_u32(keysym)
+    {
+        return ascii_char_to_linux_evdev(ch);
+    }
+    match keysym {
+        0xFF08 => Some((14, false)),  // BackSpace
+        0xFF09 => Some((15, false)),  // Tab
+        0xFF0D => Some((28, false)),  // Return
+        0xFF1B => Some((1, false)),   // Escape
+        0xFF50 => Some((102, false)), // Home
+        0xFF51 => Some((105, false)), // Left
+        0xFF52 => Some((103, false)), // Up
+        0xFF53 => Some((106, false)), // Right
+        0xFF54 => Some((108, false)), // Down
+        0xFF55 => Some((104, false)), // Page_Up
+        0xFF56 => Some((109, false)), // Page_Down
+        0xFF57 => Some((107, false)), // End
+        0xFF63 => Some((110, false)), // Insert
+        0xFFFF => Some((111, false)), // Delete
+        0xFFBE => Some((59, false)),  // F1
+        0xFFBF => Some((60, false)),  // F2
+        0xFFC0 => Some((61, false)),  // F3
+        0xFFC1 => Some((62, false)),  // F4
+        0xFFC2 => Some((63, false)),  // F5
+        0xFFC3 => Some((64, false)),  // F6
+        0xFFC4 => Some((65, false)),  // F7
+        0xFFC5 => Some((66, false)),  // F8
+        0xFFC6 => Some((67, false)),  // F9
+        0xFFC7 => Some((68, false)),  // F10
+        0xFFC8 => Some((87, false)),  // F11
+        0xFFC9 => Some((88, false)),  // F12
+        0xFFE1 => Some((42, false)),  // Shift_L
+        0xFFE2 => Some((54, false)),  // Shift_R
+        0xFFE3 => Some((29, false)),  // Control_L
+        0xFFE4 => Some((97, false)),  // Control_R
+        0xFFE9 => Some((56, false)),  // Alt_L
+        0xFFEA => Some((100, false)), // Alt_R
+        _ => None,
+    }
+}
+
+pub fn resolve_translate_evdev(keysym: Option<u32>, text: Option<&str>) -> Option<(u16, bool)> {
+    if let Some(ks) = keysym
+        && let Some(res) = keysym_to_linux_evdev(ks)
+    {
+        return Some(res);
+    }
+    text.and_then(|t| t.chars().next())
+        .and_then(ascii_char_to_linux_evdev)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,5 +481,22 @@ mod tests {
         assert_eq!(xt_scancode_to_linux_evdev(0xE048), Some(103)); // KEY_UP
         assert_eq!(xt_scancode_to_linux_evdev(0xE053), Some(111)); // KEY_DELETE
         assert_eq!(xt_scancode_to_linux_evdev(0x00), None);
+    }
+
+    #[test]
+    fn translate_keysym_and_unicode_ascii_map_to_evdev() {
+        assert_eq!(
+            resolve_translate_evdev(Some(0x0041), None),
+            Some((30, true))
+        ); // 'A'
+        assert_eq!(resolve_translate_evdev(None, Some("?")), Some((53, true)));
+        assert_eq!(
+            resolve_translate_evdev(Some(0xFF0D), None),
+            Some((28, false))
+        ); // Return
+        assert_eq!(
+            resolve_translate_evdev(Some(0xFFFF), None),
+            Some((111, false))
+        ); // Delete
     }
 }

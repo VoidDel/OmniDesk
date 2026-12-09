@@ -99,6 +99,27 @@ pub fn xt_scancode_to_macos_keycode(scancode: u32) -> Option<u16> {
     }
 }
 
+/// Maps remote capture buffer coordinates into macOS Quartz global display coordinates (points).
+#[allow(clippy::too_many_arguments)]
+pub fn map_capture_to_quartz_point(
+    x: i32,
+    y: i32,
+    capture_w: u32,
+    capture_h: u32,
+    logical_w: f64,
+    logical_h: f64,
+    origin_x: f64,
+    origin_y: f64,
+) -> (f64, f64) {
+    let cw = f64::from(capture_w.max(1));
+    let ch = f64::from(capture_h.max(1));
+    let lw = logical_w.max(1.0);
+    let lh = logical_h.max(1.0);
+    let local_x = (f64::from(x) * lw / cw).clamp(0.0, lw - 1.0);
+    let local_y = (f64::from(y) * lh / ch).clamp(0.0, lh - 1.0);
+    (origin_x + local_x, origin_y + local_y)
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use super::*;
@@ -111,6 +132,20 @@ mod imp {
         y: f64,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
     const K_CG_HID_EVENT_TAP: u32 = 0;
     const K_CG_SCROLL_EVENT_UNIT_LINE: u32 = 1;
 
@@ -119,14 +154,26 @@ mod imp {
     const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
     const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
     const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+    const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
+    const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: u32 = 7;
     const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
     const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
+    const K_CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
+
+    const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
+    const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
+    const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
+    const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 
     #[link(name = "ApplicationServices", kind = "framework")]
     unsafe extern "C" {
         fn CGMainDisplayID() -> u32;
-        fn CGDisplayPixelsWide(display: u32) -> usize;
-        fn CGDisplayPixelsHigh(display: u32) -> usize;
+        fn CGGetActiveDisplayList(
+            max_displays: u32,
+            active_displays: *mut u32,
+            display_count: *mut u32,
+        ) -> i32;
+        fn CGDisplayBounds(display: u32) -> CGRect;
         fn CGEventCreateMouseEvent(
             source: *const c_void,
             mouse_type: u32,
@@ -143,6 +190,7 @@ mod imp {
             string_length: usize,
             unicode_string: *const u16,
         );
+        fn CGEventSetFlags(event: *mut c_void, flags: u64);
         fn CGEventCreateScrollWheelEvent2(
             source: *const c_void,
             units: u32,
@@ -162,7 +210,20 @@ mod imp {
     struct MacInputState {
         capture_w: u32,
         capture_h: u32,
+        monitor_bounds: Option<(f64, f64, f64, f64)>,
         last_pt: CGPoint,
+        pressed_buttons: u32,
+        modifiers: u64,
+    }
+
+    fn modifier_flag_for_vk(vk: u16) -> u64 {
+        match vk {
+            0x38 | 0x3C => K_CG_EVENT_FLAG_MASK_SHIFT,
+            0x3B | 0x3E => K_CG_EVENT_FLAG_MASK_CONTROL,
+            0x3A | 0x3D => K_CG_EVENT_FLAG_MASK_ALTERNATE,
+            0x37 | 0x36 => K_CG_EVENT_FLAG_MASK_COMMAND,
+            _ => 0,
+        }
     }
 
     /// Native macOS input injector backed by `CGEventPost(kCGHIDEventTap, ...)`.
@@ -176,9 +237,23 @@ mod imp {
                 state: Mutex::new(MacInputState {
                     capture_w: capture_w.max(1),
                     capture_h: capture_h.max(1),
+                    monitor_bounds: None,
                     last_pt: CGPoint { x: 0.0, y: 0.0 },
+                    pressed_buttons: 0,
+                    modifiers: 0,
                 }),
             }
+        }
+
+        pub fn set_monitor_bounds(
+            &self,
+            origin_x: f64,
+            origin_y: f64,
+            logical_w: f64,
+            logical_h: f64,
+        ) {
+            let mut st = self.state.lock();
+            st.monitor_bounds = Some((origin_x, origin_y, logical_w.max(1.0), logical_h.max(1.0)));
         }
     }
 
@@ -189,43 +264,110 @@ mod imp {
             st.capture_h = capture_h.max(1);
         }
 
+        fn set_monitor_origin(&self, origin_x: i32, origin_y: i32) {
+            let mut ids = [0u32; 16];
+            let mut count: u32 = 0;
+            // SAFETY: Queries active Quartz displays to resolve the logical bounds for `(origin_x, origin_y)`.
+            let err = unsafe { CGGetActiveDisplayList(16, ids.as_mut_ptr(), &raw mut count) };
+            let ox = f64::from(origin_x);
+            let oy = f64::from(origin_y);
+            if err == 0 && count > 0 {
+                let mut best: Option<(f64, CGRect)> = None;
+                for &id in &ids[..count as usize] {
+                    // SAFETY: `id` returned by `CGGetActiveDisplayList`.
+                    let b = unsafe { CGDisplayBounds(id) };
+                    let dist = (b.origin.x - ox).abs() + (b.origin.y - oy).abs();
+                    if best.is_none_or(|(bd, _)| dist < bd) {
+                        best = Some((dist, b));
+                    }
+                }
+                if let Some((dist, b)) = best
+                    && dist <= 2.0
+                {
+                    self.set_monitor_bounds(b.origin.x, b.origin.y, b.size.width, b.size.height);
+                    return;
+                }
+            }
+            let main = unsafe { CGMainDisplayID() };
+            let b = unsafe { CGDisplayBounds(main) };
+            self.set_monitor_bounds(ox, oy, b.size.width, b.size.height);
+        }
+
         fn dispatch(&self, event: &SessionMessage) -> Result<(), String> {
             match event {
                 SessionMessage::PointerMove { x, y, relative } => {
-                    let pt = {
+                    let (pt, drag_btn, modifiers) = {
                         let mut st = self.state.lock();
-                        let main = unsafe { CGMainDisplayID() };
-                        let sw = (unsafe { CGDisplayPixelsWide(main) } as f64).max(1.0);
-                        let sh = (unsafe { CGDisplayPixelsHigh(main) } as f64).max(1.0);
+                        let (ox, oy, lw, lh) = st.monitor_bounds.unwrap_or_else(|| {
+                            let main = unsafe { CGMainDisplayID() };
+                            let bounds = unsafe { CGDisplayBounds(main) };
+                            (
+                                bounds.origin.x,
+                                bounds.origin.y,
+                                bounds.size.width.max(1.0),
+                                bounds.size.height.max(1.0),
+                            )
+                        });
                         let next = if *relative {
                             CGPoint {
-                                x: (st.last_pt.x + f64::from(*x)).clamp(0.0, sw - 1.0),
-                                y: (st.last_pt.y + f64::from(*y)).clamp(0.0, sh - 1.0),
+                                x: (st.last_pt.x + f64::from(*x)).clamp(ox, ox + lw - 1.0),
+                                y: (st.last_pt.y + f64::from(*y)).clamp(oy, oy + lh - 1.0),
                             }
                         } else {
-                            CGPoint {
-                                x: (f64::from(*x) * sw / f64::from(st.capture_w))
-                                    .clamp(0.0, sw - 1.0),
-                                y: (f64::from(*y) * sh / f64::from(st.capture_h))
-                                    .clamp(0.0, sh - 1.0),
-                            }
+                            let (mx, my) = map_capture_to_quartz_point(
+                                *x,
+                                *y,
+                                st.capture_w,
+                                st.capture_h,
+                                lw,
+                                lh,
+                                ox,
+                                oy,
+                            );
+                            CGPoint { x: mx, y: my }
                         };
                         st.last_pt = next;
-                        next
+                        (next, st.pressed_buttons, st.modifiers)
                     };
-                    let ev = unsafe {
-                        CGEventCreateMouseEvent(std::ptr::null(), K_CG_EVENT_MOUSE_MOVED, pt, 0)
+                    let (ev_type, cg_btn) = if (drag_btn & 1) != 0 {
+                        (K_CG_EVENT_LEFT_MOUSE_DRAGGED, 0)
+                    } else if (drag_btn & 2) != 0 {
+                        (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, 1)
+                    } else if drag_btn != 0 {
+                        (K_CG_EVENT_OTHER_MOUSE_DRAGGED, 2)
+                    } else {
+                        (K_CG_EVENT_MOUSE_MOVED, 0)
                     };
+                    let ev =
+                        unsafe { CGEventCreateMouseEvent(std::ptr::null(), ev_type, pt, cg_btn) };
                     if ev.is_null() {
                         return Err("CGEventCreateMouseEvent failed".to_owned());
                     }
                     unsafe {
+                        if modifiers != 0 {
+                            CGEventSetFlags(ev, modifiers);
+                        }
                         CGEventPost(K_CG_HID_EVENT_TAP, ev);
                         CFRelease(ev);
                     }
                 }
                 SessionMessage::PointerButton { button, pressed } => {
-                    let pt = self.state.lock().last_pt;
+                    let (pt, modifiers) = {
+                        let mut st = self.state.lock();
+                        let mask = match button {
+                            MouseButtonWire::Left => 1u32,
+                            MouseButtonWire::Right => 2u32,
+                            MouseButtonWire::Middle => 4u32,
+                            MouseButtonWire::Back => 8u32,
+                            MouseButtonWire::Forward => 16u32,
+                        };
+                        if *pressed {
+                            st.pressed_buttons |= mask;
+                        } else {
+                            st.pressed_buttons &= !mask;
+                        }
+                        (st.last_pt, st.modifiers)
+                    };
                     let (ev_type, cg_btn) = match (button, *pressed) {
                         (MouseButtonWire::Left, true) => (K_CG_EVENT_LEFT_MOUSE_DOWN, 0),
                         (MouseButtonWire::Left, false) => (K_CG_EVENT_LEFT_MOUSE_UP, 0),
@@ -244,11 +386,15 @@ mod imp {
                         return Err("CGEventCreateMouseEvent(button) failed".to_owned());
                     }
                     unsafe {
+                        if modifiers != 0 {
+                            CGEventSetFlags(ev, modifiers);
+                        }
                         CGEventPost(K_CG_HID_EVENT_TAP, ev);
                         CFRelease(ev);
                     }
                 }
                 SessionMessage::PointerWheel { delta_x, delta_y } => {
+                    let modifiers = self.state.lock().modifiers;
                     let ev = unsafe {
                         CGEventCreateScrollWheelEvent2(
                             std::ptr::null(),
@@ -261,6 +407,9 @@ mod imp {
                     };
                     if !ev.is_null() {
                         unsafe {
+                            if modifiers != 0 {
+                                CGEventSetFlags(ev, modifiers);
+                            }
                             CGEventPost(K_CG_HID_EVENT_TAP, ev);
                             CFRelease(ev);
                         }
@@ -273,20 +422,39 @@ mod imp {
                     ..
                 } => {
                     if let Some(vk) = xt_scancode_to_macos_keycode(*scancode) {
+                        let modifiers = {
+                            let mut st = self.state.lock();
+                            let flag = modifier_flag_for_vk(vk);
+                            if flag != 0 {
+                                if *pressed {
+                                    st.modifiers |= flag;
+                                } else {
+                                    st.modifiers &= !flag;
+                                }
+                            }
+                            st.modifiers
+                        };
                         let ev =
                             unsafe { CGEventCreateKeyboardEvent(std::ptr::null(), vk, *pressed) };
                         if !ev.is_null() {
                             unsafe {
+                                if modifiers != 0 {
+                                    CGEventSetFlags(ev, modifiers);
+                                }
                                 CGEventPost(K_CG_HID_EVENT_TAP, ev);
                                 CFRelease(ev);
                             }
                         }
                     } else if let Some(t) = text.as_deref().filter(|s| !s.is_empty()) {
+                        let modifiers = self.state.lock().modifiers;
                         let utf16: Vec<u16> = t.encode_utf16().collect();
                         let ev =
                             unsafe { CGEventCreateKeyboardEvent(std::ptr::null(), 0, *pressed) };
                         if !ev.is_null() {
                             unsafe {
+                                if modifiers != 0 {
+                                    CGEventSetFlags(ev, modifiers);
+                                }
                                 CGEventKeyboardSetUnicodeString(ev, utf16.len(), utf16.as_ptr());
                                 CGEventPost(K_CG_HID_EVENT_TAP, ev);
                                 CFRelease(ev);
@@ -315,5 +483,14 @@ mod tests {
         assert_eq!(xt_scancode_to_macos_keycode(0xE048), Some(0x7E)); // Up -> kVK_UpArrow
         assert_eq!(xt_scancode_to_macos_keycode(0xE05B), Some(0x37)); // Meta -> kVK_Command
         assert_eq!(xt_scancode_to_macos_keycode(0xFFFF), None);
+    }
+
+    #[test]
+    fn retina_and_multi_monitor_coordinate_mapping_uses_logical_points() {
+        // 3024x1964 Retina backing buffer over 1512x982 logical secondary display at (-1512, 0).
+        let (qx, qy) =
+            map_capture_to_quartz_point(1512, 982, 3024, 1964, 1512.0, 982.0, -1512.0, 0.0);
+        assert!((qx - (-756.0)).abs() < 1e-6);
+        assert!((qy - 491.0).abs() < 1e-6);
     }
 }

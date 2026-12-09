@@ -82,18 +82,17 @@ pub fn probe_hardware_acceleration() -> HardwareAccelReport {
 
     #[cfg(target_os = "macos")]
     {
-        // Apple Silicon and modern Intel Macs ship VideoToolbox H.264/HEVC hardware blocks natively.
-        let is_apple_silicon = std::env::consts::ARCH == "aarch64";
+        let report = crate::mac_vt::probe_videotoolbox_support();
         HardwareAccelReport {
-            backend: "macos-videotoolbox".to_owned(),
-            hw_encode_h264: true,
-            hw_decode_h264: true,
-            hw_encode_h265: true,
-            hw_decode_h265: true,
-            hw_encode_av1: false,
-            hw_decode_av1: is_apple_silicon,
+            backend: report.adapter,
+            hw_encode_h264: report.h264_encode,
+            hw_decode_h264: report.h264_decode,
+            hw_encode_h265: report.h265_encode,
+            hw_decode_h265: report.h265_decode,
+            hw_encode_av1: report.av1_encode,
+            hw_decode_av1: report.av1_decode,
             hw_encode_vp9: false,
-            hw_decode_vp9: is_apple_silicon,
+            hw_decode_vp9: std::env::consts::ARCH == "aarch64",
         }
     }
 
@@ -106,13 +105,37 @@ pub fn probe_hardware_acceleration() -> HardwareAccelReport {
     }
 }
 
+/// Cached hardware acceleration report so repeated session setups avoid reprobing drivers.
+pub fn probe_hardware_acceleration_cached() -> HardwareAccelReport {
+    static CACHE: std::sync::OnceLock<HardwareAccelReport> = std::sync::OnceLock::new();
+    CACHE.get_or_init(probe_hardware_acceleration).clone()
+}
+
+/// Maps hardware acceleration availability to the preferred default wire video codec.
+pub fn report_to_preferred_codec(report: &HardwareAccelReport) -> omnidesk_proto::CodecFormat {
+    if report.hw_encode_av1 && report.hw_decode_av1 {
+        omnidesk_proto::CodecFormat::Av1
+    } else if report.hw_encode_h265 {
+        omnidesk_proto::CodecFormat::H265
+    } else {
+        omnidesk_proto::CodecFormat::H264
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn hardware_accel_probe_returns_non_empty_backend() {
-        let report = probe_hardware_acceleration();
+        let report = probe_hardware_acceleration_cached();
         assert!(!report.backend.is_empty());
+        let preferred = report_to_preferred_codec(&report);
+        assert!(matches!(
+            preferred,
+            omnidesk_proto::CodecFormat::H264
+                | omnidesk_proto::CodecFormat::H265
+                | omnidesk_proto::CodecFormat::Av1
+        ));
     }
 }

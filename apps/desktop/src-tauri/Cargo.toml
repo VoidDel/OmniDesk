@@ -58,6 +58,18 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 wgpu.workspace = true
 
+[target.'cfg(target_os = "windows")'.dependencies]
+raw-window-handle = "0.6"
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [features]
 # `tauri build` is supposed to turn this on. Workspace inheritance blocks that rewrite,
 # so a plain `cargo build --release` leaves the window pointed at http://localhost:1440.
