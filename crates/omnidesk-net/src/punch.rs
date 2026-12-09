@@ -413,23 +413,81 @@ impl PunchTokenBucket {
         }
     }
 
-    /// Consumes 1 packet token, sleeping just long enough when the bucket is empty.
-    pub async fn acquire_one(&mut self) {
+    fn refill(&mut self) {
         let now = Instant::now();
         let elapsed = now
             .saturating_duration_since(self.last_refill)
             .as_secs_f64();
         self.tokens = (self.tokens + elapsed * self.max_pps).min(self.burst);
         self.last_refill = now;
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
-            return;
+    }
+
+    /// Consumes 1 packet token, sleeping just long enough when the bucket is empty.
+    ///
+    /// Time overslept is credited back: Windows timers fire 1–15.6ms late, and discarding that
+    /// refill capped sprays at one packet per timer tick (~64 pkt/s instead of 120).
+    pub async fn acquire_one(&mut self) {
+        loop {
+            self.refill();
+            if self.tokens >= 1.0 {
+                self.tokens -= 1.0;
+                return;
+            }
+            let wait = Duration::from_secs_f64((1.0 - self.tokens) / self.max_pps);
+            tokio::time::sleep(wait).await;
         }
-        let deficit = 1.0 - self.tokens;
-        let wait = Duration::from_secs_f64(deficit / self.max_pps);
-        tokio::time::sleep(wait).await;
-        self.tokens = 0.0;
-        self.last_refill = Instant::now();
+    }
+}
+
+/// First re-send interval of priority (L0–L3) targets; doubles every round.
+const PRIORITY_RESEND_START: Duration = Duration::from_millis(25);
+/// Re-send interval cap for priority targets inside a foreground punch budget.
+pub const PRIORITY_RESEND_MAX: Duration = Duration::from_millis(200);
+
+/// Paced `Disco` punch sender running until `deadline`.
+///
+/// `priority` targets (LAN, IPv6, UPnP, public, linear step) are re-sent on a 25ms-doubling
+/// schedule capped at `max_resend_interval`, so a peer that starts late or whose NAT drops the
+/// first packets is still hit quickly. `spray` (Stage-L4 birthday ports) fills the gaps; after one
+/// pass it continues on fresh random ports of the same hosts instead of repeating known misses.
+pub async fn run_punch_sender(
+    socket: Arc<UdpSocket>,
+    packet: bytes::Bytes,
+    priority: Vec<SocketAddr>,
+    spray: Vec<SocketAddr>,
+    max_pps: f64,
+    max_resend_interval: Duration,
+    deadline: Instant,
+) {
+    let mut pacer = PunchTokenBucket::new(max_pps, PUNCH_BURST_PACKETS);
+    let mut interval = PRIORITY_RESEND_START;
+    let mut next_priority = Instant::now();
+    let mut spray_idx = 0usize;
+    let mut rng = StdRng::from_entropy();
+    while Instant::now() < deadline {
+        if !priority.is_empty() && Instant::now() >= next_priority {
+            for &cand in &priority {
+                pacer.acquire_one().await;
+                let _ = send_to_compat(&socket, &packet, cand).await;
+            }
+            next_priority = Instant::now() + interval;
+            interval = (interval * 2).min(max_resend_interval.max(PRIORITY_RESEND_START));
+        } else if !spray.is_empty() {
+            let target = match spray.get(spray_idx) {
+                Some(&addr) => addr,
+                None => SocketAddr::new(
+                    spray[spray_idx % spray.len()].ip(),
+                    rng.gen_range(1024u16..=65535u16),
+                ),
+            };
+            spray_idx += 1;
+            pacer.acquire_one().await;
+            let _ = send_to_compat(&socket, &packet, target).await;
+        } else if priority.is_empty() {
+            return;
+        } else {
+            tokio::time::sleep_until(next_priority.min(deadline).into()).await;
+        }
     }
 }
 
@@ -462,6 +520,29 @@ pub async fn punch_udp_pair_with_rate(
     timeout_budget: Duration,
     max_pps: f64,
 ) -> Result<SocketAddr, String> {
+    punch_udp_pair_tiered(
+        socket,
+        session_id,
+        my_device_id,
+        candidates,
+        Vec::new(),
+        timeout_budget,
+        max_pps,
+    )
+    .await
+}
+
+/// [`punch_udp_pair_with_rate`] with targets split into `priority` (L0–L3, re-sent on a backoff
+/// schedule) and `spray` (Stage-L4 birthday ports, sent in the gaps). See [`run_punch_sender`].
+pub async fn punch_udp_pair_tiered(
+    socket: Arc<UdpSocket>,
+    session_id: Uuid,
+    my_device_id: String,
+    priority: Vec<SocketAddr>,
+    spray: Vec<SocketAddr>,
+    timeout_budget: Duration,
+    max_pps: f64,
+) -> Result<SocketAddr, String> {
     let tx_id = [0x3Au8; 12];
     let ping = DiscoPacket::Ping {
         tx_id,
@@ -471,17 +552,15 @@ pub async fn punch_udp_pair_with_rate(
     };
     let encoded_ping = encode_frame(&ping).map_err(|e| e.to_string())?;
 
-    let send_sock = Arc::clone(&socket);
-    let probe_task = tokio::spawn(async move {
-        let mut pacer = PunchTokenBucket::new(max_pps, PUNCH_BURST_PACKETS);
-        for _round in 0..8 {
-            for &cand in &candidates {
-                pacer.acquire_one().await;
-                let _ = send_to_compat(&send_sock, &encoded_ping, cand).await;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    });
+    let probe_task = tokio::spawn(run_punch_sender(
+        Arc::clone(&socket),
+        encoded_ping,
+        priority,
+        spray,
+        max_pps,
+        PRIORITY_RESEND_MAX,
+        Instant::now() + timeout_budget,
+    ));
 
     let local_addr = socket.local_addr().ok().map(normalize_socket_addr);
     let mut buf = [0u8; 2048];

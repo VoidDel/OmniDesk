@@ -33,11 +33,11 @@ use crate::netmap::NetMapStore;
 use crate::peer_relay::{BlindPeerRelayNode, punch_reverse_candidates};
 use crate::port_map::{PortMapLeaseGuard, map_udp_port_with_renewal, try_map_udp_port};
 use crate::punch::{
-    BIRTHDAY_HARD_SOCKETS, HardSidePunchHit, MAX_PUNCH_PACKETS_PER_SEC, PUNCH_BURST_PACKETS,
-    PunchTokenBucket, bind_dual_stack_udp_socket, build_l0_to_l3_candidates,
-    build_punch_candidates_for_pair, classify_nat_mapping, gather_global_ipv6_candidate,
-    gather_lan_candidates, normalize_socket_addr, probe_budget_for_mapping,
-    punch_hard_side_birthday, punch_udp_pair, recv_from_compat, send_to_compat,
+    BIRTHDAY_HARD_SOCKETS, HardSidePunchHit, MAX_PUNCH_PACKETS_PER_SEC, PRIORITY_RESEND_MAX,
+    bind_dual_stack_udp_socket, build_l0_to_l3_candidates, build_punch_candidates_for_pair,
+    classify_nat_mapping, gather_global_ipv6_candidate, gather_lan_candidates,
+    normalize_socket_addr, probe_budget_for_mapping, punch_hard_side_birthday,
+    punch_udp_pair_tiered, recv_from_compat, run_punch_sender, send_to_compat,
     should_activate_hard_side, try_into_std_udp_socket,
 };
 use crate::quic_transport::{
@@ -70,6 +70,11 @@ impl Default for P2pNetworkOptions {
 /// Fast initial L0–L3 race budget in `ConnectionMode::Auto` before immediately launching relay
 /// while continuing L3/L4 punching in the background for seamless `< 50ms` P2P switchback.
 pub const AUTO_RACE_BUDGET: Duration = Duration::from_millis(800);
+/// How long the background relay→direct upgrade keeps probing (the old 10-round loop ran ~1.5s for
+/// cone peers and ~40s with a birthday spray).
+const BACKGROUND_UPGRADE_DURATION: Duration = Duration::from_secs(40);
+/// Background upgrade re-send cap for L0–L3 targets: cheap enough to run for the whole window.
+const BACKGROUND_PRIORITY_RESEND_MAX: Duration = Duration::from_secs(1);
 /// Grace window after switching from `BlindRelay` to `DirectUdp` during which stray in-flight
 /// relay packets are still accepted so zero frames are dropped.
 const RELAY_DRAIN_GRACE: Duration = Duration::from_millis(250);
@@ -502,20 +507,29 @@ fn direct_l0_to_l3_candidates(peer: &NatProfile, enable_ipv6: bool) -> Vec<Socke
     filter_direct_punch_candidates(build_l0_to_l3_candidates(peer, enable_ipv6))
 }
 
+/// Direct punch targets split into `(priority, spray)`: Stage L0–L3 addresses that get re-sent on a
+/// backoff schedule, and Stage-L4 birthday ports (non-empty only for EIM → random symmetric).
 fn direct_candidates_for_pair(
     my_mapping: NatMappingKind,
     peer: &NatProfile,
     enable_ipv6: bool,
-) -> Vec<SocketAddr> {
+) -> (Vec<SocketAddr>, Vec<SocketAddr>) {
     let mut seed_bytes = [0u8; 8];
     OsRng.fill_bytes(&mut seed_bytes);
-    filter_direct_punch_candidates(build_punch_candidates_for_pair(
+    let l0_to_l3 = build_l0_to_l3_candidates(peer, enable_ipv6);
+    // `build_punch_candidates_for_pair` emits the L0–L3 list first, then the deduplicated spray.
+    let spray = build_punch_candidates_for_pair(
         my_mapping,
         peer,
         probe_budget_for_mapping(peer.mapping),
         u64::from_le_bytes(seed_bytes),
         enable_ipv6,
-    ))
+    )
+    .split_off(l0_to_l3.len());
+    (
+        filter_direct_punch_candidates(l0_to_l3),
+        filter_direct_punch_candidates(spray),
+    )
 }
 
 /// Outcome of a successful direct UDP hole punch, carrying the winning socket (which may be a
@@ -541,20 +555,22 @@ async fn punch_direct_for_pair(
     allow_l4_birthday: bool,
     options: P2pNetworkOptions,
 ) -> Result<DirectPunchOutcome, String> {
-    let candidates = if allow_l4_birthday {
+    let (priority, spray) = if allow_l4_birthday {
         direct_candidates_for_pair(my_mapping, peer, options.enable_ipv6)
     } else {
-        direct_l0_to_l3_candidates(peer, options.enable_ipv6)
+        (
+            direct_l0_to_l3_candidates(peer, options.enable_ipv6),
+            Vec::new(),
+        )
     };
-    if candidates.is_empty() {
+    if priority.is_empty() && spray.is_empty() {
         return Err("no direct punch candidates".to_owned());
     }
 
     if allow_l4_birthday && should_activate_hard_side(my_mapping, peer.mapping) {
-        let easy_targets = direct_l0_to_l3_candidates(peer, options.enable_ipv6);
+        let easy_targets = priority.clone();
         let main_sock = Arc::clone(&socket);
         let main_dev = device_id.clone();
-        let main_cands = candidates.clone();
         let hard_fut = punch_hard_side_birthday(
             BIRTHDAY_HARD_SOCKETS,
             options.enable_ipv6,
@@ -565,7 +581,15 @@ async fn punch_direct_for_pair(
         );
         tokio::pin!(hard_fut);
         tokio::select! {
-            main_res = punch_udp_pair(main_sock, session_id, main_dev, main_cands, budget) => {
+            main_res = punch_udp_pair_tiered(
+                main_sock,
+                session_id,
+                main_dev,
+                priority,
+                spray,
+                budget,
+                MAX_PUNCH_PACKETS_PER_SEC,
+            ) => {
                 match main_res {
                     Ok(peer_addr) => Ok(DirectPunchOutcome { socket, peer_addr }),
                     Err(_) => {
@@ -586,12 +610,14 @@ async fn punch_direct_for_pair(
             }
         }
     } else {
-        let peer_addr = punch_udp_pair(
+        let peer_addr = punch_udp_pair_tiered(
             Arc::clone(&socket),
             session_id,
             device_id,
-            candidates,
+            priority,
+            spray,
             budget,
+            MAX_PUNCH_PACKETS_PER_SEC,
         )
         .await?;
         Ok(DirectPunchOutcome { socket, peer_addr })
@@ -2260,12 +2286,12 @@ impl EncryptedUdpPeerSession {
 
         // Easy / Cone / Linear side: sender-only paced `Disco::Ping` task sharing `self.socket`
         // for sends (zero `recv_from` contention — `recv_message` owns all reads!).
-        let candidates = direct_candidates_for_pair(
+        let (priority, spray) = direct_candidates_for_pair(
             cfg.my_nat_mapping,
             &cfg.peer_profile,
             cfg.options.enable_ipv6,
         );
-        if candidates.is_empty() {
+        if priority.is_empty() && spray.is_empty() {
             return;
         }
         let ping = DiscoPacket::Ping {
@@ -2277,17 +2303,15 @@ impl EncryptedUdpPeerSession {
         let Ok(encoded_ping) = encode_frame(&ping) else {
             return;
         };
-        let send_sock = Arc::clone(&self.socket);
-        self.upgrade_ping_task = Some(tokio::spawn(async move {
-            let mut pacer = PunchTokenBucket::new(MAX_PUNCH_PACKETS_PER_SEC, PUNCH_BURST_PACKETS);
-            for _round in 0..10 {
-                for &cand in &candidates {
-                    pacer.acquire_one().await;
-                    let _ = send_to_compat(&send_sock, &encoded_ping, cand).await;
-                }
-                tokio::time::sleep(Duration::from_millis(80)).await;
-            }
-        }));
+        self.upgrade_ping_task = Some(tokio::spawn(run_punch_sender(
+            Arc::clone(&self.socket),
+            encoded_ping,
+            priority,
+            spray,
+            MAX_PUNCH_PACKETS_PER_SEC,
+            BACKGROUND_PRIORITY_RESEND_MAX,
+            Instant::now() + BACKGROUND_UPGRADE_DURATION,
+        )));
     }
 
     /// Starts deferred background `BlindRelay -> DirectUdp` hole-punching once session authentication
@@ -4199,17 +4223,15 @@ async fn punch_or_accept_host_relay(
         sent_at_us: 1_000,
     };
     let encoded_ping = encode_frame(&ping).map_err(|e| e.to_string())?;
-    let send_sock = Arc::clone(&socket);
-    let probe_task = tokio::spawn(async move {
-        let mut pacer = PunchTokenBucket::new(MAX_PUNCH_PACKETS_PER_SEC, PUNCH_BURST_PACKETS);
-        for _round in 0..8 {
-            for &cand in &candidates {
-                pacer.acquire_one().await;
-                let _ = send_to_compat(&send_sock, &encoded_ping, cand).await;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    });
+    let probe_task = tokio::spawn(run_punch_sender(
+        Arc::clone(&socket),
+        encoded_ping,
+        candidates,
+        Vec::new(),
+        MAX_PUNCH_PACKETS_PER_SEC,
+        PRIORITY_RESEND_MAX,
+        std::time::Instant::now() + punch_budget,
+    ));
 
     let mut buf = vec![0u8; 8192];
     let normalized_server = normalize_socket_addr(server_addr);

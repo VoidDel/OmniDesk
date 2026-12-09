@@ -61,9 +61,10 @@ pub use punch::{
     build_l0_to_l3_candidates, build_punch_candidates, build_punch_candidates_for_pair,
     classify_nat_mapping, gather_global_ipv6_candidate, gather_lan_candidates,
     normalize_socket_addr, probe_budget_for_mapping, probes_for_birthday_target,
-    punch_hard_side_birthday, punch_on_hard_sockets, punch_udp_pair, punch_udp_pair_with_rate,
-    recv_from_compat, send_to_compat, serve_hard_sockets, should_activate_easy_spray,
-    should_activate_hard_side, target_addr_for_socket, try_into_std_udp_socket,
+    punch_hard_side_birthday, punch_on_hard_sockets, punch_udp_pair, punch_udp_pair_tiered,
+    punch_udp_pair_with_rate, recv_from_compat, run_punch_sender, send_to_compat,
+    serve_hard_sockets, should_activate_easy_spray, should_activate_hard_side,
+    target_addr_for_socket, try_into_std_udp_socket,
 };
 pub use quic_transport::{
     OMNIDESK_QUIC_ALPN, OmniQuicDirectHit, OmniQuicSocket, QUIC_DIRECT_MAGIC, QUIC_STREAM_TAG_FILE,
