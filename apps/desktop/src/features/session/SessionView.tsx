@@ -319,20 +319,20 @@ export function SessionView({
 
   const osSessionLabel = (s: WindowsSessionInfo) => {
     const station = s.station.toLowerCase().includes('console')
-      ? '控制台'
+      ? t('session.os.console')
       : s.station.toLowerCase().includes('rdp')
         ? 'RDP'
-        : s.station || '会话';
+        : s.station || t('session.os.session');
     const state =
       s.state === 'active'
-        ? '活动'
+        ? t('session.os.active')
         : s.state === 'connected'
-          ? '已连接'
+          ? t('session.os.connected')
           : s.state === 'disconnected'
-            ? '已断开'
+            ? t('session.os.disconnected')
             : s.state;
-    const user = s.username || '无用户';
-    return `${station} · ${user} · ${state}${s.isCurrent ? ' · 当前' : ''}`;
+    const user = s.username || t('session.os.noUser');
+    return `${station} · ${user} · ${state}${s.isCurrent ? t('session.os.current') : ''}`;
   };
 
   useEffect(() => {
@@ -484,7 +484,7 @@ export function SessionView({
             // Remote host ended the session (or it timed out): stop polling instead of
             // spinning forever on keyframe requests.
             setSessionEnded(
-              msg.startsWith('SESSION_CLOSED:') ? msg.slice('SESSION_CLOSED:'.length) : '会话已结束',
+              msg.startsWith('SESSION_CLOSED:') ? msg.slice('SESSION_CLOSED:'.length) : t('session.ended'),
             );
             return;
           }
@@ -540,11 +540,11 @@ export function SessionView({
       await api.setSessionResolution(sessionId, targetW, targetH, dpr);
       flashNotice(
         targetW === 0
-          ? '已恢复跟随被控端原生分辨率'
-          : `已请求调整分辨率至 ${targetW}×${targetH}`,
+          ? t('session.notice.resNative')
+          : t('session.notice.resRequested', { w: targetW, h: targetH }),
       );
     } catch {
-      flashNotice('分辨率调整请求失败');
+      flashNotice(t('session.notice.resFailed'));
     }
   };
 
@@ -587,9 +587,9 @@ export function SessionView({
         nextPreset === 'custom' ? fps : undefined,
         nextPreset === 'custom' ? Math.round(mbps * 1000) : undefined,
       );
-      flashNotice(`画质模式已切换 (${nextPreset})`);
+      flashNotice(t('session.notice.qualitySet', { preset: nextPreset }));
     } catch {
-      flashNotice('画质设置请求失败');
+      flashNotice(t('session.notice.qualityFailed'));
     }
   };
 
@@ -616,7 +616,7 @@ export function SessionView({
   const toggleAudioMute = async () => {
     const next = await api.setSessionAudioMuted(sessionId, !audioMuted);
     setAudioMuted(next);
-    flashNotice(next ? '远端音频已静音 (Opus)' : '远端音频已开启 (Opus 48kHz)');
+    flashNotice(next ? t('session.notice.audioMuted') : t('session.notice.audioOn'));
   };
 
   const showFloatingHud = () => {
@@ -673,7 +673,7 @@ export function SessionView({
 
   const handleRefreshFrame = async () => {
     await api.requestSessionKeyframe(sessionId).catch(() => {});
-    flashNotice('已请求刷新关键帧');
+    flashNotice(t('session.notice.keyframe'));
   };
 
   const sendCombo = async (scancodes: number[], label: string) => {
@@ -683,20 +683,20 @@ export function SessionView({
     for (const sc of [...scancodes].reverse()) {
       await api.sendSessionKey(sessionId, { scancode: sc, keysym: null, text: null, pressed: false });
     }
-    flashNotice(`已发送 ${label}`);
+    flashNotice(t('session.notice.sent', { label }));
   };
 
   const syncClipboard = async () => {
     try {
       const text = await navigator.clipboard.readText();
       if (!text) {
-        flashNotice('本地剪贴板为空');
+        flashNotice(t('session.notice.clipboardEmpty'));
         return;
       }
       await api.sendSessionClipboard(sessionId, text);
-      flashNotice(`已同步剪贴板 (${text.length} 字符)`);
+      flashNotice(t('session.notice.clipboardSynced', { count: text.length }));
     } catch {
-      flashNotice('无法读取剪贴板');
+      flashNotice(t('session.notice.clipboardFailed'));
     }
   };
 
@@ -711,10 +711,10 @@ export function SessionView({
         a.download = `omnidesk-${targetId}-${Date.now()}.png`;
         a.click();
         window.setTimeout(() => URL.revokeObjectURL(url), 2000);
-        flashNotice('已通过 wgpu 原生管线保存远程截图');
+        flashNotice(t('session.notice.shotSavedGpu'));
         return;
       } catch {
-        flashNotice('截图失败：尚未收到首帧画面');
+        flashNotice(t('session.notice.shotNoFrame'));
         return;
       }
     }
@@ -724,7 +724,7 @@ export function SessionView({
     a.href = canvas.toDataURL('image/png');
     a.download = `omnidesk-${targetId}-${Date.now()}.png`;
     a.click();
-    flashNotice('已保存远程截图');
+    flashNotice(t('session.notice.shotSaved'));
   };
 
   const submitChat = async () => {
@@ -786,7 +786,7 @@ export function SessionView({
           className="fs-edge-trigger"
           onMouseEnter={showFloatingHud}
           onClick={showFloatingHud}
-          title="移至顶部边缘显示控制栏 (F11 / Ctrl+Alt+F 退出全屏)"
+          title={t('session.hud.edgeHint')}
         >
           <span className="fs-handle-pill" />
         </div>
@@ -814,13 +814,13 @@ export function SessionView({
                 {telemetry.height}
                 {dpr > 1 ? ` · ${dpr.toFixed(dpr % 1 === 0 ? 0 : 2)}x HiDPI` : ''} · Ping{' '}
                 {(netRttMs ?? telemetry.rttMs).toFixed(0)} ms
-                {frameMs !== null ? ` · 帧 ${frameMs.toFixed(0)} ms` : ''}
+                {frameMs !== null ? t('session.hud.frame', { ms: frameMs.toFixed(0) }) : ''}
               </span>
             </Pill>
           )}
           {placeholderCapture && (
             <Pill tone="warn" dot>
-              未采集到桌面
+              {t('session.hud.noCapture')}
             </Pill>
           )}
           {hudNotice && <Pill tone="accent">{hudNotice}</Pill>}
@@ -829,7 +829,7 @@ export function SessionView({
         <div className="hud-group">
           {osSessions.length > 0 && (
             <Select<string>
-              label="会话"
+              label={t('session.os.label')}
               value={chosenOs ?? String(osSessions.find((s) => s.isCurrent)?.sessionId ?? osSessions[0].sessionId)}
               onChange={(v) => {
                 setChosenOs(v);
@@ -854,15 +854,15 @@ export function SessionView({
             />
           )}
           <Select<ResolutionPreset>
-            label="分辨率"
+            label={t('session.hud.resolution')}
             value={resPreset}
             onChange={(v) => {
               if (autoFitResolution && v !== 'window') setAutoFitResolution(false);
               void applyResolution(v);
             }}
             options={[
-              ['native', '跟随被控端 (原生)'],
-              ['window', '适配当前窗口 (HiDPI)'],
+              ['native', t('session.hud.resNative')],
+              ['window', t('session.hud.resWindow')],
               ['3840x2160', '3840 × 2160 (4K)'],
               ['2560x1440', '2560 × 1440 (2K)'],
               ['1920x1080', '1920 × 1080 (1080P)'],
@@ -882,33 +882,33 @@ export function SessionView({
                 void applyResolution('native');
               } else {
                 setResPreset('window');
-                flashNotice('已开启窗口尺寸自适应分辨率 (500ms 防抖)');
+                flashNotice(t('session.notice.autoFitOn'));
               }
             }}
-            title="窗口缩放后自动调整被控端分辨率 (500ms 防抖)"
+            title={t('session.hud.autoFitTitle')}
           >
-            <span>{autoFitResolution ? '自动适配: 开' : '自动适配窗口'}</span>
+            <span>{autoFitResolution ? t('session.hud.autoFitOn') : t('session.hud.autoFit')}</span>
           </button>
           <Select<ScaleMode>
-            label="HiDPI 缩放"
+            label={t('session.hud.scale')}
             value={scaleMode}
             onChange={setScaleMode}
             options={[
-              ['hidpi', `HiDPI 适配 (${dpr.toFixed(dpr % 1 === 0 ? 0 : 2)}x)`],
-              ['fit', '适应窗口'],
-              ['75', '75% 缩放'],
-              ['100', '100% (物理 1:1)'],
-              ['125', '125% 缩放'],
-              ['150', '150% 缩放'],
-              ['200', '200% 缩放'],
+              ['hidpi', t('session.hud.scaleHidpi', { x: dpr.toFixed(dpr % 1 === 0 ? 0 : 2) })],
+              ['fit', t('session.hud.scaleFit')],
+              ['75', t('session.hud.scalePct', { pct: 75 })],
+              ['100', t('session.hud.scale100')],
+              ['125', t('session.hud.scalePct', { pct: 125 })],
+              ['150', t('session.hud.scalePct', { pct: 150 })],
+              ['200', t('session.hud.scalePct', { pct: 200 })],
             ]}
           />
           <Select<CodecFormat>
-            label="视频编码"
+            label={t('session.codec')}
             value={codec}
             onChange={(v) => {
               applyMedia(v, chroma, kbMode);
-              flashNotice(`已切换编码器至 ${v.toUpperCase()}`);
+              flashNotice(t('session.notice.codecSet', { codec: v.toUpperCase() }));
             }}
             options={[
               ['h265', 'H.265 / HEVC'],
@@ -919,14 +919,14 @@ export function SessionView({
             ]}
           />
           <Select<VideoQualityPreset>
-            label="画质档位"
+            label={t('session.hud.preset')}
             value={qualityPreset}
             onChange={(v) => void applyQuality(v)}
             options={[
-              ['balanced', '均衡画质 (60fps)'],
-              ['ultra', '极清锐化 (144fps/100M)'],
-              ['low_latency', '低延迟模式 (120fps)'],
-              ['custom', '自定义帧率/码率'],
+              ['balanced', t('session.hud.presetBalanced')],
+              ['ultra', t('session.hud.presetUltra')],
+              ['low_latency', t('session.hud.presetLowLatency')],
+              ['custom', t('session.hud.presetCustom')],
             ]}
           />
           {qualityPreset === 'custom' && (
@@ -989,7 +989,7 @@ export function SessionView({
             type="button"
             className="btn sm"
             onClick={() => void sendCombo([0x1d, 0x38, 0xe053], 'Ctrl+Alt+Del')}
-            title="发送 Ctrl+Alt+Del 组合键"
+            title={t('session.hud.cad')}
           >
             <span>Ctrl+Alt+Del</span>
           </button>
@@ -997,8 +997,8 @@ export function SessionView({
             type="button"
             className="iconbtn"
             onClick={() => void handleRefreshFrame()}
-            title="强制刷新关键帧"
-            aria-label="强制刷新关键帧"
+            title={t('session.hud.keyframe')}
+            aria-label={t('session.hud.keyframe')}
           >
             <Icon name="refresh" />
           </button>
@@ -1006,8 +1006,8 @@ export function SessionView({
             type="button"
             className="iconbtn"
             onClick={() => void syncClipboard()}
-            title="同步本地剪贴板到远端"
-            aria-label="同步本地剪贴板到远端"
+            title={t('session.hud.clipboard')}
+            aria-label={t('session.hud.clipboard')}
           >
             <Icon name="copy" />
           </button>
@@ -1015,8 +1015,8 @@ export function SessionView({
             type="button"
             className="iconbtn"
             onClick={() => void takeScreenshot()}
-            title="截取当前远端画面 (PNG)"
-            aria-label="截取当前远端画面"
+            title={t('session.hud.screenshot')}
+            aria-label={t('session.hud.screenshot')}
           >
             <Icon name="download" />
           </button>
@@ -1026,9 +1026,9 @@ export function SessionView({
               className="btn sm"
               aria-pressed={hudPinned}
               onClick={() => setHudPinned((v) => !v)}
-              title={hudPinned ? '取消固定顶栏（自动隐藏）' : '固定顶部控制栏'}
+              title={hudPinned ? t('session.hud.unpinTitle') : t('session.hud.pinTitle')}
             >
-              <span>{hudPinned ? '已固定' : '固定顶栏'}</span>
+              <span>{hudPinned ? t('session.hud.pinned') : t('session.hud.pin')}</span>
             </button>
           )}
           <button
@@ -1036,11 +1036,11 @@ export function SessionView({
             className={fullscreen ? 'btn primary sm' : 'btn sm'}
             aria-pressed={fullscreen}
             onClick={() => void toggleFullscreen()}
-            title={fullscreen ? '退出全屏 (F11 / Ctrl+Alt+F)' : '进入真正全屏 (F11 / Ctrl+Alt+F)'}
-            aria-label="全屏切换"
+            title={fullscreen ? t('session.hud.exitFsTitle') : t('session.hud.enterFsTitle')}
+            aria-label={t('session.hud.fsToggle')}
           >
             <Icon name={fullscreen ? 'restore' : 'square'} />
-            <span>{fullscreen ? '退出全屏' : '全屏'}</span>
+            <span>{fullscreen ? t('session.hud.exitFs') : t('session.hud.fs')}</span>
           </button>
           <button
             type="button"
@@ -1048,11 +1048,11 @@ export function SessionView({
             aria-pressed={viewOnly}
             onClick={() => {
               setViewOnly((v) => !v);
-              setHudNotice(!viewOnly ? '已切换为只读观看模式（禁止发送键鼠输入）' : '已恢复远程键鼠控制');
+              setHudNotice(!viewOnly ? t('session.notice.viewOnlyOn') : t('session.notice.viewOnlyOff'));
             }}
-            title="只读观看模式（防止误操作远端桌面）"
+            title={t('session.hud.viewOnlyTitle')}
           >
-            <span>{viewOnly ? '只读中' : '只读'}</span>
+            <span>{viewOnly ? t('session.hud.viewOnlyOn') : t('session.hud.viewOnly')}</span>
           </button>
           <button
             type="button"
@@ -1076,9 +1076,9 @@ export function SessionView({
                 });
               }
             }}
-            title="屏幕白板批注（关闭时自动清空）"
+            title={t('session.hud.whiteboardTitle')}
           >
-            <span>{whiteboardOn ? '白板: 开' : '白板'}</span>
+            <span>{whiteboardOn ? t('session.hud.whiteboardOn') : t('session.hud.whiteboard')}</span>
           </button>
           <button
             type="button"
@@ -1090,7 +1090,7 @@ export function SessionView({
                   .startSessionRecording(sessionId)
                   .then((path) => {
                     setRecording(true);
-                    setHudNotice(`开始无重编码录屏: ${path}`);
+                    setHudNotice(t('session.notice.recStarted', { path }));
                   })
                   .catch((err) => setHudNotice(String(err)));
               } else {
@@ -1098,7 +1098,7 @@ export function SessionView({
                   .stopSessionRecording(sessionId)
                   .then((saved) => {
                     setRecording(false);
-                    setHudNotice(saved ? `录屏已保存: ${saved}` : '录屏已停止');
+                    setHudNotice(saved ? t('session.notice.recSaved', { path: saved }) : t('session.notice.recStopped'));
                   })
                   .catch((err) => {
                     setRecording(false);
@@ -1106,18 +1106,18 @@ export function SessionView({
                   });
               }
             }}
-            title="本地零重编码会话录屏 (.omrec)"
+            title={t('session.hud.recordTitle')}
           >
-            <span>{recording ? '● 停止录屏' : '录屏'}</span>
+            <span>{recording ? t('session.hud.recordStop') : t('session.hud.record')}</span>
           </button>
           <button
             type="button"
             className="btn sm"
             aria-pressed={!audioMuted}
             onClick={() => void toggleAudioMute()}
-            title={audioMuted ? '取消静音 (Opus 48kHz 音频流)' : '静音远端音频'}
+            title={audioMuted ? t('session.hud.unmuteTitle') : t('session.hud.muteTitle')}
           >
-            <span>{audioMuted ? '音频: 关' : 'Opus 音频'}</span>
+            <span>{audioMuted ? t('session.hud.audioOff') : t('session.hud.audio')}</span>
           </button>
           <button
             type="button"
@@ -1133,8 +1133,8 @@ export function SessionView({
             type="button"
             className="iconbtn"
             onClick={() => void api.openTransferWindow(sessionId, targetId)}
-            title="打开独立文件传输窗口"
-            aria-label="打开独立文件传输窗口"
+            title={t('session.hud.openTransfer')}
+            aria-label={t('session.hud.openTransfer')}
           >
             <Icon name="folderOpen" />
           </button>
@@ -1142,8 +1142,8 @@ export function SessionView({
             type="button"
             className="iconbtn"
             onClick={() => void api.openSshWindow(targetId, undefined, sessionId)}
-            title="打开远端免端口 P2P 持久终端窗口"
-            aria-label="打开远端免端口 P2P 持久终端窗口"
+            title={t('session.hud.openTerminal')}
+            aria-label={t('session.hud.openTerminal')}
           >
             <Icon name="terminal" />
           </button>
@@ -1391,17 +1391,17 @@ export function SessionView({
                 <div className="remote-viewport-status-card">
                   <strong>
                     {sessionEnded
-                      ? '连接已断开'
+                      ? t('session.status.ended')
                       : frameError
-                        ? '等待远端画面恢复…'
-                        : '正在同步远端桌面画面…'}
+                        ? t('session.status.waiting')
+                        : t('session.status.syncing')}
                   </strong>
                   <span>
                     {sessionEnded
                       ? sessionEnded
                       : frameError
                         ? frameError
-                        : `已建立端到端加密连接 (${formatDeviceId(targetId)})`}
+                        : t('session.status.encrypted', { id: formatDeviceId(targetId) })}
                   </span>
                   {sessionEnded ? (
                     <button
@@ -1412,7 +1412,7 @@ export function SessionView({
                         onClose();
                       }}
                     >
-                      关闭
+                      {t('common.close')}
                     </button>
                   ) : (
                     frameError && (
@@ -1424,7 +1424,7 @@ export function SessionView({
                           void handleRefreshFrame();
                         }}
                       >
-                        重新请求关键帧
+                        {t('session.status.retryFrame')}
                       </button>
                     )
                   )}

@@ -154,7 +154,7 @@ function SignedIn() {
           </span>
         </span>
       }
-      desc={`所有公有与私有服务器节点均由 Console (${consoleUrl}) 统一配置并自动下发，当前已同步 ${nodes.length} 个节点。`}
+      desc={t('network.nodesManaged', { url: consoleUrl, count: nodes.length })}
       actions={
         <>
           {accountWsConnected ? (

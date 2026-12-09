@@ -2,7 +2,9 @@
   "app": {
     "name": "OmniDesk",
     "ready": "準備完了",
-    "registering": "登録中"
+    "registering": "登録中",
+    "renderError": "ウィンドウの描画でエラーが発生しました",
+    "initError": "ウィンドウの初期化に失敗しました"
   },
   "shell": {
     "nav": {
@@ -11,7 +13,9 @@
       "terminals": "ターミナル",
       "transfers": "ファイル転送",
       "network": "ネットワーク",
-      "settings": "設定"
+      "settings": "設定",
+      "discovery": "検出",
+      "monitor": "被操作の監視"
     },
     "settingsTabs": {
       "general": "一般",
@@ -57,7 +61,30 @@
     "on": "オン",
     "off": "オフ",
     "remove": "削除",
-    "save": "保存"
+    "save": "保存",
+    "rename": "名前を変更",
+    "renameNamed": "{{name}} の名前を変更",
+    "saving": "保存中…",
+    "favorite": "お気に入りに追加",
+    "unfavorite": "お気に入りから削除",
+    "unfavorited": "お気に入りから削除しました",
+    "favorited": "「マイデバイス → お気に入り」に追加しました",
+    "online": "オンライン",
+    "offline": "オフライン",
+    "username": "ユーザー名",
+    "password": "パスワード",
+    "port": "ポート",
+    "details": "詳細",
+    "disconnect": "切断",
+    "connecting": "接続中…",
+    "count": "計 {{count}} 台",
+    "openInWindow": "別ウィンドウで開く",
+    "reload": "再読み込み",
+    "retry": "再試行",
+    "closeWindow": "ウィンドウを閉じる",
+    "inSession": "セッション中",
+    "thisDevice": "このデバイス",
+    "deviceId": "デバイス {{id}}"
   },
   "connect": {
     "mode": {
@@ -69,8 +96,30 @@
     "toast": {
       "ssh": "{{target}} のターミナルを開いています",
       "rdp": "{{target}} への RDP トンネルを開いています",
-      "failed": "接続できませんでした：{{reason}}"
-    }
+      "failed": "接続できませんでした：{{reason}}",
+      "sessionWindow": "リモート操作ウィンドウを開きました（{{target}}{{mode}}）",
+      "sshWindow": "SSH ターミナルウィンドウを開きました（{{target}}）",
+      "transferWindow": "ファイル転送ウィンドウを開きました（{{target}}）",
+      "sshInvalid": "SSH の接続先に不正な文字が含まれているためブロックしました",
+      "tunProxy": "Mihomo/Clash などの TUN プロキシを検出しました。インターネット越しの接続は中継のみになります。omnidesk-desktop.exe / omnidesk-service.exe に PROCESS-NAME,…,DIRECT ルールを追加すると直接接続が可能になります"
+    },
+    "route": {
+      "direct": "直接接続",
+      "relay": "中継",
+      "followSettings": "設定に従う（{{mode}}）",
+      "directOnly": "直接接続のみ",
+      "relayOnly": "中継のみ",
+      "cloudRelay": "クラウド中継（VIP）"
+    },
+    "proto": {
+      "desk": "OmniDesk リモート操作",
+      "rdp": "RDP リモートデスクトップ",
+      "ssh": "SSH ターミナル"
+    },
+    "withRoute": "{{name}}（右クリックで直接接続／中継を選択）",
+    "neverUsed": "{{name}}（未使用）",
+    "currentDevice": "現在のデバイスです",
+    "protoTo": "{{proto}} で {{name}} に接続"
   },
   "home": {
     "local": {
@@ -83,7 +132,35 @@
       "rotateCode": "新しいコードを生成",
       "copyInvite": "招待情報をコピー",
       "inviteText": "OmniDesk で私のコンピューターに接続してください — ID：{{id}}、コード：{{code}}",
-      "codeHint": "コードはセッションごとに変わります。"
+      "codeHint": "コードはセッションごとに変わります。",
+      "blocked": "リモート操作は無効",
+      "allowedSameAccount": "受付中 · 同一アカウントはコード不要",
+      "allowedWithCode": "受付中 · コードが必要",
+      "useFixedCode": "（固定コードを使用）",
+      "inviteCopied": "招待情報をコピーしました",
+      "codeMode": "コードの種類",
+      "codeModes": {
+        "temp_only": "ワンタイムコード",
+        "temp_and_fixed": "ワンタイム + 固定コード",
+        "fixed_only": "固定コードのみ"
+      },
+      "rotation": "ワンタイムコードの更新間隔",
+      "rotations": {
+        "after_session": "セッションごと",
+        "hourly": "毎時",
+        "daily": "毎日",
+        "manual": "更新しない"
+      },
+      "fixed": {
+        "edit": "固定コードを変更",
+        "set": "固定コードを設定",
+        "desc": "固定コードを設定すると、いつでも無人でこのコンピューターに接続できます（6 文字以上）。",
+        "label": "固定コード",
+        "confirm": "固定コード（確認）",
+        "tooShort": "固定コードは 6 文字以上にしてください",
+        "mismatch": "2 つのコードが一致しません",
+        "saved": "固定コードを保存しました"
+      }
     },
     "remote": {
       "title": "ほかのデバイスを操作",
@@ -93,7 +170,9 @@
       "accessCodePlaceholder": "6 文字のコード（信頼済みなら空欄可）",
       "connect": "接続",
       "mode": "接続方法",
-      "hint": "ssh://ユーザー@ホスト や rdp://ホスト も使えます。"
+      "hint": "ssh://ユーザー@ホスト や rdp://ホスト も使えます。",
+      "accessCodeOptional": "コード（省略可）",
+      "otherProtocols": "その他のプロトコル"
     },
     "favorites": {
       "title": "お気に入り",
@@ -102,6 +181,16 @@
       "connectTo": "{{name}} に接続",
       "emptyTitle": "お気に入りはまだありません",
       "emptyDesc": "「デバイス」ページでスターを付けると、ここからワンクリックで接続できます。"
+    },
+    "recent": {
+      "title": "最近の接続",
+      "desc": "最近接続したデバイス。星を付けると「マイデバイス → お気に入り」に追加されます。",
+      "emptyTitle": "接続履歴はまだありません",
+      "emptyDesc": "リモート操作・RDP・SSH で接続すると、ここに自動で記録されます。",
+      "remove": "履歴から削除",
+      "removeNamed": "{{name}} を履歴から削除",
+      "removed": "「{{name}}」を履歴から削除しました",
+      "renameTitle": "デバイス名を変更"
     }
   },
   "devices": {
@@ -159,7 +248,38 @@
       "removed": "{{name}} を削除しました",
       "woken": "{{mac}} に起動信号を送信しました",
       "wakeFailed": "起動信号を送信できませんでした：{{reason}}"
-    }
+    },
+    "account": {
+      "label": "ユーザーアカウント",
+      "signedIn": "サインイン済み · 自動同期",
+      "servers": "セルフホストサーバー {{count}} 台",
+      "signedOut": "OmniDesk にサインインしていません",
+      "console": "コンソール",
+      "sync": "デバイスを同期",
+      "syncing": "同期中…",
+      "signOut": "サインアウト",
+      "signIn": "サインイン／登録",
+      "waitingBrowser": "ブラウザでのサインインを待っています…",
+      "syncedNone": "同期しました。このアカウントに紐づくデバイスはまだありません",
+      "syncedMixed": "同期しました：アカウントのデバイス {{account}} 台、手動追加 {{manual}} 台",
+      "synced": "アカウントのデバイス {{count}} 台を同期しました",
+      "unbind": "アカウントからデバイスを解除",
+      "removeNamed": "{{name}} を削除"
+    },
+    "mine": {
+      "title": "マイデバイス",
+      "descSignedIn": "アカウントに紐づくデバイスとクラウドに保存したデバイスを自動同期し、状態をリアルタイムで表示します。",
+      "descSignedOut": "このコンピューターに保存され、サインインなしで使えます。サインインするとアカウントの全デバイスを同期します。"
+    },
+    "favs": {
+      "title": "お気に入り",
+      "desc": "ホームの「最近の接続」、検出ページ、上の「マイデバイス」で星を付けるとここに追加されます。",
+      "emptyTitle": "お気に入りはまだありません",
+      "emptyDesc": "デバイスの右にある星をクリックすると追加できます。"
+    },
+    "vaultPassword": "アクセスパスワード／コード（任意、ローカルの保管庫に暗号化して保存）",
+    "vaultPasswordPlaceholder": "空欄にすると接続時に入力します",
+    "renameTitle": "デバイス名を変更"
   },
   "session": {
     "title": "リモートセッション",
@@ -187,7 +307,98 @@
     "chatEmpty": "メッセージはまだありません。",
     "chatPlaceholder": "メッセージを入力",
     "send": "送信",
-    "disconnect": "切断"
+    "disconnect": "切断",
+    "os": {
+      "console": "コンソール",
+      "session": "セッション",
+      "active": "アクティブ",
+      "connected": "接続済み",
+      "disconnected": "切断",
+      "noUser": "ユーザーなし",
+      "current": " · 現在",
+      "label": "セッション"
+    },
+    "ended": "セッションが終了しました",
+    "notice": {
+      "resNative": "ホストのネイティブ解像度に戻しました",
+      "resRequested": "解像度 {{w}}×{{h}} を要求しました",
+      "resFailed": "解像度の変更に失敗しました",
+      "qualitySet": "画質モードを変更しました（{{preset}}）",
+      "qualityFailed": "画質の変更に失敗しました",
+      "audioMuted": "リモート音声をミュートしました（Opus）",
+      "audioOn": "リモート音声をオンにしました（Opus 48 kHz）",
+      "keyframe": "キーフレームを要求しました",
+      "sent": "{{label}} を送信しました",
+      "clipboardEmpty": "ローカルのクリップボードは空です",
+      "clipboardSynced": "クリップボードを同期しました（{{count}} 文字）",
+      "clipboardFailed": "クリップボードを読み取れません",
+      "shotSavedGpu": "wgpu ネイティブパイプラインでスクリーンショットを保存しました",
+      "shotNoFrame": "スクリーンショット失敗：まだ画面を受信していません",
+      "shotSaved": "スクリーンショットを保存しました",
+      "autoFitOn": "ウィンドウサイズに解像度を合わせます（500 ms 遅延）",
+      "codecSet": "エンコーダーを {{codec}} に切り替えました",
+      "viewOnlyOn": "閲覧のみ：キーボード・マウス入力は送信しません",
+      "viewOnlyOff": "リモートのキーボード・マウス操作を再開しました",
+      "recStarted": "再エンコードなしで録画中：{{path}}",
+      "recSaved": "録画を保存しました：{{path}}",
+      "recStopped": "録画を停止しました"
+    },
+    "hud": {
+      "edgeHint": "上端にマウスを移動するとツールバーを表示（F11 / Ctrl+Alt+F で全画面を終了）",
+      "frame": " · フレーム {{ms}} ms",
+      "noCapture": "デスクトップを取得できません",
+      "resolution": "解像度",
+      "resNative": "ホストに合わせる（ネイティブ）",
+      "resWindow": "このウィンドウに合わせる（HiDPI）",
+      "autoFitTitle": "ウィンドウサイズ変更時にホストの解像度を調整（500 ms 遅延）",
+      "autoFitOn": "自動調整：オン",
+      "autoFit": "ウィンドウに自動調整",
+      "scale": "HiDPI スケーリング",
+      "scaleHidpi": "HiDPI（{{x}}x）",
+      "scaleFit": "ウィンドウに合わせる",
+      "scalePct": "{{pct}}%",
+      "scale100": "100%（1:1 ピクセル）",
+      "preset": "画質プリセット",
+      "presetBalanced": "バランス（60 fps）",
+      "presetUltra": "超高精細（144 fps / 100 M）",
+      "presetLowLatency": "低遅延（120 fps）",
+      "presetCustom": "フレームレート／ビットレートを指定",
+      "cad": "Ctrl+Alt+Del を送信",
+      "keyframe": "キーフレームを強制更新",
+      "clipboard": "ローカルのクリップボードをリモートへ送信",
+      "screenshot": "リモート画面をキャプチャ（PNG）",
+      "unpinTitle": "ツールバーの固定を解除（自動で隠す）",
+      "pinTitle": "ツールバーを固定",
+      "pinned": "固定中",
+      "pin": "バーを固定",
+      "exitFsTitle": "全画面を終了（F11 / Ctrl+Alt+F）",
+      "enterFsTitle": "全画面表示（F11 / Ctrl+Alt+F）",
+      "fsToggle": "全画面の切り替え",
+      "exitFs": "全画面を終了",
+      "fs": "全画面",
+      "viewOnlyTitle": "閲覧のみ（誤操作を防止）",
+      "viewOnlyOn": "閲覧のみ",
+      "viewOnly": "閲覧のみ",
+      "whiteboardTitle": "画面への書き込み（オフにすると消去）",
+      "whiteboardOn": "ホワイトボード：オン",
+      "whiteboard": "ホワイトボード",
+      "recordTitle": "再エンコードなしでローカル録画（.omrec）",
+      "recordStop": "● 録画を停止",
+      "record": "録画",
+      "unmuteTitle": "ミュート解除（Opus 48 kHz）",
+      "muteTitle": "リモート音声をミュート",
+      "audioOff": "音声：オフ",
+      "audio": "Opus 音声",
+      "openTransfer": "ファイル転送ウィンドウを開く",
+      "openTerminal": "リモートの P2P ターミナルを開く（ポート開放不要）"
+    },
+    "status": {
+      "ended": "切断されました",
+      "waiting": "リモート画面を待っています…",
+      "syncing": "リモートデスクトップを同期中…",
+      "encrypted": "{{id}} とのエンドツーエンド暗号化接続を確立しました",
+      "retryFrame": "キーフレームを再要求"
+    }
   },
   "terminal": {
     "title": "ターミナル",
@@ -195,7 +406,33 @@
     "connected": "実行中",
     "starting": "起動中…",
     "restart": "再起動",
-    "hint": "サーバーに接続するには、アドレスバーに ssh://ユーザー@ホスト を入力します。"
+    "hint": "サーバーに接続するには、アドレスバーに ssh://ユーザー@ホスト を入力します。",
+    "deviceHint": "{{id}} は OmniDesk のデバイス ID です。「SSHv2 セッションを開始」を押すと E2EE P2P トンネル経由で相手の {{port}} 番ポートに接続します。IP は不要です。",
+    "deviceHintSshd": "相手で SSH サーバーが動いている必要があります。sshd やポート開放なしでシェルを使うには、先にリモート操作を開始してから「P2P リモートターミナル」を開いてください。",
+    "fillHint": "上に SSH ホストと認証情報を入力し、「SSHv2 セッションを開始」を押してください…",
+    "connectingTo": "[{{target}} に接続中…]",
+    "connectingViaP2p": "[P2P トンネル経由で {{target}} に接続中…]",
+    "connectFailed": "[接続失敗] {{msg}}",
+    "titleP2p": "P2P リモートターミナル · {{id}}",
+    "titleSsh": "SSHv2 ターミナル · {{target}}",
+    "descP2p": "22 番ポート開放不要 · E2EE P2P でホストの常駐シェルに直接接続（1 MiB スクロールバック）",
+    "descSsh": "純 Rust 製 russh SSHv2 クライアント · TOFU ホスト鍵固定、SFTP 多重化、P2P NAT 越え対応",
+    "mode": "ターミナルモード",
+    "noP2p": "アクティブな P2P セッションがありません。先にリモート操作を開始するか、SSHv2 で直接接続してください",
+    "modeLocal": "ローカルターミナル",
+    "modeP2p": "P2P リモートターミナル",
+    "failed": "接続失敗",
+    "pending": "未接続",
+    "sftp": "SFTP ファイル",
+    "host": "SSH ホスト",
+    "hostPlaceholder": "デバイス ID／IP／ドメイン",
+    "auth": "認証方式",
+    "authPassword": "パスワード",
+    "authKey": "秘密鍵",
+    "keyPem": "OpenSSH 秘密鍵（PEM）",
+    "sshPassword": "SSH パスワード",
+    "p2pTunnel": "P2P トンネル",
+    "startSsh": "SSHv2 セッションを開始"
   },
   "transfers": {
     "speed": {
@@ -241,7 +478,13 @@
       "pulling": "{{name}} をダウンロードしています",
       "pulled": "{{name}} をダウンロードしました",
       "failed": "転送に失敗しました：{{reason}}"
-    }
+    },
+    "sftpChannel": "russh-sftp 暗号化サブシステム",
+    "udpChannel": "Bulk-UDP デュアルプレーン",
+    "sftpDesc": "P2P デュアルプレーン接続を開くか、下の純 Rust 製 russh-sftp でホストに直接接続します。",
+    "sftpHost": "SFTP ホスト",
+    "sftpConnect": "SFTP に接続",
+    "sftpConnected": "russh-sftp ファイル転送セッションを確立しました"
   },
   "network": {
     "tabs": {
@@ -338,7 +581,14 @@
     },
     "toast": {
       "netmapSynced": "サーバー一覧を更新しました（リビジョン {{rev}}、{{count}} 台）"
-    }
+    },
+    "servers": {
+      "title": "セルフホストサーバー",
+      "desc": "コンソールで作成し、このアカウントに同期されたプライベート中継サーバー。",
+      "relayOn": "中継オン（{{mbps}} Mbps）",
+      "relayOff": "中継オフ"
+    },
+    "nodesManaged": "すべての公開・プライベートノードはコンソール（{{url}}）で設定され、自動で配信されます。同期済みノード：{{count}} 件。"
   },
   "settings": {
     "general": {
@@ -411,6 +661,13 @@
         "mac": "macOS",
         "linux": "Linux"
       }
+    },
+    "access": {
+      "allowIncoming": "このコンピューターへのリモート操作を許可",
+      "allowIncomingDesc": "オフにすると、同じアカウントのデバイスを含め、どのデバイスもこのコンピューターを操作できません。",
+      "sameAccount": "同一アカウントのデバイスはコード不要",
+      "sameAccountOn": "有効です。同じ OmniDesk アカウントのデバイスはコードなしで接続できます。オフにすると同一アカウントでもコードが必要です。",
+      "sameAccountOff": "OmniDesk アカウントへのサインインが必要です。未サインイン時は既定ノードのみを使い、接続には毎回コードが必要です。"
     }
   },
   "audit": {
@@ -422,6 +679,129 @@
       "privacy_mode_changed": "プライバシー画面を変更",
       "wake_on_lan_sent": "起動信号を送信",
       "file_transfer_completed": "ファイル転送完了"
+    }
+  },
+  "auth": {
+    "title": "リモートアクセスの確認",
+    "submit": "確認して接続",
+    "submitting": "確認中…",
+    "prompt": "<b>{{id}}</b> に接続しています。相手のワンタイムコードまたは無人アクセス用パスワードを入力してください：",
+    "codeLabel": "コード／アクセスパスワード",
+    "emptyCode": "相手のコードまたはアクセスパスワードを入力してください",
+    "wrongCode": "コードまたはアクセスパスワードが違います",
+    "controlDisabled": "相手のデバイスはリモート操作を許可していません"
+  },
+  "rdp": {
+    "title": "RDP 接続（IronRDP / P2P トンネル）",
+    "submit": "RDP を開始",
+    "submitting": "RDP セッションを開始中…",
+    "targetDevice": "接続先デバイス：",
+    "targetHost": "接続先ホスト：",
+    "viaDeviceTunnel": " · E2EE P2P トンネル経由で相手の 3389 番ポートに転送",
+    "viaSession": " · 現在の E2EE P2P トンネル経由で転送",
+    "engine": "接続エンジン",
+    "engineIron": "内蔵 IronRDP（wgpu 描画）",
+    "engineNative": "システム標準（.rdp トンネル）",
+    "peerCode": "相手のコード／アクセスパスワード（同一アカウントなら空欄可）",
+    "peerCodeShort": "相手のコード",
+    "domain": "ドメイン（任意）",
+    "loginPassword": "パスワード（CredSSP / NTLMv2）",
+    "loginPasswordShort": "パスワード",
+    "started": "RDP セッションを開始しました：{{info}}"
+  },
+  "account": {
+    "idleSignedOut": "7 日間使用がなかったためサインアウトしました",
+    "sessionExpiredSignedOut": "7 日間使用がないか、セッションが期限切れのためサインアウトしました。再度サインインしてください",
+    "browserOpened": "ブラウザで OmniDesk コンソールを開きました。そこでサインインすると、ここにも反映されます",
+    "stateMismatch": "サインインの検証に失敗しました（state 不一致）。もう一度サインインしてください",
+    "welcome": "おかえりなさい、{{name}} さん",
+    "browserFailed": "ブラウザでのサインインに失敗しました",
+    "notSignedIn": "サインインしていません",
+    "expired": "サインインの有効期限が切れました。「マイデバイス」で再度サインインしてください",
+    "devicesSynced": "デバイス一覧を同期しました"
+  },
+  "discovery": {
+    "search": "ホスト名・デバイス ID・IP で検索",
+    "searchLabel": "LAN デバイスを検索",
+    "rescan": "再スキャン",
+    "scanning": "スキャン中…",
+    "favorited": "「{{name}}」をお気に入りに追加しました",
+    "unfavorited": "「{{name}}」をお気に入りから削除しました",
+    "connectVia": "{{proto}} で {{name}} に接続"
+  },
+  "banner": {
+    "controlledBy": "{{id}} から操作されています{{more}}",
+    "idle": "OmniDesk がリモート操作を監視中",
+    "requestTitle": "リモート操作のリクエスト",
+    "requestBody": "デバイス <code>{{id}}</code> がこのデスクトップの操作を求めています{{method}}。30 秒以内に応答がなければ自動で拒否します。",
+    "allowInput": "マウスとキーボードの操作を許可",
+    "allowClipboard": "クリップボードの双方向同期を許可",
+    "allowFiles": "リモートファイル転送を許可",
+    "deny": "拒否",
+    "accept": "許可"
+  },
+  "monitor": {
+    "elapsed": {
+      "h": "{{h}} 時間 {{m}} 分",
+      "m": "{{m}} 分 {{s}} 秒",
+      "s": "{{s}} 秒"
+    },
+    "event": {
+      "blocked": "ブロック",
+      "privacy": "プライバシー画面",
+      "transfer": "ファイル転送",
+      "disconnected": "切断",
+      "connected": "接続",
+      "other": "セキュリティ記録"
+    },
+    "toast": {
+      "disconnectedOne": "{{id}} の接続を切断しました",
+      "disconnectedAll": "{{count}} 件の接続をすべて切断しました",
+      "sshClosed": "ターミナルセッションを閉じました（{{target}}）"
+    },
+    "hero": {
+      "label": "このデバイスの被操作状態",
+      "off": "リモート操作はオフです",
+      "active": "リモート操作されています",
+      "idle": "このコンピューターは安全な待機状態です",
+      "pillBlocked": "受付停止",
+      "pillActive": "{{count}} 台が接続中",
+      "pillIdle": "接続なし",
+      "descOff": "他のデバイスはこのコンピューターを操作できません。右のスイッチをオンにすると再開します。",
+      "descActive": "接続中のデバイスは下に表示されます。「すべて切断」ですぐに全接続を終了できます。",
+      "descIdle": "誰かが接続すると、ここと画面の端に表示され、ワンクリックで切断できます。",
+      "allow": "リモート操作を許可",
+      "disconnectAll": "すべて切断"
+    },
+    "current": {
+      "title": "現在の接続",
+      "desc": "このコンピューターを操作中のデバイス。右のボタンでいつでも切断できます。",
+      "count": "{{count}} 台が操作中",
+      "emptyTitle": "このコンピューターを操作しているデバイスはありません",
+      "emptyDesc": "デバイスが接続すると、ID・接続時間・切断ボタンがここに表示されます。",
+      "sub": "接続 {{elapsed}} · 遅延 {{rtt}} ms",
+      "input": "キーボード・マウス"
+    },
+    "transfers": {
+      "title": "転送中のファイル（{{count}}）",
+      "desc": "リモートセッションで送受信した、現在または最近のファイル。",
+      "upload": "相手へ送信",
+      "download": "このデバイスで受信",
+      "preparing": "準備中",
+      "completed": "完了",
+      "failed": "失敗",
+      "running": "転送中"
+    },
+    "ssh": {
+      "title": "実行中のターミナルセッション（{{count}}）",
+      "desc": "現在実行中のリモートターミナルセッション。",
+      "running": "実行時間 {{elapsed}}"
+    },
+    "history": {
+      "title": "最近の被操作履歴",
+      "desc": "最近の接続・切断・ブロックされたリクエストの記録。",
+      "emptyTitle": "履歴はまだありません",
+      "emptyDesc": "デバイスが接続または接続を試みると、ここに記録されます。"
     }
   }
 }

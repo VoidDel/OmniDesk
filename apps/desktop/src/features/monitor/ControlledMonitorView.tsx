@@ -1,9 +1,11 @@
 import { formatBytes, formatDeviceId } from '@omnidesk/ui-shared';
 import { useCallback, useEffect, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 
 import { Icon } from '../../components/Icon';
 import { EmptyState, ListRow, Panel, Pill } from '../../components/layout';
 import { Switch } from '../../components/ui';
+import i18n from '../../i18n';
 import { api, type ControlledMonitorSnapshot } from '../../lib/api';
 import { useApp } from '../../store/app';
 
@@ -12,22 +14,23 @@ function formatElapsed(startedMs: number): string {
   const h = Math.floor(sec / 3600);
   const m = Math.floor((sec % 3600) / 60);
   const s = sec % 60;
-  if (h > 0) return `${h} 小时 ${m} 分`;
-  if (m > 0) return `${m} 分 ${s} 秒`;
-  return `${s} 秒`;
+  if (h > 0) return i18n.t('monitor.elapsed.h', { h, m });
+  if (m > 0) return i18n.t('monitor.elapsed.m', { m, s });
+  return i18n.t('monitor.elapsed.s', { s });
 }
 
 function friendlyEventLabel(kind: string): string {
   const k = kind.toLowerCase();
-  if (k.includes('reject') || k.includes('fail') || k.includes('deny')) return '已拦截';
-  if (k.includes('privacy')) return '隐私屏';
-  if (k.includes('transfer') || k.includes('file')) return '文件传输';
-  if (k.includes('disconnect') || k.includes('close')) return '已断开';
-  if (k.includes('connect') || k.includes('auth') || k.includes('accept')) return '已接入';
-  return '安全记录';
+  if (k.includes('reject') || k.includes('fail') || k.includes('deny')) return i18n.t('monitor.event.blocked');
+  if (k.includes('privacy')) return i18n.t('monitor.event.privacy');
+  if (k.includes('transfer') || k.includes('file')) return i18n.t('monitor.event.transfer');
+  if (k.includes('disconnect') || k.includes('close')) return i18n.t('monitor.event.disconnected');
+  if (k.includes('connect') || k.includes('auth') || k.includes('accept')) return i18n.t('monitor.event.connected');
+  return i18n.t('monitor.event.other');
 }
 
 export function ControlledMonitorView({ standalone = false }: { standalone?: boolean }) {
+  const { t } = useTranslation();
   const security = useApp((s) => s.settings.security);
   const saveSettings = useApp((s) => s.saveSettings);
   const notify = useApp((s) => s.notify);
@@ -50,19 +53,19 @@ export function ControlledMonitorView({ standalone = false }: { standalone?: boo
 
   const disconnectOne = async (sessionId: string, peerId: string) => {
     await api.disconnectControlledPeer(sessionId);
-    notify(`已断开设备 ${formatDeviceId(peerId)} 的控制连接`, 'info');
+    notify(t('monitor.toast.disconnectedOne', { id: formatDeviceId(peerId) }), 'info');
     void refresh();
   };
 
   const disconnectAll = async () => {
     const count = await api.disconnectAllControlledPeers();
-    notify(`已断开全部 ${count} 个活跃连接`, 'warn');
+    notify(t('monitor.toast.disconnectedAll', { count }), 'warn');
     void refresh();
   };
 
   const closeSsh = async (ptyId: string, target: string) => {
     await api.closePtySession(ptyId);
-    notify(`已关闭终端会话 (${target})`, 'info');
+    notify(t('monitor.toast.sshClosed', { target }), 'info');
     void refresh();
   };
 
@@ -80,7 +83,7 @@ export function ControlledMonitorView({ standalone = false }: { standalone?: boo
 
   return (
     <div className={standalone ? 'pg standalone-pg' : 'pg'}>
-      <section className="panel monitor-hero" aria-label="本机被控状态">
+      <section className="panel monitor-hero" aria-label={t('monitor.hero.label')}>
         <div className={`monitor-hero-ico ${statusTone}`} aria-hidden="true">
           <Icon name="shield" />
         </div>
@@ -88,32 +91,32 @@ export function ControlledMonitorView({ standalone = false }: { standalone?: boo
           <div className="user-title-row">
             <strong>
               {!security.allowIncomingControl
-                ? '已关闭远程被控'
+                ? t('monitor.hero.off')
                 : activeControllers.length > 0
-                  ? '正在被远程控制'
-                  : '本机处于安全待机状态'}
+                  ? t('monitor.hero.active')
+                  : t('monitor.hero.idle')}
             </strong>
             {!security.allowIncomingControl ? (
-              <Pill tone="danger">禁止接入</Pill>
+              <Pill tone="danger">{t('monitor.hero.pillBlocked')}</Pill>
             ) : activeControllers.length > 0 ? (
-              <Pill tone="warn">{activeControllers.length} 台设备连接中</Pill>
+              <Pill tone="warn">{t('monitor.hero.pillActive', { count: activeControllers.length })}</Pill>
             ) : (
-              <Pill tone="ok">暂无设备接入</Pill>
+              <Pill tone="ok">{t('monitor.hero.pillIdle')}</Pill>
             )}
           </div>
           <div className="user-sub">
             {!security.allowIncomingControl
-              ? '外部设备当前无法远程控制这台电脑，重新开启右侧开关即可恢复。'
+              ? t('monitor.hero.descOff')
               : activeControllers.length > 0
-                ? '下方可查看当前控制设备，点击「全部断开」可立即终止所有连接。'
-                : '当有设备远程连接本机时，此处与屏幕边缘都会实时提醒，可随时一键断开。'}
+                ? t('monitor.hero.descActive')
+                : t('monitor.hero.descIdle')}
           </div>
         </div>
         <div className="monitor-hero-actions">
           <label className="monitor-toggle">
-            <span>允许被远程控制</span>
+            <span>{t('monitor.hero.allow')}</span>
             <Switch
-              label="允许被远程控制"
+              label={t('monitor.hero.allow')}
               checked={security.allowIncomingControl}
               onChange={(v) => {
                 void saveSettings((s) => (s.security.allowIncomingControl = v));
@@ -130,7 +133,7 @@ export function ControlledMonitorView({ standalone = false }: { standalone?: boo
               onClick={() => void disconnectAll()}
             >
               <Icon name="power" />
-              <span>全部断开</span>
+              <span>{t('monitor.hero.disconnectAll')}</span>
             </button>
           )}
         </div>
@@ -138,11 +141,11 @@ export function ControlledMonitorView({ standalone = false }: { standalone?: boo
 
       <Panel
         icon="monitor"
-        title="当前连接"
-        desc="正在控制这台电脑的设备，点击右侧按钮可随时断开。"
+        title={t('monitor.current.title')}
+        desc={t('monitor.current.desc')}
         actions={
           activeControllers.length > 0 ? (
-            <Pill tone="warn">{activeControllers.length} 台控制中</Pill>
+            <Pill tone="warn">{t('monitor.current.count', { count: activeControllers.length })}</Pill>
           ) : undefined
         }
         list
@@ -150,8 +153,8 @@ export function ControlledMonitorView({ standalone = false }: { standalone?: boo
         {activeControllers.length === 0 ? (
           <EmptyState
             icon="monitor"
-            title="目前没有设备正在控制本机"
-            desc="有设备接入时，这里会实时显示对方设备 ID、连接时长与一键断开按钮。"
+            title={t('monitor.current.emptyTitle')}
+            desc={t('monitor.current.emptyDesc')}
           />
         ) : (
           <div className="list">
@@ -160,23 +163,26 @@ export function ControlledMonitorView({ standalone = false }: { standalone?: boo
                 key={c.sessionId}
                 icon="monitor"
                 tone="ok"
-                title={<span className="mono">设备 {formatDeviceId(c.peerDeviceId)}</span>}
+                title={<span className="mono">{t('common.deviceId', { id: formatDeviceId(c.peerDeviceId) })}</span>}
                 sub={
                   <span>
-                    已连接 {formatElapsed(c.connectedAtMs)} · 延迟 {c.rttMs.toFixed(0)} ms
+                    {t('monitor.current.sub', {
+                      elapsed: formatElapsed(c.connectedAtMs),
+                      rtt: c.rttMs.toFixed(0),
+                    })}
                   </span>
                 }
                 actions={
                   <>
-                    {c.privacyActive && <Pill tone="warn">隐私屏</Pill>}
+                    {c.privacyActive && <Pill tone="warn">{t('monitor.event.privacy')}</Pill>}
                     {security.allowRemoteInput && (
                       <Pill tone="accent" dot={false}>
-                        键鼠控制
+                        {t('monitor.current.input')}
                       </Pill>
                     )}
                     {security.allowFileTransfer && (
                       <Pill tone="accent" dot={false}>
-                        文件传输
+                        {t('monitor.event.transfer')}
                       </Pill>
                     )}
                     <button
@@ -185,7 +191,7 @@ export function ControlledMonitorView({ standalone = false }: { standalone?: boo
                       onClick={() => void disconnectOne(c.sessionId, c.peerDeviceId)}
                     >
                       <Icon name="power" />
-                      <span>断开</span>
+                      <span>{t('common.disconnect')}</span>
                     </button>
                   </>
                 }
@@ -198,8 +204,8 @@ export function ControlledMonitorView({ standalone = false }: { standalone?: boo
       {transfers.length > 0 && (
         <Panel
           icon="folderOpen"
-          title={`正在传输的文件 (${transfers.length})`}
-          desc="当前或最近通过远程会话进行的本机文件收发记录。"
+          title={t('monitor.transfers.title', { count: transfers.length })}
+          desc={t('monitor.transfers.desc')}
           list
         >
           <div className="list">
@@ -211,14 +217,18 @@ export function ControlledMonitorView({ standalone = false }: { standalone?: boo
                 title={tr.fileName}
                 sub={
                   <span>
-                    {tr.direction === 'upload' ? '发送到对方' : '接收到本机'} · 设备{' '}
-                    <span className="mono">{formatDeviceId(tr.peerDeviceId)}</span> ·{' '}
-                    {tr.bytesTotal > 0 ? formatBytes(tr.bytesTotal) : '准备中'}
+                    {tr.direction === 'upload' ? t('monitor.transfers.upload') : t('monitor.transfers.download')} ·{' '}
+                    <span className="mono">{t('common.deviceId', { id: formatDeviceId(tr.peerDeviceId) })}</span> ·{' '}
+                    {tr.bytesTotal > 0 ? formatBytes(tr.bytesTotal) : t('monitor.transfers.preparing')}
                   </span>
                 }
                 actions={
                   <Pill tone={tr.status === 'failed' ? 'danger' : 'ok'}>
-                    {tr.status === 'completed' ? '已完成' : tr.status === 'failed' ? '失败' : '传输中'}
+                    {tr.status === 'completed'
+                      ? t('monitor.transfers.completed')
+                      : tr.status === 'failed'
+                        ? t('monitor.transfers.failed')
+                        : t('monitor.transfers.running')}
                   </Pill>
                 }
               />
@@ -230,8 +240,8 @@ export function ControlledMonitorView({ standalone = false }: { standalone?: boo
       {activeSsh.length > 0 && (
         <Panel
           icon="terminal"
-          title={`活跃终端会话 (${activeSsh.length})`}
-          desc="当前正在运行的远程终端会话。"
+          title={t('monitor.ssh.title', { count: activeSsh.length })}
+          desc={t('monitor.ssh.desc')}
           list
         >
           <div className="list">
@@ -241,7 +251,7 @@ export function ControlledMonitorView({ standalone = false }: { standalone?: boo
                 icon="terminal"
                 tone="ok"
                 title={<span className="mono">{s.target}</span>}
-                sub={<span>已运行 {formatElapsed(s.startedAtMs)}</span>}
+                sub={<span>{t('monitor.ssh.running', { elapsed: formatElapsed(s.startedAtMs) })}</span>}
                 actions={
                   <button
                     type="button"
@@ -249,7 +259,7 @@ export function ControlledMonitorView({ standalone = false }: { standalone?: boo
                     onClick={() => void closeSsh(s.ptyId, s.target)}
                   >
                     <Icon name="x" />
-                    <span>断开</span>
+                    <span>{t('common.disconnect')}</span>
                   </button>
                 }
               />
@@ -260,15 +270,15 @@ export function ControlledMonitorView({ standalone = false }: { standalone?: boo
 
       <Panel
         icon="clock"
-        title="最近被控记录"
-        desc="记录最近接入、断开或被拦截的远程请求。"
+        title={t('monitor.history.title')}
+        desc={t('monitor.history.desc')}
         list
       >
         {recentEvents.length === 0 ? (
           <EmptyState
             icon="clock"
-            title="暂无被控记录"
-            desc="有设备连接或尝试访问本机时，记录会显示在这里。"
+            title={t('monitor.history.emptyTitle')}
+            desc={t('monitor.history.emptyDesc')}
           />
         ) : (
           <div className="list audit">
@@ -287,7 +297,7 @@ export function ControlledMonitorView({ standalone = false }: { standalone?: boo
                   title={ev.summary}
                   sub={
                     <span>
-                      设备 <span className="mono">{formatDeviceId(ev.peerId)}</span> ·{' '}
+                      <span className="mono">{t('common.deviceId', { id: formatDeviceId(ev.peerId) })}</span> ·{' '}
                       {new Date(ev.timestampMs).toLocaleTimeString()}
                     </span>
                   }

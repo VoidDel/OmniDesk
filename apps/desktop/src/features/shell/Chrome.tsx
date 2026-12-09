@@ -225,14 +225,16 @@ export function TitleBar({ platform }: { platform: Platform }) {
             {activeSession && section === 'remote'
               ? t('session.title')
               : section === 'discovery'
-                ? t('shell.nav.discovery', { defaultValue: '发现' })
+                ? t('shell.nav.discovery')
                 : section === 'monitor'
-                  ? t('shell.nav.monitor', { defaultValue: '被控监控' })
+                  ? t('shell.nav.monitor')
                   : t(`shell.nav.${section}`)}
           </b>
         </div>
       </div>
-      <label className="searchbox">
+      <label
+        className={`searchbox${section === 'remote' && !activeSession ? ' is-hidden' : ''}`}
+      >
         <Icon name="link" />
         <input
           id="quick-connect"
@@ -301,9 +303,9 @@ export function Sidebar({ platform }: { platform: Platform }) {
             <Icon name={it.icon} />
             <span className="lbl grow">
               {it.id === 'discovery'
-                ? t('shell.nav.discovery', { defaultValue: '发现' })
+                ? t('shell.nav.discovery')
                 : it.id === 'monitor'
-                  ? t('shell.nav.monitor', { defaultValue: '被控监控' })
+                  ? t('shell.nav.monitor')
                   : t(`shell.nav.${it.id}`)}
             </span>
           </button>

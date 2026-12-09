@@ -139,7 +139,8 @@
 .emptyst.sm { height: auto; padding: 28px 16px; gap: 8px; }
 .emptyst.sm > .ic { width: 32px; height: 32px; }
 .emptyst b { color: var(--fg-primary); font-weight: 600; }
-.emptyst p { margin: 0; font-size: .84rem; max-width: 360px; }
+.emptyst p { margin: 0; font-size: .84rem; max-width: 440px; text-wrap: pretty; }
+.titlebar .searchbox.is-hidden { visibility: hidden; }
 
 /* ---------------------------------------------------------------- home */
 .content.content-fixed { overflow: hidden; display: flex; flex-direction: column; }
@@ -187,10 +188,13 @@
 .connect-box .connect-code-inp { flex: 0.9; }
 .connect-box .connect-sep { width: 1px; height: 20px; background: var(--border-subtle); flex: none; }
 .connect-box > .ic { color: var(--fg-muted); flex: none; }
-.proto-actions { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+.proto-actions { display: inline-flex; align-items: center; gap: 2px; flex: none; }
 .proto-btn { width: 34px; height: 34px; padding: 0; justify-content: center; }
 .proto-btn:not(:disabled):hover { border-color: var(--accent); color: var(--accent); background: var(--accent-subtle); }
+.proto-btn:disabled { opacity: .4; }
 .proto-btn .ic { width: 16px; height: 16px; }
+.connect-go { height: 46px; padding: 0 20px; gap: 8px; flex: none; font-weight: 600; }
+.connect-go .ic { width: 16px; height: 16px; }
 button.card { width: 100%; text-align: start; cursor: pointer; }
 button.card:focus-visible { outline-offset: 2px; }
 .cards .card .ico { background: var(--accent-subtle); color: var(--accent-text, var(--accent)); }
@@ -210,11 +214,10 @@ button.card:focus-visible { outline-offset: 2px; }
 .fav-card .card-x { top: 4px; right: 4px; opacity: .55; pointer-events: auto; }
 .fav-card:hover .card-x,
 .fav-card:focus-within .card-x { opacity: 1; }
-.fav-card .card-x:hover { color: var(--danger, #e5484d); background: var(--bg-pressed); }
-.fav-card .meta b {
-  font-family: var(--font-mono); font-variant-numeric: tabular-nums;
-  letter-spacing: .02em; font-size: .92rem; font-weight: 600;
-}
+.fav-card .card-x:hover { color: var(--danger-text, var(--danger)); background: var(--bg-pressed); }
+.fav-card .meta { min-width: 0; }
+.fav-card .meta b { font-size: .92rem; font-weight: 600; }
+.fav-card .meta b.is-id { font-family: var(--font-mono); font-variant-numeric: tabular-nums; letter-spacing: .02em; }
 .fav-card .meta span { font-size: .74rem; }
 .fav-foot {
   display: flex; align-items: center; justify-content: flex-start; gap: 2px;
@@ -229,7 +232,7 @@ button.card:focus-visible { outline-offset: 2px; }
 .fav-card:hover .fav-tools, .fav-card:focus-within .fav-tools { opacity: 1; }
 .fav-foot .iconbtn.sm { width: 22px; height: 22px; padding: 0; }
 .fav-foot .iconbtn.sm .ic { width: 13px; height: 13px; }
-.fav-foot .iconbtn.danger:hover { color: var(--danger, #e5484d); }
+.fav-foot .iconbtn.danger:hover { color: var(--danger-text, var(--danger)); }
 .fav-foot .iconbtn.fav-proto-primary {
   background: var(--accent-subtle); color: var(--accent-text, var(--accent));
 }
@@ -560,21 +563,21 @@ button.card:focus-visible { outline-offset: 2px; }
 }
 
 .monitor-hero-ico.ok {
-  background: color-mix(in srgb, var(--success, #22c55e) 14%, var(--bg-surface));
-  border-color: color-mix(in srgb, var(--success, #22c55e) 35%, var(--border-subtle));
-  color: var(--success, #22c55e);
+  background: color-mix(in srgb, var(--success) 14%, var(--bg-surface));
+  border-color: color-mix(in srgb, var(--success) 35%, var(--border-subtle));
+  color: var(--success-text, var(--success));
 }
 
 .monitor-hero-ico.warn {
-  background: color-mix(in srgb, var(--warn, #f59e0b) 15%, var(--bg-surface));
-  border-color: color-mix(in srgb, var(--warn, #f59e0b) 38%, var(--border-subtle));
-  color: var(--warn, #f59e0b);
+  background: color-mix(in srgb, var(--warning) 15%, var(--bg-surface));
+  border-color: color-mix(in srgb, var(--warning) 38%, var(--border-subtle));
+  color: var(--warning-text, var(--warning));
 }
 
 .monitor-hero-ico.danger {
-  background: color-mix(in srgb, var(--danger, #ef4444) 14%, var(--bg-surface));
-  border-color: color-mix(in srgb, var(--danger, #ef4444) 38%, var(--border-subtle));
-  color: var(--danger, #ef4444);
+  background: color-mix(in srgb, var(--danger) 14%, var(--bg-surface));
+  border-color: color-mix(in srgb, var(--danger) 38%, var(--border-subtle));
+  color: var(--danger-text, var(--danger));
 }
 
 .monitor-hero-meta {

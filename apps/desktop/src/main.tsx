@@ -41,20 +41,20 @@ class WindowErrorBoundary extends Component<
     return (
       <div className="standalone-tool-root" style={{ padding: 24, justifyContent: 'center', alignItems: 'center' }}>
         <div className="panel" style={{ maxWidth: 460, width: '100%', padding: 20 }}>
-          <h3 style={{ margin: '0 0 8px' }}>窗口渲染异常</h3>
+          <h3 style={{ margin: '0 0 8px' }}>{i18n.t('app.renderError')}</h3>
           <p className="hint mono" style={{ margin: '0 0 16px', wordBreak: 'break-word' }}>
             {this.state.error}
           </p>
           <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
             <button type="button" className="btn" onClick={() => window.location.reload()}>
-              重新加载
+              {i18n.t('common.reload')}
             </button>
             <button
               type="button"
               className="btn primary"
               onClick={() => void getCurrentWindow().close().catch(() => window.close())}
             >
-              关闭窗口
+              {i18n.t('common.closeWindow')}
             </button>
           </div>
         </div>
@@ -260,20 +260,20 @@ void init().catch((err) => {
     createRoot(rootEl).render(
       <div className="standalone-tool-root" style={{ padding: 24, justifyContent: 'center', alignItems: 'center' }}>
         <div className="panel" style={{ maxWidth: 460, width: '100%', padding: 20 }}>
-          <h3 style={{ margin: '0 0 8px' }}>窗口初始化失败</h3>
+          <h3 style={{ margin: '0 0 8px' }}>{i18n.t('app.initError')}</h3>
           <p className="hint mono" style={{ margin: '0 0 16px', wordBreak: 'break-word' }}>
             {msg}
           </p>
           <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
             <button type="button" className="btn" onClick={() => window.location.reload()}>
-              重试
+              {i18n.t('common.retry')}
             </button>
             <button
               type="button"
               className="btn primary"
               onClick={() => void getCurrentWindow().close().catch(() => window.close())}
             >
-              关闭窗口
+              {i18n.t('common.closeWindow')}
             </button>
           </div>
         </div>

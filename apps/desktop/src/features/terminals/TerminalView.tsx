@@ -171,22 +171,22 @@ export function TerminalView({
         term.writeln('\x1b[36m[OmniDesk Pure-Rust russh SSHv2 Engine]\x1b[0m');
         if (deviceHost) {
           term.writeln(
-            `\x1b[33m[提示] ${formatDeviceId(cleanDigits)} 是 OmniDesk 设备号。点击「建立 SSHv2 会话」会自动经 E2EE P2P 隧道连接对方本机 ${Number(sshPort) || 22} 端口，不用填 IP。\x1b[0m`,
+            `\x1b[33m${t('terminal.deviceHint', { id: formatDeviceId(cleanDigits), port: Number(sshPort) || 22 })}\x1b[0m`,
           );
           term.writeln(
-            '对方需要已开启 SSH 服务。若只要免端口的远端 Shell、不走 sshd，请先建立远程控制，再打开「P2P 远端终端」。',
+            t('terminal.deviceHintSshd'),
           );
         } else {
-          term.writeln('请在上方填写 SSH 主机、认证凭据后点击「建立 SSHv2 会话」...');
+          term.writeln(t('terminal.fillHint'));
         }
         return;
       }
 
       if (mode === 'ssh') {
         const shownHost = deviceHost ? formatDeviceId(cleanDigits) : sshHost.trim();
-        const via = deviceHost ? '经 P2P 隧道' : '';
+        const shownTarget = `${sshUser.trim() || 'root'}@${shownHost}:${Number(sshPort) || 22}`;
         term.writeln(
-          `\x1b[36m[正在${via}连接 ${sshUser.trim() || 'root'}@${shownHost}:${Number(sshPort) || 22}...]\x1b[0m`,
+          `\x1b[36m${t(deviceHost ? 'terminal.connectingViaP2p' : 'terminal.connectingTo', { target: shownTarget })}\x1b[0m`,
         );
       }
       setConnecting(true);
@@ -222,7 +222,7 @@ export function TerminalView({
           const msg = err instanceof Error ? err.message : String(err);
           setConnecting(false);
           setConnectError(msg);
-          term.writeln(`\x1b[31m[连接失败] ${msg}\x1b[0m`);
+          term.writeln(`\x1b[31m${t('terminal.connectFailed', { msg })}\x1b[0m`);
         });
     });
 
@@ -278,9 +278,9 @@ export function TerminalView({
 
   const headerTitle =
     mode === 'p2p' && initialTarget
-      ? `P2P 远端免端口终端 · ${formatDeviceId(initialTarget)}`
+      ? t('terminal.titleP2p', { id: formatDeviceId(initialTarget) })
       : mode === 'ssh' && sshHost
-        ? `SSHv2 终端 · ${sshUser}@${sshHost}:${sshPort}`
+        ? t('terminal.titleSsh', { target: `${sshUser}@${sshHost}:${sshPort}` })
         : initialTarget
           ? `${t('terminal.title')} · ${initialTarget}`
           : t('terminal.title');
@@ -293,37 +293,37 @@ export function TerminalView({
         title={headerTitle}
         desc={
           mode === 'p2p'
-            ? '无需目标开启 22 端口 · E2EE P2P 加密直达被控端持久 Shell (1 MiB 环形回滚)'
+            ? t('terminal.descP2p')
             : mode === 'ssh'
-              ? '纯 Rust russh SSHv2 客户端 · 支持 TOFU 主机指纹固定、SFTP 多路复用与 P2P 内网穿透'
+              ? t('terminal.descSsh')
               : t('terminal.desc')
         }
         actions={
           <>
             <Segmented<TerminalMode>
-              label="终端模式"
+              label={t('terminal.mode')}
               value={mode}
               onChange={(next) => {
                 if (next === 'p2p' && !effectiveP2pSessionId) {
-                  notify('当前没有活跃的 P2P 远程会话，请先建立远程控制或使用 SSHv2 直连', 'info');
+                  notify(t('terminal.noP2p'), 'info');
                   return;
                 }
                 setMode(next);
               }}
               options={[
-                ['local', '本机终端'],
-                ['p2p', 'P2P 远端终端'],
+                ['local', t('terminal.modeLocal')],
+                ['p2p', t('terminal.modeP2p')],
                 ['ssh', 'russh SSHv2'],
               ]}
             />
             {ptyId ? (
               <Pill tone="ok">{t('terminal.connected')}</Pill>
             ) : connectError ? (
-              <Pill tone="danger">连接失败</Pill>
+              <Pill tone="danger">{t('terminal.failed')}</Pill>
             ) : connecting ? (
-              <Pill tone="muted">连接中...</Pill>
+              <Pill tone="muted">{t('common.connecting')}</Pill>
             ) : (
-              <Pill tone="muted">{mode === 'ssh' && sshConnectTrigger === 0 ? '待连接' : t('terminal.starting')}</Pill>
+              <Pill tone="muted">{mode === 'ssh' && sshConnectTrigger === 0 ? t('terminal.pending') : t('terminal.starting')}</Pill>
             )}
             {ptyId && ptyId.startsWith('ssh-') && (
               <button
@@ -334,7 +334,7 @@ export function TerminalView({
                 }
               >
                 <Icon name="folderOpen" />
-                <span>SFTP 文件管理</span>
+                <span>{t('terminal.sftp')}</span>
               </button>
             )}
             {!standalone && (
@@ -350,7 +350,7 @@ export function TerminalView({
                 }
               >
                 <Icon name="terminal" />
-                <span>独立窗口打开</span>
+                <span>{t('common.openInWindow')}</span>
               </button>
             )}
             <button
@@ -378,16 +378,16 @@ export function TerminalView({
               marginBottom: '10px',
             }}
           >
-            <Field label="SSH 主机">
+            <Field label={t('terminal.host')}>
               <input
                 className="inp mono"
                 value={sshHost}
                 onChange={(e) => setSshHost(e.target.value)}
-                placeholder="设备号 / IP / 域名"
+                placeholder={t('terminal.hostPlaceholder')}
                 spellCheck={false}
               />
             </Field>
-            <Field label="端口">
+            <Field label={t('common.port')}>
               <input
                 className="inp mono"
                 value={sshPort}
@@ -395,7 +395,7 @@ export function TerminalView({
                 placeholder="22"
               />
             </Field>
-            <Field label="用户名">
+            <Field label={t('common.username')}>
               <input
                 className="inp"
                 value={sshUser}
@@ -404,23 +404,23 @@ export function TerminalView({
                 spellCheck={false}
               />
             </Field>
-            <Field label="认证方式">
+            <Field label={t('terminal.auth')}>
               <Segmented<'password' | 'private_key'>
-                label="认证方式"
+                label={t('terminal.auth')}
                 value={sshAuthKind}
                 onChange={setSshAuthKind}
                 options={[
-                  ['password', '密码'],
-                  ['private_key', '私钥'],
+                  ['password', t('terminal.authPassword')],
+                  ['private_key', t('terminal.authKey')],
                 ]}
               />
             </Field>
-            <Field label={sshAuthKind === 'private_key' ? 'OpenSSH 私钥 PEM' : 'SSH 密码'}>
+            <Field label={sshAuthKind === 'private_key' ? t('terminal.keyPem') : t('terminal.sshPassword')}>
               {sshAuthKind === 'password' ? (
                 <PasswordInput
                   value={sshSecret}
                   onChange={setSshSecret}
-                  label="SSH 密码"
+                  label={t('terminal.sshPassword')}
                   toggleLabel={t('common.show')}
                   onEnter={() => setSshConnectTrigger((n) => n + 1)}
                 />
@@ -442,7 +442,7 @@ export function TerminalView({
                     checked={sshViaP2p}
                     onChange={(e) => setSshViaP2p(e.target.checked)}
                   />
-                  <span>P2P 隧道</span>
+                  <span>{t('terminal.p2pTunnel')}</span>
                 </label>
               )}
               <button
@@ -452,7 +452,7 @@ export function TerminalView({
                 onClick={() => setSshConnectTrigger((n) => n + 1)}
               >
                 <Icon name="play" />
-                <span>{connecting ? '连接中...' : '建立 SSHv2 会话'}</span>
+                <span>{connecting ? t('common.connecting') : t('terminal.startSsh')}</span>
               </button>
             </div>
           </div>

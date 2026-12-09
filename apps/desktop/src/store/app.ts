@@ -404,7 +404,7 @@ export const useApp = create<AppStore>((set, get) => ({
     }));
     try {
       await api.beginBrowserAuth(consoleUrl, authState, `OmniDesk-${deviceId}`);
-      notify('已在浏览器打开 OmniDesk 控制台，登录或注册后将自动回传登录状态', 'info');
+      notify(i18n.t('account.browserOpened'), 'info');
     } catch (err) {
       set({ browserAuthWaiting: false });
       notify(err instanceof Error ? err.message : String(err), 'error');
@@ -418,7 +418,7 @@ export const useApp = create<AppStore>((set, get) => ({
     if (!cleanCode || !cleanState) return;
     if (handledBrowserAuthCodes.has(cleanCode)) return;
     if (!pendingBrowserAuthStates.includes(cleanState)) {
-      notify('登录授权校验失败（state 不匹配），请重新点击登录', 'error');
+      notify(i18n.t('account.stateMismatch'), 'error');
       return;
     }
     handledBrowserAuthCodes.add(cleanCode);
@@ -444,10 +444,13 @@ export const useApp = create<AppStore>((set, get) => ({
         tokens.refreshToken,
       );
       set({ pendingBrowserAuthStates: [], browserAuthWaiting: false });
-      notify(`欢迎回来，${tokens.user.displayName || tokens.user.username}`, 'success');
+      notify(
+        i18n.t('account.welcome', { name: tokens.user.displayName || tokens.user.username }),
+        'success',
+      );
     } catch (err) {
       set({ browserAuthWaiting: false });
-      notify(err instanceof Error ? err.message : '完成浏览器登录失败', 'error');
+      notify(err instanceof Error ? err.message : i18n.t('account.browserFailed'), 'error');
     }
   },
 
@@ -490,7 +493,7 @@ export const useApp = create<AppStore>((set, get) => ({
 
     if (!activeSession && Date.now() - lastActivityAt >= SESSION_INACTIVITY_LIMIT_MS) {
       get().signOutAccount();
-      get().notify('已连续 7 天未使用，账号已自动退出登录', 'warn');
+      get().notify(i18n.t('account.idleSignedOut'), 'warn');
       return null;
     }
 
@@ -550,7 +553,7 @@ export const useApp = create<AppStore>((set, get) => ({
           }
           get().signOutAccount();
           if (!opts?.silent || err.status === 401 || err.status === 403) {
-            get().notify('连续 7 天未使用或登录会话已失效，已自动退出登录，请重新登录', 'warn');
+            get().notify(i18n.t('account.sessionExpiredSignedOut'), 'warn');
           }
         }
         return null;
@@ -566,7 +569,7 @@ export const useApp = create<AppStore>((set, get) => ({
   withValidAccountToken: async (fn) => {
     const token = get().accountToken;
     if (!token) {
-      throw new Error('未登录账号');
+      throw new Error(i18n.t('account.notSignedIn'));
     }
     try {
       return await fn(token);
@@ -579,7 +582,7 @@ export const useApp = create<AppStore>((set, get) => ({
       }
       if (!hadRefreshToken && get().accountToken) {
         get().signOutAccount();
-        get().notify('账号登录已过期，请在「我的设备」重新登录', 'warn');
+        get().notify(i18n.t('account.expired'), 'warn');
       }
       throw err;
     }
@@ -710,7 +713,7 @@ export const useApp = create<AppStore>((set, get) => ({
           }
         }
         if (!opts?.silent) {
-          notify('设备列表已同步', 'success');
+          notify(i18n.t('account.devicesSynced'), 'success');
         }
         return latestList;
       });
@@ -874,17 +877,17 @@ export const useApp = create<AppStore>((set, get) => ({
     await api.openSessionWindow(sessionId, targetId);
     const modeTag =
       connectionMode === 'force_direct'
-        ? ' · 仅直连'
+        ? ` · ${i18n.t('connect.route.directOnly')}`
         : connectionMode === 'peer_relay'
-          ? ' · 仅中转'
+          ? ` · ${i18n.t('connect.route.relayOnly')}`
           : '';
-    notify(`已弹出独立远程控制窗口 (${targetId}${modeTag})`, 'success');
+    notify(i18n.t('connect.toast.sessionWindow', { target: targetId, mode: modeTag }), 'success');
     if (!tunHintShown) {
       tunHintShown = true;
       void api.detectTunProxy().then((tun) => {
         if (tun) {
           notify(
-            '检测到 Mihomo/Clash 等 TUN 代理，跨公网时只能走中转。可在代理规则中为 omnidesk-desktop.exe / omnidesk-service.exe 添加 PROCESS-NAME,…,DIRECT 以启用直连打洞',
+            i18n.t('connect.toast.tunProxy'),
             'warn',
           );
         }
@@ -904,7 +907,7 @@ export const useApp = create<AppStore>((set, get) => ({
         pendingSshCommand: sshCmd,
       });
       if (!sshCmd) {
-        get().notify('SSH 目标地址包含非法字符，已拦截', 'error');
+        get().notify(i18n.t('connect.toast.sshInvalid'), 'error');
         return;
       }
       try {
@@ -918,7 +921,7 @@ export const useApp = create<AppStore>((set, get) => ({
             port: parsed.port,
             username: parsed.username,
           });
-          get().notify(`已弹出独立 SSH 终端窗口 (${target})`, 'success');
+          get().notify(i18n.t('connect.toast.sshWindow', { target }), 'success');
           return;
         }
       } catch (err) {
@@ -930,7 +933,7 @@ export const useApp = create<AppStore>((set, get) => ({
       try {
         const opened = await api.openTransferWindow(undefined, `sftp://${target}`);
         if (opened) {
-          get().notify(`已弹出独立文件传输窗口 (${target})`, 'success');
+          get().notify(i18n.t('connect.toast.transferWindow', { target }), 'success');
           return;
         }
       } catch (err) {
@@ -966,14 +969,14 @@ export const useApp = create<AppStore>((set, get) => ({
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('CONTROL_DISABLED:')) {
         const clean = msg.replace(/^.*?CONTROL_DISABLED:/, '').trim();
-        get().notify(clean || '对方设备已禁止远程控制', 'error');
+        get().notify(clean || i18n.t('auth.controlDisabled'), 'error');
       } else if (msg.includes('AUTH_REQUIRED:') || msg.includes('AUTH_REJECTED:')) {
         const clean = msg.replace(/^.*?(AUTH_REQUIRED:|AUTH_REJECTED:)/, '').trim();
         set({
           pendingAuth: {
             targetId: target,
             connectionMode,
-            error: clean || '验证码或访问密码错误',
+            error: clean || i18n.t('auth.wrongCode'),
           },
         });
       } else {
@@ -989,7 +992,7 @@ export const useApp = create<AppStore>((set, get) => ({
     if (!cur) return;
     const trimmed = code.trim();
     if (!trimmed) {
-      set({ pendingAuth: { ...cur, error: '请输入对方设备的验证码或访问密码' } });
+      set({ pendingAuth: { ...cur, error: i18n.t('auth.emptyCode') } });
       return;
     }
     set({ pendingAuth: { ...cur, busy: true, error: undefined } });
@@ -1001,7 +1004,7 @@ export const useApp = create<AppStore>((set, get) => ({
       if (msg.includes('CONTROL_DISABLED:')) {
         const clean = msg.replace(/^.*?CONTROL_DISABLED:/, '').trim();
         set({ pendingAuth: null });
-        get().notify(clean || '对方设备已禁止远程控制', 'error');
+        get().notify(clean || i18n.t('auth.controlDisabled'), 'error');
       } else {
         const clean = msg.replace(/^.*?(AUTH_REQUIRED:|AUTH_REJECTED:)/, '').trim();
         set({
@@ -1049,7 +1052,7 @@ export const useApp = create<AppStore>((set, get) => ({
         username: opts.username || parsed.username,
       });
       set({ pendingRdp: null });
-      get().notify(`RDP 会话已启动: ${res}`, 'success');
+      get().notify(i18n.t('rdp.started', { info: res }), 'success');
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : String(err);
       const msg = rawMsg

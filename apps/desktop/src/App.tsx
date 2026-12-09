@@ -1,7 +1,7 @@
 import { formatDeviceId } from '@omnidesk/ui-shared';
 import { onSystemThemeChange, type Platform } from 'omni-ui';
 import { useEffect, useState } from 'react';
-import { useTranslation } from 'react-i18next';
+import { Trans, useTranslation } from 'react-i18next';
 
 import { Icon } from './components/Icon';
 import { Field } from './components/layout';
@@ -136,7 +136,7 @@ export function App({ platform }: { platform: Platform }) {
       if (!s.accountToken || !s.accountRefreshToken) return;
       if (!s.activeSession && Date.now() - s.lastActivityAt >= SESSION_INACTIVITY_LIMIT_MS) {
         s.signOutAccount();
-        s.notify('已连续 7 天未使用，账号已自动退出登录', 'warn');
+        s.notify(t('account.idleSignedOut'), 'warn');
         return;
       }
       if (!isAccessTokenFresh(s.accountToken, RENEW_BEFORE_EXPIRY_MS)) {
@@ -193,7 +193,10 @@ export function App({ platform }: { platform: Platform }) {
         s.setSection(s.section === 'settings' ? 'remote' : 'settings');
       } else if (key === 'f' || key === 'k') {
         e.preventDefault();
-        const box = document.getElementById('quick-connect') as HTMLInputElement | null;
+        // The home page hides the title-bar box and owns its own connect field.
+        const box =
+          document.querySelector<HTMLInputElement>('.connect-target-inp') ??
+          (document.getElementById('quick-connect') as HTMLInputElement | null);
         box?.focus();
         box?.select();
       }
@@ -235,7 +238,7 @@ export function App({ platform }: { platform: Platform }) {
       </div>
       {pendingAuth && (
         <Modal
-          title="远程访问安全验证"
+          title={t('auth.title')}
           onClose={cancelAuthPrompt}
           closeLabel={t('common.close')}
           width={420}
@@ -256,27 +259,31 @@ export function App({ platform }: { platform: Platform }) {
                 onClick={() => void submitAuthCode(authCodeInput)}
               >
                 <Icon name="shield" />
-                <span>{pendingAuth.busy ? '验证并连接中...' : '验证并连接'}</span>
+                <span>{pendingAuth.busy ? t('auth.submitting') : t('auth.submit')}</span>
               </button>
             </>
           }
         >
           <div className="form-stack">
             <p className="hint" style={{ margin: 0 }}>
-              正在连接设备 <b className="mono">{formatDeviceId(pendingAuth.targetId)}</b>，请输入该设备的一次性验证码或无人值守访问密码：
+              <Trans
+                i18nKey="auth.prompt"
+                values={{ id: formatDeviceId(pendingAuth.targetId) }}
+                components={{ b: <b className="mono" /> }}
+              />
             </p>
-            <Field label="验证码 / 访问密码">
+            <Field label={t('auth.codeLabel')}>
               <PasswordInput
                 value={authCodeInput}
                 onChange={setAuthCodeInput}
-                label="验证码 / 访问密码"
+                label={t('auth.codeLabel')}
                 toggleLabel={t('common.show')}
                 autoFocus
                 onEnter={() => void submitAuthCode(authCodeInput)}
               />
             </Field>
             {pendingAuth.error && (
-              <p style={{ margin: 0, color: 'var(--danger, #e5484d)', fontSize: '0.86rem' }}>
+              <p className="err" role="alert" style={{ margin: 0 }}>
                 {pendingAuth.error}
               </p>
             )}
@@ -292,13 +299,13 @@ export function App({ platform }: { platform: Platform }) {
           /^[\d\s]+$/.test(hostOnly) && hostOnly.replace(/\s+/g, '').length === 9;
         const rdpModeLabel =
           pendingRdp.connectionMode === 'force_direct'
-            ? '仅直连'
+            ? t('connect.route.directOnly')
             : pendingRdp.connectionMode === 'peer_relay'
-              ? '仅中转'
+              ? t('connect.route.relayOnly')
               : null;
         return (
           <Modal
-            title="RDP 远程桌面连接 (IronRDP / P2P 隧道)"
+            title={t('rdp.title')}
             onClose={cancelRdpPrompt}
             closeLabel={t('common.close')}
             width={460}
@@ -332,46 +339,46 @@ export function App({ platform }: { platform: Platform }) {
                   }
                 >
                   <Icon name="play" />
-                  <span>{pendingRdp.busy ? '正在建立 RDP 会话...' : '启动 RDP 连接'}</span>
+                  <span>{pendingRdp.busy ? t('rdp.submitting') : t('rdp.submit')}</span>
                 </button>
               </>
             }
           >
             <div className="form-stack">
               <p className="hint" style={{ margin: 0 }}>
-                {isNineDigitDeviceId ? '目标设备: ' : '目标主机: '}
+                {isNineDigitDeviceId ? t('rdp.targetDevice') : t('rdp.targetHost')}{' '}
                 <b className="mono">
                   {isNineDigitDeviceId ? formatDeviceId(hostOnly) : pendingRdp.target}
                 </b>
                 {isNineDigitDeviceId
-                  ? ` · 自动通过 E2EE P2P 隧道转发至对方 3389 端口${rdpModeLabel ? `（${rdpModeLabel}）` : ''}`
+                  ? `${t('rdp.viaDeviceTunnel')}${rdpModeLabel ? ` (${rdpModeLabel})` : ''}`
                   : activeSession
-                    ? ' · 将自动经由当前 E2EE P2P 多路隧道转发'
+                    ? t('rdp.viaSession')
                     : ''}
               </p>
-              <Field label="连接引擎">
+              <Field label={t('rdp.engine')}>
                 <Segmented<'ironrdp' | 'native'>
-                  label="连接引擎"
+                  label={t('rdp.engine')}
                   value={rdpEngine}
                   onChange={setRdpEngine}
                   options={[
-                    ['ironrdp', '内置 IronRDP (wgpu 渲染)'],
-                    ['native', '系统原生 (.rdp 隧道)'],
+                    ['ironrdp', t('rdp.engineIron')],
+                    ['native', t('rdp.engineNative')],
                   ]}
                 />
               </Field>
               {isNineDigitDeviceId && (
-                <Field label="对方设备验证码 / 访问密码（同账号免密可留空）">
+                <Field label={t('rdp.peerCode')}>
                   <PasswordInput
                     value={rdpAccessCode}
                     onChange={setRdpAccessCode}
-                    label="对方设备验证码"
+                    label={t('rdp.peerCodeShort')}
                     toggleLabel={t('common.show')}
                   />
                 </Field>
               )}
               <div className="form-grid">
-                <Field label="用户名">
+                <Field label={t('common.username')}>
                   <input
                     className="inp"
                     value={rdpUser}
@@ -379,7 +386,7 @@ export function App({ platform }: { platform: Platform }) {
                     spellCheck={false}
                   />
                 </Field>
-                <Field label="域 (可选)">
+                <Field label={t('rdp.domain')}>
                   <input
                     className="inp"
                     value={rdpDomain}
@@ -390,11 +397,11 @@ export function App({ platform }: { platform: Platform }) {
                 </Field>
               </div>
               {rdpEngine === 'ironrdp' && (
-                <Field label="登录密码 (CredSSP / NTLMv2)">
+                <Field label={t('rdp.loginPassword')}>
                   <PasswordInput
                     value={rdpPassword}
                     onChange={setRdpPassword}
-                    label="登录密码"
+                    label={t('rdp.loginPasswordShort')}
                     toggleLabel={t('common.show')}
                     autoFocus
                     onEnter={() =>
@@ -411,7 +418,7 @@ export function App({ platform }: { platform: Platform }) {
                 </Field>
               )}
               {pendingRdp.error && (
-                <p style={{ margin: 0, color: 'var(--danger, #e5484d)', fontSize: '0.86rem' }}>
+                <p className="err" role="alert" style={{ margin: 0 }}>
                   {pendingRdp.error}
                 </p>
               )}

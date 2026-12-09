@@ -256,7 +256,7 @@ export function FileTransferView({
           <div className="pacer-stats">
             {activeSession && (
               <Pill tone="accent" dot={false}>
-                {isSftpMode ? 'russh-sftp 加密子系统' : 'Bulk-UDP 双平面通道'}
+                {isSftpMode ? t('transfers.sftpChannel') : t('transfers.udpChannel')}
               </Pill>
             )}
             {snapshot && !isSftpMode && (
@@ -284,7 +284,7 @@ export function FileTransferView({
                 }
               >
                 <Icon name="folderOpen" />
-                <span>独立窗口打开</span>
+                <span>{t('common.openInWindow')}</span>
               </button>
             )}
           </div>
@@ -434,7 +434,7 @@ export function FileTransferView({
               <EmptyState
                 icon="monitor"
                 title={t('transfers.remote.emptyTitle')}
-                desc="可建立 P2P 双平面远程连接，或直接使用下方纯 Rust russh-sftp 连接远程主机"
+                desc={t('transfers.sftpDesc')}
                 action={
                   <button
                     type="button"
@@ -454,7 +454,7 @@ export function FileTransferView({
                   alignItems: 'end',
                 }}
               >
-                <Field label="SFTP 主机">
+                <Field label={t('transfers.sftpHost')}>
                   <input
                     className="inp mono"
                     value={sftpHost}
@@ -463,7 +463,7 @@ export function FileTransferView({
                     spellCheck={false}
                   />
                 </Field>
-                <Field label="端口">
+                <Field label={t('common.port')}>
                   <input
                     className="inp mono"
                     value={sftpPort}
@@ -471,7 +471,7 @@ export function FileTransferView({
                     placeholder="22"
                   />
                 </Field>
-                <Field label="用户名">
+                <Field label={t('common.username')}>
                   <input
                     className="inp"
                     value={sftpUser}
@@ -480,11 +480,11 @@ export function FileTransferView({
                     spellCheck={false}
                   />
                 </Field>
-                <Field label="密码">
+                <Field label={t('common.password')}>
                   <PasswordInput
                     value={sftpPassword}
                     onChange={setSftpPassword}
-                    label="密码"
+                    label={t('common.password')}
                     toggleLabel={t('common.show')}
                   />
                 </Field>
@@ -508,7 +508,7 @@ export function FileTransferView({
                         sessionId: sid,
                         targetId: `${sftpUser.trim() || 'root'}@${sftpHost.trim()}:${Number(sftpPort) || 22}`,
                       });
-                      notify('已建立 russh-sftp 安全文件传输会话', 'success');
+                      notify(t('transfers.sftpConnected'), 'success');
                     } catch (err) {
                       notify(String(err), 'error');
                     } finally {
@@ -517,7 +517,7 @@ export function FileTransferView({
                   }}
                 >
                   <Icon name="lock" />
-                  <span>{sftpConnecting ? '连接中...' : '连接 SFTP'}</span>
+                  <span>{sftpConnecting ? t('common.connecting') : t('transfers.sftpConnect')}</span>
                 </button>
               </div>
             </div>

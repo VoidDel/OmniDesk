@@ -1,6 +1,7 @@
 import { formatDeviceId } from '@omnidesk/ui-shared';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useEffect, useState } from 'react';
+import { Trans, useTranslation } from 'react-i18next';
 
 import { Icon } from '../../components/Icon';
 import { api, type ControlledMonitorSnapshot } from '../../lib/api';
@@ -10,6 +11,7 @@ import { api, type ControlledMonitorSnapshot } from '../../lib/api';
  * ensuring the controlled host user always sees active remote sessions with a one-click Disconnect button.
  */
 export function ControlledBannerView() {
+  const { t } = useTranslation();
   const [snap, setSnap] = useState<ControlledMonitorSnapshot | null>(null);
 
   useEffect(() => {
@@ -47,15 +49,18 @@ export function ControlledBannerView() {
             width: 8,
             height: 8,
             borderRadius: '50%',
-            background: '#22c55e',
-            boxShadow: '0 0 8px #22c55e',
+            background: 'var(--success)',
+            boxShadow: '0 0 8px var(--success)',
             flexShrink: 0,
           }}
         />
         <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
           {first
-            ? `正在被 ${formatDeviceId(first.peerDeviceId)} 远程控制${count > 1 ? ` (+${count - 1})` : ''}`
-            : 'OmniDesk 远程控制监控中'}
+            ? t('banner.controlledBy', {
+                id: formatDeviceId(first.peerDeviceId),
+                more: count > 1 ? ` (+${count - 1})` : '',
+              })
+            : t('banner.idle')}
         </span>
       </div>
       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
@@ -66,7 +71,7 @@ export function ControlledBannerView() {
           onClick={() => void api.openConnectionManagerWindow()}
         >
           <Icon name="shield" />
-          <span>详情</span>
+          <span>{t('common.details')}</span>
         </button>
         <button
           type="button"
@@ -79,7 +84,7 @@ export function ControlledBannerView() {
           }}
         >
           <Icon name="x" />
-          <span>断开</span>
+          <span>{t('common.disconnect')}</span>
         </button>
       </div>
     </div>
@@ -90,6 +95,7 @@ export function ControlledBannerView() {
  * Always-on-top compact `.mini` incoming consent dialog (`windowMode=consent`, `doc/07 #13`).
  */
 export function IncomingConsentView() {
+  const { t } = useTranslation();
   const [snap, setSnap] = useState<ControlledMonitorSnapshot | null>(null);
   const [allowInput, setAllowInput] = useState(true);
   const [allowClipboard, setAllowClipboard] = useState(true);
@@ -122,32 +128,38 @@ export function IncomingConsentView() {
     <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 12, height: '100vh' }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
         <Icon name="shield" />
-        <strong style={{ fontSize: 15 }}>收到远程控制请求</strong>
+        <strong style={{ fontSize: 15 }}>{t('banner.requestTitle')}</strong>
       </div>
       <p style={{ margin: 0, fontSize: 13, opacity: 0.85 }}>
-        设备 <code className="mono">{pending ? formatDeviceId(pending.peerDeviceId) : '—'}</code> 请求接管当前桌面
-        {pending ? `（${pending.authMethod}）` : ''}。30 秒未确认将自动拒绝。
+        <Trans
+          i18nKey="banner.requestBody"
+          values={{
+            id: pending ? formatDeviceId(pending.peerDeviceId) : '—',
+            method: pending ? ` (${pending.authMethod})` : '',
+          }}
+          components={{ code: <code className="mono" /> }}
+        />
       </p>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 13 }}>
         <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <input type="checkbox" checked={allowInput} onChange={(e) => setAllowInput(e.target.checked)} />
-          <span>允许鼠标与键盘输入控制</span>
+          <span>{t('banner.allowInput')}</span>
         </label>
         <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <input type="checkbox" checked={allowClipboard} onChange={(e) => setAllowClipboard(e.target.checked)} />
-          <span>允许双向剪贴板同步</span>
+          <span>{t('banner.allowClipboard')}</span>
         </label>
         <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <input type="checkbox" checked={allowFiles} onChange={(e) => setAllowFiles(e.target.checked)} />
-          <span>允许远程文件传输</span>
+          <span>{t('banner.allowFiles')}</span>
         </label>
       </div>
       <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 'auto' }}>
         <button type="button" className="btn danger" onClick={() => void respond(false)}>
-          拒绝
+          {t('banner.deny')}
         </button>
         <button type="button" className="btn primary" disabled={!pending} onClick={() => void respond(true)}>
-          允许接入
+          {t('banner.accept')}
         </button>
       </div>
     </div>

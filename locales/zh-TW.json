@@ -2,7 +2,9 @@
   "app": {
     "name": "OmniDesk",
     "ready": "已就緒",
-    "registering": "正在註冊"
+    "registering": "正在註冊",
+    "renderError": "視窗轉譯異常",
+    "initError": "視窗初始化失敗"
   },
   "shell": {
     "nav": {
@@ -11,7 +13,9 @@
       "terminals": "終端機",
       "transfers": "檔案傳輸",
       "network": "網路",
-      "settings": "設定"
+      "settings": "設定",
+      "discovery": "探索",
+      "monitor": "被控監控"
     },
     "settingsTabs": {
       "general": "一般",
@@ -57,7 +61,30 @@
     "on": "已開啟",
     "off": "已關閉",
     "remove": "移除",
-    "save": "儲存"
+    "save": "儲存",
+    "rename": "重新命名",
+    "renameNamed": "重新命名 {{name}}",
+    "saving": "儲存中…",
+    "favorite": "收藏到裝置頁",
+    "unfavorite": "取消收藏",
+    "unfavorited": "已取消收藏",
+    "favorited": "已收藏到「我的裝置 → 我的收藏」",
+    "online": "線上",
+    "offline": "離線",
+    "username": "使用者名稱",
+    "password": "密碼",
+    "port": "連接埠",
+    "details": "詳情",
+    "disconnect": "中斷",
+    "connecting": "連線中…",
+    "count": "共 {{count}} 台",
+    "openInWindow": "在獨立視窗開啟",
+    "reload": "重新載入",
+    "retry": "重試",
+    "closeWindow": "關閉視窗",
+    "inSession": "工作階段中",
+    "thisDevice": "本機",
+    "deviceId": "裝置 {{id}}"
   },
   "connect": {
     "mode": {
@@ -69,8 +96,30 @@
     "toast": {
       "ssh": "正在為 {{target}} 開啟終端機",
       "rdp": "正在建立至 {{target}} 的 RDP 通道",
-      "failed": "連線失敗：{{reason}}"
-    }
+      "failed": "連線失敗：{{reason}}",
+      "sessionWindow": "已開啟獨立遠端控制視窗 ({{target}}{{mode}})",
+      "sshWindow": "已開啟獨立 SSH 終端機視窗 ({{target}})",
+      "transferWindow": "已開啟獨立檔案傳輸視窗 ({{target}})",
+      "sshInvalid": "SSH 目標位址包含非法字元，已攔截",
+      "tunProxy": "偵測到 Mihomo/Clash 等 TUN 代理，跨公網時只能走中繼。可在代理規則中為 omnidesk-desktop.exe / omnidesk-service.exe 新增 PROCESS-NAME,…,DIRECT 以啟用直連打洞"
+    },
+    "route": {
+      "direct": "直連",
+      "relay": "中繼",
+      "followSettings": "跟隨設定（{{mode}}）",
+      "directOnly": "僅直連",
+      "relayOnly": "僅中繼",
+      "cloudRelay": "雲端中繼 (VIP)"
+    },
+    "proto": {
+      "desk": "OmniDesk 遠端控制",
+      "rdp": "RDP 遠端桌面",
+      "ssh": "SSH 終端機"
+    },
+    "withRoute": "{{name}}（按右鍵選擇直連/中繼）",
+    "neverUsed": "{{name}}（尚未連線過）",
+    "currentDevice": "目前本機裝置",
+    "protoTo": "{{proto}} 連線 {{name}}"
   },
   "home": {
     "local": {
@@ -83,7 +132,35 @@
       "rotateCode": "產生新驗證碼",
       "copyInvite": "複製邀請資訊",
       "inviteText": "使用 OmniDesk 連線到我的電腦 —— ID：{{id}}，驗證碼：{{code}}",
-      "codeHint": "每次工作階段結束後驗證碼會自動更換。"
+      "codeHint": "每次工作階段結束後驗證碼會自動更換。",
+      "blocked": "已禁止遠端控制",
+      "allowedSameAccount": "允許被控 · 同帳戶免密",
+      "allowedWithCode": "允許被控 · 需驗證碼",
+      "useFixedCode": "（請使用固定驗證碼）",
+      "inviteCopied": "已複製邀請資訊",
+      "codeMode": "驗證碼模式",
+      "codeModes": {
+        "temp_only": "臨時驗證碼",
+        "temp_and_fixed": "臨時 + 固定驗證碼",
+        "fixed_only": "僅固定驗證碼"
+      },
+      "rotation": "臨時驗證碼輪換週期",
+      "rotations": {
+        "after_session": "每次遠端後",
+        "hourly": "每小時",
+        "daily": "每天",
+        "manual": "關閉輪換"
+      },
+      "fixed": {
+        "edit": "修改固定驗證碼",
+        "set": "設定固定驗證碼",
+        "desc": "啟用固定驗證碼後，可隨時使用該密碼無人值守連線本機（至少 6 個字元）。",
+        "label": "固定驗證碼",
+        "confirm": "確認固定驗證碼",
+        "tooShort": "固定驗證碼至少需要 6 個字元",
+        "mismatch": "兩次輸入的固定驗證碼不一致",
+        "saved": "固定驗證碼已設定並生效"
+      }
     },
     "remote": {
       "title": "控制其他裝置",
@@ -93,7 +170,9 @@
       "accessCodePlaceholder": "對方 6 位驗證碼（已信任裝置可留空）",
       "connect": "連線",
       "mode": "連線方式",
-      "hint": "也支援 ssh://使用者@主機 與 rdp://主機。"
+      "hint": "也支援 ssh://使用者@主機 與 rdp://主機。",
+      "accessCodeOptional": "驗證碼（可留空）",
+      "otherProtocols": "其他協定"
     },
     "favorites": {
       "title": "常用裝置",
@@ -102,6 +181,16 @@
       "connectTo": "連線至 {{name}}",
       "emptyTitle": "尚無常用裝置",
       "emptyDesc": "在「裝置」頁為裝置加上星號，即可在此一鍵連線。"
+    },
+    "recent": {
+      "title": "連線記錄",
+      "desc": "最近連線過的裝置，點擊星號可加入「我的裝置 → 我的收藏」。",
+      "emptyTitle": "還沒有連線記錄",
+      "emptyDesc": "發起遠端控制、RDP 或 SSH 連線後，裝置會自動記錄在這裡。",
+      "remove": "移除記錄",
+      "removeNamed": "移除記錄 {{name}}",
+      "removed": "已移除連線記錄「{{name}}」",
+      "renameTitle": "重新命名裝置"
     }
   },
   "devices": {
@@ -159,7 +248,38 @@
       "removed": "已移除 {{name}}",
       "woken": "已向 {{mac}} 傳送喚醒訊號",
       "wakeFailed": "喚醒訊號傳送失敗：{{reason}}"
-    }
+    },
+    "account": {
+      "label": "使用者帳號",
+      "signedIn": "已登入 · 自動同步",
+      "servers": "自建伺服器 {{count}} 台",
+      "signedOut": "未登入 OmniDesk 帳號",
+      "console": "主控台",
+      "sync": "同步裝置",
+      "syncing": "同步中…",
+      "signOut": "登出",
+      "signIn": "登入 / 註冊",
+      "waitingBrowser": "等待瀏覽器登入…",
+      "syncedNone": "同步完成，目前帳號下暫無已綁定裝置",
+      "syncedMixed": "已同步：帳號裝置 {{account}} 台，手動新增 {{manual}} 台",
+      "synced": "已同步 {{count}} 台帳號裝置",
+      "unbind": "從帳號解除綁定裝置",
+      "removeNamed": "移除 {{name}}"
+    },
+    "mine": {
+      "title": "我的裝置",
+      "descSignedIn": "自動同步名下所有已綁定裝置與雲端儲存的常用裝置，狀態即時更新。",
+      "descSignedOut": "儲存在本機，未登入也可直接使用；登入後將自動同步帳號名下所有裝置。"
+    },
+    "favs": {
+      "title": "我的收藏",
+      "desc": "在首頁「連線記錄」、探索頁或上方「我的裝置」中點亮星號即可加入我的收藏。",
+      "emptyTitle": "還沒有收藏的裝置",
+      "emptyDesc": "點擊任意裝置右側的星號即可快速加入我的收藏。"
+    },
+    "vaultPassword": "存取密碼 / 驗證碼（選填，加密儲存於本機保險庫）",
+    "vaultPasswordPlaceholder": "留空則連線時手動輸入",
+    "renameTitle": "重新命名裝置"
   },
   "session": {
     "title": "遠端工作階段",
@@ -187,7 +307,98 @@
     "chatEmpty": "尚無訊息。",
     "chatPlaceholder": "輸入訊息",
     "send": "傳送",
-    "disconnect": "中斷連線"
+    "disconnect": "中斷連線",
+    "os": {
+      "console": "主控台",
+      "session": "工作階段",
+      "active": "作用中",
+      "connected": "已連線",
+      "disconnected": "已中斷",
+      "noUser": "無使用者",
+      "current": " · 目前",
+      "label": "工作階段"
+    },
+    "ended": "工作階段已結束",
+    "notice": {
+      "resNative": "已恢復跟隨被控端原生解析度",
+      "resRequested": "已請求調整解析度至 {{w}}×{{h}}",
+      "resFailed": "解析度調整請求失敗",
+      "qualitySet": "畫質模式已切換 ({{preset}})",
+      "qualityFailed": "畫質設定請求失敗",
+      "audioMuted": "遠端音訊已靜音 (Opus)",
+      "audioOn": "遠端音訊已開啟 (Opus 48kHz)",
+      "keyframe": "已請求重新整理關鍵影格",
+      "sent": "已傳送 {{label}}",
+      "clipboardEmpty": "本機剪貼簿為空",
+      "clipboardSynced": "已同步剪貼簿 ({{count}} 字元)",
+      "clipboardFailed": "無法讀取剪貼簿",
+      "shotSavedGpu": "已透過 wgpu 原生管線儲存遠端截圖",
+      "shotNoFrame": "截圖失敗：尚未收到首個畫面",
+      "shotSaved": "已儲存遠端截圖",
+      "autoFitOn": "已開啟視窗尺寸自適應解析度 (500ms 防抖)",
+      "codecSet": "已切換編碼器至 {{codec}}",
+      "viewOnlyOn": "已切換為唯讀觀看模式（禁止傳送鍵鼠輸入）",
+      "viewOnlyOff": "已恢復遠端鍵鼠控制",
+      "recStarted": "開始無重新編碼錄影：{{path}}",
+      "recSaved": "錄影已儲存：{{path}}",
+      "recStopped": "錄影已停止"
+    },
+    "hud": {
+      "edgeHint": "移至頂部邊緣顯示控制列 (F11 / Ctrl+Alt+F 結束全螢幕)",
+      "frame": " · 影格 {{ms}} ms",
+      "noCapture": "未擷取到桌面",
+      "resolution": "解析度",
+      "resNative": "跟隨被控端 (原生)",
+      "resWindow": "適配目前視窗 (HiDPI)",
+      "autoFitTitle": "視窗縮放後自動調整被控端解析度 (500ms 防抖)",
+      "autoFitOn": "自動適配：開",
+      "autoFit": "自動適配視窗",
+      "scale": "HiDPI 縮放",
+      "scaleHidpi": "HiDPI 適配 ({{x}}x)",
+      "scaleFit": "適應視窗",
+      "scalePct": "{{pct}}% 縮放",
+      "scale100": "100% (實體 1:1)",
+      "preset": "畫質檔位",
+      "presetBalanced": "均衡畫質 (60fps)",
+      "presetUltra": "極清銳化 (144fps/100M)",
+      "presetLowLatency": "低延遲模式 (120fps)",
+      "presetCustom": "自訂影格率/位元率",
+      "cad": "傳送 Ctrl+Alt+Del 組合鍵",
+      "keyframe": "強制重新整理關鍵影格",
+      "clipboard": "同步本機剪貼簿到遠端",
+      "screenshot": "擷取目前遠端畫面 (PNG)",
+      "unpinTitle": "取消固定頂列（自動隱藏）",
+      "pinTitle": "固定頂部控制列",
+      "pinned": "已固定",
+      "pin": "固定頂列",
+      "exitFsTitle": "結束全螢幕 (F11 / Ctrl+Alt+F)",
+      "enterFsTitle": "進入全螢幕 (F11 / Ctrl+Alt+F)",
+      "fsToggle": "全螢幕切換",
+      "exitFs": "結束全螢幕",
+      "fs": "全螢幕",
+      "viewOnlyTitle": "唯讀觀看模式（防止誤操作遠端桌面）",
+      "viewOnlyOn": "唯讀中",
+      "viewOnly": "唯讀",
+      "whiteboardTitle": "螢幕白板註解（關閉時自動清除）",
+      "whiteboardOn": "白板：開",
+      "whiteboard": "白板",
+      "recordTitle": "本機零重新編碼工作階段錄影 (.omrec)",
+      "recordStop": "● 停止錄影",
+      "record": "錄影",
+      "unmuteTitle": "取消靜音 (Opus 48kHz 音訊串流)",
+      "muteTitle": "靜音遠端音訊",
+      "audioOff": "音訊：關",
+      "audio": "Opus 音訊",
+      "openTransfer": "開啟獨立檔案傳輸視窗",
+      "openTerminal": "開啟遠端免連接埠 P2P 持久終端機視窗"
+    },
+    "status": {
+      "ended": "連線已中斷",
+      "waiting": "等待遠端畫面恢復…",
+      "syncing": "正在同步遠端桌面畫面…",
+      "encrypted": "已建立端對端加密連線 ({{id}})",
+      "retryFrame": "重新請求關鍵影格"
+    }
   },
   "terminal": {
     "title": "終端機",
@@ -195,7 +406,33 @@
     "connected": "執行中",
     "starting": "正在啟動…",
     "restart": "重新啟動",
-    "hint": "若要連線伺服器，可在頂部位址列輸入 ssh://使用者@主機。"
+    "hint": "若要連線伺服器，可在頂部位址列輸入 ssh://使用者@主機。",
+    "deviceHint": "{{id}} 是 OmniDesk 裝置號。點擊「建立 SSHv2 工作階段」會自動經 E2EE P2P 通道連線對方本機 {{port}} 連接埠，不用填 IP。",
+    "deviceHintSshd": "對方需要已開啟 SSH 服務。若只要免連接埠的遠端 Shell、不走 sshd，請先建立遠端控制，再開啟「P2P 遠端終端機」。",
+    "fillHint": "請在上方填寫 SSH 主機、認證憑證後點擊「建立 SSHv2 工作階段」...",
+    "connectingTo": "[正在連線 {{target}}...]",
+    "connectingViaP2p": "[正在經 P2P 通道連線 {{target}}...]",
+    "connectFailed": "[連線失敗] {{msg}}",
+    "titleP2p": "P2P 遠端免連接埠終端機 · {{id}}",
+    "titleSsh": "SSHv2 終端機 · {{target}}",
+    "descP2p": "無需目標開啟 22 連接埠 · E2EE P2P 加密直達被控端持久 Shell (1 MiB 環形回捲)",
+    "descSsh": "純 Rust russh SSHv2 用戶端 · 支援 TOFU 主機指紋固定、SFTP 多路複用與 P2P 內網穿透",
+    "mode": "終端機模式",
+    "noP2p": "目前沒有作用中的 P2P 遠端工作階段，請先建立遠端控制或使用 SSHv2 直連",
+    "modeLocal": "本機終端機",
+    "modeP2p": "P2P 遠端終端機",
+    "failed": "連線失敗",
+    "pending": "待連線",
+    "sftp": "SFTP 檔案管理",
+    "host": "SSH 主機",
+    "hostPlaceholder": "裝置號 / IP / 網域",
+    "auth": "驗證方式",
+    "authPassword": "密碼",
+    "authKey": "私鑰",
+    "keyPem": "OpenSSH 私鑰 PEM",
+    "sshPassword": "SSH 密碼",
+    "p2pTunnel": "P2P 通道",
+    "startSsh": "建立 SSHv2 工作階段"
   },
   "transfers": {
     "speed": {
@@ -241,7 +478,13 @@
       "pulling": "正在下載 {{name}}",
       "pulled": "已下載 {{name}}",
       "failed": "傳輸失敗：{{reason}}"
-    }
+    },
+    "sftpChannel": "russh-sftp 加密子系統",
+    "udpChannel": "Bulk-UDP 雙平面通道",
+    "sftpDesc": "可建立 P2P 雙平面遠端連線，或直接使用下方純 Rust russh-sftp 連線遠端主機",
+    "sftpHost": "SFTP 主機",
+    "sftpConnect": "連線 SFTP",
+    "sftpConnected": "已建立 russh-sftp 安全檔案傳輸工作階段"
   },
   "network": {
     "tabs": {
@@ -338,7 +581,14 @@
     },
     "toast": {
       "netmapSynced": "伺服器清單已更新（版本 {{rev}}，共 {{count}} 台）"
-    }
+    },
+    "servers": {
+      "title": "自建伺服器",
+      "desc": "已在主控台建立並同步到目前帳號的私有中繼伺服器。",
+      "relayOn": "中繼已開啟 ({{mbps}} Mbps)",
+      "relayOff": "中繼已關閉"
+    },
+    "nodesManaged": "所有公有與私有伺服器節點均由 Console ({{url}}) 統一設定並自動下發，目前已同步 {{count}} 個節點。"
   },
   "settings": {
     "general": {
@@ -411,6 +661,13 @@
         "mac": "macOS",
         "linux": "Linux"
       }
+    },
+    "access": {
+      "allowIncoming": "允許本機被遠端控制",
+      "allowIncomingDesc": "關閉後，任何裝置（包括同一帳戶下的裝置）均無法遠端控制本機。",
+      "sameAccount": "同帳戶裝置免密直連",
+      "sameAccountOn": "已登入生效。同一 OmniDesk 帳戶下的裝置可直接連線本機，無需輸入驗證碼；關閉後同帳戶也需輸入驗證碼。",
+      "sameAccountOff": "需登入 OmniDesk 帳號後生效。未登入時僅使用預設一般節點且連線需驗證，登入後同一帳戶下的裝置可直接免密控制。"
     }
   },
   "audit": {
@@ -422,6 +679,129 @@
       "privacy_mode_changed": "隱私螢幕狀態變更",
       "wake_on_lan_sent": "已傳送喚醒訊號",
       "file_transfer_completed": "檔案傳輸完成"
+    }
+  },
+  "auth": {
+    "title": "遠端存取安全驗證",
+    "submit": "驗證並連線",
+    "submitting": "驗證並連線中…",
+    "prompt": "正在連線裝置 <b>{{id}}</b>，請輸入該裝置的一次性驗證碼或無人值守存取密碼：",
+    "codeLabel": "驗證碼 / 存取密碼",
+    "emptyCode": "請輸入對方裝置的驗證碼或存取密碼",
+    "wrongCode": "驗證碼或存取密碼錯誤",
+    "controlDisabled": "對方裝置已禁止遠端控制"
+  },
+  "rdp": {
+    "title": "RDP 遠端桌面連線 (IronRDP / P2P 通道)",
+    "submit": "啟動 RDP 連線",
+    "submitting": "正在建立 RDP 工作階段…",
+    "targetDevice": "目標裝置：",
+    "targetHost": "目標主機：",
+    "viaDeviceTunnel": " · 自動透過 E2EE P2P 通道轉送至對方 3389 連接埠",
+    "viaSession": " · 將自動經由目前 E2EE P2P 多路通道轉送",
+    "engine": "連線引擎",
+    "engineIron": "內建 IronRDP (wgpu 轉譯)",
+    "engineNative": "系統原生 (.rdp 通道)",
+    "peerCode": "對方裝置驗證碼 / 存取密碼（同帳號免密可留空）",
+    "peerCodeShort": "對方裝置驗證碼",
+    "domain": "網域（選填）",
+    "loginPassword": "登入密碼 (CredSSP / NTLMv2)",
+    "loginPasswordShort": "登入密碼",
+    "started": "RDP 工作階段已啟動：{{info}}"
+  },
+  "account": {
+    "idleSignedOut": "已連續 7 天未使用，帳號已自動登出",
+    "sessionExpiredSignedOut": "連續 7 天未使用或登入工作階段已失效，已自動登出，請重新登入",
+    "browserOpened": "已在瀏覽器開啟 OmniDesk 主控台，登入或註冊後將自動回傳登入狀態",
+    "stateMismatch": "登入授權校驗失敗（state 不相符），請重新點擊登入",
+    "welcome": "歡迎回來，{{name}}",
+    "browserFailed": "完成瀏覽器登入失敗",
+    "notSignedIn": "未登入帳號",
+    "expired": "帳號登入已過期，請在「我的裝置」重新登入",
+    "devicesSynced": "裝置清單已同步"
+  },
+  "discovery": {
+    "search": "搜尋區域網路主機名稱、裝置 ID 或 IP",
+    "searchLabel": "搜尋區域網路裝置",
+    "rescan": "重新掃描",
+    "scanning": "掃描中…",
+    "favorited": "已將「{{name}}」加入裝置收藏列",
+    "unfavorited": "已取消收藏「{{name}}」",
+    "connectVia": "{{proto}} 連線 {{name}}"
+  },
+  "banner": {
+    "controlledBy": "正在被 {{id}} 遠端控制{{more}}",
+    "idle": "OmniDesk 遠端控制監控中",
+    "requestTitle": "收到遠端控制請求",
+    "requestBody": "裝置 <code>{{id}}</code> 請求接管目前桌面{{method}}。30 秒未確認將自動拒絕。",
+    "allowInput": "允許滑鼠與鍵盤輸入控制",
+    "allowClipboard": "允許雙向剪貼簿同步",
+    "allowFiles": "允許遠端檔案傳輸",
+    "deny": "拒絕",
+    "accept": "允許接入"
+  },
+  "monitor": {
+    "elapsed": {
+      "h": "{{h}} 小時 {{m}} 分",
+      "m": "{{m}} 分 {{s}} 秒",
+      "s": "{{s}} 秒"
+    },
+    "event": {
+      "blocked": "已攔截",
+      "privacy": "隱私螢幕",
+      "transfer": "檔案傳輸",
+      "disconnected": "已中斷",
+      "connected": "已接入",
+      "other": "安全記錄"
+    },
+    "toast": {
+      "disconnectedOne": "已中斷裝置 {{id}} 的控制連線",
+      "disconnectedAll": "已中斷全部 {{count}} 個作用中連線",
+      "sshClosed": "已關閉終端機工作階段 ({{target}})"
+    },
+    "hero": {
+      "label": "本機被控狀態",
+      "off": "已關閉遠端被控",
+      "active": "正在被遠端控制",
+      "idle": "本機處於安全待機狀態",
+      "pillBlocked": "禁止接入",
+      "pillActive": "{{count}} 台裝置連線中",
+      "pillIdle": "暫無裝置接入",
+      "descOff": "外部裝置目前無法遠端控制這台電腦，重新開啟右側開關即可恢復。",
+      "descActive": "下方可檢視目前控制裝置，點擊「全部中斷」可立即終止所有連線。",
+      "descIdle": "當有裝置遠端連線本機時，此處與螢幕邊緣都會即時提醒，可隨時一鍵中斷。",
+      "allow": "允許被遠端控制",
+      "disconnectAll": "全部中斷"
+    },
+    "current": {
+      "title": "目前連線",
+      "desc": "正在控制這台電腦的裝置，點擊右側按鈕可隨時中斷。",
+      "count": "{{count}} 台控制中",
+      "emptyTitle": "目前沒有裝置正在控制本機",
+      "emptyDesc": "有裝置接入時，這裡會即時顯示對方裝置 ID、連線時長與一鍵中斷按鈕。",
+      "sub": "已連線 {{elapsed}} · 延遲 {{rtt}} ms",
+      "input": "鍵鼠控制"
+    },
+    "transfers": {
+      "title": "正在傳輸的檔案 ({{count}})",
+      "desc": "目前或最近透過遠端工作階段進行的本機檔案收發記錄。",
+      "upload": "傳送到對方",
+      "download": "接收到本機",
+      "preparing": "準備中",
+      "completed": "已完成",
+      "failed": "失敗",
+      "running": "傳輸中"
+    },
+    "ssh": {
+      "title": "作用中終端機工作階段 ({{count}})",
+      "desc": "目前正在執行的遠端終端機工作階段。",
+      "running": "已執行 {{elapsed}}"
+    },
+    "history": {
+      "title": "最近被控記錄",
+      "desc": "記錄最近接入、中斷或被攔截的遠端請求。",
+      "emptyTitle": "暫無被控記錄",
+      "emptyDesc": "有裝置連線或嘗試存取本機時，記錄會顯示在這裡。"
     }
   }
 }

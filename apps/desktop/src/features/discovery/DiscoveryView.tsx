@@ -76,7 +76,10 @@ export function DiscoveryView() {
         });
     setVaultEntries(updated);
     const nowFav = existing ? !existing.favorite : true;
-    notify(nowFav ? `已将「${peer.hostname}」加入设备收藏栏` : `已取消收藏「${peer.hostname}」`, 'success');
+    notify(
+      t(nowFav ? 'discovery.favorited' : 'discovery.unfavorited', { name: peer.hostname }),
+      'success',
+    );
     if (accountToken) void syncCloudVault({ silent: true, pushLocal: true });
   };
 
@@ -98,14 +101,14 @@ export function DiscoveryView() {
             type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索局域网主机名、设备 ID 或 IP"
-            aria-label="搜索局域网设备"
+            placeholder={t('discovery.search')}
+            aria-label={t('discovery.searchLabel')}
           />
         </label>
         <span className="spacer" />
         <button type="button" className="btn" disabled={refreshing} onClick={() => void refreshPeers(true)}>
           <Icon name="refresh" />
-          <span>{refreshing ? '扫描中…' : '刷新扫描'}</span>
+          <span>{refreshing ? t('discovery.scanning') : t('discovery.rescan')}</span>
         </button>
         <button type="button" className="btn primary" onClick={() => setWolOpen(true)}>
           <Icon name="power" />
@@ -117,7 +120,7 @@ export function DiscoveryView() {
         icon="radar"
         title={t('devices.lan.title')}
         desc={t('devices.lan.desc')}
-        actions={<Pill tone="accent" dot={false}>共 {visiblePeers.length} 台</Pill>}
+        actions={<Pill tone="accent" dot={false}>{t('common.count', { count: visiblePeers.length })}</Pill>}
         list
       >
         {visiblePeers.length === 0 ? (
@@ -147,8 +150,8 @@ export function DiscoveryView() {
                         type="button"
                         className={`iconbtn${isFav ? ' on' : ''}`}
                         aria-pressed={isFav}
-                        title={isFav ? '取消收藏' : '收藏到设备页'}
-                        aria-label={isFav ? '取消收藏' : '收藏到设备页'}
+                        title={isFav ? t('common.unfavorite') : t('common.favorite')}
+                        aria-label={isFav ? t('common.unfavorite') : t('common.favorite')}
                         onClick={() => void toggleFavoritePeer(p)}
                       >
                         <Icon name="star" />
@@ -167,8 +170,8 @@ export function DiscoveryView() {
                       <button
                         type="button"
                         className="iconbtn"
-                        title="RDP 远程桌面"
-                        aria-label={`RDP 连接 ${p.hostname}`}
+                        title={t('connect.proto.rdp')}
+                        aria-label={t('discovery.connectVia', { proto: 'RDP', name: p.hostname })}
                         onClick={() => void connectTo(`rdp://${ip}`)}
                       >
                         <Icon name={PROTOCOL_ICON.rdp} />
@@ -176,8 +179,8 @@ export function DiscoveryView() {
                       <button
                         type="button"
                         className="iconbtn"
-                        title="SSH 终端"
-                        aria-label={`SSH 连接 ${p.hostname}`}
+                        title={t('connect.proto.ssh')}
+                        aria-label={t('discovery.connectVia', { proto: 'SSH', name: p.hostname })}
                         onClick={() => void connectTo(`ssh://${ip}`)}
                       >
                         <Icon name={PROTOCOL_ICON.ssh} />
@@ -197,7 +200,7 @@ export function DiscoveryView() {
 
       {wolOpen && (
         <Modal
-          title={t('devices.wolDialog.title')}
+          title={t('devices.wol.title')}
           onClose={() => setWolOpen(false)}
           closeLabel={t('common.close')}
           width={420}
@@ -216,12 +219,12 @@ export function DiscoveryView() {
                 }}
               >
                 <Icon name="power" />
-                <span>{t('devices.wolDialog.send')}</span>
+                <span>{t('devices.wol.send')}</span>
               </button>
             </>
           }
         >
-          <Field label={t('devices.wolDialog.mac')} htmlFor="wol-mac">
+          <Field label={t('devices.wol.mac')} htmlFor="wol-mac">
             <input
               id="wol-mac"
               className="inp mono"
@@ -232,7 +235,7 @@ export function DiscoveryView() {
               autoFocus
             />
           </Field>
-          <Field label={t('devices.wolDialog.broadcast')} htmlFor="wol-addr">
+          <Field label={t('devices.wol.broadcast')} htmlFor="wol-addr">
             <input
               id="wol-addr"
               className="inp mono"

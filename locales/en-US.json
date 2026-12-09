@@ -2,7 +2,9 @@
   "app": {
     "name": "OmniDesk",
     "ready": "Ready",
-    "registering": "Registering"
+    "registering": "Registering",
+    "renderError": "Something went wrong in this window",
+    "initError": "This window failed to start"
   },
   "shell": {
     "nav": {
@@ -11,7 +13,9 @@
       "terminals": "Terminal",
       "transfers": "File Transfer",
       "network": "Network",
-      "settings": "Settings"
+      "settings": "Settings",
+      "discovery": "Discover",
+      "monitor": "Incoming"
     },
     "settingsTabs": {
       "general": "General",
@@ -57,7 +61,30 @@
     "on": "On",
     "off": "Off",
     "remove": "Remove",
-    "save": "Save"
+    "save": "Save",
+    "rename": "Rename",
+    "renameNamed": "Rename {{name}}",
+    "saving": "Saving…",
+    "favorite": "Add to favorites",
+    "unfavorite": "Remove from favorites",
+    "unfavorited": "Removed from favorites",
+    "favorited": "Added to My Devices → Favorites",
+    "online": "Online",
+    "offline": "Offline",
+    "username": "Username",
+    "password": "Password",
+    "port": "Port",
+    "details": "Details",
+    "disconnect": "Disconnect",
+    "connecting": "Connecting…",
+    "count": "{{count}} total",
+    "openInWindow": "Open in new window",
+    "reload": "Reload",
+    "retry": "Retry",
+    "closeWindow": "Close window",
+    "inSession": "In session",
+    "thisDevice": "This device",
+    "deviceId": "Device {{id}}"
   },
   "connect": {
     "mode": {
@@ -69,8 +96,30 @@
     "toast": {
       "ssh": "Opening a terminal for {{target}}",
       "rdp": "Opening an RDP tunnel to {{target}}",
-      "failed": "Couldn't connect: {{reason}}"
-    }
+      "failed": "Couldn't connect: {{reason}}",
+      "sessionWindow": "Opened remote control window ({{target}}{{mode}})",
+      "sshWindow": "Opened SSH terminal window ({{target}})",
+      "transferWindow": "Opened file transfer window ({{target}})",
+      "sshInvalid": "The SSH target contains invalid characters and was blocked",
+      "tunProxy": "A TUN proxy such as Mihomo/Clash was detected, so connections across the internet can only use relay. Add PROCESS-NAME,…,DIRECT rules for omnidesk-desktop.exe / omnidesk-service.exe to allow direct hole punching."
+    },
+    "route": {
+      "direct": "Direct",
+      "relay": "Relay",
+      "followSettings": "Use setting ({{mode}})",
+      "directOnly": "direct only",
+      "relayOnly": "relay only",
+      "cloudRelay": "Cloud relay (VIP)"
+    },
+    "proto": {
+      "desk": "OmniDesk remote control",
+      "rdp": "RDP remote desktop",
+      "ssh": "SSH terminal"
+    },
+    "withRoute": "{{name}} (right-click to choose direct or relay)",
+    "neverUsed": "{{name}} (not used yet)",
+    "currentDevice": "This is the current device",
+    "protoTo": "{{proto}} to {{name}}"
   },
   "home": {
     "local": {
@@ -83,7 +132,35 @@
       "rotateCode": "Generate a new code",
       "copyInvite": "Copy invitation",
       "inviteText": "Connect to my computer with OmniDesk — ID: {{id}}, code: {{code}}",
-      "codeHint": "The code changes after each session."
+      "codeHint": "The code changes after each session.",
+      "blocked": "Remote control disabled",
+      "allowedSameAccount": "Accepting · same account without code",
+      "allowedWithCode": "Accepting · code required",
+      "useFixedCode": "(use the fixed code)",
+      "inviteCopied": "Invitation copied",
+      "codeMode": "Code mode",
+      "codeModes": {
+        "temp_only": "One-time code",
+        "temp_and_fixed": "One-time + fixed code",
+        "fixed_only": "Fixed code only"
+      },
+      "rotation": "One-time code rotation",
+      "rotations": {
+        "after_session": "After each session",
+        "hourly": "Hourly",
+        "daily": "Daily",
+        "manual": "Never"
+      },
+      "fixed": {
+        "edit": "Change fixed code",
+        "set": "Set fixed code",
+        "desc": "With a fixed code you can connect to this computer unattended at any time. At least 6 characters.",
+        "label": "Fixed code",
+        "confirm": "Confirm fixed code",
+        "tooShort": "The fixed code needs at least 6 characters",
+        "mismatch": "The two codes do not match",
+        "saved": "Fixed code saved and active"
+      }
     },
     "remote": {
       "title": "Control another device",
@@ -93,7 +170,9 @@
       "accessCodePlaceholder": "6-character code (optional if trusted)",
       "connect": "Connect",
       "mode": "Route",
-      "hint": "Also accepts ssh://user@host and rdp://host."
+      "hint": "Also accepts ssh://user@host and rdp://host.",
+      "accessCodeOptional": "Code (optional)",
+      "otherProtocols": "Other protocols"
     },
     "favorites": {
       "title": "Favorites",
@@ -102,6 +181,16 @@
       "connectTo": "Connect to {{name}}",
       "emptyTitle": "No favorites yet",
       "emptyDesc": "Star a device on the Devices page to reach it here in one click."
+    },
+    "recent": {
+      "title": "Recent connections",
+      "desc": "Devices you connected to recently. Star one to add it to My Devices → Favorites.",
+      "emptyTitle": "No connections yet",
+      "emptyDesc": "Devices appear here after you start a remote control, RDP or SSH connection.",
+      "remove": "Remove from history",
+      "removeNamed": "Remove {{name}} from history",
+      "removed": "Removed “{{name}}” from history",
+      "renameTitle": "Rename device"
     }
   },
   "devices": {
@@ -159,7 +248,38 @@
       "removed": "Removed {{name}}",
       "woken": "Wake-up signal sent to {{mac}}",
       "wakeFailed": "Couldn't send the wake-up signal: {{reason}}"
-    }
+    },
+    "account": {
+      "label": "User account",
+      "signedIn": "Signed in · auto sync",
+      "servers": "{{count}} self-hosted servers",
+      "signedOut": "Not signed in to OmniDesk",
+      "console": "Console",
+      "sync": "Sync devices",
+      "syncing": "Syncing…",
+      "signOut": "Sign out",
+      "signIn": "Sign in / Sign up",
+      "waitingBrowser": "Waiting for browser sign-in…",
+      "syncedNone": "Sync complete. No devices are bound to this account yet.",
+      "syncedMixed": "Synced {{account}} account devices and {{manual}} added manually",
+      "synced": "Synced {{count}} account devices",
+      "unbind": "Remove device from account",
+      "removeNamed": "Remove {{name}}"
+    },
+    "mine": {
+      "title": "My devices",
+      "descSignedIn": "All devices bound to your account plus the ones saved in the cloud, with live status.",
+      "descSignedOut": "Saved on this computer and usable without signing in. Sign in to sync every device on your account."
+    },
+    "favs": {
+      "title": "Favorites",
+      "desc": "Star a device in Recent connections, Discover, or My devices above to add it here.",
+      "emptyTitle": "No favorites yet",
+      "emptyDesc": "Click the star next to any device to add it."
+    },
+    "vaultPassword": "Access password / code (optional, encrypted in the local vault)",
+    "vaultPasswordPlaceholder": "Leave blank to enter it when connecting",
+    "renameTitle": "Rename device"
   },
   "session": {
     "title": "Remote session",
@@ -187,7 +307,98 @@
     "chatEmpty": "No messages yet.",
     "chatPlaceholder": "Type a message",
     "send": "Send",
-    "disconnect": "Disconnect"
+    "disconnect": "Disconnect",
+    "os": {
+      "console": "Console",
+      "session": "Session",
+      "active": "Active",
+      "connected": "Connected",
+      "disconnected": "Disconnected",
+      "noUser": "No user",
+      "current": " · current",
+      "label": "Session"
+    },
+    "ended": "Session ended",
+    "notice": {
+      "resNative": "Following the host's native resolution again",
+      "resRequested": "Requested resolution {{w}}×{{h}}",
+      "resFailed": "Resolution change failed",
+      "qualitySet": "Quality mode changed ({{preset}})",
+      "qualityFailed": "Quality change failed",
+      "audioMuted": "Remote audio muted (Opus)",
+      "audioOn": "Remote audio on (Opus 48 kHz)",
+      "keyframe": "Requested a new keyframe",
+      "sent": "Sent {{label}}",
+      "clipboardEmpty": "Local clipboard is empty",
+      "clipboardSynced": "Clipboard synced ({{count}} characters)",
+      "clipboardFailed": "Couldn't read the clipboard",
+      "shotSavedGpu": "Screenshot saved via the native wgpu pipeline",
+      "shotNoFrame": "Screenshot failed: no frame received yet",
+      "shotSaved": "Screenshot saved",
+      "autoFitOn": "Resolution now follows the window size (500 ms debounce)",
+      "codecSet": "Encoder switched to {{codec}}",
+      "viewOnlyOn": "View-only: keyboard and mouse input is not sent",
+      "viewOnlyOff": "Remote keyboard and mouse control restored",
+      "recStarted": "Recording without re-encoding: {{path}}",
+      "recSaved": "Recording saved: {{path}}",
+      "recStopped": "Recording stopped"
+    },
+    "hud": {
+      "edgeHint": "Move to the top edge to show the toolbar (F11 / Ctrl+Alt+F leaves full screen)",
+      "frame": " · frame {{ms}} ms",
+      "noCapture": "Desktop not captured",
+      "resolution": "Resolution",
+      "resNative": "Host native",
+      "resWindow": "Fit this window (HiDPI)",
+      "autoFitTitle": "Adjust the host resolution when this window is resized (500 ms debounce)",
+      "autoFitOn": "Auto fit: on",
+      "autoFit": "Auto fit window",
+      "scale": "HiDPI scaling",
+      "scaleHidpi": "HiDPI ({{x}}x)",
+      "scaleFit": "Fit window",
+      "scalePct": "{{pct}}%",
+      "scale100": "100% (1:1 pixels)",
+      "preset": "Quality preset",
+      "presetBalanced": "Balanced (60 fps)",
+      "presetUltra": "Ultra sharp (144 fps / 100 M)",
+      "presetLowLatency": "Low latency (120 fps)",
+      "presetCustom": "Custom fps / bitrate",
+      "cad": "Send Ctrl+Alt+Del",
+      "keyframe": "Force a new keyframe",
+      "clipboard": "Send local clipboard to remote",
+      "screenshot": "Capture the remote screen (PNG)",
+      "unpinTitle": "Unpin toolbar (auto-hide)",
+      "pinTitle": "Pin toolbar",
+      "pinned": "Pinned",
+      "pin": "Pin bar",
+      "exitFsTitle": "Exit full screen (F11 / Ctrl+Alt+F)",
+      "enterFsTitle": "Full screen (F11 / Ctrl+Alt+F)",
+      "fsToggle": "Toggle full screen",
+      "exitFs": "Exit full screen",
+      "fs": "Full screen",
+      "viewOnlyTitle": "View only (prevents accidental input)",
+      "viewOnlyOn": "View only",
+      "viewOnly": "View only",
+      "whiteboardTitle": "Screen annotations (cleared when turned off)",
+      "whiteboardOn": "Whiteboard: on",
+      "whiteboard": "Whiteboard",
+      "recordTitle": "Record this session locally without re-encoding (.omrec)",
+      "recordStop": "● Stop recording",
+      "record": "Record",
+      "unmuteTitle": "Unmute (Opus 48 kHz audio)",
+      "muteTitle": "Mute remote audio",
+      "audioOff": "Audio: off",
+      "audio": "Opus audio",
+      "openTransfer": "Open file transfer window",
+      "openTerminal": "Open a P2P terminal on the remote (no open port needed)"
+    },
+    "status": {
+      "ended": "Disconnected",
+      "waiting": "Waiting for the remote screen…",
+      "syncing": "Syncing the remote desktop…",
+      "encrypted": "End-to-end encrypted connection to {{id}}",
+      "retryFrame": "Request keyframe again"
+    }
   },
   "terminal": {
     "title": "Terminal",
@@ -195,7 +406,33 @@
     "connected": "Running",
     "starting": "Starting…",
     "restart": "Restart",
-    "hint": "To connect to a server, use ssh://user@host in the address bar."
+    "hint": "To connect to a server, use ssh://user@host in the address bar.",
+    "deviceHint": "{{id}} is an OmniDesk device ID. “Start SSHv2 session” connects to its local port {{port}} through an E2EE P2P tunnel, no IP needed.",
+    "deviceHintSshd": "The other device must run an SSH server. For a remote shell without sshd or open ports, start remote control first, then open the P2P remote terminal.",
+    "fillHint": "Fill in the SSH host and credentials above, then click “Start SSHv2 session”…",
+    "connectingTo": "[Connecting to {{target}}…]",
+    "connectingViaP2p": "[Connecting to {{target}} through the P2P tunnel…]",
+    "connectFailed": "[Connection failed] {{msg}}",
+    "titleP2p": "P2P remote terminal · {{id}}",
+    "titleSsh": "SSHv2 terminal · {{target}}",
+    "descP2p": "No open port 22 needed · E2EE P2P straight to a persistent shell on the host (1 MiB scrollback)",
+    "descSsh": "Pure-Rust russh SSHv2 client · TOFU host key pinning, SFTP multiplexing and P2P NAT traversal",
+    "mode": "Terminal mode",
+    "noP2p": "No active P2P remote session. Start remote control first, or use SSHv2 directly.",
+    "modeLocal": "Local terminal",
+    "modeP2p": "P2P remote terminal",
+    "failed": "Connection failed",
+    "pending": "Not connected",
+    "sftp": "SFTP files",
+    "host": "SSH host",
+    "hostPlaceholder": "Device ID / IP / domain",
+    "auth": "Authentication",
+    "authPassword": "Password",
+    "authKey": "Private key",
+    "keyPem": "OpenSSH private key (PEM)",
+    "sshPassword": "SSH password",
+    "p2pTunnel": "P2P tunnel",
+    "startSsh": "Start SSHv2 session"
   },
   "transfers": {
     "speed": {
@@ -241,7 +478,13 @@
       "pulling": "Downloading {{name}}",
       "pulled": "Downloaded {{name}}",
       "failed": "Transfer failed: {{reason}}"
-    }
+    },
+    "sftpChannel": "russh-sftp encrypted subsystem",
+    "udpChannel": "Bulk-UDP dual-plane channel",
+    "sftpDesc": "Open a P2P dual-plane connection, or connect straight to a host with the pure-Rust russh-sftp client below.",
+    "sftpHost": "SFTP host",
+    "sftpConnect": "Connect SFTP",
+    "sftpConnected": "russh-sftp file transfer session established"
   },
   "network": {
     "tabs": {
@@ -338,7 +581,14 @@
     },
     "toast": {
       "netmapSynced": "Server list updated (revision {{rev}}, {{count}} servers)"
-    }
+    },
+    "servers": {
+      "title": "Self-hosted servers",
+      "desc": "Private relay servers created in the console and synced to this account.",
+      "relayOn": "relay on ({{mbps}} Mbps)",
+      "relayOff": "relay off"
+    },
+    "nodesManaged": "All public and private nodes are configured in the console ({{url}}) and pushed here automatically. {{count}} nodes synced."
   },
   "settings": {
     "general": {
@@ -411,6 +661,13 @@
         "mac": "macOS",
         "linux": "Linux"
       }
+    },
+    "access": {
+      "allowIncoming": "Allow remote control of this computer",
+      "allowIncomingDesc": "When off, no device, including your own account's, can control this computer.",
+      "sameAccount": "Same-account devices connect without a code",
+      "sameAccountOn": "Active. Devices on the same OmniDesk account can connect without a code. Turn off to require a code for them too.",
+      "sameAccountOff": "Requires signing in to an OmniDesk account. Signed out, only default nodes are used and every connection needs a code."
     }
   },
   "audit": {
@@ -422,6 +679,129 @@
       "privacy_mode_changed": "Privacy screen changed",
       "wake_on_lan_sent": "Wake-up signal sent",
       "file_transfer_completed": "File transfer completed"
+    }
+  },
+  "auth": {
+    "title": "Verify remote access",
+    "submit": "Verify and connect",
+    "submitting": "Verifying…",
+    "prompt": "Connecting to <b>{{id}}</b>. Enter that device's one-time code or unattended-access password:",
+    "codeLabel": "Code / access password",
+    "emptyCode": "Enter the other device's code or access password",
+    "wrongCode": "Wrong code or access password",
+    "controlDisabled": "The other device does not allow remote control"
+  },
+  "rdp": {
+    "title": "RDP connection (IronRDP / P2P tunnel)",
+    "submit": "Start RDP",
+    "submitting": "Starting RDP session…",
+    "targetDevice": "Device:",
+    "targetHost": "Host:",
+    "viaDeviceTunnel": " · forwarded to its port 3389 over an E2EE P2P tunnel",
+    "viaSession": " · forwarded over the current E2EE P2P tunnel",
+    "engine": "Engine",
+    "engineIron": "Built-in IronRDP (wgpu)",
+    "engineNative": "System client (.rdp tunnel)",
+    "peerCode": "Device code / access password (blank for same account)",
+    "peerCodeShort": "Device code",
+    "domain": "Domain (optional)",
+    "loginPassword": "Password (CredSSP / NTLMv2)",
+    "loginPasswordShort": "Password",
+    "started": "RDP session started: {{info}}"
+  },
+  "account": {
+    "idleSignedOut": "Signed out after 7 days without use",
+    "sessionExpiredSignedOut": "Signed out because the app was unused for 7 days or the session expired. Please sign in again.",
+    "browserOpened": "Opened the OmniDesk console in your browser. You'll be signed in here once you finish there.",
+    "stateMismatch": "Sign-in check failed (state mismatch). Please try signing in again.",
+    "welcome": "Welcome back, {{name}}",
+    "browserFailed": "Browser sign-in failed",
+    "notSignedIn": "Not signed in",
+    "expired": "Your sign-in has expired. Sign in again under My Devices.",
+    "devicesSynced": "Device list synced"
+  },
+  "discovery": {
+    "search": "Search by hostname, device ID or IP",
+    "searchLabel": "Search LAN devices",
+    "rescan": "Rescan",
+    "scanning": "Scanning…",
+    "favorited": "Added “{{name}}” to favorites",
+    "unfavorited": "Removed “{{name}}” from favorites",
+    "connectVia": "{{proto}} to {{name}}"
+  },
+  "banner": {
+    "controlledBy": "Being controlled by {{id}}{{more}}",
+    "idle": "OmniDesk is watching for remote control",
+    "requestTitle": "Remote control request",
+    "requestBody": "Device <code>{{id}}</code> wants to take over this desktop{{method}}. It is declined automatically after 30 seconds.",
+    "allowInput": "Allow mouse and keyboard control",
+    "allowClipboard": "Allow two-way clipboard sync",
+    "allowFiles": "Allow remote file transfer",
+    "deny": "Decline",
+    "accept": "Allow"
+  },
+  "monitor": {
+    "elapsed": {
+      "h": "{{h}} h {{m}} min",
+      "m": "{{m}} min {{s}} s",
+      "s": "{{s}} s"
+    },
+    "event": {
+      "blocked": "Blocked",
+      "privacy": "Privacy screen",
+      "transfer": "File transfer",
+      "disconnected": "Disconnected",
+      "connected": "Connected",
+      "other": "Security event"
+    },
+    "toast": {
+      "disconnectedOne": "Disconnected {{id}}",
+      "disconnectedAll": "Disconnected all {{count}} active connections",
+      "sshClosed": "Closed terminal session ({{target}})"
+    },
+    "hero": {
+      "label": "Incoming control status",
+      "off": "Remote control is turned off",
+      "active": "This computer is being controlled",
+      "idle": "This computer is idle and safe",
+      "pillBlocked": "Blocked",
+      "pillActive": "{{count}} connected",
+      "pillIdle": "No one connected",
+      "descOff": "Other devices can't control this computer. Turn the switch back on to allow it.",
+      "descActive": "Connected devices are listed below. Click Disconnect all to end every connection now.",
+      "descIdle": "When someone connects, you'll see it here and at the screen edge, and can disconnect with one click.",
+      "allow": "Allow remote control",
+      "disconnectAll": "Disconnect all"
+    },
+    "current": {
+      "title": "Current connections",
+      "desc": "Devices controlling this computer. Use the button on the right to disconnect any time.",
+      "count": "{{count}} controlling",
+      "emptyTitle": "No one is controlling this computer",
+      "emptyDesc": "When a device connects, its ID, connection time and a disconnect button appear here.",
+      "sub": "Connected {{elapsed}} · latency {{rtt}} ms",
+      "input": "Keyboard & mouse"
+    },
+    "transfers": {
+      "title": "Files in transfer ({{count}})",
+      "desc": "Files sent or received on this computer through remote sessions, current or recent.",
+      "upload": "Sent to peer",
+      "download": "Received here",
+      "preparing": "Preparing",
+      "completed": "Done",
+      "failed": "Failed",
+      "running": "Transferring"
+    },
+    "ssh": {
+      "title": "Active terminal sessions ({{count}})",
+      "desc": "Remote terminal sessions running right now.",
+      "running": "Running for {{elapsed}}"
+    },
+    "history": {
+      "title": "Recent incoming activity",
+      "desc": "Recent connections, disconnections and blocked requests.",
+      "emptyTitle": "No activity yet",
+      "emptyDesc": "When a device connects or tries to, it's recorded here."
     }
   }
 }

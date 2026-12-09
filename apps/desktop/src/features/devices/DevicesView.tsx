@@ -199,12 +199,12 @@ export function DevicesView() {
       x: ev.clientX,
       y: ev.clientY,
       items: [
-        { label: '直连', icon: 'link', disabled, run: () => onSelect('force_direct') },
-        { label: '中转', icon: 'globe', disabled, run: () => onSelect('peer_relay') },
-        { label: '云中继 (VIP)', icon: 'shield', disabled, run: () => onSelect('force_relay') },
+        { label: t('connect.route.direct'), icon: 'link', disabled, run: () => onSelect('force_direct') },
+        { label: t('connect.route.relay'), icon: 'globe', disabled, run: () => onSelect('peer_relay') },
+        { label: t('connect.route.cloudRelay'), icon: 'shield', disabled, run: () => onSelect('force_relay') },
         { separator: true },
         {
-          label: `跟随设置（${currentModeLabel}）`,
+          label: t('connect.route.followSettings', { mode: currentModeLabel }),
           icon: 'gear',
           disabled,
           run: () => onSelect(undefined),
@@ -288,14 +288,17 @@ export function DevicesView() {
           (e) => !(e.protocol === 'desk' && devKeys.has(normalizeDeviceKey(e.target))),
         ).length;
         if (syncedDevices.length === 0 && extraVaultCount === 0) {
-          notify('同步完成，当前账号下暂无已绑定设备', 'info');
+          notify(t('devices.account.syncedNone'), 'info');
         } else if (extraVaultCount > 0) {
           notify(
-            `已同步：账号设备 ${syncedDevices.length} 台，手动添加 ${extraVaultCount} 台`,
+            t('devices.account.syncedMixed', {
+              account: syncedDevices.length,
+              manual: extraVaultCount,
+            }),
             'success',
           );
         } else {
-          notify(`已同步 ${syncedDevices.length} 台账号设备`, 'success');
+          notify(t('devices.account.synced', { count: syncedDevices.length }), 'success');
         }
       }
     } finally {
@@ -312,7 +315,11 @@ export function DevicesView() {
     const presenceTone =
       d.presence === 'online' ? 'ok' : d.presence === 'in_session' ? 'accent' : 'muted';
     const presenceLabel =
-      d.presence === 'online' ? '在线' : d.presence === 'in_session' ? '会话中' : '离线';
+      d.presence === 'online'
+        ? t('common.online')
+        : d.presence === 'in_session'
+          ? t('common.inSession')
+          : t('common.offline');
     return (
       <ListRow
         key={`acct-${d.deviceId}`}
@@ -322,7 +329,7 @@ export function DevicesView() {
         badge={
           <>
             <span className="badge">{formatPlatformLabel(d.platform)}</span>
-            {isSelf && <span className="badge">本机</span>}
+            {isSelf && <span className="badge">{t('common.thisDevice')}</span>}
           </>
         }
         sub={
@@ -347,8 +354,8 @@ export function DevicesView() {
             <button
               type="button"
               className="iconbtn reveal"
-              title="重命名"
-              aria-label={`重命名 ${displayName}`}
+              title={t('common.rename')}
+              aria-label={t('common.renameNamed', { name: displayName })}
               onClick={() => {
                 setRenaming(null);
                 setRenamingAccount(d);
@@ -360,8 +367,8 @@ export function DevicesView() {
             <button
               type="button"
               className="iconbtn reveal"
-              title="从账号解绑设备"
-              aria-label={`移除 ${displayName}`}
+              title={t('devices.account.unbind')}
+              aria-label={t('devices.account.removeNamed', { name: displayName })}
               onClick={() => void removeAccountDev(d)}
             >
               <Icon name="trash" />
@@ -376,8 +383,8 @@ export function DevicesView() {
                 type="button"
                 className="iconbtn fav-proto-primary"
                 disabled={isSelf}
-                title={isSelf ? '当前本机设备' : 'OmniDesk 远程控制（右键选择直连/中转）'}
-                aria-label={`OmniDesk 连接 ${displayName}`}
+                title={isSelf ? t('connect.currentDevice') : t('connect.withRoute', { name: t('connect.proto.desk') })}
+                aria-label={t('connect.protoTo', { proto: 'OmniDesk', name: displayName })}
                 onClick={() => connectAccountDevice(d, 'desk')}
               >
                 <Icon name={PROTOCOL_ICON.desk} />
@@ -393,8 +400,8 @@ export function DevicesView() {
                 type="button"
                 className="iconbtn"
                 disabled={isSelf}
-                title={isSelf ? '当前本机设备' : 'RDP 远程桌面（右键选择直连/中转）'}
-                aria-label={`RDP 连接 ${displayName}`}
+                title={isSelf ? t('connect.currentDevice') : t('connect.withRoute', { name: t('connect.proto.rdp') })}
+                aria-label={t('connect.protoTo', { proto: 'RDP', name: displayName })}
                 onClick={() => connectAccountDevice(d, 'rdp')}
               >
                 <Icon name={PROTOCOL_ICON.rdp} />
@@ -410,8 +417,8 @@ export function DevicesView() {
                 type="button"
                 className="iconbtn"
                 disabled={isSelf}
-                title={isSelf ? '当前本机设备' : 'SSH 终端（右键选择直连/中转）'}
-                aria-label={`SSH 连接 ${displayName}`}
+                title={isSelf ? t('connect.currentDevice') : t('connect.withRoute', { name: t('connect.proto.ssh') })}
+                aria-label={t('connect.protoTo', { proto: 'SSH', name: displayName })}
                 onClick={() => connectAccountDevice(d, 'ssh')}
               >
                 <Icon name={PROTOCOL_ICON.ssh} />
@@ -446,8 +453,8 @@ export function DevicesView() {
           <button
             type="button"
             className="iconbtn reveal"
-            title="重命名"
-            aria-label={`重命名 ${e.alias}`}
+            title={t('common.rename')}
+            aria-label={t('common.renameNamed', { name: e.alias })}
             onClick={() => {
               setRenamingAccount(null);
               setRenaming(e);
@@ -468,8 +475,8 @@ export function DevicesView() {
           <button
             type="button"
             className="iconbtn fav-proto-primary"
-            title="OmniDesk 远程控制（右键选择直连/中转）"
-            aria-label={`OmniDesk 连接 ${e.alias}`}
+            title={t('connect.withRoute', { name: t('connect.proto.desk') })}
+            aria-label={t('connect.protoTo', { proto: 'OmniDesk', name: e.alias })}
             onClick={() => connectEntry(e, 'desk')}
             onContextMenu={(ev) => openRouteContextMenu(ev, (m) => connectEntry(e, 'desk', m))}
           >
@@ -478,8 +485,8 @@ export function DevicesView() {
           <button
             type="button"
             className="iconbtn"
-            title="RDP 远程桌面（右键选择直连/中转）"
-            aria-label={`RDP 连接 ${e.alias}`}
+            title={t('connect.withRoute', { name: t('connect.proto.rdp') })}
+            aria-label={t('connect.protoTo', { proto: 'RDP', name: e.alias })}
             onClick={() => connectEntry(e, 'rdp')}
             onContextMenu={(ev) => openRouteContextMenu(ev, (m) => connectEntry(e, 'rdp', m))}
           >
@@ -488,8 +495,8 @@ export function DevicesView() {
           <button
             type="button"
             className="iconbtn"
-            title="SSH 终端（右键选择直连/中转）"
-            aria-label={`SSH 连接 ${e.alias}`}
+            title={t('connect.withRoute', { name: t('connect.proto.ssh') })}
+            aria-label={t('connect.protoTo', { proto: 'SSH', name: e.alias })}
             onClick={() => connectEntry(e, 'ssh')}
             onContextMenu={(ev) => openRouteContextMenu(ev, (m) => connectEntry(e, 'ssh', m))}
           >
@@ -506,7 +513,7 @@ export function DevicesView() {
 
   return (
     <div className="pg">
-      <section className="panel user-card" aria-label="用户账号">
+      <section className="panel user-card" aria-label={t('devices.account.label')}>
         <div className={`user-avatar${signedIn ? ' signed-in' : ''}`} aria-hidden="true">
           {signedIn ? <span>{avatarInitial}</span> : <Icon name="user" />}
         </div>
@@ -515,10 +522,10 @@ export function DevicesView() {
             <>
               <div className="user-title-row">
                 <strong>{displayName}</strong>
-                <Pill tone="ok">已登录 · 自动同步</Pill>
+                <Pill tone="ok">{t('devices.account.signedIn')}</Pill>
                 {privateServers.length > 0 && (
                   <Pill tone="accent" dot={false}>
-                    自建服务器 {privateServers.length} 台
+                    {t('devices.account.servers', { count: privateServers.length })}
                   </Pill>
                 )}
               </div>
@@ -530,7 +537,7 @@ export function DevicesView() {
             </>
           ) : (
             <div className="user-title-row">
-              <strong>未登录 OmniDesk 账号</strong>
+              <strong>{t('devices.account.signedOut')}</strong>
             </div>
           )}
         </div>
@@ -543,15 +550,15 @@ export function DevicesView() {
                 onClick={() => void api.openExternalUrl(consoleUrl)}
               >
                 <Icon name="externalLink" />
-                <span>控制台</span>
+                <span>{t('devices.account.console')}</span>
               </button>
               <button type="button" className="btn" disabled={syncBusy} onClick={() => void syncNow()}>
                 <Icon name="refresh" />
-                <span>{syncBusy ? '同步中…' : '同步设备'}</span>
+                <span>{syncBusy ? t('devices.account.syncing') : t('devices.account.sync')}</span>
               </button>
               <button type="button" className="btn ghost" onClick={() => signOutAccount()}>
                 <Icon name="logout" />
-                <span>退出登录</span>
+                <span>{t('devices.account.signOut')}</span>
               </button>
             </>
           ) : (
@@ -561,7 +568,7 @@ export function DevicesView() {
               onClick={() => void startBrowserLogin()}
             >
               <Icon name="externalLink" />
-              <span>{browserAuthWaiting ? '等待浏览器登录…' : '登录 / 注册'}</span>
+              <span>{browserAuthWaiting ? t('devices.account.waitingBrowser') : t('devices.account.signIn')}</span>
             </button>
           )}
         </div>
@@ -587,11 +594,11 @@ export function DevicesView() {
 
       <Panel
         icon="grid"
-        title="我的设备"
+        title={t('devices.mine.title')}
         desc={
           signedIn
-            ? '自动同步名下所有已绑定设备与云端保存的常用设备，状态实时更新。'
-            : '保存在本机，未登录也可直接使用；登录后将自动同步账号名下所有设备。'
+            ? t('devices.mine.descSignedIn')
+            : t('devices.mine.descSignedOut')
         }
         actions={<Pill tone="accent" dot={false}>{t('devices.saved.count', { count: totalDevicesCount })}</Pill>}
         list
@@ -620,16 +627,16 @@ export function DevicesView() {
 
       <Panel
         icon="star"
-        title="我的收藏"
-        desc="在首页「连接记录」、发现页或上方「我的设备」中点亮星标即可加入我的收藏。"
-        actions={<Pill tone="accent" dot={false}>共 {totalFavoritesCount} 台</Pill>}
+        title={t('devices.favs.title')}
+        desc={t('devices.favs.desc')}
+        actions={<Pill tone="accent" dot={false}>{t('common.count', { count: totalFavoritesCount })}</Pill>}
         list
       >
         {totalFavoritesCount === 0 ? (
           <EmptyState
             icon="star"
-            title="还没有收藏的设备"
-            desc="点击任意设备右侧的星号即可快速加入我的收藏。"
+            title={t('devices.favs.emptyTitle')}
+            desc={t('devices.favs.emptyDesc')}
           />
         ) : (
           <div className="list">
@@ -720,7 +727,7 @@ export function DevicesView() {
             )}
           </div>
           {draft.protocol !== 'desk' && (
-            <Field label={t('devices.addDialog.user')} htmlFor="dev-user">
+            <Field label={t('devices.addDialog.username')} htmlFor="dev-user">
               <input
                 id="dev-user"
                 className="inp mono"
@@ -730,14 +737,14 @@ export function DevicesView() {
               />
             </Field>
           )}
-          <Field label="访问密码 / 验证码（选填，加密存储于本地保险库）" htmlFor="dev-password">
+          <Field label={t('devices.vaultPassword')} htmlFor="dev-password">
             <input
               id="dev-password"
               type="password"
               className="inp mono"
               value={draft.password}
               onChange={(e) => setDraft({ ...draft, password: e.target.value })}
-              placeholder="留空则连接时手动输入"
+              placeholder={t('devices.vaultPasswordPlaceholder')}
               autoComplete="new-password"
             />
           </Field>
@@ -746,7 +753,7 @@ export function DevicesView() {
 
       {(renaming || renamingAccount) && (
         <Modal
-          title="重命名设备"
+          title={t('devices.renameTitle')}
           onClose={() => {
             setRenaming(null);
             setRenamingAccount(null);

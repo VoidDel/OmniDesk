@@ -2,7 +2,9 @@
   "app": {
     "name": "OmniDesk",
     "ready": "已就绪",
-    "registering": "正在注册"
+    "registering": "正在注册",
+    "renderError": "窗口渲染异常",
+    "initError": "窗口初始化失败"
   },
   "shell": {
     "nav": {
@@ -11,7 +13,9 @@
       "terminals": "终端",
       "transfers": "文件传输",
       "network": "网络",
-      "settings": "设置"
+      "settings": "设置",
+      "discovery": "发现",
+      "monitor": "被控监控"
     },
     "settingsTabs": {
       "general": "常规",
@@ -57,7 +61,30 @@
     "on": "已开启",
     "off": "已关闭",
     "remove": "删除",
-    "save": "保存"
+    "save": "保存",
+    "rename": "重命名",
+    "renameNamed": "重命名 {{name}}",
+    "saving": "保存中…",
+    "favorite": "收藏到设备页",
+    "unfavorite": "取消收藏",
+    "unfavorited": "已取消收藏",
+    "favorited": "已收藏到「我的设备 → 我的收藏」",
+    "online": "在线",
+    "offline": "离线",
+    "username": "用户名",
+    "password": "密码",
+    "port": "端口",
+    "details": "详情",
+    "disconnect": "断开",
+    "connecting": "连接中…",
+    "count": "共 {{count}} 台",
+    "openInWindow": "独立窗口打开",
+    "reload": "重新加载",
+    "retry": "重试",
+    "closeWindow": "关闭窗口",
+    "inSession": "会话中",
+    "thisDevice": "本机",
+    "deviceId": "设备 {{id}}"
   },
   "connect": {
     "mode": {
@@ -69,8 +96,30 @@
     "toast": {
       "ssh": "正在为 {{target}} 打开终端",
       "rdp": "正在建立到 {{target}} 的 RDP 通道",
-      "failed": "连接失败：{{reason}}"
-    }
+      "failed": "连接失败：{{reason}}",
+      "sessionWindow": "已弹出独立远程控制窗口 ({{target}}{{mode}})",
+      "sshWindow": "已弹出独立 SSH 终端窗口 ({{target}})",
+      "transferWindow": "已弹出独立文件传输窗口 ({{target}})",
+      "sshInvalid": "SSH 目标地址包含非法字符，已拦截",
+      "tunProxy": "检测到 Mihomo/Clash 等 TUN 代理，跨公网时只能走中转。可在代理规则中为 omnidesk-desktop.exe / omnidesk-service.exe 添加 PROCESS-NAME,…,DIRECT 以启用直连打洞"
+    },
+    "route": {
+      "direct": "直连",
+      "relay": "中转",
+      "followSettings": "跟随设置（{{mode}}）",
+      "directOnly": "仅直连",
+      "relayOnly": "仅中转",
+      "cloudRelay": "云中继 (VIP)"
+    },
+    "proto": {
+      "desk": "OmniDesk 远程控制",
+      "rdp": "RDP 远程桌面",
+      "ssh": "SSH 终端"
+    },
+    "withRoute": "{{name}}（右键选择直连/中转）",
+    "neverUsed": "{{name}}（尚未连接过）",
+    "currentDevice": "当前本机设备",
+    "protoTo": "{{proto}} 连接 {{name}}"
   },
   "home": {
     "local": {
@@ -83,7 +132,35 @@
       "rotateCode": "生成新验证码",
       "copyInvite": "复制邀请信息",
       "inviteText": "用 OmniDesk 连接我的电脑 —— ID：{{id}}，验证码：{{code}}",
-      "codeHint": "每次会话结束后验证码会自动更换。"
+      "codeHint": "每次会话结束后验证码会自动更换。",
+      "blocked": "已禁止远程控制",
+      "allowedSameAccount": "允许被控 · 同账户免密",
+      "allowedWithCode": "允许被控 · 需验证码",
+      "useFixedCode": "（请使用固定验证码）",
+      "inviteCopied": "已复制邀请信息",
+      "codeMode": "验证码模式",
+      "codeModes": {
+        "temp_only": "临时验证码",
+        "temp_and_fixed": "临时 + 固定验证码",
+        "fixed_only": "仅固定验证码"
+      },
+      "rotation": "临时验证码轮换周期",
+      "rotations": {
+        "after_session": "每次远程后",
+        "hourly": "每小时",
+        "daily": "每天",
+        "manual": "关闭轮换"
+      },
+      "fixed": {
+        "edit": "修改固定验证码",
+        "set": "设置固定验证码",
+        "desc": "启用固定验证码后，可随时使用该密码无人值守连接本机（至少 6 位字符）。",
+        "label": "固定验证码",
+        "confirm": "确认固定验证码",
+        "tooShort": "固定验证码至少需要 6 位字符",
+        "mismatch": "两次输入的固定验证码不一致",
+        "saved": "固定验证码已设置并生效"
+      }
     },
     "remote": {
       "title": "控制其他设备",
@@ -93,7 +170,9 @@
       "accessCodePlaceholder": "对方 6 位验证码（已信任设备可留空）",
       "connect": "连接",
       "mode": "连接方式",
-      "hint": "也支持 ssh://用户@主机 和 rdp://主机。"
+      "hint": "也支持 ssh://用户@主机 和 rdp://主机。",
+      "accessCodeOptional": "验证码（可留空）",
+      "otherProtocols": "其他协议"
     },
     "favorites": {
       "title": "常用设备",
@@ -102,6 +181,16 @@
       "connectTo": "连接到 {{name}}",
       "emptyTitle": "还没有常用设备",
       "emptyDesc": "在「设备」页为设备加星标后，就能在这里一键连接。"
+    },
+    "recent": {
+      "title": "连接记录",
+      "desc": "最近连接过的设备，点击星标可加入「我的设备 → 我的收藏」。",
+      "emptyTitle": "还没有连接记录",
+      "emptyDesc": "发起远程控制、RDP 或 SSH 连接后，设备会自动记录在这里。",
+      "remove": "移除记录",
+      "removeNamed": "移除记录 {{name}}",
+      "removed": "已移除连接记录「{{name}}」",
+      "renameTitle": "重命名设备"
     }
   },
   "devices": {
@@ -159,7 +248,38 @@
       "removed": "已删除 {{name}}",
       "woken": "已向 {{mac}} 发送唤醒信号",
       "wakeFailed": "唤醒信号发送失败：{{reason}}"
-    }
+    },
+    "account": {
+      "label": "用户账号",
+      "signedIn": "已登录 · 自动同步",
+      "servers": "自建服务器 {{count}} 台",
+      "signedOut": "未登录 OmniDesk 账号",
+      "console": "控制台",
+      "sync": "同步设备",
+      "syncing": "同步中…",
+      "signOut": "退出登录",
+      "signIn": "登录 / 注册",
+      "waitingBrowser": "等待浏览器登录…",
+      "syncedNone": "同步完成，当前账号下暂无已绑定设备",
+      "syncedMixed": "已同步：账号设备 {{account}} 台，手动添加 {{manual}} 台",
+      "synced": "已同步 {{count}} 台账号设备",
+      "unbind": "从账号解绑设备",
+      "removeNamed": "移除 {{name}}"
+    },
+    "mine": {
+      "title": "我的设备",
+      "descSignedIn": "自动同步名下所有已绑定设备与云端保存的常用设备，状态实时更新。",
+      "descSignedOut": "保存在本机，未登录也可直接使用；登录后将自动同步账号名下所有设备。"
+    },
+    "favs": {
+      "title": "我的收藏",
+      "desc": "在首页「连接记录」、发现页或上方「我的设备」中点亮星标即可加入我的收藏。",
+      "emptyTitle": "还没有收藏的设备",
+      "emptyDesc": "点击任意设备右侧的星号即可快速加入我的收藏。"
+    },
+    "vaultPassword": "访问密码 / 验证码（选填，加密存储于本地保险库）",
+    "vaultPasswordPlaceholder": "留空则连接时手动输入",
+    "renameTitle": "重命名设备"
   },
   "session": {
     "title": "远程会话",
@@ -187,7 +307,98 @@
     "chatEmpty": "暂无消息。",
     "chatPlaceholder": "输入消息",
     "send": "发送",
-    "disconnect": "断开连接"
+    "disconnect": "断开连接",
+    "os": {
+      "console": "控制台",
+      "session": "会话",
+      "active": "活动",
+      "connected": "已连接",
+      "disconnected": "已断开",
+      "noUser": "无用户",
+      "current": " · 当前",
+      "label": "会话"
+    },
+    "ended": "会话已结束",
+    "notice": {
+      "resNative": "已恢复跟随被控端原生分辨率",
+      "resRequested": "已请求调整分辨率至 {{w}}×{{h}}",
+      "resFailed": "分辨率调整请求失败",
+      "qualitySet": "画质模式已切换 ({{preset}})",
+      "qualityFailed": "画质设置请求失败",
+      "audioMuted": "远端音频已静音 (Opus)",
+      "audioOn": "远端音频已开启 (Opus 48kHz)",
+      "keyframe": "已请求刷新关键帧",
+      "sent": "已发送 {{label}}",
+      "clipboardEmpty": "本地剪贴板为空",
+      "clipboardSynced": "已同步剪贴板 ({{count}} 字符)",
+      "clipboardFailed": "无法读取剪贴板",
+      "shotSavedGpu": "已通过 wgpu 原生管线保存远程截图",
+      "shotNoFrame": "截图失败：尚未收到首帧画面",
+      "shotSaved": "已保存远程截图",
+      "autoFitOn": "已开启窗口尺寸自适应分辨率 (500ms 防抖)",
+      "codecSet": "已切换编码器至 {{codec}}",
+      "viewOnlyOn": "已切换为只读观看模式（禁止发送键鼠输入）",
+      "viewOnlyOff": "已恢复远程键鼠控制",
+      "recStarted": "开始无重编码录屏: {{path}}",
+      "recSaved": "录屏已保存: {{path}}",
+      "recStopped": "录屏已停止"
+    },
+    "hud": {
+      "edgeHint": "移至顶部边缘显示控制栏 (F11 / Ctrl+Alt+F 退出全屏)",
+      "frame": " · 帧 {{ms}} ms",
+      "noCapture": "未采集到桌面",
+      "resolution": "分辨率",
+      "resNative": "跟随被控端 (原生)",
+      "resWindow": "适配当前窗口 (HiDPI)",
+      "autoFitTitle": "窗口缩放后自动调整被控端分辨率 (500ms 防抖)",
+      "autoFitOn": "自动适配: 开",
+      "autoFit": "自动适配窗口",
+      "scale": "HiDPI 缩放",
+      "scaleHidpi": "HiDPI 适配 ({{x}}x)",
+      "scaleFit": "适应窗口",
+      "scalePct": "{{pct}}% 缩放",
+      "scale100": "100% (物理 1:1)",
+      "preset": "画质档位",
+      "presetBalanced": "均衡画质 (60fps)",
+      "presetUltra": "极清锐化 (144fps/100M)",
+      "presetLowLatency": "低延迟模式 (120fps)",
+      "presetCustom": "自定义帧率/码率",
+      "cad": "发送 Ctrl+Alt+Del 组合键",
+      "keyframe": "强制刷新关键帧",
+      "clipboard": "同步本地剪贴板到远端",
+      "screenshot": "截取当前远端画面 (PNG)",
+      "unpinTitle": "取消固定顶栏（自动隐藏）",
+      "pinTitle": "固定顶部控制栏",
+      "pinned": "已固定",
+      "pin": "固定顶栏",
+      "exitFsTitle": "退出全屏 (F11 / Ctrl+Alt+F)",
+      "enterFsTitle": "进入真正全屏 (F11 / Ctrl+Alt+F)",
+      "fsToggle": "全屏切换",
+      "exitFs": "退出全屏",
+      "fs": "全屏",
+      "viewOnlyTitle": "只读观看模式（防止误操作远端桌面）",
+      "viewOnlyOn": "只读中",
+      "viewOnly": "只读",
+      "whiteboardTitle": "屏幕白板批注（关闭时自动清空）",
+      "whiteboardOn": "白板: 开",
+      "whiteboard": "白板",
+      "recordTitle": "本地零重编码会话录屏 (.omrec)",
+      "recordStop": "● 停止录屏",
+      "record": "录屏",
+      "unmuteTitle": "取消静音 (Opus 48kHz 音频流)",
+      "muteTitle": "静音远端音频",
+      "audioOff": "音频: 关",
+      "audio": "Opus 音频",
+      "openTransfer": "打开独立文件传输窗口",
+      "openTerminal": "打开远端免端口 P2P 持久终端窗口"
+    },
+    "status": {
+      "ended": "连接已断开",
+      "waiting": "等待远端画面恢复…",
+      "syncing": "正在同步远端桌面画面…",
+      "encrypted": "已建立端到端加密连接 ({{id}})",
+      "retryFrame": "重新请求关键帧"
+    }
   },
   "terminal": {
     "title": "终端",
@@ -195,7 +406,33 @@
     "connected": "运行中",
     "starting": "正在启动…",
     "restart": "重新启动",
-    "hint": "要连接服务器，可在顶部地址栏输入 ssh://用户@主机。"
+    "hint": "要连接服务器，可在顶部地址栏输入 ssh://用户@主机。",
+    "deviceHint": "{{id}} 是 OmniDesk 设备号。点击「建立 SSHv2 会话」会自动经 E2EE P2P 隧道连接对方本机 {{port}} 端口，不用填 IP。",
+    "deviceHintSshd": "对方需要已开启 SSH 服务。若只要免端口的远端 Shell、不走 sshd，请先建立远程控制，再打开「P2P 远端终端」。",
+    "fillHint": "请在上方填写 SSH 主机、认证凭据后点击「建立 SSHv2 会话」...",
+    "connectingTo": "[正在连接 {{target}}...]",
+    "connectingViaP2p": "[正在经 P2P 隧道连接 {{target}}...]",
+    "connectFailed": "[连接失败] {{msg}}",
+    "titleP2p": "P2P 远端免端口终端 · {{id}}",
+    "titleSsh": "SSHv2 终端 · {{target}}",
+    "descP2p": "无需目标开启 22 端口 · E2EE P2P 加密直达被控端持久 Shell (1 MiB 环形回滚)",
+    "descSsh": "纯 Rust russh SSHv2 客户端 · 支持 TOFU 主机指纹固定、SFTP 多路复用与 P2P 内网穿透",
+    "mode": "终端模式",
+    "noP2p": "当前没有活跃的 P2P 远程会话，请先建立远程控制或使用 SSHv2 直连",
+    "modeLocal": "本机终端",
+    "modeP2p": "P2P 远端终端",
+    "failed": "连接失败",
+    "pending": "待连接",
+    "sftp": "SFTP 文件管理",
+    "host": "SSH 主机",
+    "hostPlaceholder": "设备号 / IP / 域名",
+    "auth": "认证方式",
+    "authPassword": "密码",
+    "authKey": "私钥",
+    "keyPem": "OpenSSH 私钥 PEM",
+    "sshPassword": "SSH 密码",
+    "p2pTunnel": "P2P 隧道",
+    "startSsh": "建立 SSHv2 会话"
   },
   "transfers": {
     "speed": {
@@ -241,7 +478,13 @@
       "pulling": "正在下载 {{name}}",
       "pulled": "已下载 {{name}}",
       "failed": "传输失败：{{reason}}"
-    }
+    },
+    "sftpChannel": "russh-sftp 加密子系统",
+    "udpChannel": "Bulk-UDP 双平面通道",
+    "sftpDesc": "可建立 P2P 双平面远程连接，或直接使用下方纯 Rust russh-sftp 连接远程主机",
+    "sftpHost": "SFTP 主机",
+    "sftpConnect": "连接 SFTP",
+    "sftpConnected": "已建立 russh-sftp 安全文件传输会话"
   },
   "network": {
     "tabs": {
@@ -338,7 +581,14 @@
     },
     "toast": {
       "netmapSynced": "服务器列表已更新（版本 {{rev}}，共 {{count}} 台）"
-    }
+    },
+    "servers": {
+      "title": "自建服务器",
+      "desc": "已在控制台创建并同步到当前账号的私有中继服务器。",
+      "relayOn": "中继已开启 ({{mbps}} Mbps)",
+      "relayOff": "中继已关闭"
+    },
+    "nodesManaged": "所有公有与私有服务器节点均由 Console ({{url}}) 统一配置并自动下发，当前已同步 {{count}} 个节点。"
   },
   "settings": {
     "general": {
@@ -411,6 +661,13 @@
         "mac": "macOS",
         "linux": "Linux"
       }
+    },
+    "access": {
+      "allowIncoming": "允许本机被远程控制",
+      "allowIncomingDesc": "关闭后，任何设备（包括同一账户下的设备）均无法远程控制本机。",
+      "sameAccount": "同账户设备免密直连",
+      "sameAccountOn": "已登录生效。同一 OmniDesk 账户下的设备可直接连接本机，无需输入验证码；关闭后同账户也需输入验证码。",
+      "sameAccountOff": "需登录 OmniDesk 账号后生效。未登录时仅使用默认普通节点且连接需验证，登录后同一账户下的设备可直接免密控制。"
     }
   },
   "audit": {
@@ -422,6 +679,129 @@
       "privacy_mode_changed": "隐私屏状态变更",
       "wake_on_lan_sent": "已发送唤醒信号",
       "file_transfer_completed": "文件传输完成"
+    }
+  },
+  "auth": {
+    "title": "远程访问安全验证",
+    "submit": "验证并连接",
+    "submitting": "验证并连接中…",
+    "prompt": "正在连接设备 <b>{{id}}</b>，请输入该设备的一次性验证码或无人值守访问密码：",
+    "codeLabel": "验证码 / 访问密码",
+    "emptyCode": "请输入对方设备的验证码或访问密码",
+    "wrongCode": "验证码或访问密码错误",
+    "controlDisabled": "对方设备已禁止远程控制"
+  },
+  "rdp": {
+    "title": "RDP 远程桌面连接 (IronRDP / P2P 隧道)",
+    "submit": "启动 RDP 连接",
+    "submitting": "正在建立 RDP 会话…",
+    "targetDevice": "目标设备：",
+    "targetHost": "目标主机：",
+    "viaDeviceTunnel": " · 自动通过 E2EE P2P 隧道转发至对方 3389 端口",
+    "viaSession": " · 将自动经由当前 E2EE P2P 多路隧道转发",
+    "engine": "连接引擎",
+    "engineIron": "内置 IronRDP (wgpu 渲染)",
+    "engineNative": "系统原生 (.rdp 隧道)",
+    "peerCode": "对方设备验证码 / 访问密码（同账号免密可留空）",
+    "peerCodeShort": "对方设备验证码",
+    "domain": "域 (可选)",
+    "loginPassword": "登录密码 (CredSSP / NTLMv2)",
+    "loginPasswordShort": "登录密码",
+    "started": "RDP 会话已启动：{{info}}"
+  },
+  "account": {
+    "idleSignedOut": "已连续 7 天未使用，账号已自动退出登录",
+    "sessionExpiredSignedOut": "连续 7 天未使用或登录会话已失效，已自动退出登录，请重新登录",
+    "browserOpened": "已在浏览器打开 OmniDesk 控制台，登录或注册后将自动回传登录状态",
+    "stateMismatch": "登录授权校验失败（state 不匹配），请重新点击登录",
+    "welcome": "欢迎回来，{{name}}",
+    "browserFailed": "完成浏览器登录失败",
+    "notSignedIn": "未登录账号",
+    "expired": "账号登录已过期，请在「我的设备」重新登录",
+    "devicesSynced": "设备列表已同步"
+  },
+  "discovery": {
+    "search": "搜索局域网主机名、设备 ID 或 IP",
+    "searchLabel": "搜索局域网设备",
+    "rescan": "刷新扫描",
+    "scanning": "扫描中…",
+    "favorited": "已将「{{name}}」加入设备收藏栏",
+    "unfavorited": "已取消收藏「{{name}}」",
+    "connectVia": "{{proto}} 连接 {{name}}"
+  },
+  "banner": {
+    "controlledBy": "正在被 {{id}} 远程控制{{more}}",
+    "idle": "OmniDesk 远程控制监控中",
+    "requestTitle": "收到远程控制请求",
+    "requestBody": "设备 <code>{{id}}</code> 请求接管当前桌面{{method}}。30 秒未确认将自动拒绝。",
+    "allowInput": "允许鼠标与键盘输入控制",
+    "allowClipboard": "允许双向剪贴板同步",
+    "allowFiles": "允许远程文件传输",
+    "deny": "拒绝",
+    "accept": "允许接入"
+  },
+  "monitor": {
+    "elapsed": {
+      "h": "{{h}} 小时 {{m}} 分",
+      "m": "{{m}} 分 {{s}} 秒",
+      "s": "{{s}} 秒"
+    },
+    "event": {
+      "blocked": "已拦截",
+      "privacy": "隐私屏",
+      "transfer": "文件传输",
+      "disconnected": "已断开",
+      "connected": "已接入",
+      "other": "安全记录"
+    },
+    "toast": {
+      "disconnectedOne": "已断开设备 {{id}} 的控制连接",
+      "disconnectedAll": "已断开全部 {{count}} 个活跃连接",
+      "sshClosed": "已关闭终端会话 ({{target}})"
+    },
+    "hero": {
+      "label": "本机被控状态",
+      "off": "已关闭远程被控",
+      "active": "正在被远程控制",
+      "idle": "本机处于安全待机状态",
+      "pillBlocked": "禁止接入",
+      "pillActive": "{{count}} 台设备连接中",
+      "pillIdle": "暂无设备接入",
+      "descOff": "外部设备当前无法远程控制这台电脑，重新开启右侧开关即可恢复。",
+      "descActive": "下方可查看当前控制设备，点击「全部断开」可立即终止所有连接。",
+      "descIdle": "当有设备远程连接本机时，此处与屏幕边缘都会实时提醒，可随时一键断开。",
+      "allow": "允许被远程控制",
+      "disconnectAll": "全部断开"
+    },
+    "current": {
+      "title": "当前连接",
+      "desc": "正在控制这台电脑的设备，点击右侧按钮可随时断开。",
+      "count": "{{count}} 台控制中",
+      "emptyTitle": "目前没有设备正在控制本机",
+      "emptyDesc": "有设备接入时，这里会实时显示对方设备 ID、连接时长与一键断开按钮。",
+      "sub": "已连接 {{elapsed}} · 延迟 {{rtt}} ms",
+      "input": "键鼠控制"
+    },
+    "transfers": {
+      "title": "正在传输的文件 ({{count}})",
+      "desc": "当前或最近通过远程会话进行的本机文件收发记录。",
+      "upload": "发送到对方",
+      "download": "接收到本机",
+      "preparing": "准备中",
+      "completed": "已完成",
+      "failed": "失败",
+      "running": "传输中"
+    },
+    "ssh": {
+      "title": "活跃终端会话 ({{count}})",
+      "desc": "当前正在运行的远程终端会话。",
+      "running": "已运行 {{elapsed}}"
+    },
+    "history": {
+      "title": "最近被控记录",
+      "desc": "记录最近接入、断开或被拦截的远程请求。",
+      "emptyTitle": "暂无被控记录",
+      "emptyDesc": "有设备连接或尝试访问本机时，记录会显示在这里。"
     }
   }
 }

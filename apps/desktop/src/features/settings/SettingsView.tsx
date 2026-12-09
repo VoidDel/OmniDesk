@@ -243,25 +243,25 @@ function SecuritySettings() {
     <>
       <SettingGroup title={t('settings.security.access')}>
         <SettingRow
-          title="允许本机被远程控制"
-          desc="关闭后，任何设备（包括同一账户下的设备）均无法远程控制本机。"
+          title={t('settings.access.allowIncoming')}
+          desc={t('settings.access.allowIncomingDesc')}
         >
           <Switch
-            label="允许本机被远程控制"
+            label={t('settings.access.allowIncoming')}
             checked={security.allowIncomingControl}
             onChange={(v) => void save((s) => (s.security.allowIncomingControl = v))}
           />
         </SettingRow>
         <SettingRow
-          title="同账户设备免密直连"
+          title={t('settings.access.sameAccount')}
           desc={
             accountToken
-              ? '已登录生效。同一 OmniDesk 账户下的设备可直接连接本机，无需输入验证码；关闭后同账户也需输入验证码。'
-              : '需登录 OmniDesk 账号后生效。未登录时仅使用默认普通节点且连接需验证，登录后同一账户下的设备可直接免密控制。'
+              ? t('settings.access.sameAccountOn')
+              : t('settings.access.sameAccountOff')
           }
         >
           <Switch
-            label="同账户设备免密直连"
+            label={t('settings.access.sameAccount')}
             checked={security.allowSameAccountDirect}
             disabled={!security.allowIncomingControl}
             onChange={(v) => void save((s) => (s.security.allowSameAccountDirect = v))}

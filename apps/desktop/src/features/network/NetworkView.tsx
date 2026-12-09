@@ -96,8 +96,8 @@ export function NetworkStatus() {
       {showSelfHosted && (
         <Panel
           icon="shareNodes"
-          title="自建服务器"
-          desc="已在控制台创建并同步到当前账号的私有中继服务器。"
+          title={t('network.servers.title')}
+          desc={t('network.servers.desc')}
           actions={
             <button type="button" className="btn" onClick={() => void syncAccountNodes()}>
               <Icon name="refresh" />
@@ -118,17 +118,19 @@ export function NetworkStatus() {
                   title={srv.alias || srv.hostname || srv.serverId}
                   badge={
                     srv.online ? (
-                      <Pill tone="ok">在线</Pill>
+                      <Pill tone="ok">{t('common.online')}</Pill>
                     ) : (
                       <Pill tone="muted" dot={false}>
-                        离线
+                        {t('common.offline')}
                       </Pill>
                     )
                   }
                   sub={
                     <span className="mono">
-                      {srv.regionId} · {srv.publicAddr} · 中继{' '}
-                      {srv.relayEnabled ? `已开启 (${srv.maxRelayMbps} Mbps)` : '已关闭'}
+                      {srv.regionId} · {srv.publicAddr} ·{' '}
+                      {srv.relayEnabled
+                        ? t('network.servers.relayOn', { mbps: srv.maxRelayMbps })
+                        : t('network.servers.relayOff')}
                     </span>
                   }
                   meta={

@@ -183,11 +183,11 @@ export function HomeView() {
   const saveFixedCode = async () => {
     const pw = fixedInput.trim();
     if (pw.length < 6) {
-      notify('固定验证码至少需要 6 位字符', 'warn');
+      notify(t('home.local.fixed.tooShort'), 'warn');
       return;
     }
     if (pw !== fixedConfirm.trim()) {
-      notify('两次输入的固定验证码不一致', 'warn');
+      notify(t('home.local.fixed.mismatch'), 'warn');
       return;
     }
     setFixedSaving(true);
@@ -201,7 +201,7 @@ export function HomeView() {
       setFixedModalMode(null);
       setFixedInput('');
       setFixedConfirm('');
-      notify('固定验证码已设置并生效', 'success');
+      notify(t('home.local.fixed.saved'), 'success');
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -256,20 +256,20 @@ export function HomeView() {
       y: ev.clientY,
       items: [
         {
-          label: '直连',
+          label: t('connect.route.direct'),
           icon: 'link',
           disabled: !enabled,
           run: () => onPick('force_direct'),
         },
         {
-          label: '中转',
+          label: t('connect.route.relay'),
           icon: 'globe',
           disabled: !enabled,
           run: () => onPick('peer_relay'),
         },
         { separator: true },
         {
-          label: `跟随设置（${currentModeLabel}）`,
+          label: t('connect.route.followSettings', { mode: currentModeLabel }),
           icon: 'gear',
           disabled: !enabled,
           run: () => onPick(undefined),
@@ -289,7 +289,7 @@ export function HomeView() {
         latest = await api.upsertVaultEntry({ ...entry, favorite: false });
       }
       setVaultEntries(latest);
-      notify('已取消收藏', 'success');
+      notify(t('common.unfavorited'), 'success');
       if (accountToken) void syncCloudVault({ silent: true, pushLocal: true });
       return;
     }
@@ -314,7 +314,7 @@ export function HomeView() {
         });
     setVaultEntries(updated);
     const nowFav = existing ? !existing.favorite : true;
-    notify(nowFav ? '已收藏到「我的设备 → 我的收藏」' : '已取消收藏', 'success');
+    notify(nowFav ? t('common.favorited') : t('common.unfavorited'), 'success');
     if (accountToken) void syncCloudVault({ silent: true, pushLocal: true });
   };
 
@@ -346,7 +346,7 @@ export function HomeView() {
 
   const removeGroup = (records: RecentConnectionRecord[], displayAlias: string) => {
     for (const rec of records) removeRecentConnection(rec.id);
-    notify(`已移除连接记录「${displayAlias}」`, 'info');
+    notify(t('home.recent.removed', { name: displayAlias }), 'info');
   };
 
   return (
@@ -359,11 +359,11 @@ export function HomeView() {
           desc={t('home.local.desc')}
           actions={
             !security.allowIncomingControl ? (
-              <Pill tone="danger">已禁止远程控制</Pill>
+              <Pill tone="danger">{t('home.local.blocked')}</Pill>
             ) : accountToken && security.allowSameAccountDirect ? (
-              <Pill tone="ok">允许被控 · 同账户免密</Pill>
+              <Pill tone="ok">{t('home.local.allowedSameAccount')}</Pill>
             ) : (
-              <Pill tone={accountToken ? 'warn' : 'ok'}>允许被控 · 需验证码</Pill>
+              <Pill tone={accountToken ? 'warn' : 'ok'}>{t('home.local.allowedWithCode')}</Pill>
             )
           }
         >
@@ -390,9 +390,9 @@ export function HomeView() {
                     copy(
                       t('home.local.inviteText', {
                         id: formatDeviceId(deviceId),
-                        code: codeMode === 'fixed_only' ? '（请使用固定验证码）' : oneTimeCode,
+                        code: codeMode === 'fixed_only' ? t('home.local.useFixedCode') : oneTimeCode,
                       }),
-                      '已复制邀请信息',
+                      t('home.local.inviteCopied'),
                     )
                   }
                 >
@@ -404,25 +404,25 @@ export function HomeView() {
             <div className="id-block code-block">
               <div className="code-controls">
                 <Select<AccessCodeMode>
-                  label="验证码模式"
+                  label={t('home.local.codeMode')}
                   value={codeMode}
                   onChange={handleCodeModeChange}
                   options={[
-                    ['temp_only', '临时验证码'],
-                    ['temp_and_fixed', '临时 + 固定验证码'],
-                    ['fixed_only', '仅固定验证码'],
+                    ['temp_only', t('home.local.codeModes.temp_only')],
+                    ['temp_and_fixed', t('home.local.codeModes.temp_and_fixed')],
+                    ['fixed_only', t('home.local.codeModes.fixed_only')],
                   ]}
                 />
                 {codeMode !== 'fixed_only' && (
                   <Select<TempCodeRotation>
-                    label="临时验证码轮换周期"
+                    label={t('home.local.rotation')}
                     value={tempRotation}
                     onChange={handleTempRotationChange}
                     options={[
-                      ['after_session', '每次远程后'],
-                      ['hourly', '每小时'],
-                      ['daily', '每天'],
-                      ['manual', '关闭轮换'],
+                      ['after_session', t('home.local.rotations.after_session')],
+                      ['hourly', t('home.local.rotations.hourly')],
+                      ['daily', t('home.local.rotations.daily')],
+                      ['manual', t('home.local.rotations.manual')],
                     ]}
                   />
                 )}
@@ -434,8 +434,8 @@ export function HomeView() {
                     <button
                       type="button"
                       className="iconbtn"
-                      title="修改固定验证码"
-                      aria-label="修改固定验证码"
+                      title={t('home.local.fixed.edit')}
+                      aria-label={t('home.local.fixed.edit')}
                       onClick={openEditFixedCodeModal}
                     >
                       <Icon name="pencil" />
@@ -467,8 +467,8 @@ export function HomeView() {
                       <button
                         type="button"
                         className="iconbtn"
-                        title="修改固定验证码"
-                        aria-label="修改固定验证码"
+                        title={t('home.local.fixed.edit')}
+                        aria-label={t('home.local.fixed.edit')}
                         onClick={openEditFixedCodeModal}
                       >
                         <Icon name="pencil" />
@@ -507,70 +507,44 @@ export function HomeView() {
                 className="connect-code-inp"
                 value={accessCode}
                 onChange={(e) => setAccessCode(e.target.value)}
-                placeholder="验证码（可留空）"
+                placeholder={t('home.remote.accessCodeOptional')}
                 aria-label={t('home.remote.accessCode')}
                 spellCheck={false}
                 autoComplete="off"
               />
-              <div className="proto-actions" role="group" aria-label={t('home.remote.connect')}>
-                <span
-                  className="proto-btn-wrap"
-                  onContextMenu={(ev) =>
-                    openRouteContextMenu(ev, Boolean(target.trim()), (m) =>
-                      connectByProtocol('desk', m),
-                    )
-                  }
-                >
+              <div className="proto-actions" role="group" aria-label={t('home.remote.otherProtocols')}>
+                {(['rdp', 'ssh'] as const).map((proto) => (
                   <button
-                    type="submit"
-                    className="btn outline proto-btn"
-                    disabled={!target.trim()}
-                    title="OmniDesk 远程控制（右键选择直连/中转）"
-                    aria-label="OmniDesk 远程控制"
-                  >
-                    <Icon name={PROTOCOL_ICON.desk} />
-                  </button>
-                </span>
-                <span
-                  className="proto-btn-wrap"
-                  onContextMenu={(ev) =>
-                    openRouteContextMenu(ev, Boolean(target.trim()), (m) =>
-                      connectByProtocol('rdp', m),
-                    )
-                  }
-                >
-                  <button
+                    key={proto}
                     type="button"
-                    className="btn outline proto-btn"
+                    className="iconbtn proto-btn"
                     disabled={!target.trim()}
-                    title="RDP 远程桌面（右键选择直连/中转）"
-                    aria-label="RDP 远程桌面"
-                    onClick={() => connectByProtocol('rdp')}
+                    title={t('connect.withRoute', { name: t(`connect.proto.${proto}`) })}
+                    aria-label={t(`connect.proto.${proto}`)}
+                    onClick={() => connectByProtocol(proto)}
+                    onContextMenu={(ev) =>
+                      openRouteContextMenu(ev, Boolean(target.trim()), (m) =>
+                        connectByProtocol(proto, m),
+                      )
+                    }
                   >
-                    <Icon name={PROTOCOL_ICON.rdp} />
+                    <Icon name={PROTOCOL_ICON[proto]} />
                   </button>
-                </span>
-                <span
-                  className="proto-btn-wrap"
-                  onContextMenu={(ev) =>
-                    openRouteContextMenu(ev, Boolean(target.trim()), (m) =>
-                      connectByProtocol('ssh', m),
-                    )
-                  }
-                >
-                  <button
-                    type="button"
-                    className="btn outline proto-btn"
-                    disabled={!target.trim()}
-                    title="SSH 终端（右键选择直连/中转）"
-                    aria-label="SSH 终端"
-                    onClick={() => connectByProtocol('ssh')}
-                  >
-                    <Icon name={PROTOCOL_ICON.ssh} />
-                  </button>
-                </span>
+                ))}
               </div>
             </div>
+            <button
+              type="submit"
+              className="btn primary connect-go"
+              disabled={!target.trim()}
+              title={t('connect.withRoute', { name: t('connect.proto.desk') })}
+              onContextMenu={(ev) =>
+                openRouteContextMenu(ev, Boolean(target.trim()), (m) => connectByProtocol('desk', m))
+              }
+            >
+              <Icon name={PROTOCOL_ICON.desk} />
+              <span>{t('home.remote.connect')}</span>
+            </button>
           </form>
         </Panel>
       </div>
@@ -578,8 +552,8 @@ export function HomeView() {
       <Panel
         className="grow home-favorites"
         icon="clock"
-        title="连接记录"
-        desc="最近连接过的设备，点击星标可加入「我的设备 → 我的收藏」。"
+        title={t('home.recent.title')}
+        desc={t('home.recent.desc')}
         actions={
           <button type="button" className="btn" onClick={() => setSection('devices')}>
             <span>{t('home.favorites.manage')}</span>
@@ -591,8 +565,8 @@ export function HomeView() {
           <div className="fav-empty-center">
             <EmptyState
               icon="clock"
-              title="还没有连接记录"
-              desc="发起远程控制、RDP 或 SSH 连接后，设备会自动记录在这里。"
+              title={t('home.recent.emptyTitle')}
+              desc={t('home.recent.emptyDesc')}
             />
           </div>
         ) : (
@@ -624,8 +598,8 @@ export function HomeView() {
                     <button
                       type="button"
                       className="card-x"
-                      title="移除记录"
-                      aria-label={`移除记录 ${title}`}
+                      title={t('home.recent.remove')}
+                      aria-label={t('home.recent.removeNamed', { name: title })}
                       onClick={(ev) => {
                         ev.stopPropagation();
                         removeGroup(group.records, title);
@@ -638,7 +612,7 @@ export function HomeView() {
                         <Icon name={device ? PROTOCOL_ICON.desk : PROTOCOL_ICON[primary.protocol]} />
                       </span>
                       <span className="meta">
-                        <b>{title}</b>
+                        <b className={device && !subtitle ? 'is-id' : undefined}>{title}</b>
                         {subtitle ? <span className="mono">{subtitle}</span> : null}
                       </span>
                     </div>
@@ -647,12 +621,7 @@ export function HomeView() {
                       <div className="fav-protos">
                         {(['desk', 'rdp', 'ssh'] as const).map((proto) => {
                           const used = group.records.some((rec) => rec.protocol === proto);
-                          const label =
-                            proto === 'desk'
-                              ? 'OmniDesk 远程控制'
-                              : proto === 'rdp'
-                                ? 'RDP 远程桌面'
-                                : 'SSH 终端';
+                          const label = t(`connect.proto.${proto}`);
                           const tone =
                             proto === primary.protocol
                               ? ' fav-proto-primary'
@@ -664,7 +633,7 @@ export function HomeView() {
                               key={proto}
                               type="button"
                               className={`iconbtn sm${tone}`}
-                              title={`${label}${used ? '' : '（尚未连接过）'}（右键选择直连/中转）`}
+                              title={t('connect.withRoute', { name: used ? label : t('connect.neverUsed', { name: label }) })}
                               aria-label={`${label} ${title}`}
                               onClick={(ev) => {
                                 ev.stopPropagation();
@@ -684,8 +653,8 @@ export function HomeView() {
                           type="button"
                           className={`iconbtn sm${isFav ? ' on' : ''}`}
                           aria-pressed={isFav}
-                          title={isFav ? '取消收藏' : '收藏到设备页'}
-                          aria-label={isFav ? '取消收藏' : '收藏到设备页'}
+                          title={isFav ? t('common.unfavorite') : t('common.favorite')}
+                          aria-label={isFav ? t('common.unfavorite') : t('common.favorite')}
                           onClick={(ev) => {
                             ev.stopPropagation();
                             void toggleFavoriteGroup(group.records);
@@ -696,8 +665,8 @@ export function HomeView() {
                         <button
                           type="button"
                           className="iconbtn sm"
-                          title="重命名"
-                          aria-label={`重命名 ${title}`}
+                          title={t('common.rename')}
+                          aria-label={t('common.renameNamed', { name: title })}
                           onClick={(ev) => {
                             ev.stopPropagation();
                             startRename(group.records, title);
@@ -726,7 +695,7 @@ export function HomeView() {
 
       {fixedModalMode && (
         <Modal
-          title={hasFixedCode ? '修改固定验证码' : '设置固定验证码'}
+          title={hasFixedCode ? t('home.local.fixed.edit') : t('home.local.fixed.set')}
           onClose={() => setFixedModalMode(null)}
           closeLabel={t('common.close')}
           width={400}
@@ -746,7 +715,7 @@ export function HomeView() {
                 disabled={fixedSaving || fixedInput.trim().length < 6 || fixedInput !== fixedConfirm}
                 onClick={() => void saveFixedCode()}
               >
-                {fixedSaving ? '保存中…' : t('common.save')}
+                {fixedSaving ? t('common.saving') : t('common.save')}
               </button>
             </>
           }
@@ -759,22 +728,22 @@ export function HomeView() {
             }}
           >
             <p className="hint">
-              启用固定验证码后，可随时使用该密码无人值守连接本机（至少 6 位字符）。
+              {t('home.local.fixed.desc')}
             </p>
-            <Field label="固定验证码">
+            <Field label={t('home.local.fixed.label')}>
               <PasswordInput
                 value={fixedInput}
                 onChange={setFixedInput}
-                label="固定验证码"
+                label={t('home.local.fixed.label')}
                 toggleLabel={t('common.show')}
                 autoFocus
               />
             </Field>
-            <Field label="确认固定验证码">
+            <Field label={t('home.local.fixed.confirm')}>
               <PasswordInput
                 value={fixedConfirm}
                 onChange={setFixedConfirm}
-                label="确认固定验证码"
+                label={t('home.local.fixed.confirm')}
                 toggleLabel={t('common.show')}
                 onEnter={() => void saveFixedCode()}
               />
@@ -785,7 +754,7 @@ export function HomeView() {
 
       {renaming && (
         <Modal
-          title="重命名设备"
+          title={t('home.recent.renameTitle')}
           onClose={() => setRenaming(null)}
           closeLabel={t('common.close')}
           width={380}
