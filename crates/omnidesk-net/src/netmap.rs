@@ -177,9 +177,23 @@ impl NetMapStore {
 
     /// Applies an incoming `SignedNetMap` push or poll response if valid and newer.
     /// Returns `true` if the topology updated.
+    ///
+    /// Anti-rollback accepts a map whose revision is not lower than the current one, or whose
+    /// signed `issued_at_unix` is strictly newer. Revisions only order maps of one stream: the
+    /// Console account map counts `global + per-user` while the public map counts `global`, a
+    /// signal node restarts at 1, and another account has its own per-user count. Comparing them
+    /// across streams rejected every fresh public map after an account map was cached. A replayed
+    /// old map still fails, because its signed issue time is older.
     pub fn apply_update(&self, incoming: SignedNetMap, now_unix: i64) -> Result<bool, NetMapError> {
-        let cur_rev = self.revision();
-        verify_netmap(&self.root_vk, &incoming, cur_rev, now_unix)
+        let (cur_rev, cur_issued) = self.current.read().as_ref().map_or((0, i64::MIN), |m| {
+            (m.payload.revision, m.payload.issued_at_unix)
+        });
+        let min_revision = if incoming.payload.issued_at_unix > cur_issued {
+            0
+        } else {
+            cur_rev
+        };
+        verify_netmap(&self.root_vk, &incoming, min_revision, now_unix)
             .map_err(|_| NetMapError::VerificationFailed)?;
         if incoming.payload.revision == cur_rev && self.current.read().is_some() {
             return Ok(false);
@@ -285,6 +299,35 @@ mod tests {
 
         // Rollback to rev 1 must fail!
         assert!(store.apply_update(m1, 200).is_err());
+    }
+
+    /// An account map (`global + per-user` revision) is cached, then the host falls back to the
+    /// public map (`global` revision only). The fresher public map must be accepted; a replay of an
+    /// older public map must still be rejected.
+    #[test]
+    fn netmap_store_accepts_fresher_map_from_lower_revision_stream() {
+        let (root_sk, root_vk) = generate_identity_keypair();
+        let store = NetMapStore::new(root_vk);
+        let signed = |revision, issued_at_unix| {
+            sign_netmap(
+                &root_sk,
+                NetMapPayload {
+                    revision,
+                    issued_at_unix,
+                    expires_at_unix: 10_000,
+                    signal_nodes: vec![],
+                },
+            )
+            .unwrap()
+        };
+        let stale_public = signed(11, 90);
+        assert!(store.apply_update(signed(15, 100), 200).unwrap());
+        assert!(store.apply_update(stale_public, 200).is_err());
+        assert!(store.apply_update(signed(11, 120), 200).unwrap());
+        assert_eq!(store.revision(), 11);
+        // Lower revision and older issue time is a genuine rollback.
+        assert!(store.apply_update(signed(10, 110), 200).is_err());
+        assert!(store.apply_update(signed(15, 130), 200).unwrap());
     }
 
     #[test]
