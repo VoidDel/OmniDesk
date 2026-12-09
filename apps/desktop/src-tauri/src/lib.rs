@@ -1810,6 +1810,19 @@ async fn establish_remote_session_internal(
         }
         Err(err) => return Err(err),
     };
+    let is_retriable_auth_transport_err = |err: &str| -> bool {
+        let is_explicit_auth = err.starts_with("AUTH_REQUIRED:")
+            || err.starts_with("AUTH_REJECTED:")
+            || err.starts_with("CONTROL_DISABLED:")
+            || err.starts_with("AUTH_2FA_REQUIRED:");
+        !is_explicit_auth
+            && (err.contains("超时")
+                || err.contains("timed out")
+                || err.contains("connection lost")
+                || err.contains("QUIC")
+                || err.contains("closed")
+                || err.contains("reset"))
+    };
     let displays = match authenticate_client_session(&mut p2p, code_opt.as_deref(), group_hash)
         .await
     {
@@ -1817,7 +1830,7 @@ async fn establish_remote_session_internal(
         Err(auth_err)
             if !p2p.is_ws_bridged()
                 && preferred_mode != omnidesk_proto::ConnectionMode::ForceDirect
-                && (auth_err.contains("超时") || auth_err.contains("timed out")) =>
+                && is_retriable_auth_transport_err(&auth_err) =>
         {
             tracing::warn!(
                 target = %clean_target,
@@ -1966,13 +1979,9 @@ async fn establish_remote_session_internal(
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     // LAN keeps the resolution-based bitrate; relayed / public paths start at 1.5 Mbps so the
     // first keyframe is ~3x smaller (fewer UDP chunks to lose) and are capped below link limits.
-    let qos = if p2p.is_lan_path() {
-        VideoQosController::new(init_w, init_h, 144)
-    } else if matches!(p2p.path, P2pTransportPath::BlindRelay { .. }) {
-        VideoQosController::new(init_w, init_h, 144).with_bitrate_limits(1_500, 4_000)
-    } else {
-        VideoQosController::new(init_w, init_h, 144).with_bitrate_limits(1_500, 8_000)
-    };
+    let is_lan = p2p.is_lan_path();
+    let is_relay = matches!(p2p.path, P2pTransportPath::BlindRelay { .. });
+    let qos = VideoQosController::new(init_w, init_h, 144).with_path_profile(is_lan, is_relay);
     let initial_bitrate_kbps = qos.current_bitrate_kbps();
     state
         .session_cmd_tx

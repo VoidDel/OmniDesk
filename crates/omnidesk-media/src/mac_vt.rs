@@ -10,7 +10,10 @@ use std::sync::Mutex;
 
 use omnidesk_proto::CodecFormat;
 
-use crate::yuv::{Nv12Frame, bgrx_to_nv12_into, nv12_to_i420, rgba_to_nv12_into};
+use crate::yuv::{
+    Nv12Frame, bgrx_to_nv12_into, bgrx_to_tri_nv12_into, nv12_to_i420, rgba_to_nv12_into,
+    rgba_to_tri_nv12_into,
+};
 
 // ---------------------------------------------------------------------------
 // CoreFoundation / CoreVideo / CoreMedia / VideoToolbox FFI
@@ -246,7 +249,7 @@ unsafe extern "C" {
     static kVTCompressionPropertyKey_MaxKeyFrameInterval: CFStringRef;
     static kVTCompressionPropertyKey_AllowFrameReordering: CFStringRef;
     static kVTCompressionPropertyKey_ProfileLevel: CFStringRef;
-    static kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel: CFStringRef;
+    static kVTProfileLevel_H264_High_AutoLevel: CFStringRef;
     static kVTProfileLevel_HEVC_Main_AutoLevel: CFStringRef;
     static kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef;
 
@@ -837,7 +840,7 @@ impl MacVtEncoder {
                 kf_interval.as_ptr(),
             );
             let profile = match codec {
-                CodecFormat::H264 => kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel,
+                CodecFormat::H264 => kVTProfileLevel_H264_High_AutoLevel,
                 CodecFormat::H265 => kVTProfileLevel_HEVC_Main_AutoLevel,
                 _ => ptr::null(),
             };
@@ -882,6 +885,38 @@ impl MacVtEncoder {
         force_keyframe: bool,
     ) -> Result<(Vec<u8>, bool), String> {
         bgrx_to_nv12_into(bgrx, width, height, 16, &mut self.nv12_scratch)?;
+        self.encode_nv12_scratch(force_keyframe)
+    }
+
+    pub fn encode_tri_nv12_rgba(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        force_keyframe: bool,
+    ) -> Result<(Vec<u8>, bool), String> {
+        rgba_to_tri_nv12_into(rgba, width, height, 16, &mut self.nv12_scratch)?;
+        self.encode_nv12_scratch(force_keyframe)
+    }
+
+    pub fn encode_tri_nv12_bgrx(
+        &mut self,
+        bgrx: &[u8],
+        width: u32,
+        height: u32,
+        force_keyframe: bool,
+    ) -> Result<(Vec<u8>, bool), String> {
+        bgrx_to_tri_nv12_into(bgrx, width, height, 16, &mut self.nv12_scratch)?;
+        self.encode_nv12_scratch(force_keyframe)
+    }
+
+    pub fn encode_raw_nv12(
+        &mut self,
+        nv12: &[u8],
+        force_keyframe: bool,
+    ) -> Result<(Vec<u8>, bool), String> {
+        self.nv12_scratch.clear();
+        self.nv12_scratch.extend_from_slice(nv12);
         self.encode_nv12_scratch(force_keyframe)
     }
 

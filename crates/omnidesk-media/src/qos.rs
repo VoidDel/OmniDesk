@@ -37,6 +37,7 @@ pub struct VideoQosController {
     degraded_since_refresh: bool,
     max_bitrate_kbps: u32,
     preset: VideoQualityPreset,
+    path_profile: Option<(bool, bool)>,
 }
 
 impl VideoQosController {
@@ -55,6 +56,7 @@ impl VideoQosController {
             degraded_since_refresh: false,
             max_bitrate_kbps: 100_000,
             preset: VideoQualityPreset::Balanced,
+            path_profile: None,
         }
     }
 
@@ -70,10 +72,11 @@ impl VideoQosController {
         self.max_bitrate_kbps
     }
 
-    /// Applies an interactive quality preset (`Ultra` 144fps/100Mbps, `Balanced` 60fps/30Mbps,
+    /// Applies an interactive quality preset (`Ultra` 144fps/100Mbps, `Balanced` 60fps/45Mbps,
     /// `LowLatency` 120fps/15Mbps, or keeps custom bounds on `Custom`).
     pub fn apply_quality_preset(&mut self, preset: VideoQualityPreset) {
         self.preset = preset;
+        self.path_profile = None;
         match preset {
             VideoQualityPreset::Ultra => {
                 self.max_fps = 144;
@@ -84,8 +87,8 @@ impl VideoQosController {
             VideoQualityPreset::Balanced => {
                 self.max_fps = 60;
                 self.current_fps = self.current_fps.min(60);
-                self.max_bitrate_kbps = 30_000;
-                self.ratio = self.ratio.clamp(0.5, 2.0);
+                self.max_bitrate_kbps = 45_000;
+                self.ratio = self.ratio.clamp(0.5, 2.2);
             }
             VideoQualityPreset::LowLatency => {
                 self.max_fps = 120;
@@ -107,9 +110,42 @@ impl VideoQosController {
     pub fn set_max_bitrate_kbps(&mut self, kbps: u32) {
         let clamped = kbps.clamp(500, 100_000);
         self.max_bitrate_kbps = clamped;
+        self.path_profile = None;
         let base = f64::from(self.base_bitrate_kbps().max(1));
         self.ratio = (f64::from(clamped) / base).clamp(0.15, 8.0);
         self.preset = VideoQualityPreset::Custom;
+    }
+
+    /// Computes resolution-scaled `(initial_kbps, max_kbps)` for LAN, BlindRelay, or WAN Direct paths.
+    pub fn recommended_path_limits(
+        width: u32,
+        height: u32,
+        is_lan: bool,
+        is_relay: bool,
+    ) -> (u32, u32) {
+        let area_scale = (f64::from(width.max(640)) * f64::from(height.max(360))
+            / (1920.0 * 1080.0))
+            .clamp(0.5, 4.0);
+        if is_lan {
+            let initial = ((4_500.0 * area_scale.sqrt()).round() as u32).clamp(3_000, 12_000);
+            (initial, 45_000)
+        } else if is_relay {
+            let initial = ((2_000.0 * area_scale.powf(0.60)).round() as u32).clamp(1_500, 6_000);
+            let max = ((6_000.0 * area_scale.powf(0.75)).round() as u32).clamp(6_000, 20_000);
+            (initial, max)
+        } else {
+            let initial = ((2_500.0 * area_scale.powf(0.65)).round() as u32).clamp(2_000, 8_000);
+            let max = ((10_000.0 * area_scale.powf(0.65)).round() as u32).clamp(8_000, 30_000);
+            (initial, max)
+        }
+    }
+
+    /// Applies resolution-aware bitrate bounds matching the active transport path and automatically
+    /// rescales them when `set_dimensions` observes a monitor resolution change.
+    pub fn with_path_profile(mut self, is_lan: bool, is_relay: bool) -> Self {
+        self.path_profile = Some((is_lan, is_relay));
+        let (init, max) = Self::recommended_path_limits(self.width, self.height, is_lan, is_relay);
+        self.with_bitrate_limits(init, max)
     }
 
     /// Starts at `initial_kbps` and never targets more than `max_kbps`. Used for relayed and WAN
@@ -131,11 +167,15 @@ impl VideoQosController {
     pub fn set_dimensions(&mut self, width: u32, height: u32) {
         self.width = width.max(320);
         self.height = height.max(240);
+        if let Some((is_lan, is_relay)) = self.path_profile {
+            self.max_bitrate_kbps =
+                Self::recommended_path_limits(self.width, self.height, is_lan, is_relay).1;
+        }
     }
 
     pub fn base_bitrate_kbps(&self) -> u32 {
         let pixels = u64::from(self.width) * u64::from(self.height);
-        let baseline = ((pixels * 3000) / (1920 * 1080)).clamp(600, 24_000);
+        let baseline = ((pixels * 4500) / (1920 * 1080)).clamp(800, 32_000);
         baseline as u32
     }
 
@@ -232,5 +272,42 @@ mod tests {
         let _ = qos.on_delay_sample(14.0, false, 150);
         let settled = qos.on_delay_sample(14.0, false, 150);
         assert!(settled.needs_quality_refresh);
+    }
+
+    #[test]
+    fn recommended_path_limits_scale_with_resolution_and_path() {
+        let (lan_hd_init, lan_hd_max) =
+            VideoQosController::recommended_path_limits(1920, 1080, true, false);
+        let (lan_4k_init, lan_4k_max) =
+            VideoQosController::recommended_path_limits(3840, 2160, true, false);
+        assert_eq!(lan_hd_init, 4_500);
+        assert_eq!(lan_hd_max, 45_000);
+        assert_eq!(lan_4k_max, 45_000);
+        assert!(lan_4k_init > lan_hd_init);
+
+        let (rel_hd_init, rel_hd_max) =
+            VideoQosController::recommended_path_limits(1920, 1080, false, true);
+        let (rel_2k_init, rel_2k_max) =
+            VideoQosController::recommended_path_limits(2560, 1440, false, true);
+        let (rel_4k_init, rel_4k_max) =
+            VideoQosController::recommended_path_limits(3840, 2160, false, true);
+        assert_eq!((rel_hd_init, rel_hd_max), (2_000, 6_000));
+        assert!(rel_2k_init > rel_hd_init && rel_2k_max > rel_hd_max);
+        assert!(rel_4k_init > rel_2k_init && rel_4k_max > rel_2k_max);
+
+        let (wan_hd_init, wan_hd_max) =
+            VideoQosController::recommended_path_limits(1920, 1080, false, false);
+        let (wan_4k_init, wan_4k_max) =
+            VideoQosController::recommended_path_limits(3840, 2160, false, false);
+        assert_eq!((wan_hd_init, wan_hd_max), (2_500, 10_000));
+        assert!(wan_4k_init > wan_hd_init && wan_4k_max > wan_hd_max);
+
+        let mut qos = VideoQosController::new(1920, 1080, 144).with_path_profile(false, true);
+        assert_eq!(qos.max_bitrate_kbps(), rel_hd_max);
+        qos.set_dimensions(3840, 2160);
+        assert_eq!(qos.max_bitrate_kbps(), rel_4k_max);
+
+        qos.apply_quality_preset(VideoQualityPreset::Balanced);
+        assert_eq!(qos.max_bitrate_kbps(), 45_000);
     }
 }

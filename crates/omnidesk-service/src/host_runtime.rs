@@ -1314,6 +1314,10 @@ fn spawn_host_video_worker(
             let mut capture_down = !is_real_capture;
             let mut sessions_announced = false;
             let mut last_capture_notice = Instant::now() - Duration::from_secs(30);
+            let mut last_motion_at: Option<Instant> = None;
+            let mut last_settle_at: Option<Instant> = None;
+            let mut settle_frames_remaining: u8 = 0;
+            let mut settling_boost_active = false;
 
             while let Ok(cmd) = cmd_rx.recv() {
                 match cmd {
@@ -1340,6 +1344,13 @@ fn spawn_host_video_worker(
                         chroma,
                         target_bitrate_kbps,
                     } => {
+                        if settling_boost_active {
+                            video_encoder.set_settling_boost(false);
+                            settling_boost_active = false;
+                        }
+                        settle_frames_remaining = 0;
+                        last_motion_at = None;
+                        last_settle_at = None;
                         active_codec = codec;
                         active_chroma = chroma;
                         if codec == CodecFormat::TileLz4 {
@@ -1358,6 +1369,13 @@ fn spawn_host_video_worker(
                         height,
                         reply,
                     } => {
+                        if settling_boost_active {
+                            video_encoder.set_settling_boost(false);
+                            settling_boost_active = false;
+                        }
+                        settle_frames_remaining = 0;
+                        last_motion_at = None;
+                        last_settle_at = None;
                         let res = source.set_target_resolution(width, height);
                         if let Ok((new_w, new_h)) = res {
                             resolution_modified = width > 0 && height > 0;
@@ -1370,6 +1388,13 @@ fn spawn_host_video_worker(
                         let _ = reply.send(res);
                     }
                     HostVideoCmd::SelectDisplay { display_id, reply } => {
+                        if settling_boost_active {
+                            video_encoder.set_settling_boost(false);
+                            settling_boost_active = false;
+                        }
+                        settle_frames_remaining = 0;
+                        last_motion_at = None;
+                        last_settle_at = None;
                         let all_displays = source.displays();
                         let picked = all_displays.into_iter().find(|d| d.id == display_id);
                         if let Some(ref d) = picked {
@@ -1383,6 +1408,13 @@ fn spawn_host_video_worker(
                         let _ = reply.send(picked);
                     }
                     HostVideoCmd::SelectWindowsSession { session_id, reply } => {
+                        if settling_boost_active {
+                            video_encoder.set_settling_boost(false);
+                            settling_boost_active = false;
+                        }
+                        settle_frames_remaining = 0;
+                        last_motion_at = None;
+                        last_settle_at = None;
                         if let Some(detail) = omnidesk_media::session_switch_refusal(session_id) {
                             let (sessions, _) = omnidesk_media::windows_session_report();
                             let _ = out_tx.send(SessionMessage::WindowsSessions { sessions });
@@ -1548,34 +1580,103 @@ fn spawn_host_video_worker(
                                 }
                             }
                         } else {
-                            match source.capture_and_encode_video(
+                            match source.capture_and_encode_video_with_options(
                                 active_display_id,
                                 &mut video_encoder,
                                 active_chroma,
                                 is_kf,
+                                false,
                             ) {
                                 Ok((w, h, None)) => {
-                                    // Static desktop: emit a 60-byte idle VideoFrame with 0 CPU
-                                    // color-space conversion, 0 GPU/CPU encode, and 0 IPC pixels.
-                                    // Do NOT advance `frame_seq` so a dropped UDP static keepalive
-                                    // never creates a false P-frame reference gap!
-                                    let msg = SessionMessage::VideoFrame {
-                                        seq: frame_seq.saturating_sub(1),
-                                        pts_us: av_clock.now_pts_us(),
-                                        display_id: active_display_id,
-                                        width: w,
-                                        height: h,
-                                        codec: active_codec,
-                                        chroma: active_chroma,
-                                        keyframe: false,
-                                        tiles: Vec::new(),
-                                        bitstream: Vec::new(),
-                                    };
-                                    if out_tx.send(msg).is_err() {
-                                        break;
+                                    let settle_due = (settle_frames_remaining >= 2
+                                        && last_motion_at.is_some_and(|t| {
+                                            t.elapsed() >= Duration::from_millis(140)
+                                        }))
+                                        || (settle_frames_remaining == 1
+                                            && last_settle_at.is_some_and(|t| {
+                                                t.elapsed() >= Duration::from_millis(80)
+                                            }));
+                                    let mut settled_pkt = None;
+                                    if settle_due {
+                                        if !settling_boost_active {
+                                            video_encoder.set_settling_boost(true);
+                                            settling_boost_active = true;
+                                        }
+                                        match source.capture_and_encode_video_with_options(
+                                            active_display_id,
+                                            &mut video_encoder,
+                                            active_chroma,
+                                            false,
+                                            true,
+                                        ) {
+                                            Ok((_, _, Some(pkt))) => {
+                                                settle_frames_remaining =
+                                                    settle_frames_remaining.saturating_sub(1);
+                                                last_settle_at = Some(Instant::now());
+                                                if settle_frames_remaining == 0
+                                                    && settling_boost_active
+                                                {
+                                                    video_encoder.set_settling_boost(false);
+                                                    settling_boost_active = false;
+                                                }
+                                                settled_pkt = Some(pkt);
+                                            }
+                                            _ => {
+                                                settle_frames_remaining = 0;
+                                                if settling_boost_active {
+                                                    video_encoder.set_settling_boost(false);
+                                                    settling_boost_active = false;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some(pkt) = settled_pkt {
+                                        let msg = SessionMessage::VideoFrame {
+                                            seq: frame_seq,
+                                            pts_us: av_clock.now_pts_us(),
+                                            display_id: active_display_id,
+                                            width: pkt.width,
+                                            height: pkt.height,
+                                            codec: pkt.codec,
+                                            chroma: active_chroma,
+                                            keyframe: pkt.keyframe,
+                                            tiles: Vec::new(),
+                                            bitstream: pkt.bitstream,
+                                        };
+                                        frame_seq += 1;
+                                        if out_tx.send(msg).is_err() {
+                                            break;
+                                        }
+                                    } else {
+                                        // Static desktop: emit a 60-byte idle VideoFrame with 0 CPU
+                                        // color-space conversion, 0 GPU/CPU encode, and 0 IPC pixels.
+                                        // Do NOT advance `frame_seq` so a dropped UDP static keepalive
+                                        // never creates a false P-frame reference gap!
+                                        let msg = SessionMessage::VideoFrame {
+                                            seq: frame_seq.saturating_sub(1),
+                                            pts_us: av_clock.now_pts_us(),
+                                            display_id: active_display_id,
+                                            width: w,
+                                            height: h,
+                                            codec: active_codec,
+                                            chroma: active_chroma,
+                                            keyframe: false,
+                                            tiles: Vec::new(),
+                                            bitstream: Vec::new(),
+                                        };
+                                        if out_tx.send(msg).is_err() {
+                                            break;
+                                        }
                                     }
                                 }
                                 Ok((_w, _h, Some(pkt))) => {
+                                    if settling_boost_active {
+                                        video_encoder.set_settling_boost(false);
+                                        settling_boost_active = false;
+                                    }
+                                    last_motion_at = Some(Instant::now());
+                                    last_settle_at = None;
+                                    settle_frames_remaining = if pkt.keyframe { 1 } else { 2 };
                                     if pkt.keyframe {
                                         force_next_keyframe = false;
                                     }
@@ -1642,7 +1743,8 @@ fn spawn_host_video_worker(
                                     height: h,
                                     error: e,
                                 }) => {
-                                    tracing::warn!(codec = ?active_codec, error = %e, "Video bitstream encode failed, falling back to TileLz4 for this frame");
+                                    tracing::warn!(codec = ?active_codec, error = %e, "Video bitstream encode failed, switching session to delta TileLz4");
+                                    active_codec = CodecFormat::TileLz4;
                                     if let Ok((_, _, tiles)) = source.capture_dirty_tiles(
                                         active_display_id,
                                         &mut encoder,
@@ -2197,7 +2299,12 @@ pub async fn run_host_daemon_with_reload(
                             p.allow_file_transfer = d.allow_file_transfer;
                         }
                         _ => {
-                            let _ = session.send_message(&SessionMessage::SessionClose).await;
+                            session
+                                .send_final_and_close(
+                                    &SessionMessage::SessionClose,
+                                    "AUTH_REJECTED:对方拒绝或未在 30 秒内确认本次远控请求",
+                                )
+                                .await;
                             tracing::info!(
                                 peer = %session.peer_device_id,
                                 "Incoming session rejected or timed out waiting for manual consent"
@@ -2212,7 +2319,13 @@ pub async fn run_host_daemon_with_reload(
                 // Relayed / public-Internet sessions start at 1.5 Mbps: a 4 Mbps 1080p keyframe is
                 // 200-400 UDP chunks and losing any one of them used to drop the whole frame.
                 // The controller raises the target via FrameTimingProbe when the link allows.
-                let initial_bitrate_kbps = if session.is_lan_path() { 4_000 } else { 1_500 };
+                let (initial_bitrate_kbps, _) =
+                    omnidesk_media::VideoQosController::recommended_path_limits(
+                        enc_w,
+                        enc_h,
+                        session.is_lan_path(),
+                        matches!(session.path, P2pTransportPath::BlindRelay { .. }),
+                    );
                 let shared_capture_dims = Arc::new(RwLock::new((enc_w, enc_h)));
                 let av_clock = omnidesk_media::AvSyncClock::new();
                 let (video_out_tx, mut video_out_rx) = mpsc::unbounded_channel::<SessionMessage>();

@@ -10,9 +10,11 @@
 
 use crate::codec::PeerCodecSupport;
 use crate::yuv::{
-    I420Frame, I444Frame, Nv12Frame, bgrx_to_i420, bgrx_to_i420_planes, bgrx_to_rgba_into,
-    crop_rgba, i420_to_rgba, i444_to_rgba, i444_to_stacked_i420, nv12_to_i420,
-    pad_rgba_to_multiple, rgba_to_i420, rgba_to_i420_planes, rgba_to_i444, stacked_i420_to_i444,
+    I420Frame, I444Frame, Nv12Frame, bgrx_to_i420, bgrx_to_i420_planes, bgrx_to_i444,
+    bgrx_to_i444_planes, bgrx_to_polyphase_nv12_pair_into, bgrx_to_rgba_into, crop_rgba,
+    extract_tri_luma_to_i444, i420_to_rgba, i444_to_rgba, i444_to_stacked_i420, nv12_to_i420,
+    pad_rgba_to_multiple, polyphase_nv12_pair_to_i444, rgba_to_i420, rgba_to_i420_planes,
+    rgba_to_i444, rgba_to_i444_planes, rgba_to_polyphase_nv12_pair_into,
 };
 use omnidesk_proto::{ChromaSubsampling, CodecFormat};
 use openh264::OpenH264API;
@@ -51,6 +53,11 @@ const ODHV_MAGIC: &[u8; 4] = b"ODHV";
 /// Magic header prepended to tri-luma `YUV444` (`I444`) frames compressed by any 4:2:0/luma codec:
 /// `[b"OD44" | orig_even_height_u32_be | inner_bitstream]`
 const OD44_MAGIC: &[u8; 4] = b"OD44";
+
+/// Magic header prepended to polyphase dual-`1×` (`W × H`) `NV12` `YUV444` frames (`3.0 × W × H`
+/// samples, enabling 4K-capped H.264 hardware MFTs and software OpenH264 to encode/decode 2K/4K 4:4:4):
+/// `[b"OD42" | lane_a_len_u32_be | lane_a_bitstream | lane_b_bitstream]`
+const OD42_MAGIC: &[u8; 4] = b"OD42";
 
 /// Encoded bitstream packet emitted by [`UnifiedVideoEncoder`].
 #[derive(Debug, Clone)]
@@ -406,11 +413,28 @@ struct Av1EncoderState {
     coded_w: u32,
     coded_h: u32,
     bitrate_kbps: u32,
+    chroma_sampling: ChromaSampling,
     ctx: Rav1eContext<u8>,
 }
 
 impl Av1EncoderState {
     fn new(coded_w: u32, coded_h: u32, bitrate_kbps: u32, target_fps: u32) -> Result<Self, String> {
+        Self::new_with_chroma(
+            coded_w,
+            coded_h,
+            bitrate_kbps,
+            target_fps,
+            ChromaSampling::Cs420,
+        )
+    }
+
+    fn new_with_chroma(
+        coded_w: u32,
+        coded_h: u32,
+        bitrate_kbps: u32,
+        target_fps: u32,
+        chroma_sampling: ChromaSampling,
+    ) -> Result<Self, String> {
         let mut speed = SpeedSettings::from_preset(10);
         // Ultra-low-latency real-time screen-content tuning:
         // - Pin lookahead to 1 and disable scene-cut, CDEF, LRF, segmentation stats, and inter TX splits.
@@ -449,7 +473,7 @@ impl Av1EncoderState {
             width: coded_w as usize,
             height: coded_h as usize,
             bit_depth: 8,
-            chroma_sampling: ChromaSampling::Cs420,
+            chroma_sampling,
             speed_settings: speed,
             // `Tune::Psnr` is essential for real-time desktop text: `Default` is `Tune::Psychovisual`,
             // which disables `tx_domain_distortion` and runs heavy scalar `cdef_dist_wxh` + activity
@@ -479,8 +503,98 @@ impl Av1EncoderState {
             coded_w,
             coded_h,
             bitrate_kbps,
+            chroma_sampling,
             ctx,
         })
+    }
+
+    fn fill_frame_from_pixels_444<const BGRX: bool>(
+        frame: &mut rav1e::prelude::Frame<u8>,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let (first, rest) = frame.planes.split_at_mut(1);
+        let (second, third) = rest.split_at_mut(1);
+        let p0 = &mut first[0];
+        let p1 = &mut second[0];
+        let p2 = &mut third[0];
+        let ys = p0.cfg.stride;
+        let us = p1.cfg.stride;
+        let vs = p2.cfg.stride;
+        if BGRX {
+            bgrx_to_i444_planes(
+                pixels,
+                width,
+                height,
+                p0.data_origin_mut(),
+                ys,
+                p1.data_origin_mut(),
+                us,
+                p2.data_origin_mut(),
+                vs,
+            )?;
+        } else {
+            rgba_to_i444_planes(
+                pixels,
+                width,
+                height,
+                p0.data_origin_mut(),
+                ys,
+                p1.data_origin_mut(),
+                us,
+                p2.data_origin_mut(),
+                vs,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn encode_pixels_444<const BGRX: bool>(
+        &mut self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        force_keyframe: bool,
+    ) -> Result<(Vec<u8>, bool), String> {
+        let mut frame = self.ctx.new_frame();
+        Self::fill_frame_from_pixels_444::<BGRX>(&mut frame, pixels, width, height)?;
+
+        let params = Rav1eFrameParameters {
+            frame_type_override: if force_keyframe {
+                Rav1eFrameTypeOverride::Key
+            } else {
+                Rav1eFrameTypeOverride::No
+            },
+            opaque: None,
+            t35_metadata: Box::new([]),
+        };
+
+        self.ctx
+            .send_frame((frame, params))
+            .map_err(|e| format!("rav1e 444 send_frame: {e}"))?;
+
+        loop {
+            match self.ctx.receive_packet() {
+                Ok(mut pkt) => {
+                    let mut is_key = pkt.frame_type == rav1e::data::FrameType::KEY;
+                    while let Ok(newer) = self.ctx.receive_packet() {
+                        is_key |= newer.frame_type == rav1e::data::FrameType::KEY;
+                        pkt = newer;
+                    }
+                    return Ok((pkt.data, is_key));
+                }
+                Err(Rav1eStatus::Encoded) => continue,
+                Err(Rav1eStatus::NeedMoreData) => {
+                    let mut dup = self.ctx.new_frame();
+                    Self::fill_frame_from_pixels_444::<BGRX>(&mut dup, pixels, width, height)?;
+                    self.ctx
+                        .send_frame(dup)
+                        .map_err(|e| format!("rav1e 444 prime send_frame: {e}"))?;
+                }
+                Err(e) => return Err(format!("rav1e 444 receive_packet: {e:?}")),
+            }
+        }
     }
 
     fn fill_frame_from_pixels<const BGRX: bool>(
@@ -669,6 +783,9 @@ pub struct UnifiedVideoEncoder {
     d3d11_zero_copy_disabled: bool,
     hw_verified: bool,
     inner: Option<ActiveEncoder>,
+    aux_444_lane: Option<Box<UnifiedVideoEncoder>>,
+    polyphase_nv12_a: Vec<u8>,
+    polyphase_nv12_b: Vec<u8>,
 }
 
 /// Largest frame (in pixels) the software HEVC fallback may encode in real time (~640x360).
@@ -724,16 +841,26 @@ impl UnifiedVideoEncoder {
             d3d11_zero_copy_disabled: false,
             hw_verified: false,
             inner: None,
+            aux_444_lane: None,
+            polyphase_nv12_a: Vec::new(),
+            polyphase_nv12_b: Vec::new(),
         }
     }
 
     pub fn with_hardware_preference(mut self, prefer_hardware: bool) -> Self {
         self.prefer_hardware = prefer_hardware;
+        if let Some(aux) = &mut self.aux_444_lane {
+            aux.prefer_hardware = prefer_hardware;
+        }
         self
     }
 
     pub fn with_target_fps(mut self, fps: u32) -> Self {
-        self.target_fps = fps.clamp(15, 144);
+        let clamped = fps.clamp(15, 144);
+        self.target_fps = clamped;
+        if let Some(aux) = &mut self.aux_444_lane {
+            aux.set_framerate(clamped);
+        }
         self
     }
 
@@ -743,6 +870,9 @@ impl UnifiedVideoEncoder {
             return;
         }
         self.target_fps = clamped;
+        if let Some(aux) = &mut self.aux_444_lane {
+            aux.set_framerate(clamped);
+        }
         #[cfg(target_os = "windows")]
         if let Some(ActiveEncoder::MftHw(hw)) = &mut self.inner {
             hw.set_framerate(clamped);
@@ -835,10 +965,15 @@ impl UnifiedVideoEncoder {
             self.chroma = chroma;
             self.target_bitrate_kbps = clamped;
             self.inner = None;
+            self.aux_444_lane = None;
             return;
         }
         if self.target_bitrate_kbps.abs_diff(clamped) >= 250 {
             self.target_bitrate_kbps = clamped;
+            if let Some(aux) = &mut self.aux_444_lane {
+                let eff_444 = (clamped.saturating_mul(3) / 2).clamp(600, 100_000);
+                aux.reconfigure(codec, (eff_444 * 2 / 5).max(250));
+            }
             match &mut self.inner {
                 #[cfg(target_os = "windows")]
                 Some(ActiveEncoder::MftHw(hw)) => {
@@ -867,6 +1002,30 @@ impl UnifiedVideoEncoder {
                     self.inner = None;
                 }
             }
+        }
+    }
+
+    /// Temporarily boosts hardware encoder bitrate budget in-place (+50%, clamped to `[600, 100_000]` kbps)
+    /// during post-motion static settling without resetting any encoder instances.
+    pub fn set_settling_boost(&mut self, enabled: bool) {
+        let eff = if enabled {
+            (self.target_bitrate_kbps.saturating_mul(3) / 2).clamp(600, 100_000)
+        } else {
+            self.target_bitrate_kbps
+        };
+        if let Some(aux) = &mut self.aux_444_lane {
+            aux.set_settling_boost(enabled);
+        }
+        match &mut self.inner {
+            #[cfg(target_os = "windows")]
+            Some(ActiveEncoder::MftHw(hw)) => {
+                hw.set_bitrate(eff);
+            }
+            #[cfg(target_os = "macos")]
+            Some(ActiveEncoder::MacVt(vt)) => {
+                let _ = vt.set_bitrate_and_fps(eff, self.target_fps);
+            }
+            _ => {}
         }
     }
 
@@ -912,10 +1071,11 @@ impl UnifiedVideoEncoder {
         if self.chroma != chroma {
             self.chroma = chroma;
             self.inner = None;
+            self.aux_444_lane = None;
         }
 
         if chroma == ChromaSubsampling::Yuv444 {
-            return self.encode_yuv444(rgba, width, height, force_keyframe);
+            return self.encode_yuv444_pixels::<false>(rgba, width, height, force_keyframe);
         }
 
         match self.codec {
@@ -958,11 +1118,10 @@ impl UnifiedVideoEncoder {
         if self.chroma != chroma {
             self.chroma = chroma;
             self.inner = None;
+            self.aux_444_lane = None;
         }
         if chroma == ChromaSubsampling::Yuv444 {
-            let mut rgba = Vec::with_capacity(bgrx.len());
-            bgrx_to_rgba_into(bgrx, &mut rgba);
-            return self.encode_yuv444(&rgba, width, height, force_keyframe);
+            return self.encode_yuv444_pixels::<true>(bgrx, width, height, force_keyframe);
         }
         match self.codec {
             CodecFormat::H265 => self.encode_h265_bgrx(bgrx, width, height, force_keyframe),
@@ -1075,7 +1234,6 @@ impl UnifiedVideoEncoder {
                 hw.codec != codec
                     || hw.coded_w != coded_w
                     || hw.coded_h != coded_h
-                    || hw.bitrate_kbps != self.target_bitrate_kbps
                     || hw.d3d11_device_key() != dev_key
             }
             _ => true,
@@ -1156,14 +1314,279 @@ impl UnifiedVideoEncoder {
         })
     }
 
-    fn encode_yuv444(
+    fn encode_yuv444_pixels<const BGRX: bool>(
         &mut self,
-        rgba: &[u8],
+        pixels: &[u8],
         width: u32,
         height: u32,
         force_keyframe: bool,
     ) -> Result<EncodedVideoPacket, String> {
-        let i444 = rgba_to_i444(rgba, width, height)?;
+        if self.codec == CodecFormat::TileLz4 {
+            return Err("TileLz4 uses TileDeltaEncoder instead of UnifiedVideoEncoder".to_owned());
+        }
+        let eff_kbps = (self.target_bitrate_kbps.saturating_mul(3) / 2).clamp(600, 100_000);
+        let orig_eh = height.div_ceil(2) * 2;
+        let stacked_w = width.div_ceil(2) * 2;
+        let stacked_h = orig_eh.saturating_mul(3);
+        let tri_cw = stacked_w.div_ceil(16) * 16;
+        let tri_ch = stacked_h.div_ceil(16) * 16;
+
+        // 1. Single-Surface GPU Hardware `OD44` Fast Path (100% wire-compatible with v0.2.5+ & Web):
+        //    - H.264 hardware supports up to 4096x4096 (`<= 1360p` displays, including 1080p `1920x3248`).
+        //    - H.265 & AV1 hardware MFTs support up to 8192x8192 (covering 2K `2560x4320` & 4K `3840x6480`!).
+        #[cfg(target_os = "windows")]
+        if self.prefer_hardware
+            && !self.hw_disabled
+            && matches!(
+                self.codec,
+                CodecFormat::H264 | CodecFormat::H265 | CodecFormat::Av1
+            )
+        {
+            let max_hw_dim = if self.codec == CodecFormat::H264 {
+                4096
+            } else {
+                8192
+            };
+            if tri_cw <= max_hw_dim && tri_ch <= max_hw_dim {
+                let codec = self.codec;
+                let need_init = match &self.inner {
+                    Some(ActiveEncoder::MftHw(hw)) => {
+                        hw.codec != codec
+                            || hw.coded_w != tri_cw
+                            || hw.coded_h != tri_ch
+                            || hw.is_d3d11_zero_copy()
+                    }
+                    _ => true,
+                };
+                let init_ok = if need_init {
+                    self.hw_verified = false;
+                    match crate::win_mft::MftHardwareEncoder::try_new_with_fps(
+                        codec,
+                        tri_cw,
+                        tri_ch,
+                        eff_kbps,
+                        self.target_fps,
+                    ) {
+                        Ok(hw) => {
+                            self.inner = Some(ActiveEncoder::MftHw(hw));
+                            true
+                        }
+                        Err(e) => {
+                            tracing::debug!(
+                                ?codec,
+                                tri_cw,
+                                tri_ch,
+                                "MFT tri-luma OD44 encoder init unavailable ({e}); trying dual-1x OD42 / software"
+                            );
+                            if tri_ch <= 4096 {
+                                self.hw_disabled = true;
+                            }
+                            self.inner = None;
+                            false
+                        }
+                    }
+                } else {
+                    if let Some(ActiveEncoder::MftHw(hw)) = &mut self.inner {
+                        hw.set_bitrate(eff_kbps);
+                    }
+                    true
+                };
+
+                if init_ok && let Some(ActiveEncoder::MftHw(hw)) = &self.inner {
+                    let hw_res = if BGRX {
+                        hw.encode_tri_nv12_bgrx(pixels, width, height, force_keyframe)
+                    } else {
+                        hw.encode_tri_nv12_rgba(pixels, width, height, force_keyframe)
+                    };
+                    match hw_res {
+                        Ok((inner_bs, keyframe)) if !inner_bs.is_empty() => {
+                            self.hw_verified = true;
+                            let mut framed = Vec::with_capacity(8 + inner_bs.len());
+                            framed.extend_from_slice(OD44_MAGIC);
+                            framed.extend_from_slice(&orig_eh.to_be_bytes());
+                            framed.extend_from_slice(&inner_bs);
+                            return Ok(EncodedVideoPacket {
+                                codec,
+                                width,
+                                height,
+                                keyframe,
+                                bitstream: framed,
+                            });
+                        }
+                        _ => {
+                            if tri_ch <= 4096 {
+                                self.hw_disabled = true;
+                            }
+                            self.inner = None;
+                        }
+                    }
+                }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        if self.prefer_hardware
+            && !self.hw_disabled
+            && matches!(self.codec, CodecFormat::H264 | CodecFormat::H265)
+        {
+            let max_hw_dim = if self.codec == CodecFormat::H264 {
+                4096
+            } else {
+                8192
+            };
+            if tri_cw <= max_hw_dim && tri_ch <= max_hw_dim {
+                let codec = self.codec;
+                let need_init = match &self.inner {
+                    Some(ActiveEncoder::MacVt(vt)) => {
+                        vt.codec != codec || vt.coded_w != tri_cw || vt.coded_h != tri_ch
+                    }
+                    _ => true,
+                };
+                let init_ok = if need_init {
+                    self.hw_verified = false;
+                    match crate::mac_vt::MacVtEncoder::try_new(
+                        codec,
+                        tri_cw,
+                        tri_ch,
+                        eff_kbps,
+                        self.target_fps,
+                    ) {
+                        Ok(vt) => {
+                            self.inner = Some(ActiveEncoder::MacVt(vt));
+                            true
+                        }
+                        Err(_) => {
+                            if tri_ch <= 4096 {
+                                self.hw_disabled = true;
+                            }
+                            self.inner = None;
+                            false
+                        }
+                    }
+                } else {
+                    if let Some(ActiveEncoder::MacVt(vt)) = &mut self.inner {
+                        let _ = vt.set_bitrate_and_fps(eff_kbps, self.target_fps);
+                    }
+                    true
+                };
+                if init_ok && let Some(ActiveEncoder::MacVt(vt)) = &mut self.inner {
+                    let vt_res = if BGRX {
+                        vt.encode_tri_nv12_bgrx(pixels, width, height, force_keyframe)
+                    } else {
+                        vt.encode_tri_nv12_rgba(pixels, width, height, force_keyframe)
+                    };
+                    if let Ok((inner_bs, keyframe)) = vt_res
+                        && !inner_bs.is_empty()
+                    {
+                        self.hw_verified = true;
+                        let mut framed = Vec::with_capacity(8 + inner_bs.len());
+                        framed.extend_from_slice(OD44_MAGIC);
+                        framed.extend_from_slice(&orig_eh.to_be_bytes());
+                        framed.extend_from_slice(&inner_bs);
+                        return Ok(EncodedVideoPacket {
+                            codec,
+                            width,
+                            height,
+                            keyframe,
+                            bitstream: framed,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. Native 1x AV1 Profile 1 (`ChromaSampling::Cs444`) Software Fast Path (`rav1e` -> `rav1d`):
+        //    Encodes 1x Superblock grid (`3.0x` samples instead of `4.5x` stacked samples) in ~1/3 the time!
+        if self.codec == CodecFormat::Av1 {
+            let ew = width.div_ceil(2) * 2;
+            let eh = height.div_ceil(2) * 2;
+            if ew >= 16 && eh >= 16 {
+                if u64::from(width) * u64::from(height) > MAX_SOFTWARE_AV1_PIXELS {
+                    // Above 1920x1200 without 8K AV1 hardware: try dual-1x hardware AV1 (`OD42`) first!
+                    if self.prefer_hardware
+                        && !self.hw_disabled
+                        && width <= 4096
+                        && height <= 4096
+                        && let Ok(pkt) = self.encode_polyphase_od42_hw::<BGRX>(
+                            pixels,
+                            width,
+                            height,
+                            eff_kbps,
+                            force_keyframe,
+                        )
+                    {
+                        return Ok(pkt);
+                    }
+                    return Err(format!(
+                        "no hardware AV1 encoder available; software AV1 4:4:4 too slow for {width}x{height}"
+                    ));
+                }
+                let need_init = !matches!(
+                    &self.inner,
+                    Some(ActiveEncoder::Av1(st))
+                        if st.coded_w == ew
+                            && st.coded_h == eh
+                            && st.chroma_sampling == ChromaSampling::Cs444
+                );
+                if need_init {
+                    let st = Av1EncoderState::new_with_chroma(
+                        ew,
+                        eh,
+                        eff_kbps,
+                        self.target_fps,
+                        ChromaSampling::Cs444,
+                    )?;
+                    self.inner = Some(ActiveEncoder::Av1(Box::new(st)));
+                }
+                let Some(ActiveEncoder::Av1(st)) = &mut self.inner else {
+                    unreachable!();
+                };
+                let (bitstream, keyframe) =
+                    st.encode_pixels_444::<BGRX>(pixels, width, height, force_keyframe)?;
+                return Ok(EncodedVideoPacket {
+                    codec: CodecFormat::Av1,
+                    width,
+                    height,
+                    keyframe,
+                    bitstream,
+                });
+            }
+        }
+
+        // 3. Dual-1x (`W x H`) Polyphase `OD42` Fast Path for 2K/4K H.264 & 4K-capped H.265 drivers
+        //    (and software OpenH264 whenever `3 * orig_eh` exceeds OpenH264's `3840x2160` limit!).
+        if matches!(self.codec, CodecFormat::H264 | CodecFormat::H265) {
+            if self.prefer_hardware
+                && !self.hw_disabled
+                && width <= 4096
+                && height <= 4096
+                && let Ok(pkt) = self.encode_polyphase_od42_hw::<BGRX>(
+                    pixels,
+                    width,
+                    height,
+                    eff_kbps,
+                    force_keyframe,
+                )
+            {
+                return Ok(pkt);
+            }
+            if self.codec == CodecFormat::H264 && (stacked_h > 3840 || stacked_w > 2160) {
+                return self.encode_polyphase_od42_sw_h264::<BGRX>(
+                    pixels,
+                    width,
+                    height,
+                    eff_kbps,
+                    force_keyframe,
+                );
+            }
+        }
+
+        // 4. Universal Software `OD44` Fallback (VP9, small <256px test frames, <=720p software H.264)
+        let i444 = if BGRX {
+            bgrx_to_i444(pixels, width, height)?
+        } else {
+            rgba_to_i444(pixels, width, height)?
+        };
         let stacked = i444_to_stacked_i420(&i444);
 
         let inner_pkt = match self.codec {
@@ -1177,8 +1600,11 @@ impl UnifiedVideoEncoder {
                 self.encode_vp9_i420(&stacked, stacked.width, stacked.height, force_keyframe)?
             }
             CodecFormat::H265 => {
-                // Map studio-swing tri-luma [16..=240] linearly to [0..=255] grayscale RGBA
-                // so HEVC's internal studio-swing transform preserves full 4:4:4 chroma range.
+                if u64::from(stacked.width) * u64::from(stacked.height) > MAX_SOFTWARE_HEVC_PIXELS {
+                    return Err(format!(
+                        "no hardware HEVC encoder available; software H.265 4:4:4 too slow for {width}x{height}"
+                    ));
+                }
                 let mut gray_rgba = vec![255u8; stacked.y.len() * 4];
                 for (&s, px) in stacked
                     .y
@@ -1193,11 +1619,7 @@ impl UnifiedVideoEncoder {
                 }
                 self.encode_h265(&gray_rgba, stacked.width, stacked.height, force_keyframe)?
             }
-            CodecFormat::TileLz4 => {
-                return Err(
-                    "TileLz4 uses TileDeltaEncoder instead of UnifiedVideoEncoder".to_owned(),
-                );
-            }
+            CodecFormat::TileLz4 => unreachable!(),
         };
 
         let mut framed = Vec::with_capacity(8 + inner_pkt.bitstream.len());
@@ -1210,6 +1632,288 @@ impl UnifiedVideoEncoder {
             width,
             height,
             keyframe: inner_pkt.keyframe,
+            bitstream: framed,
+        })
+    }
+
+    #[allow(unused_variables)]
+    fn encode_polyphase_od42_hw<const BGRX: bool>(
+        &mut self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        eff_kbps: u32,
+        force_keyframe: bool,
+    ) -> Result<EncodedVideoPacket, String> {
+        let codec = self.codec;
+        let kbps_a = (eff_kbps * 3 / 5).max(350);
+        let kbps_b = (eff_kbps * 2 / 5).max(250);
+
+        #[cfg(target_os = "windows")]
+        {
+            let coded_w = width.div_ceil(16) * 16;
+            let coded_h = height.div_ceil(16) * 16;
+
+            let need_init_a = !matches!(
+                &self.inner,
+                Some(ActiveEncoder::MftHw(hw))
+                    if hw.codec == codec
+                        && hw.coded_w == coded_w
+                        && hw.coded_h == coded_h
+                        && !hw.is_d3d11_zero_copy()
+            );
+            if need_init_a {
+                let hw_a = crate::win_mft::MftHardwareEncoder::try_new_with_fps(
+                    codec,
+                    coded_w,
+                    coded_h,
+                    kbps_a,
+                    self.target_fps,
+                )?;
+                self.inner = Some(ActiveEncoder::MftHw(hw_a));
+            } else if let Some(ActiveEncoder::MftHw(hw_a)) = &mut self.inner {
+                hw_a.set_bitrate(kbps_a);
+            }
+
+            if self.aux_444_lane.as_ref().is_none_or(|l| l.codec != codec) {
+                self.aux_444_lane = Some(Box::new(
+                    UnifiedVideoEncoder::new(codec, kbps_b)
+                        .with_hardware_preference(true)
+                        .with_target_fps(self.target_fps),
+                ));
+            }
+            let aux = self.aux_444_lane.as_mut().unwrap();
+            let need_init_b = !matches!(
+                &aux.inner,
+                Some(ActiveEncoder::MftHw(hw))
+                    if hw.codec == codec
+                        && hw.coded_w == coded_w
+                        && hw.coded_h == coded_h
+                        && !hw.is_d3d11_zero_copy()
+            );
+            if need_init_b {
+                let hw_b = crate::win_mft::MftHardwareEncoder::try_new_with_fps(
+                    codec,
+                    coded_w,
+                    coded_h,
+                    kbps_b,
+                    self.target_fps,
+                )?;
+                aux.inner = Some(ActiveEncoder::MftHw(hw_b));
+            } else if let Some(ActiveEncoder::MftHw(hw_b)) = &mut aux.inner {
+                hw_b.set_bitrate(kbps_b);
+            }
+
+            let (Some(ActiveEncoder::MftHw(hw_a)), Some(ActiveEncoder::MftHw(hw_b))) =
+                (&self.inner, &aux.inner)
+            else {
+                return Err("OD42 MFT hardware lanes unavailable".to_owned());
+            };
+
+            let mut buf_a = hw_a.take_pooled_nv12();
+            let mut buf_b = hw_b.take_pooled_nv12();
+            let conv_res = if BGRX {
+                bgrx_to_polyphase_nv12_pair_into(pixels, width, height, 16, &mut buf_a, &mut buf_b)
+            } else {
+                rgba_to_polyphase_nv12_pair_into(pixels, width, height, 16, &mut buf_a, &mut buf_b)
+            };
+            let (nw, nh) = match conv_res {
+                Ok(v) => v,
+                Err(e) => {
+                    hw_a.return_pooled_nv12(buf_a);
+                    hw_b.return_pooled_nv12(buf_b);
+                    return Err(e);
+                }
+            };
+
+            // Dispatch BOTH 1x frames concurrently across the two MFT GPU worker threads!
+            let need_kf = force_keyframe || need_init_a || need_init_b;
+            let rx_a = hw_a.begin_encode_nv12(buf_a, nw, nh, need_kf)?;
+            let rx_b = hw_b.begin_encode_nv12(buf_b, nw, nh, need_kf)?;
+            let (res_a, ret_a) = rx_a
+                .recv()
+                .map_err(|_| "OD42 MFT lane A dropped reply".to_owned())?;
+            let (res_b, ret_b) = rx_b
+                .recv()
+                .map_err(|_| "OD42 MFT lane B dropped reply".to_owned())?;
+            hw_a.return_pooled_nv12(ret_a);
+            hw_b.return_pooled_nv12(ret_b);
+
+            let (bs_a, kf_a) = res_a?;
+            let (bs_b, kf_b) = res_b?;
+            self.hw_verified = true;
+            aux.hw_verified = true;
+
+            let mut framed = Vec::with_capacity(8 + bs_a.len() + bs_b.len());
+            framed.extend_from_slice(OD42_MAGIC);
+            framed.extend_from_slice(&(bs_a.len() as u32).to_be_bytes());
+            framed.extend_from_slice(&bs_a);
+            framed.extend_from_slice(&bs_b);
+            Ok(EncodedVideoPacket {
+                codec,
+                width,
+                height,
+                keyframe: kf_a && kf_b,
+                bitstream: framed,
+            })
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let coded_w = width.div_ceil(16) * 16;
+            let coded_h = height.div_ceil(16) * 16;
+            let need_init_a = !matches!(
+                &self.inner,
+                Some(ActiveEncoder::MacVt(vt))
+                    if vt.codec == codec && vt.coded_w == coded_w && vt.coded_h == coded_h
+            );
+            if need_init_a {
+                let vt_a = crate::mac_vt::MacVtEncoder::try_new(
+                    codec,
+                    coded_w,
+                    coded_h,
+                    kbps_a,
+                    self.target_fps,
+                )?;
+                self.inner = Some(ActiveEncoder::MacVt(vt_a));
+            } else if let Some(ActiveEncoder::MacVt(vt_a)) = &mut self.inner {
+                let _ = vt_a.set_bitrate_and_fps(kbps_a, self.target_fps);
+            }
+
+            if self.aux_444_lane.as_ref().is_none_or(|l| l.codec != codec) {
+                self.aux_444_lane = Some(Box::new(
+                    UnifiedVideoEncoder::new(codec, kbps_b)
+                        .with_hardware_preference(true)
+                        .with_target_fps(self.target_fps),
+                ));
+            }
+            let aux = self.aux_444_lane.as_mut().unwrap();
+            let need_init_b = !matches!(
+                &aux.inner,
+                Some(ActiveEncoder::MacVt(vt))
+                    if vt.codec == codec && vt.coded_w == coded_w && vt.coded_h == coded_h
+            );
+            if need_init_b {
+                let vt_b = crate::mac_vt::MacVtEncoder::try_new(
+                    codec,
+                    coded_w,
+                    coded_h,
+                    kbps_b,
+                    self.target_fps,
+                )?;
+                aux.inner = Some(ActiveEncoder::MacVt(vt_b));
+            } else if let Some(ActiveEncoder::MacVt(vt_b)) = &mut aux.inner {
+                let _ = vt_b.set_bitrate_and_fps(kbps_b, self.target_fps);
+            }
+
+            if BGRX {
+                bgrx_to_polyphase_nv12_pair_into(
+                    pixels,
+                    width,
+                    height,
+                    16,
+                    &mut self.polyphase_nv12_a,
+                    &mut self.polyphase_nv12_b,
+                )?;
+            } else {
+                rgba_to_polyphase_nv12_pair_into(
+                    pixels,
+                    width,
+                    height,
+                    16,
+                    &mut self.polyphase_nv12_a,
+                    &mut self.polyphase_nv12_b,
+                )?;
+            }
+            let need_kf = force_keyframe || need_init_a || need_init_b;
+            let (Some(ActiveEncoder::MacVt(vt_a)), Some(ActiveEncoder::MacVt(vt_b))) =
+                (&mut self.inner, &mut aux.inner)
+            else {
+                return Err("OD42 VideoToolbox lanes unavailable".to_owned());
+            };
+            let (bs_a, kf_a) = vt_a.encode_raw_nv12(&self.polyphase_nv12_a, need_kf)?;
+            let (bs_b, kf_b) = vt_b.encode_raw_nv12(&self.polyphase_nv12_b, need_kf)?;
+            self.hw_verified = true;
+            aux.hw_verified = true;
+
+            let mut framed = Vec::with_capacity(8 + bs_a.len() + bs_b.len());
+            framed.extend_from_slice(OD42_MAGIC);
+            framed.extend_from_slice(&(bs_a.len() as u32).to_be_bytes());
+            framed.extend_from_slice(&bs_a);
+            framed.extend_from_slice(&bs_b);
+            Ok(EncodedVideoPacket {
+                codec,
+                width,
+                height,
+                keyframe: kf_a && kf_b,
+                bitstream: framed,
+            })
+        }
+
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            Err("no platform hardware MFT/VideoToolbox encoder".to_owned())
+        }
+    }
+
+    fn encode_polyphase_od42_sw_h264<const BGRX: bool>(
+        &mut self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        eff_kbps: u32,
+        force_keyframe: bool,
+    ) -> Result<EncodedVideoPacket, String> {
+        // Software OpenH264 supports up to 3840x2160 (`align = 2`), enabling full 4K 4:4:4 even on CPU-only VMs!
+        let (pw, ph) = if BGRX {
+            bgrx_to_polyphase_nv12_pair_into(
+                pixels,
+                width,
+                height,
+                2,
+                &mut self.polyphase_nv12_a,
+                &mut self.polyphase_nv12_b,
+            )?
+        } else {
+            rgba_to_polyphase_nv12_pair_into(
+                pixels,
+                width,
+                height,
+                2,
+                &mut self.polyphase_nv12_a,
+                &mut self.polyphase_nv12_b,
+            )?
+        };
+        let i420_a = nv12_to_i420(&self.polyphase_nv12_a, pw as usize, pw, ph, pw, ph)?;
+        let i420_b = nv12_to_i420(&self.polyphase_nv12_b, pw as usize, pw, ph, pw, ph)?;
+
+        let kbps_b = (eff_kbps * 2 / 5).max(250);
+        if self
+            .aux_444_lane
+            .as_ref()
+            .is_none_or(|l| l.codec != CodecFormat::H264)
+        {
+            let mut lane = UnifiedVideoEncoder::new(CodecFormat::H264, kbps_b)
+                .with_hardware_preference(false)
+                .with_target_fps(self.target_fps);
+            lane.chroma = ChromaSubsampling::Yuv420;
+            self.aux_444_lane = Some(Box::new(lane));
+        }
+        let pkt_a = self.encode_h264_i420_sw(&i420_a, width, height, force_keyframe)?;
+        let aux = self.aux_444_lane.as_mut().unwrap();
+        let pkt_b =
+            aux.encode_h264_i420_sw(&i420_b, width, height, force_keyframe || pkt_a.keyframe)?;
+
+        let mut framed = Vec::with_capacity(8 + pkt_a.bitstream.len() + pkt_b.bitstream.len());
+        framed.extend_from_slice(OD42_MAGIC);
+        framed.extend_from_slice(&(pkt_a.bitstream.len() as u32).to_be_bytes());
+        framed.extend_from_slice(&pkt_a.bitstream);
+        framed.extend_from_slice(&pkt_b.bitstream);
+        Ok(EncodedVideoPacket {
+            codec: CodecFormat::H264,
+            width,
+            height,
+            keyframe: pkt_a.keyframe && pkt_b.keyframe,
             bitstream: framed,
         })
     }
@@ -1231,7 +1935,6 @@ impl UnifiedVideoEncoder {
                     hw.codec != CodecFormat::H265
                         || hw.coded_w != coded_w
                         || hw.coded_h != coded_h
-                        || hw.bitrate_kbps != self.target_bitrate_kbps
                         || hw.is_d3d11_zero_copy()
                 }
                 _ => true,
@@ -1313,7 +2016,6 @@ impl UnifiedVideoEncoder {
                     vt.codec != CodecFormat::H265
                         || vt.coded_w != coded_w
                         || vt.coded_h != coded_h
-                        || vt.bitrate_kbps != self.target_bitrate_kbps
                         || vt.fps != self.target_fps
                 }
                 _ => true,
@@ -1420,7 +2122,6 @@ impl UnifiedVideoEncoder {
                     hw.codec != CodecFormat::H265
                         || hw.coded_w != coded_w
                         || hw.coded_h != coded_h
-                        || hw.bitrate_kbps != self.target_bitrate_kbps
                         || hw.is_d3d11_zero_copy()
                 }
                 _ => true,
@@ -1499,7 +2200,6 @@ impl UnifiedVideoEncoder {
                     vt.codec != CodecFormat::H265
                         || vt.coded_w != coded_w
                         || vt.coded_h != coded_h
-                        || vt.bitrate_kbps != self.target_bitrate_kbps
                         || vt.fps != self.target_fps
                 }
                 _ => true,
@@ -1578,7 +2278,6 @@ impl UnifiedVideoEncoder {
                     hw.codec != CodecFormat::H264
                         || hw.coded_w != coded_w
                         || hw.coded_h != coded_h
-                        || hw.bitrate_kbps != self.target_bitrate_kbps
                         || hw.is_d3d11_zero_copy()
                 }
                 _ => true,
@@ -1646,7 +2345,6 @@ impl UnifiedVideoEncoder {
                     vt.codec != CodecFormat::H264
                         || vt.coded_w != coded_w
                         || vt.coded_h != coded_h
-                        || vt.bitrate_kbps != self.target_bitrate_kbps
                         || vt.fps != self.target_fps
                 }
                 _ => true,
@@ -1726,7 +2424,6 @@ impl UnifiedVideoEncoder {
                     hw.codec != CodecFormat::H264
                         || hw.coded_w != coded_w
                         || hw.coded_h != coded_h
-                        || hw.bitrate_kbps != self.target_bitrate_kbps
                         || hw.is_d3d11_zero_copy()
                 }
                 _ => true,
@@ -1793,7 +2490,6 @@ impl UnifiedVideoEncoder {
                     vt.codec != CodecFormat::H264
                         || vt.coded_w != coded_w
                         || vt.coded_h != coded_h
-                        || vt.bitrate_kbps != self.target_bitrate_kbps
                         || vt.fps != self.target_fps
                 }
                 _ => true,
@@ -1885,6 +2581,7 @@ impl UnifiedVideoEncoder {
                     self.target_fps.clamp(15, 144) as f32
                 ))
                 .complexity(Complexity::Low)
+                .num_threads(0)
                 .adaptive_quantization(false)
                 .background_detection(false)
                 .debug(false)
@@ -1946,7 +2643,6 @@ impl UnifiedVideoEncoder {
                     hw.codec != CodecFormat::Av1
                         || hw.coded_w != coded_w
                         || hw.coded_h != coded_h
-                        || hw.bitrate_kbps != self.target_bitrate_kbps
                         || hw.is_d3d11_zero_copy()
                 }
                 _ => true,
@@ -2026,7 +2722,6 @@ impl UnifiedVideoEncoder {
                     hw.codec != CodecFormat::Av1
                         || hw.coded_w != coded_w
                         || hw.coded_h != coded_h
-                        || hw.bitrate_kbps != self.target_bitrate_kbps
                         || hw.is_d3d11_zero_copy()
                 }
                 _ => true,
@@ -2120,7 +2815,9 @@ impl UnifiedVideoEncoder {
         let need_init = !matches!(
             &self.inner,
             Some(ActiveEncoder::Av1(st))
-                if st.coded_w == ew && st.coded_h == eh
+                if st.coded_w == ew
+                    && st.coded_h == eh
+                    && st.chroma_sampling == ChromaSampling::Cs420
         );
         if need_init {
             let st = Av1EncoderState::new(ew, eh, self.target_bitrate_kbps, self.target_fps)?;
@@ -2153,6 +2850,7 @@ impl UnifiedVideoEncoder {
                 if st.coded_w == i420.width
                     && st.coded_h == i420.height
                     && st.bitrate_kbps == self.target_bitrate_kbps
+                    && st.chroma_sampling == ChromaSampling::Cs420
         );
         if need_init {
             let st = Av1EncoderState::new(
@@ -2314,12 +3012,12 @@ impl Rav1dSoftwareDecoder {
         Ok(Self { ctx })
     }
 
-    fn decode_i420(
+    fn decode_native_output(
         &mut self,
         bitstream: &[u8],
         dst_w: u32,
         dst_h: u32,
-    ) -> Result<I420Frame, String> {
+    ) -> Result<DecodedVideoOutput, String> {
         use rav1d::include::dav1d::data::Dav1dData;
         use rav1d::include::dav1d::picture::Dav1dPicture;
         use rav1d::src::lib::{
@@ -2329,12 +3027,10 @@ impl Rav1dSoftwareDecoder {
         use std::ptr::NonNull;
 
         let mut data = Dav1dData::default();
-        // SAFETY: Allocates an internal `rav1d` buffer of `bitstream.len()` bytes.
         let dst_ptr = unsafe { dav1d_data_create(Some(NonNull::from(&mut data)), bitstream.len()) };
         if dst_ptr.is_null() {
             return Err("rav1d_data_create out of memory".to_owned());
         }
-        // SAFETY: `dst_ptr` points to `bitstream.len()` writable bytes.
         unsafe {
             std::ptr::copy_nonoverlapping(bitstream.as_ptr(), dst_ptr, bitstream.len());
         }
@@ -2342,14 +3038,12 @@ impl Rav1dSoftwareDecoder {
         let mut latest_pic: Option<Dav1dPicture> = None;
         let mut send_attempts = 0u8;
         while data.sz > 0 {
-            // SAFETY: `self.ctx` is live and `data` holds valid OBU bytes.
             let send_res = unsafe { dav1d_send_data(self.ctx, Some(NonNull::from(&mut data))) };
             if send_res.0 == 0 {
                 break;
             }
             send_attempts = send_attempts.saturating_add(1);
             let mut pic = Dav1dPicture::default();
-            // SAFETY: Drains pending decoded picture when `dav1d_send_data` signals `-EAGAIN`.
             let pic_res = unsafe { dav1d_get_picture(self.ctx, Some(NonNull::from(&mut pic))) };
             if pic_res.0 == 0 {
                 if let Some(mut prev) = latest_pic.replace(pic) {
@@ -2366,7 +3060,6 @@ impl Rav1dSoftwareDecoder {
 
         loop {
             let mut pic = Dav1dPicture::default();
-            // SAFETY: Pulls all immediately ready decoded pictures from the `max_frame_delay = 1` pipeline.
             let pic_res = unsafe { dav1d_get_picture(self.ctx, Some(NonNull::from(&mut pic))) };
             if pic_res.0 == 0 {
                 if let Some(mut prev) = latest_pic.replace(pic) {
@@ -2378,11 +3071,69 @@ impl Rav1dSoftwareDecoder {
         }
 
         let mut pic = latest_pic.ok_or_else(|| "rav1d decoded no visible picture".to_owned())?;
-        let extracted = unsafe { extract_rav1d_picture_i420(&pic, dst_w, dst_h) };
-        // SAFETY: Releases `Dav1dPicture` reference back to `rav1d`'s internal `MemPool`.
+        let out = if pic.p.bpc == 8 && pic.p.layout == 3 {
+            unsafe { extract_rav1d_picture_i444(&pic, dst_w, dst_h) }.map(|frame| {
+                DecodedVideoOutput::I444 {
+                    display_width: dst_w,
+                    display_height: dst_h,
+                    frame,
+                }
+            })
+        } else {
+            unsafe { extract_rav1d_picture_i420(&pic, dst_w, dst_h) }.map(|frame| {
+                DecodedVideoOutput::I420 {
+                    display_width: dst_w,
+                    display_height: dst_h,
+                    frame,
+                }
+            })
+        };
         unsafe { dav1d_picture_unref(Some(NonNull::from(&mut pic))) };
-        extracted
+        out
     }
+}
+
+unsafe fn extract_rav1d_picture_i444(
+    pic: &rav1d::include::dav1d::picture::Dav1dPicture,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<I444Frame, String> {
+    let src_w = pic.p.w.max(0) as u32;
+    let src_h = pic.p.h.max(0) as u32;
+    if src_w == 0 || src_h == 0 {
+        return Err("rav1d returned zero-dimension I444 picture".to_owned());
+    }
+    let (Some(y_nn), Some(u_nn), Some(v_nn)) = (pic.data[0], pic.data[1], pic.data[2]) else {
+        return Err("rav1d I444 picture missing plane pointer".to_owned());
+    };
+    let y_base = y_nn.as_ptr().cast::<u8>();
+    let u_base = u_nn.as_ptr().cast::<u8>();
+    let v_base = v_nn.as_ptr().cast::<u8>();
+    let y_stride = pic.stride[0];
+    let uv_stride = pic.stride[1];
+    let ew = (dst_w.min(src_w).max(2)).div_ceil(2) * 2;
+    let eh = (dst_h.min(src_h).max(2)).div_ceil(2) * 2;
+    let w = ew as usize;
+    let h = eh as usize;
+    let mut y_out = Vec::with_capacity(w * h);
+    let mut u_out = Vec::with_capacity(w * h);
+    let mut v_out = Vec::with_capacity(w * h);
+    for r in 0..h {
+        let yp = unsafe { y_base.offset((r as isize) * y_stride) };
+        let up = unsafe { u_base.offset((r as isize) * uv_stride) };
+        let vp = unsafe { v_base.offset((r as isize) * uv_stride) };
+        y_out.extend_from_slice(unsafe { std::slice::from_raw_parts(yp, w) });
+        u_out.extend_from_slice(unsafe { std::slice::from_raw_parts(up, w) });
+        v_out.extend_from_slice(unsafe { std::slice::from_raw_parts(vp, w) });
+    }
+    Ok(I444Frame {
+        width: ew,
+        height: eh,
+        y: y_out,
+        u: u_out,
+        v: v_out,
+        stride: w,
+    })
 }
 
 impl Drop for Rav1dSoftwareDecoder {
@@ -2588,6 +3339,7 @@ pub struct UnifiedVideoDecoder {
     cached_av1_seq_obu: Vec<u8>,
     cached_av1_dims: (u32, u32),
     inner: Option<ActiveDecoder>,
+    aux_444_dec: Option<Box<UnifiedVideoDecoder>>,
 }
 
 impl Default for UnifiedVideoDecoder {
@@ -3035,6 +3787,56 @@ pub(crate) fn normalize_av1_obus_with_seq_header(
     }
 }
 
+/// Returns `true` if a cached AV1 `OBU_SEQUENCE_HEADER` encodes Profile 1 (`seq_profile == 1`, 4:4:4).
+fn av1_seq_header_is_444(seq_obu: &[u8]) -> bool {
+    let Some(&first) = seq_obu.first() else {
+        return false;
+    };
+    if ((first >> 3) & 0x0F) != 1 {
+        return false;
+    }
+    let mut pos = 1usize + usize::from((first & 0x04) != 0);
+    if (first & 0x02) != 0 {
+        let Some((_, used)) = parse_av1_leb128(seq_obu.get(pos..).unwrap_or(&[])) else {
+            return false;
+        };
+        pos += used;
+    }
+    seq_obu.get(pos).is_some_and(|&b0| ((b0 >> 5) & 0x07) == 1)
+}
+
+fn decoded_output_to_nv12_frame(out: DecodedVideoOutput) -> Result<Nv12Frame, String> {
+    match out {
+        DecodedVideoOutput::Nv12 { frame, .. } => Ok(frame),
+        DecodedVideoOutput::I420 { frame, .. } => {
+            let w = frame.width as usize;
+            let h = frame.height as usize;
+            let cw = w / 2;
+            let ch = h / 2;
+            let mut data = Vec::with_capacity(w * h + w * ch);
+            for r in 0..h {
+                let s = r * frame.y_stride;
+                data.extend_from_slice(&frame.y[s..s + w]);
+            }
+            for r in 0..ch {
+                let su = r * frame.u_stride;
+                let sv = r * frame.v_stride;
+                for c in 0..cw {
+                    data.push(frame.u[su + c]);
+                    data.push(frame.v[sv + c]);
+                }
+            }
+            Ok(Nv12Frame {
+                width: frame.width,
+                height: frame.height,
+                data,
+                stride: w,
+            })
+        }
+        _ => Err("expected NV12 or I420 plane from OD42 lane decoder".to_owned()),
+    }
+}
+
 impl UnifiedVideoDecoder {
     pub fn new() -> Self {
         Self {
@@ -3051,11 +3853,15 @@ impl UnifiedVideoDecoder {
             cached_av1_seq_obu: Vec::new(),
             cached_av1_dims: (0, 0),
             inner: None,
+            aux_444_dec: None,
         }
     }
 
     pub fn with_hardware_preference(mut self, prefer_hardware: bool) -> Self {
         self.prefer_hardware = prefer_hardware;
+        if let Some(aux) = &mut self.aux_444_dec {
+            aux.prefer_hardware = prefer_hardware;
+        }
         self
     }
 
@@ -3082,6 +3888,157 @@ impl UnifiedVideoDecoder {
     /// Resets active decoder state (preserving cached H.264 SPS/PPS across mid-stream keyframe recovery).
     pub fn reset(&mut self) {
         self.inner = None;
+        if let Some(aux) = &mut self.aux_444_dec {
+            aux.reset();
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[allow(clippy::too_many_arguments)]
+    fn try_decode_od44_tri_luma_hw(
+        &mut self,
+        codec: CodecFormat,
+        stacked_w: u32,
+        stacked_h: u32,
+        orig_eh: u32,
+        orig_h: u32,
+        keyframe: bool,
+        raw_bs: &[u8],
+    ) -> Option<I444Frame> {
+        if !self.prefer_hardware {
+            return None;
+        }
+        match codec {
+            CodecFormat::H264 if !self.hw_h264_disabled => {
+                if self.cached_h264_dims != (0, 0)
+                    && self.cached_h264_dims != (stacked_w, stacked_h)
+                {
+                    self.cached_h264_sps.clear();
+                    self.cached_h264_pps.clear();
+                }
+                self.cached_h264_dims = (stacked_w, stacked_h);
+                let need_fresh = keyframe || self.inner.is_none();
+                let (eff_bs, _) = normalize_h264_annexb_with_param_sets(
+                    raw_bs,
+                    need_fresh,
+                    &mut self.cached_h264_sps,
+                    &mut self.cached_h264_pps,
+                );
+                let cw = stacked_w.div_ceil(16) * 16;
+                let ch = stacked_h.div_ceil(16) * 16;
+                if cw > 4096 || ch > 4096 {
+                    return None;
+                }
+                let need_init = !matches!(
+                    &self.inner,
+                    Some(ActiveDecoder::MftHw(hw))
+                        if hw.codec == CodecFormat::H264 && hw.coded_w == cw && hw.coded_h == ch
+                );
+                if need_init {
+                    match crate::win_mft::MftHardwareDecoder::try_new(CodecFormat::H264, cw, ch) {
+                        Ok(hw) => self.inner = Some(ActiveDecoder::MftHw(hw)),
+                        Err(_) => {
+                            self.hw_h264_disabled = true;
+                            self.inner = None;
+                            return None;
+                        }
+                    }
+                }
+                if let Some(ActiveDecoder::MftHw(hw)) = &self.inner
+                    && let Ok(f) = hw.decode_tri_luma_i444(&eff_bs, stacked_w, orig_eh, orig_h)
+                {
+                    return Some(f);
+                }
+                self.inner = None;
+                None
+            }
+            CodecFormat::H265 if !self.hw_h265_disabled => {
+                if self.cached_hevc_dims != (0, 0)
+                    && self.cached_hevc_dims != (stacked_w, stacked_h)
+                {
+                    self.cached_hevc_hvcc.clear();
+                    self.cached_hevc_param_annexb.clear();
+                }
+                self.cached_hevc_dims = (stacked_w, stacked_h);
+                let cw = stacked_w.div_ceil(16) * 16;
+                let ch = stacked_h.div_ceil(16) * 16;
+                let need_init = !matches!(
+                    &self.inner,
+                    Some(ActiveDecoder::MftHw(hw))
+                        if hw.codec == CodecFormat::H265 && hw.coded_w == cw && hw.coded_h == ch
+                );
+                let annexb = odhv_to_annexb_hevc(
+                    raw_bs,
+                    keyframe || need_init,
+                    &mut self.cached_hevc_hvcc,
+                    &mut self.cached_hevc_param_annexb,
+                )
+                .ok()?;
+                if need_init {
+                    match crate::win_mft::MftHardwareDecoder::try_new(CodecFormat::H265, cw, ch) {
+                        Ok(hw) => self.inner = Some(ActiveDecoder::MftHw(hw)),
+                        Err(_) => {
+                            if ch <= 4096 {
+                                self.hw_h265_disabled = true;
+                            }
+                            self.inner = None;
+                            return None;
+                        }
+                    }
+                }
+                if let Some(ActiveDecoder::MftHw(hw)) = &self.inner
+                    && let Ok(f) = hw.decode_tri_luma_i444(&annexb, stacked_w, orig_eh, orig_h)
+                {
+                    return Some(f);
+                }
+                self.inner = None;
+                None
+            }
+            CodecFormat::Av1 if !self.hw_av1_disabled => {
+                if self.cached_av1_dims != (0, 0) && self.cached_av1_dims != (stacked_w, stacked_h)
+                {
+                    self.cached_av1_seq_obu.clear();
+                }
+                self.cached_av1_dims = (stacked_w, stacked_h);
+                let (eff_bs, _) = normalize_av1_obus_with_seq_header(
+                    raw_bs,
+                    keyframe || self.inner.is_none(),
+                    &mut self.cached_av1_seq_obu,
+                );
+                if av1_seq_header_is_444(&self.cached_av1_seq_obu) {
+                    return None;
+                }
+                let (seq_w, seq_h) = parse_av1_seq_header_dimensions(&self.cached_av1_seq_obu)
+                    .unwrap_or((stacked_w, stacked_h));
+                let cw = seq_w.max(stacked_w).div_ceil(16) * 16;
+                let ch = seq_h.max(stacked_h).div_ceil(16) * 16;
+                let need_init = !matches!(
+                    &self.inner,
+                    Some(ActiveDecoder::MftHw(hw))
+                        if hw.codec == CodecFormat::Av1 && hw.coded_w == cw && hw.coded_h == ch
+                );
+                if need_init {
+                    match crate::win_mft::MftHardwareDecoder::try_new(CodecFormat::Av1, cw, ch) {
+                        Ok(hw) => self.inner = Some(ActiveDecoder::MftHw(hw)),
+                        Err(_) => {
+                            if ch <= 4096 {
+                                self.hw_av1_disabled = true;
+                            }
+                            self.inner = None;
+                            return None;
+                        }
+                    }
+                }
+                if let Some(ActiveDecoder::MftHw(hw)) = &self.inner
+                    && let Ok(f) = hw.decode_tri_luma_i444(&eff_bs, stacked_w, orig_eh, orig_h)
+                {
+                    return Some(f);
+                }
+                self.inner = None;
+                None
+            }
+            _ => None,
+        }
     }
 
     /// Decodes a compressed video bitstream into native GPU-ready format (`I444` for 4:4:4 streams,
@@ -3099,25 +4056,105 @@ impl UnifiedVideoDecoder {
             return Err("empty video bitstream".to_owned());
         }
 
-        // True YUV444 (`OD44` tri-luma framing)
+        // 1. Polyphase Dual-1x (`W x H`) `OD42` 4:4:4 framing (2K/4K H.264 & 4K-capped GPUs)
+        if bitstream.len() > 8 && &bitstream[0..4] == OD42_MAGIC {
+            let len_a = u32::from_be_bytes([bitstream[4], bitstream[5], bitstream[6], bitstream[7]])
+                as usize;
+            if bitstream.len() <= 8 + len_a {
+                return Err("truncated OD42 polyphase 4:4:4 packet".to_owned());
+            }
+            let bs_a = &bitstream[8..8 + len_a];
+            let bs_b = &bitstream[8 + len_a..];
+            let pw = width.div_ceil(2) * 2;
+            let ph = height.div_ceil(2) * 2;
+
+            if self.aux_444_dec.is_none() {
+                self.aux_444_dec = Some(Box::new(
+                    UnifiedVideoDecoder::new().with_hardware_preference(self.prefer_hardware),
+                ));
+            }
+            let mut aux_box = self.aux_444_dec.take().unwrap();
+            let pair_res = (|| -> Result<I444Frame, String> {
+                // Parallel D3D11VA GPU decode fast path when both OD42 MFT lanes are warm!
+                #[cfg(target_os = "windows")]
+                if codec == CodecFormat::H264
+                    && let (Some(ActiveDecoder::MftHw(_)), Some(ActiveDecoder::MftHw(_))) =
+                        (&self.inner, &aux_box.inner)
+                {
+                    let (eff_a, _) = normalize_h264_annexb_with_param_sets(
+                        bs_a,
+                        keyframe,
+                        &mut self.cached_h264_sps,
+                        &mut self.cached_h264_pps,
+                    );
+                    let (eff_b, _) = normalize_h264_annexb_with_param_sets(
+                        bs_b,
+                        keyframe,
+                        &mut aux_box.cached_h264_sps,
+                        &mut aux_box.cached_h264_pps,
+                    );
+                    if let (Some(ActiveDecoder::MftHw(hw_a)), Some(ActiveDecoder::MftHw(hw_b))) =
+                        (&self.inner, &aux_box.inner)
+                        && let (Ok(pend_a), Ok(pend_b)) = (
+                            hw_a.start_decode_nv12(&eff_a, pw, ph),
+                            hw_b.start_decode_nv12(&eff_b, pw, ph),
+                        )
+                        && let (Ok(nv12_a), Ok(nv12_b)) = (pend_a.finish(), pend_b.finish())
+                    {
+                        return polyphase_nv12_pair_to_i444(&nv12_a, &nv12_b, width, height);
+                    }
+                }
+
+                let out_a = self.decode_raw(codec, pw, ph, keyframe, bs_a)?;
+                let out_b = aux_box.decode_raw(codec, pw, ph, keyframe, bs_b)?;
+                let nv12_a = decoded_output_to_nv12_frame(out_a)?;
+                let nv12_b = decoded_output_to_nv12_frame(out_b)?;
+                polyphase_nv12_pair_to_i444(&nv12_a, &nv12_b, width, height)
+            })();
+            self.aux_444_dec = Some(aux_box);
+            let i444 = pair_res?;
+            return Ok(DecodedVideoOutput::I444 {
+                display_width: width,
+                display_height: height,
+                frame: i444,
+            });
+        }
+
+        // 2. True YUV444 (`OD44` tri-luma framing)
         if bitstream.len() > 8 && &bitstream[0..4] == OD44_MAGIC {
             let orig_eh =
                 u32::from_be_bytes([bitstream[4], bitstream[5], bitstream[6], bitstream[7]]);
             let stacked_w = width.div_ceil(2) * 2;
             let stacked_h = orig_eh.saturating_mul(3);
+
+            // Fast Path: Direct Luma-only D3D11VA hardware extraction (skips reading the unused
+            // NV12 chroma half across USWC staging RAM and skips `nv12_to_i420` + `stacked_i420_to_i444`)!
+            #[cfg(target_os = "windows")]
+            if let Some(i444) = self.try_decode_od44_tri_luma_hw(
+                codec,
+                stacked_w,
+                stacked_h,
+                orig_eh,
+                height,
+                keyframe,
+                &bitstream[8..],
+            ) {
+                return Ok(DecodedVideoOutput::I444 {
+                    display_width: width,
+                    display_height: height,
+                    frame: i444,
+                });
+            }
+
             let inner = self.decode_raw(codec, stacked_w, stacked_h, keyframe, &bitstream[8..])?;
             let i444 = match inner {
-                DecodedVideoOutput::I420 { frame, .. } => stacked_i420_to_i444(&frame, height)?,
+                DecodedVideoOutput::I420 { frame, .. } => {
+                    extract_tri_luma_to_i444(&frame.y, frame.y_stride, width, orig_eh, height)?
+                }
                 DecodedVideoOutput::Nv12 { frame, .. } => {
-                    let i420 = nv12_to_i420(
-                        &frame.data,
-                        frame.stride,
-                        frame.width,
-                        frame.height,
-                        stacked_w,
-                        stacked_h,
-                    )?;
-                    stacked_i420_to_i444(&i420, height)?
+                    // `Nv12Frame` begins with `frame.height` rows of Luma (`stride == frame.stride`):
+                    // slice `Y`, `U`, `V` directly from Luma without touching or deinterleaving `UV`!
+                    extract_tri_luma_to_i444(&frame.data, frame.stride, width, orig_eh, height)?
                 }
                 DecodedVideoOutput::I444 { frame, .. } => frame,
                 DecodedVideoOutput::Rgba(rgba_f) => {
@@ -3128,19 +4165,7 @@ impl UnifiedVideoDecoder {
                         let s = ((i32::from(px[0]) * 224 + 127) / 255 + 16).clamp(16, 240) as u8;
                         y_plane.push(s);
                     }
-                    let cw = w / 2;
-                    let ch = h / 2;
-                    let stacked = I420Frame {
-                        width: rgba_f.width,
-                        height: rgba_f.height,
-                        y: y_plane,
-                        u: vec![128u8; cw * ch],
-                        v: vec![128u8; cw * ch],
-                        y_stride: w,
-                        u_stride: cw,
-                        v_stride: cw,
-                    };
-                    stacked_i420_to_i444(&stacked, height)?
+                    extract_tri_luma_to_i444(&y_plane, w, width, orig_eh, height)?
                 }
             };
             return Ok(DecodedVideoOutput::I444 {
@@ -3628,8 +4653,9 @@ impl UnifiedVideoDecoder {
             &mut self.cached_av1_seq_obu,
         );
         let bitstream = effective_bs.as_slice();
+        let is_av1_444 = av1_seq_header_is_444(&self.cached_av1_seq_obu);
         #[cfg(target_os = "windows")]
-        if self.prefer_hardware && !self.hw_av1_disabled {
+        if self.prefer_hardware && !self.hw_av1_disabled && !is_av1_444 {
             let (seq_w, seq_h) = parse_av1_seq_header_dimensions(&self.cached_av1_seq_obu)
                 .unwrap_or((width.div_ceil(2) * 2, height.div_ceil(2) * 2));
             let coded_w = seq_w.max(width).div_ceil(16) * 16;
@@ -3682,22 +4708,20 @@ impl UnifiedVideoDecoder {
             }
         }
         #[cfg(not(target_os = "windows"))]
-        let _ = parse_av1_seq_header_dimensions(&self.cached_av1_seq_obu);
+        let _ = (
+            is_av1_444,
+            parse_av1_seq_header_dimensions(&self.cached_av1_seq_obu),
+        );
 
-        let frame = self.decode_av1_sw(width, height, bitstream)?;
-        Ok(DecodedVideoOutput::I420 {
-            display_width: width,
-            display_height: height,
-            frame,
-        })
+        self.decode_av1_sw_native(width, height, bitstream)
     }
 
-    fn decode_av1_sw(
+    fn decode_av1_sw_native(
         &mut self,
         width: u32,
         height: u32,
         bitstream: &[u8],
-    ) -> Result<I420Frame, String> {
+    ) -> Result<DecodedVideoOutput, String> {
         if !matches!(self.inner, Some(ActiveDecoder::Av1(_))) {
             let dec = Rav1dSoftwareDecoder::new()?;
             self.inner = Some(ActiveDecoder::Av1(dec));
@@ -3705,7 +4729,7 @@ impl UnifiedVideoDecoder {
         let Some(ActiveDecoder::Av1(decoder)) = &mut self.inner else {
             unreachable!();
         };
-        decoder.decode_i420(bitstream, width, height)
+        decoder.decode_native_output(bitstream, width, height)
     }
 
     fn decode_vp9_i420(
@@ -4092,7 +5116,11 @@ mod tests {
             let pkt = enc
                 .encode_rgba_with_chroma(&src, w, h, ChromaSubsampling::Yuv444, true)
                 .unwrap_or_else(|e| panic!("{codec:?} Yuv444 encode failed: {e}"));
-            assert!(pkt.bitstream.starts_with(OD44_MAGIC));
+            assert!(
+                pkt.bitstream.starts_with(OD44_MAGIC)
+                    || pkt.bitstream.starts_with(OD42_MAGIC)
+                    || (codec == CodecFormat::Av1 && is_av1_obu_keyframe(&pkt.bitstream))
+            );
 
             let native = dec
                 .decode_native(codec, pkt.width, pkt.height, pkt.keyframe, &pkt.bitstream)
@@ -4170,5 +5198,202 @@ mod tests {
         assert_eq!((rgba.width, rgba.height), (w, h));
         let mad = mean_abs_diff(&src, &rgba.rgba);
         assert!(mad < 35.0, "VideoToolbox H.265 MAD too high: {mad:.2}");
+    }
+
+    #[test]
+    fn yuv444_hd_and_2k_polyphase_and_native_av1_roundtrip() {
+        // Tests both >256px hardware OD44 / native AV1 4:4:4 and >4096-stacked-height (2560x1438 -> 4314 > 4096)
+        // `OD42` polyphase H.264 (which previously crashed OpenH264 with `DimensionTooLarge`!).
+        for (w, h, codec) in [
+            (640u32, 360u32, CodecFormat::H264),
+            (640u32, 360u32, CodecFormat::Av1),
+            (2560u32, 1438u32, CodecFormat::H264),
+        ] {
+            let mut bgrx = vec![0u8; (w * h * 4) as usize];
+            let mut expected_rgba = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let idx = ((y * w + x) * 4) as usize;
+                    let (r, g, b) = if ((x / 4) ^ (y / 4)).is_multiple_of(2) {
+                        (230u8, 45u8, 210u8)
+                    } else {
+                        (35u8, 210u8, 60u8)
+                    };
+                    bgrx[idx] = b;
+                    bgrx[idx + 1] = g;
+                    bgrx[idx + 2] = r;
+                    bgrx[idx + 3] = 0;
+                    expected_rgba[idx] = r;
+                    expected_rgba[idx + 1] = g;
+                    expected_rgba[idx + 2] = b;
+                    expected_rgba[idx + 3] = 255;
+                }
+            }
+
+            let mut enc = UnifiedVideoEncoder::new(codec, 12_000);
+            let mut dec = UnifiedVideoDecoder::new();
+            for i in 0..2u32 {
+                let pkt = enc
+                    .encode_bgrx_with_chroma(&bgrx, w, h, ChromaSubsampling::Yuv444, i == 0)
+                    .unwrap_or_else(|e| panic!("{codec:?} {w}x{h} Yuv444 encode failed: {e}"));
+                let out = dec
+                    .decode_native(pkt.codec, w, h, pkt.keyframe, &pkt.bitstream)
+                    .unwrap_or_else(|e| panic!("{codec:?} {w}x{h} Yuv444 decode failed: {e}"));
+                assert!(matches!(out, DecodedVideoOutput::I444 { .. }));
+                assert_eq!(out.dimensions(), (w, h));
+                if i == 1 {
+                    let rgba = out.into_rgba();
+                    let mad = mean_abs_diff(&expected_rgba, &rgba.rgba);
+                    assert!(
+                        mad < 28.0,
+                        "{codec:?} {w}x{h} Yuv444 MAD too high: {mad:.2}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn yuv444_1080p_2k_4k_speed_bench() {
+        for (w, h) in [(1920u32, 1080u32), (2560u32, 1440u32), (3840u32, 2160u32)] {
+            let mut bgrx = vec![0u8; (w * h * 4) as usize];
+            for i in 0..(w * h) as usize {
+                bgrx[i * 4] = ((i * 13) % 256) as u8;
+                bgrx[i * 4 + 1] = ((i / (w as usize)) % 256) as u8;
+                bgrx[i * 4 + 2] = ((i * 7) % 256) as u8;
+                bgrx[i * 4 + 3] = 255;
+            }
+            for codec in [CodecFormat::H264, CodecFormat::H265, CodecFormat::Av1] {
+                let mut enc = UnifiedVideoEncoder::new(codec, 12_000);
+                let mut dec = UnifiedVideoDecoder::new();
+                let mut enc_ms = Vec::new();
+                let mut dec_ms = Vec::new();
+                let mut magic = String::new();
+                for f in 0..5u32 {
+                    let t0 = std::time::Instant::now();
+                    let Ok(pkt) =
+                        enc.encode_bgrx_with_chroma(&bgrx, w, h, ChromaSubsampling::Yuv444, f == 0)
+                    else {
+                        break;
+                    };
+                    enc_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    if f == 0 {
+                        magic = if pkt.bitstream.starts_with(OD44_MAGIC) {
+                            "OD44".to_owned()
+                        } else if pkt.bitstream.starts_with(OD42_MAGIC) {
+                            "OD42".to_owned()
+                        } else {
+                            "NATIVE_AV1_444".to_owned()
+                        };
+                    }
+                    let td = std::time::Instant::now();
+                    let out = dec
+                        .decode_native(pkt.codec, w, h, pkt.keyframe, &pkt.bitstream)
+                        .expect("decode Yuv444 bench packet");
+                    dec_ms.push(td.elapsed().as_secs_f64() * 1000.0);
+                    assert_eq!(out.dimensions(), (w, h));
+                }
+                println!(
+                    "BENCH YUV444 {w}x{h} {codec:?} ({magic}) hw_enc={} enc_ms={:?} hw_dec={} dec_ms={:?}",
+                    enc.is_hardware_active(),
+                    enc_ms.iter().map(|v| format!("{v:.2}")).collect::<Vec<_>>(),
+                    dec.is_hardware_active(),
+                    dec_ms.iter().map(|v| format!("{v:.2}")).collect::<Vec<_>>(),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn post_motion_settling_force_encode_emits_clean_non_keyframe_p_frame() {
+        use crate::{FrameSource, SyntheticFrameSource};
+
+        struct StaticOnceSource {
+            inner: SyntheticFrameSource,
+            cached: Option<(u32, u32, Vec<u8>)>,
+        }
+        impl FrameSource for StaticOnceSource {
+            fn displays(&self) -> Vec<omnidesk_proto::DisplayInfoWire> {
+                self.inner.displays()
+            }
+            fn capture_rgba(&mut self, display_id: u32) -> Result<(u32, u32, Vec<u8>), String> {
+                if let Some((w, h, ref buf)) = self.cached {
+                    return Ok((w, h, buf.clone()));
+                }
+                let frame = self.inner.capture_rgba(display_id)?;
+                self.cached = Some(frame.clone());
+                Ok(frame)
+            }
+            fn capture_rgba_if_changed(
+                &mut self,
+                display_id: u32,
+                force_frame: bool,
+            ) -> Result<crate::CapturedRgbaFrame<'_>, String> {
+                if self.cached.is_some() && !force_frame {
+                    let d = self.displays()[0].clone();
+                    return Ok((d.width, d.height, None));
+                }
+                let (w, h, buf) = self.capture_rgba(display_id)?;
+                Ok((w, h, Some(std::borrow::Cow::Owned(buf))))
+            }
+        }
+
+        let mut src = StaticOnceSource {
+            inner: SyntheticFrameSource::new(640, 360),
+            cached: None,
+        };
+        let mut enc = UnifiedVideoEncoder::new(CodecFormat::H264, 2_000);
+        let mut dec = UnifiedVideoDecoder::new();
+
+        // 1. Initial keyframe populates cached desktop
+        let (_, _, kf) = src
+            .capture_and_encode_video_with_options(
+                0,
+                &mut enc,
+                ChromaSubsampling::Yuv420,
+                true,
+                false,
+            )
+            .expect("keyframe capture");
+        let kf = kf.expect("initial keyframe");
+        assert!(kf.keyframe);
+        let out_kf = dec
+            .decode_to_rgba(kf.codec, 640, 360, kf.keyframe, &kf.bitstream)
+            .expect("decode keyframe");
+
+        // 2. Static idle (`force_encode = false`) emits None
+        let (_, _, idle) = src
+            .capture_and_encode_video_with_options(
+                0,
+                &mut enc,
+                ChromaSubsampling::Yuv420,
+                false,
+                false,
+            )
+            .expect("static skip");
+        assert!(idle.is_none());
+
+        // 3. Settling pass (`force_keyframe = false, force_encode = true`) emits clean P-frame
+        enc.set_settling_boost(true);
+        let (_, _, settle) = src
+            .capture_and_encode_video_with_options(
+                0,
+                &mut enc,
+                ChromaSubsampling::Yuv420,
+                false,
+                true,
+            )
+            .expect("settling p-frame");
+        enc.set_settling_boost(false);
+        let settle = settle.expect("settling packet must be emitted");
+        assert!(!settle.keyframe, "settling frame must be a delta P-frame");
+        let out_settle = dec
+            .decode_to_rgba(settle.codec, 640, 360, settle.keyframe, &settle.bitstream)
+            .expect("decode settling P-frame");
+        assert_eq!(
+            (out_kf.width, out_kf.height),
+            (out_settle.width, out_settle.height)
+        );
     }
 }

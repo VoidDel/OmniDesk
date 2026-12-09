@@ -49,7 +49,7 @@ pub const QUIC_STREAM_TAG_FILE: &[u8; 4] = b"FILE";
 /// Maximum reliable control/bulk frame size over a QUIC stream (16 MiB).
 const MAX_QUIC_STREAM_FRAME: usize = 16 * 1024 * 1024;
 /// Grace window accepting in-flight packets from the old relay slot after upgrading to direct P2P.
-const QUIC_RELAY_DRAIN_GRACE: Duration = Duration::from_millis(250);
+const QUIC_RELAY_DRAIN_GRACE: Duration = Duration::from_millis(2000);
 
 /// Writes a length-prefixed `SessionMessage` onto a reliable QUIC `SendStream`.
 pub async fn write_quic_stream_msg(
@@ -773,11 +773,9 @@ impl QuicDualPlaneEndpoint {
             .await
             .ok_or_else(|| "QUIC endpoint closed".to_owned())?;
         let connecting = incoming.accept().map_err(|e| e.to_string())?;
-        // 0.5-RTT acceptance lets server begin streaming immediately when possible.
-        let conn = match connecting.into_0rtt() {
-            Ok((conn, _zero_rtt)) => conn,
-            Err(connecting) => connecting.await.map_err(|e| e.to_string())?,
-        };
+        // Complete full 1-RTT TLS confirmation (each session generates a fresh ephemeral cert,
+        // so 0.5-RTT early return before ClientFinished only risked half-open UDP blackholes).
+        let conn = connecting.await.map_err(|e| e.to_string())?;
         Ok(QuicPeerSession { conn })
     }
 
@@ -786,14 +784,7 @@ impl QuicDualPlaneEndpoint {
             .endpoint
             .connect(remote_addr, "omnidesk.peer")
             .map_err(|e| e.to_string())?;
-        // Attempt 0-RTT early data when TLS session ticket is cached, else complete 1-RTT handshake.
-        let conn = match connecting.into_0rtt() {
-            Ok((conn, zero_rtt)) => {
-                let _ = zero_rtt.await;
-                conn
-            }
-            Err(connecting) => connecting.await.map_err(|e| e.to_string())?,
-        };
+        let conn = connecting.await.map_err(|e| e.to_string())?;
         Ok(QuicPeerSession { conn })
     }
 }
@@ -853,6 +844,30 @@ impl QuicPeerSession {
     pub fn close(&self) {
         self.conn.close(0u32.into(), b"session_closed");
     }
+
+    pub fn close_with_reason(&self, error_code: u32, reason: &[u8]) {
+        let max_len = reason.len().min(512);
+        self.conn.close(error_code.into(), &reason[..max_len]);
+    }
+
+    /// Formats the underlying `quinn::ConnectionError` (which `quinn::WriteError::ConnectionLost`
+    /// omits from its `Display` impl), preserving any UTF-8 `APPLICATION_CLOSE` reason phrase.
+    pub fn close_reason_detail(&self) -> Option<String> {
+        self.conn.close_reason().map(|err| match err {
+            quinn::ConnectionError::ApplicationClosed(ac) => {
+                format!("application_closed:{}", String::from_utf8_lossy(&ac.reason))
+            }
+            other => other.to_string(),
+        })
+    }
+
+    pub fn enrich_error(&self, prefix: &str, err: impl fmt::Display) -> String {
+        if let Some(detail) = self.close_reason_detail() {
+            format!("{prefix}: {err} [{detail}]")
+        } else {
+            format!("{prefix}: {err}")
+        }
+    }
 }
 
 /// Classifies whether a `SessionMessage` belongs on the unreliable zero-HoL QUIC Datagram plane
@@ -888,6 +903,7 @@ pub struct QuicDualPlaneRuntime {
     pub(crate) control_rx: mpsc::Receiver<Result<SessionMessage, String>>,
     control_rx_task: Option<tokio::task::JoinHandle<()>>,
     pub direct_hit_rx: Option<mpsc::UnboundedReceiver<OmniQuicDirectHit>>,
+    closed_explicitly: std::sync::atomic::AtomicBool,
 }
 
 impl Drop for QuicDualPlaneRuntime {
@@ -895,12 +911,18 @@ impl Drop for QuicDualPlaneRuntime {
         if let Some(task) = self.control_rx_task.take() {
             task.abort();
         }
-        self.peer.close();
+        if !self
+            .closed_explicitly
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.peer.close();
+        }
     }
 }
 
 fn spawn_control_stream_reader(
     mut recv: RecvStream,
+    peer_for_err: QuicPeerSession,
     expect_ctrl_preamble: bool,
 ) -> (
     mpsc::Receiver<Result<SessionMessage, String>>,
@@ -912,7 +934,9 @@ fn spawn_control_stream_reader(
             let mut magic = [0u8; 4];
             if let Err(e) = recv.read_exact(&mut magic).await {
                 let _ = tx
-                    .send(Err(format!("QUIC control preamble read failed: {e}")))
+                    .send(Err(
+                        peer_for_err.enrich_error("QUIC control preamble read failed", e)
+                    ))
                     .await;
                 return;
             }
@@ -927,7 +951,9 @@ fn spawn_control_stream_reader(
         loop {
             if let Err(e) = recv.read_exact(&mut len_buf).await {
                 let _ = tx
-                    .send(Err(format!("QUIC stream closed or read len failed: {e}")))
+                    .send(Err(
+                        peer_for_err.enrich_error("QUIC stream closed or read len failed", e)
+                    ))
                     .await;
                 return;
             }
@@ -941,7 +967,9 @@ fn spawn_control_stream_reader(
             let mut payload = vec![0u8; len];
             if let Err(e) = recv.read_exact(&mut payload).await {
                 let _ = tx
-                    .send(Err(format!("QUIC stream read payload failed: {e}")))
+                    .send(Err(
+                        peer_for_err.enrich_error("QUIC stream read payload failed", e)
+                    ))
                     .await;
                 return;
             }
@@ -979,7 +1007,7 @@ impl QuicDualPlaneRuntime {
         if &magic != b"CTRL" {
             return Err("invalid QUIC control stream preamble".to_owned());
         }
-        let (control_rx, task) = spawn_control_stream_reader(recv, false);
+        let (control_rx, task) = spawn_control_stream_reader(recv, peer.clone(), false);
         Ok(Self {
             endpoint,
             omni_socket,
@@ -988,6 +1016,7 @@ impl QuicDualPlaneRuntime {
             control_rx,
             control_rx_task: Some(task),
             direct_hit_rx: None,
+            closed_explicitly: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1012,8 +1041,8 @@ impl QuicDualPlaneRuntime {
         // Send a 4-byte stream preamble (`b"CTRL"`) so the host immediately sees the bi-stream open!
         send.write_all(b"CTRL")
             .await
-            .map_err(|e| format!("QUIC control stream preamble write failed: {e}"))?;
-        let (control_rx, task) = spawn_control_stream_reader(recv, false);
+            .map_err(|e| peer.enrich_error("QUIC control stream preamble write failed", e))?;
+        let (control_rx, task) = spawn_control_stream_reader(recv, peer.clone(), false);
         Ok(Self {
             endpoint,
             omni_socket,
@@ -1022,6 +1051,7 @@ impl QuicDualPlaneRuntime {
             control_rx,
             control_rx_task: Some(task),
             direct_hit_rx: None,
+            closed_explicitly: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1033,19 +1063,53 @@ impl QuicDualPlaneRuntime {
         let mut send = self.control_send.lock().await;
         send.write_all(&len_u32.to_be_bytes())
             .await
-            .map_err(|e| format!("QUIC stream write len failed: {e}"))?;
-        send.write_all(&framed)
-            .await
-            .map_err(|e| format!("QUIC stream write payload failed: {e}"))?;
+            .map_err(|e| self.peer.enrich_error("QUIC stream write len failed", e))?;
+        send.write_all(&framed).await.map_err(|e| {
+            self.peer
+                .enrich_error("QUIC stream write payload failed", e)
+        })?;
         Ok(4 + framed.len())
+    }
+
+    /// Flushes a terminal control/auth message (`FIN`), waits briefly for peer acknowledgment so
+    /// `CONNECTION_CLOSE` never preempts `AuthResult`, and closes the QUIC connection carrying
+    /// `close_reason` inside the RFC 9000 `APPLICATION_CLOSE` frame as a backup carrier.
+    pub async fn send_final_and_close(
+        &self,
+        msg: &SessionMessage,
+        error_code: u32,
+        close_reason: &str,
+    ) -> Result<(), String> {
+        let framed = encode_frame(msg).map_err(|e| e.to_string())?;
+        let len_u32 = u32::try_from(framed.len())
+            .map_err(|_| "QUIC stream message exceeds u32 length".to_owned())?;
+        {
+            let mut send = self.control_send.lock().await;
+            let write_ok = send.write_all(&len_u32.to_be_bytes()).await.is_ok()
+                && send.write_all(&framed).await.is_ok();
+            if write_ok {
+                let _ = send.finish();
+                let _ = tokio::time::timeout(Duration::from_millis(450), send.stopped()).await;
+            }
+        }
+        self.closed_explicitly
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.peer
+            .close_with_reason(error_code, close_reason.as_bytes());
+        // Yield briefly so the endpoint I/O driver transmits the final packet before drop.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        Ok(())
     }
 
     /// Cancel-safe receive of the next reliable `SessionMessage` from the QUIC control/bulk stream.
     pub async fn recv_reliable_message(&mut self) -> Result<SessionMessage, String> {
-        self.control_rx
-            .recv()
-            .await
-            .ok_or_else(|| "QUIC control stream closed".to_owned())?
+        match self.control_rx.recv().await {
+            Some(res) => res,
+            None => Err(self.peer.close_reason_detail().map_or_else(
+                || "QUIC control stream closed".to_owned(),
+                |d| format!("QUIC control stream closed [{d}]"),
+            )),
+        }
     }
 
     /// Opens a fresh independent bidirectional QUIC stream for concurrent Bulk-Plane file transfers

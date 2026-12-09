@@ -1658,6 +1658,7 @@ pub struct EncryptedUdpPeerSession {
     draining_relay: Option<(Arc<UdpSocket>, [u8; 16], Instant)>,
     upgraded_to_direct: bool,
     last_upgrade_duration_ms: Option<u64>,
+    pending_direct_upgrade: Option<DirectUpgradeConfig>,
     quic: Option<QuicDualPlaneRuntime>,
 }
 
@@ -1891,6 +1892,7 @@ impl EncryptedUdpPeerSession {
             draining_relay: None,
             upgraded_to_direct: false,
             last_upgrade_duration_ms: None,
+            pending_direct_upgrade: None,
             quic: None,
         };
         let client = Self {
@@ -1919,6 +1921,7 @@ impl EncryptedUdpPeerSession {
             draining_relay: None,
             upgraded_to_direct: false,
             last_upgrade_duration_ms: None,
+            pending_direct_upgrade: None,
             quic: None,
         };
         Ok((host, client))
@@ -1999,6 +2002,7 @@ impl EncryptedUdpPeerSession {
             draining_relay: None,
             upgraded_to_direct: false,
             last_upgrade_duration_ms: None,
+            pending_direct_upgrade: None,
             quic: Some(host_quic),
         };
         let client = Self {
@@ -2027,6 +2031,7 @@ impl EncryptedUdpPeerSession {
             draining_relay: None,
             upgraded_to_direct: false,
             last_upgrade_duration_ms: None,
+            pending_direct_upgrade: None,
             quic: Some(client_quic),
         };
         Ok((host, client))
@@ -2067,6 +2072,7 @@ impl EncryptedUdpPeerSession {
             draining_relay: None,
             upgraded_to_direct: false,
             last_upgrade_duration_ms: None,
+            pending_direct_upgrade: None,
             quic: Some(quic),
         }
     }
@@ -2212,7 +2218,7 @@ impl EncryptedUdpPeerSession {
     /// once direct connectivity succeeds, the session switches to `DirectUdp` in `< 50ms` and
     /// releases the server relay slot without dropping video frames.
     pub fn start_background_direct_upgrade(&mut self, cfg: DirectUpgradeConfig) {
-        if !matches!(self.path, P2pTransportPath::BlindRelay { .. }) {
+        if self.is_ws_bridged() || !matches!(self.path, P2pTransportPath::BlindRelay { .. }) {
             return;
         }
         if let Some(prev) = self.upgrade_ping_task.take() {
@@ -2284,6 +2290,14 @@ impl EncryptedUdpPeerSession {
         }));
     }
 
+    /// Starts deferred background `BlindRelay -> DirectUdp` hole-punching once session authentication
+    /// has completed, preventing mid-auth route swaps or premature relay teardown.
+    pub fn activate_pending_direct_upgrade(&mut self) {
+        if let Some(cfg) = self.pending_direct_upgrade.take() {
+            self.start_background_direct_upgrade(cfg);
+        }
+    }
+
     async fn complete_direct_upgrade(
         &mut self,
         new_socket: Option<Arc<UdpSocket>>,
@@ -2324,7 +2338,11 @@ impl EncryptedUdpPeerSession {
                 session_tag: tag,
             };
             if let Ok(bytes) = encode_frame(&rel) {
-                let _ = send_to_compat(&old_socket, &bytes, server_addr).await;
+                let release_sock = Arc::clone(&old_socket);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let _ = send_to_compat(&release_sock, &bytes, server_addr).await;
+                });
             }
         }
         self.upgraded_to_direct = true;
@@ -2546,6 +2564,19 @@ impl EncryptedUdpPeerSession {
             }
         }
         out
+    }
+
+    /// Sends a terminal control/auth message (`AuthResult` rejection or `SessionClose`), waits for
+    /// QUIC stream delivery (`FIN` / `STOP_SENDING`) before closing the QUIC connection, and embeds
+    /// `close_reason` inside `APPLICATION_CLOSE` so `CONNECTION_CLOSE` never masks the error prompt.
+    pub async fn send_final_and_close(&mut self, msg: &SessionMessage, close_reason: &str) {
+        if let Some(ref quic) = self.quic {
+            let _ = quic.send_final_and_close(msg, 1, close_reason).await;
+        } else {
+            let _ = self.send_message(msg).await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let _ = self.send_message(msg).await;
+        }
     }
 
     pub async fn send_message(&mut self, msg: &SessionMessage) -> Result<usize, String> {
@@ -2788,6 +2819,13 @@ impl EncryptedUdpPeerSession {
         let deadline = Instant::now() + timeout;
         loop {
             self.poll_pending_hard_upgrade().await;
+            // Always drain ready reliable control messages (`AuthChallenge` / `AuthResult` / `SessionClose`)
+            // before checking datagrams so a subsequent `CONNECTION_CLOSE` never drops buffered auth results!
+            if let Some(ref mut quic) = self.quic
+                && let Ok(ctrl_res) = quic.control_rx.try_recv()
+            {
+                return ctrl_res;
+            }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 return Err("timed out waiting for encrypted peer message".into());
@@ -2809,6 +2847,7 @@ impl EncryptedUdpPeerSession {
             let ev = {
                 let quic = self.quic.as_mut().expect("quic runtime present");
                 let peer = quic.peer.clone();
+                let peer_for_ctrl = peer.clone();
                 let direct_hit_rx = &mut quic.direct_hit_rx;
                 let control_rx = &mut quic.control_rx;
                 let sleep_fut = tokio::time::sleep(wait_slice);
@@ -2828,13 +2867,16 @@ impl EncryptedUdpPeerSession {
                             None => std::future::pending().await,
                         }
                     } => QuicEvent::DirectHit(direct_res),
-                    dgram_res = peer.recv_raw_datagram() => QuicEvent::Datagram(dgram_res),
                     ctrl_res = async {
-                        control_rx
-                            .recv()
-                            .await
-                            .ok_or_else(|| "QUIC control stream closed".to_owned())?
+                        match control_rx.recv().await {
+                            Some(res) => res,
+                            None => Err(peer_for_ctrl.close_reason_detail().map_or_else(
+                                || "QUIC control stream closed".to_owned(),
+                                |d| format!("QUIC control stream closed [{d}]"),
+                            )),
+                        }
                     } => QuicEvent::Control(ctrl_res),
+                    dgram_res = peer.recv_raw_datagram() => QuicEvent::Datagram(dgram_res),
                     _ = &mut sleep_fut => QuicEvent::TimeoutSlice,
                 }
             };
@@ -2859,7 +2901,18 @@ impl EncryptedUdpPeerSession {
                         return Ok(msg);
                     }
                 }
-                QuicEvent::Datagram(Err(err)) => return Err(err),
+                QuicEvent::Datagram(Err(err)) => {
+                    // Let `control_rx_task` finish decoding any final control frame delivered in the
+                    // same UDP flight as `CONNECTION_CLOSE` before surfacing datagram termination!
+                    tokio::task::yield_now().await;
+                    if let Some(ref mut quic) = self.quic {
+                        if let Ok(Ok(final_ctrl)) = quic.control_rx.try_recv() {
+                            return Ok(final_ctrl);
+                        }
+                        return Err(quic.peer.enrich_error("QUIC datagram channel closed", err));
+                    }
+                    return Err(err);
+                }
                 QuicEvent::Control(res) => return res,
                 QuicEvent::TimeoutSlice => {
                     if Instant::now() >= deadline {
@@ -3648,7 +3701,11 @@ async fn connect_to_remote_host_inner(
 
     let mut ws_bridge: Option<Arc<LocalWsUdpBridge>> = None;
     let mut effective_server_addr = server_node.addr;
-    let effective_mode = mode;
+    let mut effective_mode = if force_tcp_ws && mode == ConnectionMode::Auto {
+        ConnectionMode::PeerRelay
+    } else {
+        mode
+    };
 
     // Fast-path: if UDP STUN echo succeeded (and not routed via TUN / forced TCP), register directly
     // over UDP; otherwise transparently use TCP WebSocket `/ws/session`.
@@ -3697,6 +3754,9 @@ async fn connect_to_remote_host_inner(
             )
             .await?;
             ws_bridge = Some(bridge);
+            if effective_mode == ConnectionMode::Auto {
+                effective_mode = ConnectionMode::PeerRelay;
+            }
             res
         }
     };
@@ -3953,12 +4013,14 @@ async fn connect_to_remote_host_inner(
         draining_relay: None,
         upgraded_to_direct: false,
         last_upgrade_duration_ms: None,
+        pending_direct_upgrade: None,
         quic: quic_runtime,
     };
     if effective_mode == ConnectionMode::Auto
+        && !session.is_ws_bridged()
         && let Some(relay_session_tag) = relay_tag_opt
     {
-        session.start_background_direct_upgrade(DirectUpgradeConfig {
+        session.pending_direct_upgrade = Some(DirectUpgradeConfig {
             server_addr: effective_server_addr,
             my_nat_mapping: my_nat_profile.mapping,
             peer_profile: host_profile,
@@ -4805,12 +4867,14 @@ async fn accept_incoming_p2p_session_with_options(
                     draining_relay: None,
                     upgraded_to_direct: false,
                     last_upgrade_duration_ms: None,
+                    pending_direct_upgrade: None,
                     quic: quic_runtime,
                 };
                 if requested_mode == ConnectionMode::Auto
+                    && !session.is_ws_bridged()
                     && let Some(relay_session_tag) = relay_tag_opt
                 {
-                    session.start_background_direct_upgrade(DirectUpgradeConfig {
+                    session.pending_direct_upgrade = Some(DirectUpgradeConfig {
                         server_addr,
                         my_nat_mapping,
                         peer_profile: controller_profile,
@@ -5371,14 +5435,18 @@ pub async fn authenticate_host_session(
     displays: Vec<DisplayInfoWire>,
 ) -> Result<&'static str, String> {
     if !policy.allow_incoming_control {
-        let _ = session
-            .send_message(&SessionMessage::AuthResult {
-                accepted: false,
-                reason: Some("CONTROL_DISABLED:对方设备已禁止远程控制".to_owned()),
-                displays: vec![],
-                negotiated_codec: CodecFormat::TileLz4,
-                new_trusted_device_token: None,
-            })
+        let reason = "CONTROL_DISABLED:对方设备已禁止远程控制";
+        session
+            .send_final_and_close(
+                &SessionMessage::AuthResult {
+                    accepted: false,
+                    reason: Some(reason.to_owned()),
+                    displays: vec![],
+                    negotiated_codec: CodecFormat::TileLz4,
+                    new_trusted_device_token: None,
+                },
+                reason,
+            )
             .await;
         return Err("incoming remote control disabled by host policy".to_owned());
     }
@@ -5395,20 +5463,29 @@ pub async fn authenticate_host_session(
         require_2fa: enforce_2fa,
     };
     let auth_deadline = Instant::now() + Duration::from_secs(12);
-    let resp = loop {
+    let resp = if session.is_quic() {
         session.send_message(&challenge_pkt).await?;
         let rem = auth_deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            return Err(
-                "waiting for AuthResponse failed: timed out waiting for encrypted peer message"
-                    .to_owned(),
-            );
-        }
-        let step = rem.min(Duration::from_millis(1500));
-        match session.recv_message(step).await {
-            Ok(msg) => break msg,
-            Err(_) if Instant::now() < auth_deadline => continue,
-            Err(e) => return Err(format!("waiting for AuthResponse failed: {e}")),
+        session
+            .recv_message(rem)
+            .await
+            .map_err(|e| format!("waiting for AuthResponse failed: {e}"))?
+    } else {
+        loop {
+            session.send_message(&challenge_pkt).await?;
+            let rem = auth_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(
+                    "waiting for AuthResponse failed: timed out waiting for encrypted peer message"
+                        .to_owned(),
+                );
+            }
+            let step = rem.min(Duration::from_millis(1500));
+            match session.recv_message(step).await {
+                Ok(msg) => break msg,
+                Err(_) if Instant::now() < auth_deadline => continue,
+                Err(e) => return Err(format!("waiting for AuthResponse failed: {e}")),
+            }
         }
     };
 
@@ -5420,14 +5497,18 @@ pub async fn authenticate_host_session(
             ..
         } => (proof, totp_code, trusted_device_token),
         other => {
-            let _ = session
-                .send_message(&SessionMessage::AuthResult {
-                    accepted: false,
-                    reason: Some("AUTH_REJECTED:协议错误：未完成访问鉴权".to_owned()),
-                    displays: vec![],
-                    negotiated_codec: CodecFormat::TileLz4,
-                    new_trusted_device_token: None,
-                })
+            let reason = "AUTH_REJECTED:协议错误：未完成访问鉴权";
+            session
+                .send_final_and_close(
+                    &SessionMessage::AuthResult {
+                        accepted: false,
+                        reason: Some(reason.to_owned()),
+                        displays: vec![],
+                        negotiated_codec: CodecFormat::TileLz4,
+                        new_trusted_device_token: None,
+                    },
+                    reason,
+                )
                 .await;
             return Err(format!("expected AuthResponse, got {other:?}"));
         }
@@ -5446,16 +5527,18 @@ pub async fn authenticate_host_session(
 
     // 1a. Enforce Console Same-Account Zero-Trust Lock (reject non-same-account peers even with access code)
     if policy.same_account_only && !same_account_verified {
-        let _ = session
-            .send_message(&SessionMessage::AuthResult {
-                accepted: false,
-                reason: Some(
-                    "CONTROL_DISABLED:对方设备已开启仅限同账户连接（零信任锁定）".to_owned(),
-                ),
-                displays: vec![],
-                negotiated_codec: CodecFormat::TileLz4,
-                new_trusted_device_token: None,
-            })
+        let reason = "CONTROL_DISABLED:对方设备已开启仅限同账户连接（零信任锁定）";
+        session
+            .send_final_and_close(
+                &SessionMessage::AuthResult {
+                    accepted: false,
+                    reason: Some(reason.to_owned()),
+                    displays: vec![],
+                    negotiated_codec: CodecFormat::TileLz4,
+                    new_trusted_device_token: None,
+                },
+                reason,
+            )
             .await;
         return Err("authentication rejected: same_account_only zero-trust lock active".to_owned());
     }
@@ -5470,6 +5553,7 @@ pub async fn authenticate_host_session(
                 new_trusted_device_token: None,
             })
             .await?;
+        session.activate_pending_direct_upgrade();
         return Ok("same_account");
     }
 
@@ -5480,14 +5564,17 @@ pub async fn authenticate_host_session(
         } else {
             "AUTH_REQUIRED:请输入对方设备的验证码或访问密码"
         };
-        let _ = session
-            .send_message(&SessionMessage::AuthResult {
-                accepted: false,
-                reason: Some(msg.to_owned()),
-                displays: vec![],
-                negotiated_codec: CodecFormat::TileLz4,
-                new_trusted_device_token: None,
-            })
+        session
+            .send_final_and_close(
+                &SessionMessage::AuthResult {
+                    accepted: false,
+                    reason: Some(msg.to_owned()),
+                    displays: vec![],
+                    negotiated_codec: CodecFormat::TileLz4,
+                    new_trusted_device_token: None,
+                },
+                msg,
+            )
             .await;
         return Err("authentication required: access code missing".to_owned());
     }
@@ -5532,17 +5619,18 @@ pub async fn authenticate_host_session(
                 .map(str::trim)
                 .is_some_and(|code| omnidesk_crypto::verify_totp(secret, code, now_u64));
             if !totp_ok {
-                let _ = session
-                    .send_message(&SessionMessage::AuthResult {
-                        accepted: false,
-                        reason: Some(
-                            "AUTH_2FA_REQUIRED:对方设备已启用 TOTP 两步验证，请输入 6 位动态码"
-                                .to_owned(),
-                        ),
-                        displays: vec![],
-                        negotiated_codec: CodecFormat::TileLz4,
-                        new_trusted_device_token: None,
-                    })
+                let reason = "AUTH_2FA_REQUIRED:对方设备已启用 TOTP 两步验证，请输入 6 位动态码";
+                session
+                    .send_final_and_close(
+                        &SessionMessage::AuthResult {
+                            accepted: false,
+                            reason: Some(reason.to_owned()),
+                            displays: vec![],
+                            negotiated_codec: CodecFormat::TileLz4,
+                            new_trusted_device_token: None,
+                        },
+                        reason,
+                    )
                     .await;
                 return Err("authentication rejected: invalid or missing TOTP 2FA code".to_owned());
             }
@@ -5556,19 +5644,47 @@ pub async fn authenticate_host_session(
                 new_trusted_device_token: None,
             })
             .await?;
+        session.activate_pending_direct_upgrade();
         Ok(method)
     } else {
-        let _ = session
-            .send_message(&SessionMessage::AuthResult {
-                accepted: false,
-                reason: Some("AUTH_REJECTED:验证码或访问密码错误".to_owned()),
-                displays: vec![],
-                negotiated_codec: CodecFormat::TileLz4,
-                new_trusted_device_token: None,
-            })
+        let reason = "AUTH_REJECTED:验证码或访问密码错误";
+        session
+            .send_final_and_close(
+                &SessionMessage::AuthResult {
+                    accepted: false,
+                    reason: Some(reason.to_owned()),
+                    displays: vec![],
+                    negotiated_codec: CodecFormat::TileLz4,
+                    new_trusted_device_token: None,
+                },
+                reason,
+            )
             .await;
         Err("authentication rejected: invalid access code".to_owned())
     }
+}
+
+fn extract_quic_close_auth_reason(err: &str, had_password: bool) -> Option<String> {
+    if let Some((_, rest)) = err.split_once("application_closed:") {
+        let reason = rest.strip_suffix(']').unwrap_or(rest).trim();
+        if reason.starts_with("AUTH_REQUIRED:")
+            || reason.starts_with("AUTH_REJECTED:")
+            || reason.starts_with("CONTROL_DISABLED:")
+            || reason.starts_with("AUTH_2FA_REQUIRED:")
+        {
+            return Some(reason.to_owned());
+        }
+        // Backward compatibility with v0.2.7 hosts whose `Drop` sent `session_closed` right after
+        // writing an `AuthResult(accepted: false)` that got preempted by `CONNECTION_CLOSE`.
+        if reason == "session_closed" {
+            return Some(if had_password {
+                "AUTH_REJECTED:验证码或访问密码错误（或对方设备已拒绝连接）".to_owned()
+            } else {
+                "AUTH_REQUIRED:请输入对方设备的验证码或访问密码".to_owned()
+            });
+        }
+    }
+    None
 }
 
 /// Controller-side zero-cleartext Argon2id + BLAKE3 challenge-response authentication over an active E2EE session.
@@ -5585,10 +5701,14 @@ pub async fn authenticate_client_session(
         return Err("AUTH_REQUIRED:请输入对方设备的验证码或访问密码".to_owned());
     }
 
+    let had_password = trimmed_code.is_some();
     let challenge_msg = session
         .recv_message(Duration::from_secs(12))
         .await
-        .map_err(|e| format!("等待被控端安全验证挑战超时: {e}"))?;
+        .map_err(|e| {
+            extract_quic_close_auth_reason(&e, had_password)
+                .unwrap_or_else(|| format!("等待被控端安全验证挑战超时: {e}"))
+        })?;
 
     let (salt, challenge, require_2fa) = match challenge_msg {
         SessionMessage::AuthChallenge {
@@ -5641,30 +5761,59 @@ pub async fn authenticate_client_session(
         trusted_device_token,
     };
     let result_deadline = Instant::now() + Duration::from_secs(12);
-    let mut need_send = true;
-    let result_msg = loop {
-        if need_send {
-            session.send_message(&auth_resp_pkt).await?;
-        }
-        let rem = result_deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            return Err(
-                "等待被控端验证结果超时: timed out waiting for encrypted peer message".to_owned(),
-            );
-        }
-        let step = rem.min(Duration::from_millis(1500));
-        match session.recv_message(step).await {
-            Ok(SessionMessage::AuthChallenge { .. }) => {
-                // Ignore duplicate retransmitted AuthChallenge while waiting for AuthResult
-                need_send = false;
-                continue;
+    let result_msg = if session.is_quic() {
+        if let Err(e) = session.send_message(&auth_resp_pkt).await {
+            if let Some(auth_reason) = extract_quic_close_auth_reason(&e, had_password) {
+                return Err(auth_reason);
             }
-            Ok(msg) => break msg,
-            Err(_) if Instant::now() < result_deadline => {
-                need_send = true;
-                continue;
+            return Err(e);
+        }
+        loop {
+            let rem = result_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(
+                    "等待被控端验证结果超时: timed out waiting for encrypted peer message"
+                        .to_owned(),
+                );
             }
-            Err(e) => return Err(format!("等待被控端验证结果超时: {e}")),
+            match session.recv_message(rem).await {
+                Ok(SessionMessage::AuthChallenge { .. }) => continue,
+                Ok(msg) => break msg,
+                Err(e) => {
+                    if let Some(auth_reason) = extract_quic_close_auth_reason(&e, had_password) {
+                        return Err(auth_reason);
+                    }
+                    return Err(format!("等待被控端验证结果失败: {e}"));
+                }
+            }
+        }
+    } else {
+        let mut need_send = true;
+        loop {
+            if need_send {
+                session.send_message(&auth_resp_pkt).await?;
+            }
+            let rem = result_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(
+                    "等待被控端验证结果超时: timed out waiting for encrypted peer message"
+                        .to_owned(),
+                );
+            }
+            let step = rem.min(Duration::from_millis(1500));
+            match session.recv_message(step).await {
+                Ok(SessionMessage::AuthChallenge { .. }) => {
+                    // Ignore duplicate retransmitted AuthChallenge while waiting for AuthResult
+                    need_send = false;
+                    continue;
+                }
+                Ok(msg) => break msg,
+                Err(_) if Instant::now() < result_deadline => {
+                    need_send = true;
+                    continue;
+                }
+                Err(e) => return Err(format!("等待被控端验证结果超时: {e}")),
+            }
         }
     };
 
@@ -5673,7 +5822,10 @@ pub async fn authenticate_client_session(
             accepted: true,
             displays,
             ..
-        } => Ok(displays),
+        } => {
+            session.activate_pending_direct_upgrade();
+            Ok(displays)
+        }
         SessionMessage::AuthResult {
             accepted: false,
             reason,
@@ -5748,6 +5900,7 @@ mod auth_tests {
             draining_relay: None,
             upgraded_to_direct: false,
             last_upgrade_duration_ms: None,
+            pending_direct_upgrade: None,
             quic: None,
         };
         let mut client = EncryptedUdpPeerSession {
@@ -5773,6 +5926,7 @@ mod auth_tests {
             draining_relay: None,
             upgraded_to_direct: false,
             last_upgrade_duration_ms: None,
+            pending_direct_upgrade: None,
             quic: None,
         };
 
@@ -5858,6 +6012,7 @@ mod auth_tests {
             draining_relay: None,
             upgraded_to_direct: false,
             last_upgrade_duration_ms: None,
+            pending_direct_upgrade: None,
             quic: None,
         };
         let client = EncryptedUdpPeerSession {
@@ -5883,6 +6038,7 @@ mod auth_tests {
             draining_relay: None,
             upgraded_to_direct: false,
             last_upgrade_duration_ms: None,
+            pending_direct_upgrade: None,
             quic: None,
         };
         (host, client)
@@ -7053,5 +7209,95 @@ mod fec_tests {
 
         relay_a_task.abort();
         relay_b_task.abort();
+    }
+
+    #[tokio::test]
+    async fn quic_auth_rejection_surfaces_exact_reason_instead_of_connection_lost() {
+        // Case 1: Current host rejecting passwordless connect (same-account disabled) -> AUTH_REQUIRED
+        {
+            let (mut host, mut client) = EncryptedUdpPeerSession::establish_quic_loopback_pair()
+                .await
+                .expect("quic pair");
+            let host_task = tokio::spawn(async move {
+                let policy = HostAuthPolicy {
+                    allow_incoming_control: true,
+                    allow_same_account_direct: false,
+                    same_account_only: false,
+                    host_group_hash: Some([0xAA; 32]),
+                    expected_codes: &["654321"],
+                    permanent_password: None,
+                    require_2fa: false,
+                    totp_secret: None,
+                };
+                let res = authenticate_host_session(&mut host, &policy, vec![]).await;
+                assert!(res.is_err());
+                // `host` drops immediately here!
+            });
+            let client_err = authenticate_client_session(&mut client, None, Some([0xAA; 32]))
+                .await
+                .expect_err("must reject passwordless connect when same-account direct is off");
+            host_task.await.unwrap();
+            assert!(
+                client_err.starts_with("AUTH_REQUIRED:"),
+                "expected AUTH_REQUIRED prompt, got: {client_err}"
+            );
+            assert!(!client_err.contains("QUIC stream write len failed"));
+        }
+
+        // Case 2: Wrong password over QUIC -> AUTH_REJECTED
+        {
+            let (mut host, mut client) = EncryptedUdpPeerSession::establish_quic_loopback_pair()
+                .await
+                .expect("quic pair 2");
+            let host_task = tokio::spawn(async move {
+                let policy = HostAuthPolicy {
+                    allow_incoming_control: true,
+                    allow_same_account_direct: false,
+                    same_account_only: false,
+                    host_group_hash: None,
+                    expected_codes: &["888999"],
+                    permanent_password: None,
+                    require_2fa: false,
+                    totp_secret: None,
+                };
+                let _ = authenticate_host_session(&mut host, &policy, vec![]).await;
+            });
+            let client_err = authenticate_client_session(&mut client, Some("111222"), None)
+                .await
+                .expect_err("must reject wrong code");
+            host_task.await.unwrap();
+            assert!(
+                client_err.starts_with("AUTH_REJECTED:"),
+                "expected AUTH_REJECTED, got: {client_err}"
+            );
+        }
+
+        // Case 3: Legacy v0.2.7 host simulator that drops `EncryptedUdpPeerSession` (`session_closed`)
+        // immediately after reading `AuthResponse` without flushing `AuthResult`!
+        {
+            let (mut host, mut client) = EncryptedUdpPeerSession::establish_quic_loopback_pair()
+                .await
+                .expect("quic pair legacy");
+            let host_task = tokio::spawn(async move {
+                host.send_message(&SessionMessage::AuthChallenge {
+                    salt: [7u8; 16],
+                    challenge: [9u8; 32],
+                    require_2fa: false,
+                })
+                .await
+                .unwrap();
+                let _ = host.recv_message(Duration::from_secs(5)).await.unwrap();
+                // Simulate un-upgraded v0.2.7 immediate drop (`conn.close(0, b"session_closed")`)
+                drop(host);
+            });
+            let client_err = authenticate_client_session(&mut client, None, Some([0xBB; 32]))
+                .await
+                .expect_err("legacy v0.2.7 drop must map to AUTH_REQUIRED");
+            host_task.await.unwrap();
+            assert!(
+                client_err.starts_with("AUTH_REQUIRED:"),
+                "expected AUTH_REQUIRED fallback for legacy session_closed, got: {client_err}"
+            );
+        }
     }
 }

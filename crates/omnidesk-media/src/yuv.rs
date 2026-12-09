@@ -552,47 +552,692 @@ pub fn rgba_to_i420(rgba: &[u8], width: u32, height: u32) -> Result<I420Frame, S
     })
 }
 
+#[inline(always)]
+fn px_to_yuv<const BGRX: bool>(px: &[u8]) -> (u8, u8, u8) {
+    let (r, g, b) = if BGRX {
+        (i32::from(px[2]), i32::from(px[1]), i32::from(px[0]))
+    } else {
+        (i32::from(px[0]), i32::from(px[1]), i32::from(px[2]))
+    };
+    let y = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8;
+    let u = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+    let v = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+    (y, u, v)
+}
+
+fn convert_row_to_i444<const BGRX: bool>(
+    row: &[u8],
+    width: usize,
+    padded_width: usize,
+    y_row: &mut [u8],
+    u_row: &mut [u8],
+    v_row: &mut [u8],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 checked at runtime; slices have at least `width * 4` and `padded_width` bytes.
+        unsafe { convert_row_to_i444_avx2::<BGRX>(row, width, y_row, u_row, v_row) };
+    } else {
+        for col in 0..width {
+            let (yv, uv, vv) = px_to_yuv::<BGRX>(&row[col * 4..col * 4 + 4]);
+            y_row[col] = yv;
+            u_row[col] = uv;
+            v_row[col] = vv;
+        }
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    for col in 0..width {
+        let (yv, uv, vv) = px_to_yuv::<BGRX>(&row[col * 4..col * 4 + 4]);
+        y_row[col] = yv;
+        u_row[col] = uv;
+        v_row[col] = vv;
+    }
+
+    if padded_width > width && width > 0 {
+        let ey = y_row[width - 1];
+        let eu = u_row[width - 1];
+        let ev = v_row[width - 1];
+        y_row[width..padded_width].fill(ey);
+        u_row[width..padded_width].fill(eu);
+        v_row[width..padded_width].fill(ev);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn convert_row_to_i444_avx2<const BGRX: bool>(
+    row: &[u8],
+    width: usize,
+    y_row: &mut [u8],
+    u_row: &mut [u8],
+    v_row: &mut [u8],
+) {
+    use std::arch::x86_64::*;
+    let shuf_y = if BGRX {
+        _mm256_setr_epi8(
+            2, 1, 0, 1, 6, 5, 4, 5, 10, 9, 8, 9, 14, 13, 12, 13, 2, 1, 0, 1, 6, 5, 4, 5, 10, 9, 8,
+            9, 14, 13, 12, 13,
+        )
+    } else {
+        _mm256_setr_epi8(
+            0, 1, 2, 1, 4, 5, 6, 5, 8, 9, 10, 9, 12, 13, 14, 13, 0, 1, 2, 1, 4, 5, 6, 5, 8, 9, 10,
+            9, 12, 13, 14, 13,
+        )
+    };
+    let shuf_rgb0 = if BGRX {
+        _mm256_setr_epi8(
+            2, 1, 0, -1, 6, 5, 4, -1, 10, 9, 8, -1, 14, 13, 12, -1, 2, 1, 0, -1, 6, 5, 4, -1, 10,
+            9, 8, -1, 14, 13, 12, -1,
+        )
+    } else {
+        _mm256_setr_epi8(
+            0, 1, 2, -1, 4, 5, 6, -1, 8, 9, 10, -1, 12, 13, 14, -1, 0, 1, 2, -1, 4, 5, 6, -1, 8, 9,
+            10, -1, 12, 13, 14, -1,
+        )
+    };
+
+    let weights_y = _mm256_set1_epi32(i32::from_le_bytes([66, 60, 25, 69]));
+    let weights_u = _mm256_set1_epi32(i32::from_le_bytes([-38i8 as u8, -74i8 as u8, 112, 0]));
+    let weights_v = _mm256_set1_epi32(i32::from_le_bytes([112, -94i8 as u8, -18i8 as u8, 0]));
+    let round128 = _mm256_set1_epi16(128);
+    let off16 = _mm256_set1_epi16(16);
+
+    let mut col = 0usize;
+    while col + 16 <= width {
+        let ptr = unsafe { row.as_ptr().add(col * 4) };
+        let v0 = unsafe { _mm256_loadu_si256(ptr.cast::<__m256i>()) };
+        let v1 = unsafe { _mm256_loadu_si256(ptr.add(32).cast::<__m256i>()) };
+
+        // Y: unsigned u16 range [0..56228], logical shift >> 8 + 16
+        let yp0 = _mm256_maddubs_epi16(_mm256_shuffle_epi8(v0, shuf_y), weights_y);
+        let yp1 = _mm256_maddubs_epi16(_mm256_shuffle_epi8(v1, shuf_y), weights_y);
+        let y_sum = _mm256_add_epi16(_mm256_hadd_epi16(yp0, yp1), round128);
+        let y16 = _mm256_add_epi16(_mm256_srli_epi16(y_sum, 8), off16);
+        let y_packed = _mm_packus_epi16(
+            _mm256_castsi256_si128(y16),
+            _mm256_extracti128_si256(y16, 1),
+        );
+        unsafe {
+            _mm_storeu_si128(
+                y_row.as_mut_ptr().add(col).cast::<__m128i>(),
+                _mm_shuffle_epi32(y_packed, 0xD8),
+            );
+        }
+
+        // Shared [R, G, B, 0] shuffle for U and V
+        let rgb0_0 = _mm256_shuffle_epi8(v0, shuf_rgb0);
+        let rgb0_1 = _mm256_shuffle_epi8(v1, shuf_rgb0);
+
+        // U: signed i16 range [-28432..+28688], arithmetic shift >> 8 + 128
+        let up0 = _mm256_maddubs_epi16(rgb0_0, weights_u);
+        let up1 = _mm256_maddubs_epi16(rgb0_1, weights_u);
+        let u_sum = _mm256_add_epi16(_mm256_hadd_epi16(up0, up1), round128);
+        let u16 = _mm256_add_epi16(_mm256_srai_epi16(u_sum, 8), round128);
+        let u_packed = _mm_packus_epi16(
+            _mm256_castsi256_si128(u16),
+            _mm256_extracti128_si256(u16, 1),
+        );
+        unsafe {
+            _mm_storeu_si128(
+                u_row.as_mut_ptr().add(col).cast::<__m128i>(),
+                _mm_shuffle_epi32(u_packed, 0xD8),
+            );
+        }
+
+        // V: signed i16 range [-28432..+28688], arithmetic shift >> 8 + 128
+        let vp0 = _mm256_maddubs_epi16(rgb0_0, weights_v);
+        let vp1 = _mm256_maddubs_epi16(rgb0_1, weights_v);
+        let v_sum = _mm256_add_epi16(_mm256_hadd_epi16(vp0, vp1), round128);
+        let v16 = _mm256_add_epi16(_mm256_srai_epi16(v_sum, 8), round128);
+        let v_packed = _mm_packus_epi16(
+            _mm256_castsi256_si128(v16),
+            _mm256_extracti128_si256(v16, 1),
+        );
+        unsafe {
+            _mm_storeu_si128(
+                v_row.as_mut_ptr().add(col).cast::<__m128i>(),
+                _mm_shuffle_epi32(v_packed, 0xD8),
+            );
+        }
+
+        col += 16;
+    }
+    while col < width {
+        let (yv, uv, vv) = px_to_yuv::<BGRX>(&row[col * 4..col * 4 + 4]);
+        y_row[col] = yv;
+        u_row[col] = uv;
+        v_row[col] = vv;
+        col += 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pixels_to_i444_planes<const BGRX: bool>(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    y_dst: &mut [u8],
+    y_stride: usize,
+    u_dst: &mut [u8],
+    u_stride: usize,
+    v_dst: &mut [u8],
+    v_stride: usize,
+) -> Result<(u32, u32), String> {
+    validate_rgba_len(pixels, width, height)?;
+    let ew = width.div_ceil(2) * 2;
+    let eh = height.div_ceil(2) * 2;
+    let src_w = width as usize;
+    let src_h = height as usize;
+    let src_stride = src_w * 4;
+    let w = ew as usize;
+    let h = eh as usize;
+
+    if y_stride < w || y_dst.len() < (h - 1) * y_stride + w {
+        return Err("I444 Y plane buffer too small".to_owned());
+    }
+    if u_stride < w || u_dst.len() < (h - 1) * u_stride + w {
+        return Err("I444 U plane buffer too small".to_owned());
+    }
+    if v_stride < w || v_dst.len() < (h - 1) * v_stride + w {
+        return Err("I444 V plane buffer too small".to_owned());
+    }
+
+    for row in 0..h {
+        let sy = row.min(src_h - 1);
+        let src_row = &pixels[sy * src_stride..(sy + 1) * src_stride];
+        let y_off = row * y_stride;
+        let u_off = row * u_stride;
+        let v_off = row * v_stride;
+        convert_row_to_i444::<BGRX>(
+            src_row,
+            src_w,
+            w,
+            &mut y_dst[y_off..y_off + w],
+            &mut u_dst[u_off..u_off + w],
+            &mut v_dst[v_off..v_off + w],
+        );
+    }
+    Ok((ew, eh))
+}
+
+/// Writes full-resolution planar I444 (`Y`, `U`, `V`) directly into caller-owned plane slices
+/// (e.g. `rav1e::Frame` `ChromaSampling::Cs444` planes) from `RGBA8` in a single AVX2 pass.
+#[allow(clippy::too_many_arguments)]
+pub fn rgba_to_i444_planes(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    y_dst: &mut [u8],
+    y_stride: usize,
+    u_dst: &mut [u8],
+    u_stride: usize,
+    v_dst: &mut [u8],
+    v_stride: usize,
+) -> Result<(u32, u32), String> {
+    pixels_to_i444_planes::<false>(
+        rgba, width, height, y_dst, y_stride, u_dst, u_stride, v_dst, v_stride,
+    )
+}
+
+/// Writes full-resolution planar I444 (`Y`, `U`, `V`) directly into caller-owned plane slices
+/// from packed `BGRX8`/`BGRA8` in a single AVX2 pass without an intermediate `BGRX -> RGBA` copy.
+#[allow(clippy::too_many_arguments)]
+pub fn bgrx_to_i444_planes(
+    bgrx: &[u8],
+    width: u32,
+    height: u32,
+    y_dst: &mut [u8],
+    y_stride: usize,
+    u_dst: &mut [u8],
+    u_stride: usize,
+    v_dst: &mut [u8],
+    v_stride: usize,
+) -> Result<(u32, u32), String> {
+    pixels_to_i444_planes::<true>(
+        bgrx, width, height, y_dst, y_stride, u_dst, u_stride, v_dst, v_stride,
+    )
+}
+
 /// Converts packed RGBA8 into full-resolution planar I444 (8-bit 4:4:4, BT.601 studio swing).
 pub fn rgba_to_i444(rgba: &[u8], width: u32, height: u32) -> Result<I444Frame, String> {
     validate_rgba_len(rgba, width, height)?;
-    let (ew, eh, owned);
-    let src = if width.is_multiple_of(2) && height.is_multiple_of(2) {
-        ew = width;
-        eh = height;
-        rgba
-    } else {
-        let (pw, ph, buf) = pad_rgba_to_multiple(rgba, width, height, 2);
-        ew = pw;
-        eh = ph;
-        owned = buf;
-        &owned
-    };
-
+    let ew = width.div_ceil(2) * 2;
+    let eh = height.div_ceil(2) * 2;
     let w = ew as usize;
     let h = eh as usize;
     let total = w * h;
-    let mut y_plane = vec![16u8; total];
-    let mut u_plane = vec![128u8; total];
-    let mut v_plane = vec![128u8; total];
-
-    for (idx, px) in src[..total * 4].as_chunks::<4>().0.iter().enumerate() {
-        let r = i32::from(px[0]);
-        let g = i32::from(px[1]);
-        let b = i32::from(px[2]);
-        let y_val = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-        let u_val = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-        let v_val = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-        y_plane[idx] = y_val.clamp(0, 255) as u8;
-        u_plane[idx] = u_val.clamp(0, 255) as u8;
-        v_plane[idx] = v_val.clamp(0, 255) as u8;
-    }
-
+    let mut y_plane = alloc_uninit_zeroed(total);
+    let mut u_plane = alloc_uninit_zeroed(total);
+    let mut v_plane = alloc_uninit_zeroed(total);
+    pixels_to_i444_planes::<false>(
+        rgba,
+        width,
+        height,
+        &mut y_plane,
+        w,
+        &mut u_plane,
+        w,
+        &mut v_plane,
+        w,
+    )?;
     Ok(I444Frame {
         width: ew,
         height: eh,
         y: y_plane,
         u: u_plane,
         v: v_plane,
+        stride: w,
+    })
+}
+
+/// Converts packed `BGRX8`/`BGRA8` directly into full-resolution planar I444 (BT.601 studio swing)
+/// in a single AVX2 pass without an intermediate `BGRX -> RGBA` full-frame conversion.
+pub fn bgrx_to_i444(bgrx: &[u8], width: u32, height: u32) -> Result<I444Frame, String> {
+    validate_rgba_len(bgrx, width, height)?;
+    let ew = width.div_ceil(2) * 2;
+    let eh = height.div_ceil(2) * 2;
+    let w = ew as usize;
+    let h = eh as usize;
+    let total = w * h;
+    let mut y_plane = alloc_uninit_zeroed(total);
+    let mut u_plane = alloc_uninit_zeroed(total);
+    let mut v_plane = alloc_uninit_zeroed(total);
+    pixels_to_i444_planes::<true>(
+        bgrx,
+        width,
+        height,
+        &mut y_plane,
+        w,
+        &mut u_plane,
+        w,
+        &mut v_plane,
+        w,
+    )?;
+    Ok(I444Frame {
+        width: ew,
+        height: eh,
+        y: y_plane,
+        u: u_plane,
+        v: v_plane,
+        stride: w,
+    })
+}
+
+fn pixels_to_tri_nv12_into<const BGRX: bool>(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    align: u32,
+    nv12_out: &mut Vec<u8>,
+) -> Result<(u32, u32, u32), String> {
+    validate_rgba_len(pixels, width, height)?;
+    let align = align.max(2).div_ceil(2) * 2;
+    let ew = width.div_ceil(2) * 2;
+    let eh = height.div_ceil(2) * 2;
+    let stacked_h = eh
+        .checked_mul(3)
+        .ok_or_else(|| "tri-luma height overflow".to_owned())?;
+    let pw = ew.div_ceil(align) * align;
+    let ph = stacked_h.div_ceil(align) * align;
+
+    let src_w = width as usize;
+    let src_h = height as usize;
+    let src_stride = src_w * 4;
+    let pw_u = pw as usize;
+    let ph_u = ph as usize;
+    let eh_u = eh as usize;
+    let luma_bytes = pw_u * ph_u;
+    let total_nv12 = luma_bytes + pw_u * (ph_u / 2);
+
+    // Pooled reuse: only initialize the neutral 0x80 chroma plane when capacity/dimensions change!
+    if nv12_out.len() != total_nv12 {
+        nv12_out.resize(total_nv12, 128);
+        nv12_out[luma_bytes..total_nv12].fill(128);
+    }
+
+    let (y_sec, rest) = nv12_out[..luma_bytes].split_at_mut(eh_u * pw_u);
+    let (u_sec, v_sec_and_pad) = rest.split_at_mut(eh_u * pw_u);
+
+    for row in 0..eh_u {
+        let sy = row.min(src_h - 1);
+        let src_row = &pixels[sy * src_stride..(sy + 1) * src_stride];
+        let off = row * pw_u;
+        convert_row_to_i444::<BGRX>(
+            src_row,
+            src_w,
+            pw_u,
+            &mut y_sec[off..off + pw_u],
+            &mut u_sec[off..off + pw_u],
+            &mut v_sec_and_pad[off..off + pw_u],
+        );
+    }
+
+    // Replicate final V row into macroblock bottom padding (0..14 rows) to prevent DCT edge ringing.
+    if ph_u > eh_u * 3 && eh_u > 0 {
+        let last_v_off = (eh_u - 1) * pw_u;
+        let (v_valid, v_pad) = v_sec_and_pad.split_at_mut(eh_u * pw_u);
+        let last_v_row = &v_valid[last_v_off..last_v_off + pw_u];
+        for pad_row in v_pad.chunks_exact_mut(pw_u) {
+            pad_row.copy_from_slice(last_v_row);
+        }
+    }
+
+    Ok((pw, ph, eh))
+}
+
+/// Single-pass AVX2 `RGBA8 -> Tri-Luma NV12` converter for hardware `OD44` 4:4:4 encoding.
+/// Eliminates intermediate `I444Frame`, `stacked_i420`, and `gray_rgba` allocations, and skips
+/// re-filling the neutral `128` chroma plane when `nv12_out` is recycled from a pool.
+pub fn rgba_to_tri_nv12_into(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    align: u32,
+    nv12_out: &mut Vec<u8>,
+) -> Result<(u32, u32, u32), String> {
+    pixels_to_tri_nv12_into::<false>(rgba, width, height, align, nv12_out)
+}
+
+/// Single-pass AVX2 `BGRX8 -> Tri-Luma NV12` converter for hardware `OD44` 4:4:4 encoding.
+pub fn bgrx_to_tri_nv12_into(
+    bgrx: &[u8],
+    width: u32,
+    height: u32,
+    align: u32,
+    nv12_out: &mut Vec<u8>,
+) -> Result<(u32, u32, u32), String> {
+    pixels_to_tri_nv12_into::<true>(bgrx, width, height, align, nv12_out)
+}
+
+/// Single-pass AVX2 polyphase 4:4:4 decomposition into two `1×` (`pw × ph`) `NV12` surfaces (`OD42`):
+/// - `nv12_a`: full-resolution `Y` (`pw × ph`) + even-row/even-col `(U_00, V_00)` (`NV12` chroma)
+/// - `nv12_b`: quadrant-packed `[U_10 | V_10; U_01 | V_01]` (`pw × ph` luma) + `(U_11, V_11)` (`NV12` chroma)
+///
+/// Every sub-image is spatially smooth and motion-coherent, uses `3.0 × W × H` total samples (33% less
+/// than `OD44`'s `4.5 × W × H`), and stays `<= 3840 × 2168` at 4K so 4K-capped H.264 hardware MFTs
+/// and software OpenH264 encode/decode full 4K 4:4:4 natively!
+fn pixels_to_polyphase_nv12_pair_into<const BGRX: bool>(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    align: u32,
+    nv12_a: &mut Vec<u8>,
+    nv12_b: &mut Vec<u8>,
+) -> Result<(u32, u32), String> {
+    validate_rgba_len(pixels, width, height)?;
+    let align = align.max(2).div_ceil(2) * 2;
+    let ew = width.div_ceil(2) * 2;
+    let eh = height.div_ceil(2) * 2;
+    let ew_u = ew as usize;
+    let eh_u = eh as usize;
+    let act_cw = ew_u / 2;
+    let act_ch = eh_u / 2;
+
+    let pw = ew.div_ceil(align) * align;
+    let ph = eh.div_ceil(align) * align;
+    let src_w = width as usize;
+    let src_h = height as usize;
+    let src_stride = src_w * 4;
+    let pw_u = pw as usize;
+    let ph_u = ph as usize;
+    let cw = pw_u / 2;
+    let ch = ph_u / 2;
+    let luma_bytes = pw_u * ph_u;
+    let total_nv12 = luma_bytes + pw_u * ch;
+
+    nv12_a.resize(total_nv12, 128);
+    nv12_b.resize(total_nv12, 128);
+
+    let (ya_plane, uva_plane) = nv12_a.split_at_mut(luma_bytes);
+    let (yb_plane, uvb_plane) = nv12_b.split_at_mut(luma_bytes);
+    // Place active quadrants strictly inside `(0..ew, 0..eh)` (`yb_top` in `0..act_ch`,
+    // `yb_bot` in `act_ch..eh_u`, right half at `act_cw..ew_u`) so macroblock padding (`ew..pw`,
+    // `eh..ph`) never shifts quadrant origins when decoded & cropped to `(ew, eh)`!
+    let (yb_top, yb_bot_and_pad) = yb_plane.split_at_mut(act_ch * pw_u);
+
+    // L1-cache-resident 4-row scratch (~16 KB at 4K)
+    let mut u0 = vec![128u8; pw_u];
+    let mut v0 = vec![128u8; pw_u];
+    let mut u1 = vec![128u8; pw_u];
+    let mut v1 = vec![128u8; pw_u];
+
+    for cy in 0..ch {
+        let r0 = (cy * 2).min(src_h - 1);
+        let r1 = (cy * 2 + 1).min(src_h - 1);
+        let src_row0 = &pixels[r0 * src_stride..(r0 + 1) * src_stride];
+        let src_row1 = &pixels[r1 * src_stride..(r1 + 1) * src_stride];
+
+        let ya0_off = (cy * 2) * pw_u;
+        convert_row_to_i444::<BGRX>(
+            src_row0,
+            src_w,
+            pw_u,
+            &mut ya_plane[ya0_off..ya0_off + pw_u],
+            &mut u0,
+            &mut v0,
+        );
+
+        let ya1_off = (cy * 2 + 1) * pw_u;
+        if r1 == r0 {
+            let (top, bot) = ya_plane.split_at_mut(ya1_off);
+            bot[..pw_u].copy_from_slice(&top[ya0_off..ya0_off + pw_u]);
+            u1.copy_from_slice(&u0);
+            v1.copy_from_slice(&v0);
+        } else {
+            convert_row_to_i444::<BGRX>(
+                src_row1,
+                src_w,
+                pw_u,
+                &mut ya_plane[ya1_off..ya1_off + pw_u],
+                &mut u1,
+                &mut v1,
+            );
+        }
+
+        let uva_row = &mut uva_plane[cy * pw_u..(cy + 1) * pw_u];
+        let uvb_row = &mut uvb_plane[cy * pw_u..(cy + 1) * pw_u];
+        for cx in 0..cw {
+            let x_even = cx * 2;
+            let x_odd = x_even + 1;
+            uva_row[x_even] = u0[x_even];
+            uva_row[x_odd] = v0[x_even];
+            uvb_row[x_even] = u1[x_odd];
+            uvb_row[x_odd] = v1[x_odd];
+        }
+
+        if cy < act_ch {
+            let yb_top_row = &mut yb_top[cy * pw_u..(cy + 1) * pw_u];
+            let yb_bot_row = &mut yb_bot_and_pad[cy * pw_u..(cy + 1) * pw_u];
+            for cx in 0..act_cw {
+                let x_even = cx * 2;
+                let x_odd = x_even + 1;
+                yb_top_row[cx] = u0[x_odd];
+                yb_top_row[act_cw + cx] = v0[x_odd];
+                yb_bot_row[cx] = u1[x_even];
+                yb_bot_row[act_cw + cx] = v1[x_even];
+            }
+            if pw_u > ew_u && ew_u > 0 {
+                let et = yb_top_row[ew_u - 1];
+                let eb = yb_bot_row[ew_u - 1];
+                yb_top_row[ew_u..pw_u].fill(et);
+                yb_bot_row[ew_u..pw_u].fill(eb);
+            }
+        }
+    }
+
+    if ph_u > eh_u && act_ch > 0 {
+        let (yb_bot_valid, yb_pad) = yb_bot_and_pad.split_at_mut(act_ch * pw_u);
+        let last_row = &yb_bot_valid[(act_ch - 1) * pw_u..act_ch * pw_u];
+        for pad_row in yb_pad.chunks_exact_mut(pw_u) {
+            pad_row.copy_from_slice(last_row);
+        }
+    }
+
+    Ok((pw, ph))
+}
+
+pub fn rgba_to_polyphase_nv12_pair_into(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    align: u32,
+    nv12_a: &mut Vec<u8>,
+    nv12_b: &mut Vec<u8>,
+) -> Result<(u32, u32), String> {
+    pixels_to_polyphase_nv12_pair_into::<false>(rgba, width, height, align, nv12_a, nv12_b)
+}
+
+pub fn bgrx_to_polyphase_nv12_pair_into(
+    bgrx: &[u8],
+    width: u32,
+    height: u32,
+    align: u32,
+    nv12_a: &mut Vec<u8>,
+    nv12_b: &mut Vec<u8>,
+) -> Result<(u32, u32), String> {
+    pixels_to_polyphase_nv12_pair_into::<true>(bgrx, width, height, align, nv12_a, nv12_b)
+}
+
+/// Reassembles two decoded `1×` polyphase `NV12` surfaces (`OD42`) back into a full-resolution `I444Frame`.
+pub fn polyphase_nv12_pair_to_i444(
+    frame_a: &Nv12Frame,
+    frame_b: &Nv12Frame,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<I444Frame, String> {
+    let ew = dst_w.max(2).div_ceil(2) * 2;
+    let eh = dst_h.max(2).div_ceil(2) * 2;
+    let w = ew as usize;
+    let h = eh as usize;
+    let cw = w / 2;
+    let ch = h / 2;
+
+    let sa = frame_a.stride;
+    let ha = frame_a.height as usize;
+    let sb = frame_b.stride;
+    let hb = frame_b.height as usize;
+
+    let a_y_end = sa.saturating_mul(ha);
+    let a_needed = a_y_end.saturating_add(sa.saturating_mul(ha / 2));
+    let b_y_end = sb.saturating_mul(hb);
+    let b_needed = b_y_end.saturating_add(sb.saturating_mul(hb / 2));
+    if frame_a.data.len() < a_needed
+        || frame_b.data.len() < b_needed
+        || sa < w
+        || sb < w
+        || ha < h
+        || hb < h
+    {
+        return Err("polyphase OD42 NV12 planes smaller than target dimensions".to_owned());
+    }
+
+    let mut y_out = Vec::with_capacity(w * h);
+    for r in 0..h {
+        let s = r * sa;
+        y_out.extend_from_slice(&frame_a.data[s..s + w]);
+    }
+
+    let mut u_out = alloc_uninit_zeroed(w * h);
+    let mut v_out = alloc_uninit_zeroed(w * h);
+
+    for cy in 0..ch {
+        let uva_row = &frame_a.data[a_y_end + cy * sa..a_y_end + cy * sa + w];
+        let uvb_row = &frame_b.data[b_y_end + cy * sb..b_y_end + cy * sb + w];
+        let yb_top_row = &frame_b.data[cy * sb..cy * sb + w];
+        let yb_bot_row = &frame_b.data[(ch + cy) * sb..(ch + cy) * sb + w];
+        let u10 = &yb_top_row[..cw];
+        let v10 = &yb_top_row[cw..w];
+        let u01 = &yb_bot_row[..cw];
+        let v01 = &yb_bot_row[cw..w];
+
+        let r0_off = (cy * 2) * w;
+        let (u_r0, u_r1) = u_out[r0_off..r0_off + 2 * w].split_at_mut(w);
+        let (v_r0, v_r1) = v_out[r0_off..r0_off + 2 * w].split_at_mut(w);
+
+        for cx in 0..cw {
+            let xe = cx * 2;
+            let xo = xe + 1;
+            u_r0[xe] = uva_row[xe];
+            v_r0[xe] = uva_row[xo];
+            u_r0[xo] = u10[cx];
+            v_r0[xo] = v10[cx];
+            u_r1[xe] = u01[cx];
+            v_r1[xe] = v01[cx];
+            u_r1[xo] = uvb_row[xe];
+            v_r1[xo] = uvb_row[xo];
+        }
+    }
+
+    Ok(I444Frame {
+        width: ew,
+        height: eh,
+        y: y_out,
+        u: u_out,
+        v: v_out,
+        stride: w,
+    })
+}
+
+/// Directly extracts the 3 stacked `I444` planes (`Y`, `U`, `V`) from a decoded `OD44` luma buffer
+/// (`stride >= dst_w`, ` >= 3 * orig_eh` rows) in a single pass without reading or de-interleaving
+/// the unused `NV12` chroma half.
+pub fn extract_tri_luma_to_i444(
+    luma: &[u8],
+    stride: usize,
+    dst_w: u32,
+    orig_eh: u32,
+    dst_h: u32,
+) -> Result<I444Frame, String> {
+    let ew = dst_w.max(2).div_ceil(2) * 2;
+    let eh = dst_h.max(2).div_ceil(2) * 2;
+    let section_h = (orig_eh.max(eh)) as usize;
+    let w = ew as usize;
+    let h = eh as usize;
+    let needed_rows = section_h
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(h))
+        .ok_or_else(|| "tri-luma row count overflow".to_owned())?;
+    let needed_bytes = needed_rows
+        .saturating_sub(1)
+        .saturating_mul(stride)
+        .saturating_add(w);
+    if stride < w || luma.len() < needed_bytes {
+        return Err(format!(
+            "decoded tri-luma buffer too small ({} < {}, stride={stride}, w={w})",
+            luma.len(),
+            needed_bytes
+        ));
+    }
+
+    let plane_cap = w * h;
+    let mut y_out = Vec::with_capacity(plane_cap);
+    let mut u_out = Vec::with_capacity(plane_cap);
+    let mut v_out = Vec::with_capacity(plane_cap);
+
+    if stride == w {
+        y_out.extend_from_slice(&luma[0..plane_cap]);
+        let u_start = section_h * w;
+        u_out.extend_from_slice(&luma[u_start..u_start + plane_cap]);
+        let v_start = section_h * 2 * w;
+        v_out.extend_from_slice(&luma[v_start..v_start + plane_cap]);
+    } else {
+        for r in 0..h {
+            let sy = r * stride;
+            y_out.extend_from_slice(&luma[sy..sy + w]);
+            let su = (section_h + r) * stride;
+            u_out.extend_from_slice(&luma[su..su + w]);
+            let sv = (section_h * 2 + r) * stride;
+            v_out.extend_from_slice(&luma[sv..sv + w]);
+        }
+    }
+
+    Ok(I444Frame {
+        width: ew,
+        height: eh,
+        y: y_out,
+        u: u_out,
+        v: v_out,
         stride: w,
     })
 }
@@ -1203,5 +1848,76 @@ mod tests {
                 assert_eq!(fast.data[uv_base + cy * pw_u + cx * 2 + 1], expected_v);
             }
         }
+    }
+
+    #[test]
+    fn avx2_i444_tri_nv12_and_polyphase_od42_are_bit_exact() {
+        // Non-multiple-of-16 dimensions (`70x38`) to exercise both 16px AVX2 vectors, scalar tails,
+        // and 16-aligned macroblock right/bottom edge replication.
+        let (w, h) = (70u32, 38u32);
+        let mut bgrx = vec![0u8; (w * h * 4) as usize];
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for i in 0..(w * h) as usize {
+            let r = ((i * 73 + 19) % 256) as u8;
+            let g = ((i * 151 + 41) % 256) as u8;
+            let b = ((i * 211 + 7) % 256) as u8;
+            bgrx[i * 4] = b;
+            bgrx[i * 4 + 1] = g;
+            bgrx[i * 4 + 2] = r;
+            bgrx[i * 4 + 3] = (i as u8) ^ 0x5A;
+            rgba[i * 4] = r;
+            rgba[i * 4 + 1] = g;
+            rgba[i * 4 + 2] = b;
+            rgba[i * 4 + 3] = 255;
+        }
+
+        let i444_rgba = rgba_to_i444(&rgba, w, h).unwrap();
+        let i444_bgrx = bgrx_to_i444(&bgrx, w, h).unwrap();
+        assert_eq!(i444_rgba.y, i444_bgrx.y);
+        assert_eq!(i444_rgba.u, i444_bgrx.u);
+        assert_eq!(i444_rgba.v, i444_bgrx.v);
+
+        // Verify exact BT.601 scalar match for every single pixel.
+        for idx in 0..(w * h) as usize {
+            let r = i32::from(rgba[idx * 4]);
+            let g = i32::from(rgba[idx * 4 + 1]);
+            let b = i32::from(rgba[idx * 4 + 2]);
+            let ey = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8;
+            let eu = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+            let ev = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+            assert_eq!(i444_bgrx.y[idx], ey);
+            assert_eq!(i444_bgrx.u[idx], eu);
+            assert_eq!(i444_bgrx.v[idx], ev);
+        }
+
+        // Verify Tri-Luma NV12 (`OD44`) round-trip through `extract_tri_luma_to_i444`.
+        let mut tri_nv12 = Vec::new();
+        let (pw, _ph, orig_eh) = bgrx_to_tri_nv12_into(&bgrx, w, h, 16, &mut tri_nv12).unwrap();
+        let unpacked_tri = extract_tri_luma_to_i444(&tri_nv12, pw as usize, w, orig_eh, h).unwrap();
+        assert_eq!(unpacked_tri.y, i444_bgrx.y);
+        assert_eq!(unpacked_tri.u, i444_bgrx.u);
+        assert_eq!(unpacked_tri.v, i444_bgrx.v);
+
+        // Verify Polyphase Dual-1x NV12 (`OD42`) lossless round-trip through `polyphase_nv12_pair_to_i444`.
+        let mut nv12_a = Vec::new();
+        let mut nv12_b = Vec::new();
+        let (apw, aph) =
+            bgrx_to_polyphase_nv12_pair_into(&bgrx, w, h, 16, &mut nv12_a, &mut nv12_b).unwrap();
+        let fa = Nv12Frame {
+            width: apw,
+            height: aph,
+            data: nv12_a,
+            stride: apw as usize,
+        };
+        let fb = Nv12Frame {
+            width: apw,
+            height: aph,
+            data: nv12_b,
+            stride: apw as usize,
+        };
+        let unpacked_poly = polyphase_nv12_pair_to_i444(&fa, &fb, w, h).unwrap();
+        assert_eq!(unpacked_poly.y, i444_bgrx.y);
+        assert_eq!(unpacked_poly.u, i444_bgrx.u);
+        assert_eq!(unpacked_poly.v, i444_bgrx.v);
     }
 }

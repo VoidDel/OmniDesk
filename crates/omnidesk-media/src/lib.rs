@@ -143,8 +143,27 @@ pub trait FrameSource: Send {
         chroma: ChromaSubsampling,
         force_keyframe: bool,
     ) -> Result<(u32, u32, Option<EncodedVideoPacket>), CaptureEncodeError> {
+        self.capture_and_encode_video_with_options(
+            display_id,
+            encoder,
+            chroma,
+            force_keyframe,
+            force_keyframe,
+        )
+    }
+
+    /// Captures and encodes a video frame with independent control over `force_keyframe` (IDR) and
+    /// `force_encode` (emitting a P-frame even when the desktop pixels are static for post-motion settling).
+    fn capture_and_encode_video_with_options(
+        &mut self,
+        display_id: u32,
+        encoder: &mut UnifiedVideoEncoder,
+        chroma: ChromaSubsampling,
+        force_keyframe: bool,
+        force_encode: bool,
+    ) -> Result<(u32, u32, Option<EncodedVideoPacket>), CaptureEncodeError> {
         let (w, h, rgba_opt) = self
-            .capture_rgba_if_changed(display_id, force_keyframe)
+            .capture_rgba_if_changed(display_id, force_keyframe || force_encode)
             .map_err(CaptureEncodeError::Capture)?;
         let Some(rgba) = rgba_opt else {
             return Ok((w, h, None));

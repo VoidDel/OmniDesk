@@ -3,7 +3,9 @@
 //! `MF_LOW_LATENCY` zero-buffering configuration, and proper Sync + Async MFT event handling.
 
 use crate::yuv::{
-    I420Frame, Nv12Frame, bgrx_to_nv12_into, nv12_to_i420, pack_nv12_surface, rgba_to_nv12_into,
+    I420Frame, I444Frame, Nv12Frame, bgrx_to_nv12_into, bgrx_to_tri_nv12_into,
+    extract_tri_luma_to_i444, nv12_to_i420, pack_nv12_surface, rgba_to_nv12_into,
+    rgba_to_tri_nv12_into,
 };
 use omnidesk_proto::CodecFormat;
 use std::sync::{Mutex, mpsc};
@@ -639,8 +641,8 @@ unsafe fn activate_and_configure_hw_encoder(
     let mut last_err = "failed to configure any hardware encoder MFT".to_owned();
 
     let profiles: &[Option<u32>] = match codec {
-        // Prefer H.264 Baseline (66) first so zero B-frames & CAVLC guarantee universal OpenH264 decode
-        CodecFormat::H264 => &[Some(66), Some(77), None],
+        // Prefer H.264 High (100) + CABAC -> Main (77) -> Baseline (66) for cleaner P-frame text.
+        CodecFormat::H264 => &[Some(100), Some(77), Some(66), None],
         // HEVC Main 4:2:0 8-bit (1)
         CodecFormat::H265 => &[Some(1), None],
         // AV1 Main 4:2:0 8-bit (0)
@@ -688,7 +690,7 @@ unsafe fn activate_and_configure_hw_encoder(
             let _ = unsafe { attrs.SetUINT32(&CODECAPI_AV_LOW_LATENCY_MODE, 1) };
             let _ = unsafe { attrs.SetUINT32(&CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, 0) };
             let _ = unsafe { attrs.SetUINT32(&CODECAPI_AV_ENC_MPV_GOP_SIZE, 240) };
-            let _ = unsafe { attrs.SetUINT32(&CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, 0) };
+            let _ = unsafe { attrs.SetUINT32(&CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, 60) };
         }
 
         if let Some(mgr) = dxgi_mgr {
@@ -709,6 +711,7 @@ unsafe fn activate_and_configure_hw_encoder(
         }
 
         let mut out_ok = false;
+        let mut chosen_profile: Option<u32> = None;
         for &prof in profiles {
             let Ok(out_mt) = (unsafe { MFCreateMediaType() }) else {
                 break;
@@ -731,6 +734,7 @@ unsafe fn activate_and_configure_hw_encoder(
             match unsafe { mft.SetOutputType(0, &out_mt, 0) } {
                 Ok(()) => {
                     out_ok = true;
+                    chosen_profile = prof;
                     break;
                 }
                 Err(e) => {
@@ -790,14 +794,18 @@ unsafe fn activate_and_configure_hw_encoder(
             let _ = codec_api_set_bool(&mft, &CODECAPI_AV_LOW_LATENCY_MODE, true);
             let _ = codec_api_set_u32(&mft, &CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, 0);
             let _ = codec_api_set_u32(&mft, &CODECAPI_AV_ENC_MPV_GOP_SIZE, 240);
-            // Fastest ultra-low-latency hardware speed preset (NVENC P1 / AMF Speed / Intel QSV TU7)
-            let _ = codec_api_set_u32(&mft, &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, 0);
+            // Balanced-toward-quality hardware preset (reduces blockiness with negligible latency cost)
+            let _ = codec_api_set_u32(&mft, &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, 60);
             // eAVEncCommonRateControlMode_LowDelayVBR (3), falling back to CBR (1)
             if !codec_api_set_u32(&mft, &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, 3) {
                 let _ = codec_api_set_u32(&mft, &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, 1);
             }
             if codec == CodecFormat::H264 {
-                let _ = codec_api_set_bool(&mft, &CODECAPI_AV_ENC_H264_CABAC_ENABLE, false);
+                let _ = codec_api_set_bool(
+                    &mft,
+                    &CODECAPI_AV_ENC_H264_CABAC_ENABLE,
+                    chosen_profile != Some(66),
+                );
             }
         }
 
@@ -1451,7 +1459,7 @@ impl MftHardwareEncoder {
     /// Updates average target bitrate dynamically via `ICodecAPI` without tearing down or
     /// recreating the GPU hardware encoder (`<0.1 ms` vs `~1000 ms` full MFT rebuild).
     pub fn set_bitrate(&mut self, bitrate_kbps: u32) {
-        let clamped = bitrate_kbps.clamp(250, 60_000);
+        let clamped = bitrate_kbps.clamp(250, 100_000);
         if self.bitrate_kbps != clamped {
             self.bitrate_kbps = clamped;
             let _ = self.tx.send(MftEncCmd::SetBitrate {
@@ -1523,6 +1531,77 @@ impl MftHardwareEncoder {
             .unwrap_or_default();
         let (nw, nh) = rgba_to_nv12_into(rgba, width, height, 16, &mut nv12_buf)?;
         self.submit_pooled_nv12(nv12_buf, nw, nh, force_keyframe)
+    }
+
+    /// Single-pass AVX2 `BGRX -> Tri-Luma NV12` GPU hardware encode for `OD44` `YUV444`.
+    pub fn encode_tri_nv12_bgrx(
+        &self,
+        bgrx: &[u8],
+        width: u32,
+        height: u32,
+        force_keyframe: bool,
+    ) -> Result<(Vec<u8>, bool), String> {
+        let mut nv12_buf = self
+            .nv12_pool
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        let (nw, nh, _) = bgrx_to_tri_nv12_into(bgrx, width, height, 16, &mut nv12_buf)?;
+        self.submit_pooled_nv12(nv12_buf, nw, nh, force_keyframe)
+    }
+
+    /// Single-pass AVX2 `RGBA -> Tri-Luma NV12` GPU hardware encode for `OD44` `YUV444`.
+    pub fn encode_tri_nv12_rgba(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        force_keyframe: bool,
+    ) -> Result<(Vec<u8>, bool), String> {
+        let mut nv12_buf = self
+            .nv12_pool
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        let (nw, nh, _) = rgba_to_tri_nv12_into(rgba, width, height, 16, &mut nv12_buf)?;
+        self.submit_pooled_nv12(nv12_buf, nw, nh, force_keyframe)
+    }
+
+    pub fn take_pooled_nv12(&self) -> Vec<u8> {
+        self.nv12_pool
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
+    }
+
+    pub fn return_pooled_nv12(&self, buf: Vec<u8>) {
+        if let Ok(mut g) = self.nv12_pool.lock() {
+            *g = buf;
+        }
+    }
+
+    /// Dispatches a pre-converted `NV12` buffer asynchronously to this hardware MFT's worker thread,
+    /// allowing two MFT encoders (e.g. `OD42` polyphase 4:4:4 lanes) to execute concurrently on GPU.
+    pub fn begin_encode_nv12(
+        &self,
+        nv12_buf: Vec<u8>,
+        nw: u32,
+        nh: u32,
+        force_keyframe: bool,
+    ) -> Result<mpsc::Receiver<MftEncReply>, String> {
+        if nw != self.coded_w || nh != self.coded_h {
+            self.return_pooled_nv12(nv12_buf);
+            return Err("MFT coded dimensions changed".to_owned());
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(MftEncCmd::Encode {
+                nv12: nv12_buf,
+                force_keyframe,
+                reply: reply_tx,
+            })
+            .map_err(|_| "MFT encoder worker exited".to_owned())?;
+        Ok(reply_rx)
     }
 
     fn submit_pooled_nv12(
@@ -1762,9 +1841,17 @@ unsafe fn negotiate_decoder_nv12_output(mft: &IMFTransform, cur_w: &mut u32, cur
     }
 }
 
+#[derive(Clone, Copy)]
+enum MftDecodeMode {
+    I420,
+    Nv12,
+    TriLumaI444 { orig_eh: u32, orig_h: u32 },
+}
+
 enum MftDecodedPixels {
     I420(I420Frame),
     Nv12(Nv12Frame),
+    I444(I444Frame),
 }
 
 unsafe fn extract_decoded_sample(
@@ -1774,14 +1861,21 @@ unsafe fn extract_decoded_sample(
     cur_h: u32,
     dst_w: u32,
     dst_h: u32,
-    want_nv12: bool,
+    mode: MftDecodeMode,
 ) -> Result<MftDecodedPixels, String> {
+    let luma_only = matches!(mode, MftDecodeMode::TriLumaI444 { .. });
     let convert =
         |slice: &[u8], stride: usize, sw: u32, sh: u32| -> Result<MftDecodedPixels, String> {
-            if want_nv12 {
-                pack_nv12_surface(slice, stride, sw, sh, dst_w, dst_h).map(MftDecodedPixels::Nv12)
-            } else {
-                nv12_to_i420(slice, stride, sw, sh, dst_w, dst_h).map(MftDecodedPixels::I420)
+            match mode {
+                MftDecodeMode::Nv12 => pack_nv12_surface(slice, stride, sw, sh, dst_w, dst_h)
+                    .map(MftDecodedPixels::Nv12),
+                MftDecodeMode::I420 => {
+                    nv12_to_i420(slice, stride, sw, sh, dst_w, dst_h).map(MftDecodedPixels::I420)
+                }
+                MftDecodeMode::TriLumaI444 { orig_eh, orig_h } => {
+                    extract_tri_luma_to_i444(slice, stride, dst_w, orig_eh, orig_h)
+                        .map(MftDecodedPixels::I444)
+                }
             }
         };
 
@@ -1838,8 +1932,13 @@ unsafe fn extract_decoded_sample(
                         unsafe { tex_ctx.Map(st, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
                             .map_err(|e| format!("Map(dec NV12 staging): {e}"))?;
                         let stride = mapped.RowPitch as usize;
-                        let needed = stride.saturating_mul(desc.Height as usize)
-                            + stride.saturating_mul((desc.Height as usize) / 2);
+                        // Skip mapping/reading the unused UV half across uncached USWC staging RAM for OD44!
+                        let needed = if luma_only {
+                            stride.saturating_mul(desc.Height as usize)
+                        } else {
+                            stride.saturating_mul(desc.Height as usize)
+                                + stride.saturating_mul((desc.Height as usize) / 2)
+                        };
                         let slice = unsafe {
                             std::slice::from_raw_parts(mapped.pData as *const u8, needed)
                         };
@@ -1860,8 +1959,12 @@ unsafe fn extract_decoded_sample(
                 && pitch > 0
             {
                 let stride = pitch as usize;
-                let needed = stride.saturating_mul(cur_h as usize)
-                    + stride.saturating_mul((cur_h as usize) / 2);
+                let needed = if luma_only {
+                    stride.saturating_mul(cur_h as usize)
+                } else {
+                    stride.saturating_mul(cur_h as usize)
+                        + stride.saturating_mul((cur_h as usize) / 2)
+                };
                 let slice = unsafe { std::slice::from_raw_parts(scan0, needed) };
                 let res = convert(slice, stride, cur_w, cur_h);
                 let _ = unsafe { buf2d.Unlock2D() };
@@ -1880,10 +1983,25 @@ enum MftDecCmd {
         bitstream: Vec<u8>,
         dst_w: u32,
         dst_h: u32,
-        want_nv12: bool,
+        mode: MftDecodeMode,
         reply: mpsc::SyncSender<Result<MftDecodedPixels, String>>,
     },
     Shutdown,
+}
+
+pub(crate) struct PendingNv12Decode(mpsc::Receiver<Result<MftDecodedPixels, String>>);
+
+impl PendingNv12Decode {
+    pub(crate) fn finish(self) -> Result<Nv12Frame, String> {
+        match self
+            .0
+            .recv()
+            .map_err(|_| "MFT decoder worker dropped reply".to_owned())??
+        {
+            MftDecodedPixels::Nv12(f) => Ok(f),
+            _ => Err("unexpected frame format from decode_nv12".to_owned()),
+        }
+    }
 }
 
 /// Thread-isolated Windows Media Foundation D3D11VA H.264/HEVC video decoder (`Annex-B -> NV12 -> I420`).
@@ -1955,7 +2073,7 @@ impl MftHardwareDecoder {
                             bitstream,
                             dst_w,
                             dst_h,
-                            want_nv12,
+                            mode,
                             reply,
                         } => {
                             let res = unsafe {
@@ -2017,7 +2135,7 @@ impl MftHardwareDecoder {
                                                                     cur_h,
                                                                     dst_w,
                                                                     dst_h,
-                                                                    want_nv12,
+                                                                    mode,
                                                                 )?;
                                                                 drop(out_sample);
                                                                 latest_out = Some(f);
@@ -2051,7 +2169,7 @@ impl MftHardwareDecoder {
                                                         cur_h,
                                                         dst_w,
                                                         dst_h,
-                                                        want_nv12,
+                                                        mode,
                                                     )?;
                                                     // Immediately release D3D11VA surface back to MFT pool!
                                                     drop(out_sample);
@@ -2127,7 +2245,7 @@ impl MftHardwareDecoder {
                 bitstream: bitstream.to_vec(),
                 dst_w,
                 dst_h,
-                want_nv12: false,
+                mode: MftDecodeMode::I420,
                 reply: reply_tx,
             })
             .map_err(|_| "MFT decoder worker exited".to_owned())?;
@@ -2136,7 +2254,7 @@ impl MftHardwareDecoder {
             .map_err(|_| "MFT decoder worker dropped reply".to_owned())??
         {
             MftDecodedPixels::I420(f) => Ok(f),
-            MftDecodedPixels::Nv12(_) => Err("unexpected NV12 frame from decode_i420".to_owned()),
+            _ => Err("unexpected frame format from decode_i420".to_owned()),
         }
     }
 
@@ -2148,13 +2266,45 @@ impl MftHardwareDecoder {
         dst_w: u32,
         dst_h: u32,
     ) -> Result<Nv12Frame, String> {
+        self.start_decode_nv12(bitstream, dst_w, dst_h)?.finish()
+    }
+
+    pub(crate) fn start_decode_nv12(
+        &self,
+        bitstream: &[u8],
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Result<PendingNv12Decode, String> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.tx
             .send(MftDecCmd::Decode {
                 bitstream: bitstream.to_vec(),
                 dst_w,
                 dst_h,
-                want_nv12: true,
+                mode: MftDecodeMode::Nv12,
+                reply: reply_tx,
+            })
+            .map_err(|_| "MFT decoder worker exited".to_owned())?;
+        Ok(PendingNv12Decode(reply_rx))
+    }
+
+    /// Direct luma-only D3D11VA extraction for `OD44` tri-luma 4:4:4 streams: copies only the
+    /// `Y`, `U`, `V` sections out of the luma plane without reading the unused `NV12` chroma half
+    /// across uncached USWC staging memory and without `nv12_to_i420` / `stacked_i420_to_i444` copies.
+    pub fn decode_tri_luma_i444(
+        &self,
+        bitstream: &[u8],
+        dst_w: u32,
+        orig_eh: u32,
+        orig_h: u32,
+    ) -> Result<I444Frame, String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(MftDecCmd::Decode {
+                bitstream: bitstream.to_vec(),
+                dst_w,
+                dst_h: orig_eh.saturating_mul(3),
+                mode: MftDecodeMode::TriLumaI444 { orig_eh, orig_h },
                 reply: reply_tx,
             })
             .map_err(|_| "MFT decoder worker exited".to_owned())?;
@@ -2162,8 +2312,8 @@ impl MftHardwareDecoder {
             .recv()
             .map_err(|_| "MFT decoder worker dropped reply".to_owned())??
         {
-            MftDecodedPixels::Nv12(f) => Ok(f),
-            MftDecodedPixels::I420(_) => Err("unexpected I420 frame from decode_nv12".to_owned()),
+            MftDecodedPixels::I444(f) => Ok(f),
+            _ => Err("unexpected frame format from decode_tri_luma_i444".to_owned()),
         }
     }
 }

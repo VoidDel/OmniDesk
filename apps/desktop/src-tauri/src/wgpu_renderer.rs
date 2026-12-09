@@ -35,7 +35,7 @@ struct Uniforms {
     sharp_scaling: u32,
     tex_width: f32,
     tex_height: f32,
-    _pad: u32,
+    cas_strength: f32,
 };
 
 @group(0) @binding(0) var<uniform> u_cfg: Uniforms;
@@ -166,6 +166,44 @@ fn sample_bicubic_r(tex: texture_2d<f32>, uv: vec2<f32>, dims: vec2<f32>) -> f32
     return clamp(acc, 0.0, 1.0);
 }
 
+fn sample_cas_r(
+    tex: texture_2d<f32>,
+    uv: vec2<f32>,
+    dims: vec2<f32>,
+    sharpness: f32,
+) -> f32 {
+    let inv = 1.0 / max(dims, vec2<f32>(1.0));
+    let e = textureSampleLevel(tex, s_linear, uv, 0.0).r;
+    let b = textureSampleLevel(tex, s_linear, uv + vec2<f32>(0.0, -inv.y), 0.0).r;
+    let d = textureSampleLevel(tex, s_linear, uv + vec2<f32>(-inv.x, 0.0), 0.0).r;
+    let f = textureSampleLevel(tex, s_linear, uv + vec2<f32>(inv.x, 0.0), 0.0).r;
+    let h = textureSampleLevel(tex, s_linear, uv + vec2<f32>(0.0, inv.y), 0.0).r;
+    let mn = min(e, min(min(b, d), min(f, h)));
+    let mx = max(e, max(max(b, d), max(f, h)));
+    let amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, 1e-4), 0.0, 1.0));
+    let w = amp * mix(-0.125, -0.20, clamp(sharpness, 0.0, 1.0));
+    return clamp((e + (b + d + f + h) * w) / (1.0 + 4.0 * w), 0.0, 1.0);
+}
+
+fn sample_cas_rgba(
+    tex: texture_2d<f32>,
+    uv: vec2<f32>,
+    dims: vec2<f32>,
+    sharpness: f32,
+) -> vec3<f32> {
+    let inv = 1.0 / max(dims, vec2<f32>(1.0));
+    let e = textureSampleLevel(tex, s_linear, uv, 0.0).rgb;
+    let b = textureSampleLevel(tex, s_linear, uv + vec2<f32>(0.0, -inv.y), 0.0).rgb;
+    let d = textureSampleLevel(tex, s_linear, uv + vec2<f32>(-inv.x, 0.0), 0.0).rgb;
+    let f = textureSampleLevel(tex, s_linear, uv + vec2<f32>(inv.x, 0.0), 0.0).rgb;
+    let h = textureSampleLevel(tex, s_linear, uv + vec2<f32>(0.0, inv.y), 0.0).rgb;
+    let mn = min(e, min(min(b, d), min(f, h)));
+    let mx = max(e, max(max(b, d), max(f, h)));
+    let amp = sqrt(clamp(min(mn, vec3<f32>(1.0) - mx) / max(mx, vec3<f32>(1e-4)), vec3<f32>(0.0), vec3<f32>(1.0)));
+    let w = amp * mix(-0.125, -0.20, clamp(sharpness, 0.0, 1.0));
+    return clamp((e + (b + d + f + h) * w) / (vec3<f32>(1.0) + 4.0 * w), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 fn yuv_to_rgb(y_raw: f32, u_raw: f32, v_raw: f32, bt709: bool) -> vec3<f32> {
     let y = max(0.0, (y_raw * 255.0 - 16.0) / 219.0);
     let u = (u_raw * 255.0 - 128.0) / 224.0;
@@ -185,12 +223,14 @@ fn yuv_to_rgb(y_raw: f32, u_raw: f32, v_raw: f32, bt709: bool) -> vec3<f32> {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dims = vec2<f32>(max(u_cfg.tex_width, 1.0), max(u_cfg.tex_height, 1.0));
-    let use_sharp = u_cfg.sharp_scaling == 1u;
+    let sharp_mode = u_cfg.sharp_scaling;
     var rgb: vec3<f32>;
 
     if (u_cfg.mode == 0u || u_cfg.mode == 5u) {
-        if (use_sharp) {
+        if (sharp_mode == 2u) {
             rgb = sample_bicubic_rgba(t_rgba, in.uv, dims);
+        } else if (sharp_mode == 1u) {
+            rgb = sample_cas_rgba(t_rgba, in.uv, dims, u_cfg.cas_strength);
         } else {
             rgb = textureSampleLevel(t_rgba, s_linear, in.uv, 0.0).rgb;
         }
@@ -203,19 +243,25 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             rgb = linear_to_srgb(aces_filmic_tonemap(lin));
         }
     } else if (u_cfg.mode == 3u || u_cfg.mode == 4u) {
-        let y_raw = select(
-            textureSampleLevel(t_y, s_linear, in.uv, 0.0).r,
-            sample_bicubic_r(t_y, in.uv, dims),
-            use_sharp
-        );
+        var y_raw: f32;
+        if (sharp_mode == 2u) {
+            y_raw = sample_bicubic_r(t_y, in.uv, dims);
+        } else if (sharp_mode == 1u) {
+            y_raw = sample_cas_r(t_y, in.uv, dims, u_cfg.cas_strength);
+        } else {
+            y_raw = textureSampleLevel(t_y, s_linear, in.uv, 0.0).r;
+        }
         let uv_raw = textureSampleLevel(t_nv12_uv, s_linear, in.uv, 0.0).rg;
         rgb = yuv_to_rgb(y_raw, uv_raw.r, uv_raw.g, u_cfg.mode == 4u);
     } else {
-        let y_raw = select(
-            textureSampleLevel(t_y, s_linear, in.uv, 0.0).r,
-            sample_bicubic_r(t_y, in.uv, dims),
-            use_sharp
-        );
+        var y_raw: f32;
+        if (sharp_mode == 2u) {
+            y_raw = sample_bicubic_r(t_y, in.uv, dims);
+        } else if (sharp_mode == 1u) {
+            y_raw = sample_cas_r(t_y, in.uv, dims, u_cfg.cas_strength);
+        } else {
+            y_raw = textureSampleLevel(t_y, s_linear, in.uv, 0.0).r;
+        }
         let u_raw = textureSampleLevel(t_u, s_linear, in.uv, 0.0).r;
         let v_raw = textureSampleLevel(t_v, s_linear, in.uv, 0.0).r;
         rgb = yuv_to_rgb(y_raw, u_raw, v_raw, u_cfg.mode == 2u);
@@ -274,7 +320,7 @@ struct ShaderUniforms {
     sharp_scaling: u32,
     tex_width: f32,
     tex_height: f32,
-    _pad: u32,
+    cas_strength: f32,
 }
 
 impl ShaderUniforms {
@@ -287,7 +333,7 @@ impl ShaderUniforms {
         out[16..20].copy_from_slice(&self.sharp_scaling.to_ne_bytes());
         out[20..24].copy_from_slice(&self.tex_width.to_ne_bytes());
         out[24..28].copy_from_slice(&self.tex_height.to_ne_bytes());
-        out[28..32].copy_from_slice(&self._pad.to_ne_bytes());
+        out[28..32].copy_from_slice(&self.cas_strength.to_ne_bytes());
         out
     }
 }
@@ -497,10 +543,10 @@ impl WgpuVideoCore {
             output_is_srgb: u32::from(self.target_format.is_srgb()),
             uv_max_x: (disp_w as f32 / tex_w.max(1) as f32).clamp(0.01, 1.0),
             uv_max_y: (disp_h as f32 / tex_h.max(1) as f32).clamp(0.01, 1.0),
-            sharp_scaling: u32::from(self.sharp_scaling),
+            sharp_scaling: if self.sharp_scaling { 2 } else { 0 },
             tex_width: tex_w.max(1) as f32,
             tex_height: tex_h.max(1) as f32,
-            _pad: 0,
+            cas_strength: 0.0,
         };
         self.queue
             .write_buffer(&self.uniform_buf, 0, &uniforms.to_bytes());
@@ -805,6 +851,43 @@ impl WgpuVideoCore {
             }
         };
 
+        if self.has_frame {
+            let sw = surface_w as f32;
+            let sh = surface_h as f32;
+            let vx = viewport.x.clamp(0.0, (sw - 1.0).max(0.0));
+            let vy = viewport.y.clamp(0.0, (sh - 1.0).max(0.0));
+            let vw = viewport.width.clamp(1.0, (sw - vx).max(1.0));
+            let vh = viewport.height.clamp(1.0, (sh - vy).max(1.0));
+            let (tex_w, tex_h) =
+                if self.current_mode == MODE_RGBA || self.current_mode == MODE_HDR_PQ {
+                    self.rgba_size
+                } else {
+                    self.yuv_size
+                };
+            let (disp_w, disp_h) = self.display_size;
+            let non_1to1 = (vw - disp_w as f32).abs() > 1.5 || (vh - disp_h as f32).abs() > 1.5;
+            let effective_sharp: u32 = if self.sharp_scaling {
+                2
+            } else if non_1to1 {
+                1
+            } else {
+                0
+            };
+            let cas_strength: f32 = if effective_sharp == 1 { 0.45 } else { 0.0 };
+            let present_uniforms = ShaderUniforms {
+                mode: self.current_mode,
+                output_is_srgb: u32::from(self.target_format.is_srgb()),
+                uv_max_x: (disp_w as f32 / tex_w.max(1) as f32).clamp(0.01, 1.0),
+                uv_max_y: (disp_h as f32 / tex_h.max(1) as f32).clamp(0.01, 1.0),
+                sharp_scaling: effective_sharp,
+                tex_width: tex_w.max(1) as f32,
+                tex_height: tex_h.max(1) as f32,
+                cas_strength,
+            };
+            self.queue
+                .write_buffer(&self.uniform_buf, 0, &present_uniforms.to_bytes());
+        }
+
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -916,10 +999,10 @@ impl WgpuVideoCore {
             output_is_srgb: 0,
             uv_max_x: (w as f32 / tex_w.max(1) as f32).clamp(0.01, 1.0),
             uv_max_y: (h as f32 / tex_h.max(1) as f32).clamp(0.01, 1.0),
-            sharp_scaling: u32::from(self.sharp_scaling),
+            sharp_scaling: if self.sharp_scaling { 2 } else { 0 },
             tex_width: tex_w.max(1) as f32,
             tex_height: tex_h.max(1) as f32,
-            _pad: 0,
+            cas_strength: 0.0,
         };
         self.queue
             .write_buffer(&self.uniform_buf, 0, &readback_uniforms.to_bytes());
@@ -1232,6 +1315,21 @@ impl Drop for WindowsDcompHost {
 #[cfg(target_os = "windows")]
 unsafe impl Send for WindowsDcompHost {}
 
+fn preferred_wgpu_backends() -> wgpu::Backends {
+    #[cfg(target_os = "windows")]
+    {
+        wgpu::Backends::DX12
+    }
+    #[cfg(target_os = "macos")]
+    {
+        wgpu::Backends::METAL
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        wgpu::Backends::PRIMARY | wgpu::Backends::GL
+    }
+}
+
 /// Window-bound `wgpu::Surface<'static>` presenter attached to a Tauri `WebviewWindow`.
 pub struct WgpuWindowPresenter {
     surface: wgpu::Surface<'static>,
@@ -1254,7 +1352,7 @@ impl WgpuWindowPresenter {
         let win_for_surface = window.clone();
         app.run_on_main_thread(move || {
             let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::PRIMARY | wgpu::Backends::GL,
+                backends: preferred_wgpu_backends(),
                 ..Default::default()
             });
             #[cfg(target_os = "windows")]
@@ -1591,7 +1689,7 @@ mod tests {
 
     async fn create_headless_core() -> Option<WgpuVideoCore> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY | wgpu::Backends::GL,
+            backends: preferred_wgpu_backends(),
             ..Default::default()
         });
         let adapter = match instance
@@ -1811,5 +1909,115 @@ mod tests {
         let (_, _, pq_out) = core.readback_rgba().expect("HDR PQ readback");
         assert!(pq_out[mid] > 50, "HDR PQ R too dark: {}", pq_out[mid]);
         core.set_sharp_scaling(false);
+    }
+
+    #[tokio::test]
+    async fn wgpu_non_1to1_viewport_activates_adaptive_cas_without_clipping_flat_colors() {
+        use omnidesk_media::yuv::rgba_to_i444;
+
+        let Some(mut core) = create_headless_core().await else {
+            return;
+        };
+
+        let (src_w, src_h) = (256u32, 128u32);
+        let mut rgba = vec![0u8; (src_w * src_h * 4) as usize];
+        for y in 0..src_h {
+            for x in 0..src_w {
+                let idx = ((y * src_w + x) * 4) as usize;
+                // Left half: flat gray (120, 120, 120); Right half: sharp 1px high-contrast stripes.
+                let px = if x < src_w / 2 {
+                    [120, 120, 120, 255]
+                } else if x % 2 == 0 {
+                    [235, 235, 235, 255]
+                } else {
+                    [30, 30, 30, 255]
+                };
+                rgba[idx..idx + 4].copy_from_slice(&px);
+            }
+        }
+        let i444 = rgba_to_i444(&rgba, src_w, src_h).expect("rgba_to_i444");
+        core.set_sharp_scaling(false);
+        core.upload_i444(src_w, src_h, &i444);
+
+        // Downscaled non-1:1 viewport (`192x96` vs `256x128`) must engage adaptive CAS mode 1 cleanly.
+        let (out_w, out_h) = (192u32, 96u32);
+        let target = core.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("omnidesk-cas-test-tex"),
+            size: wgpu::Extent3d {
+                width: out_w,
+                height: out_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        core.render_to_view(
+            &view,
+            out_w,
+            out_h,
+            ViewportRect {
+                x: 0.0,
+                y: 0.0,
+                width: out_w as f32,
+                height: out_h as f32,
+                surface_width: out_w,
+                surface_height: out_h,
+                fullscreen: false,
+            },
+        );
+
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = (out_w * 4).div_ceil(align) * align;
+        let staging = core.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("omnidesk-cas-readback"),
+            size: u64::from(padded_bpr) * u64::from(out_h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = core
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        enc.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(out_h),
+                },
+            },
+            wgpu::Extent3d {
+                width: out_w,
+                height: out_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        core.queue.submit(std::iter::once(enc.finish()));
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = core.device.poll(wgpu::Maintain::Wait);
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range();
+        let row = (out_h / 2) as usize;
+        // Flat gray sample in the interior of left half (`x = 24`) must stay neutral without ringing.
+        let flat_off = row * padded_bpr as usize + 24 * 4;
+        assert!(
+            data[flat_off].abs_diff(120) <= 6
+                && data[flat_off + 1].abs_diff(120) <= 6
+                && data[flat_off + 2].abs_diff(120) <= 6,
+            "CAS clipped/shifted flat gray region: {:?}",
+            &data[flat_off..flat_off + 4]
+        );
+        drop(data);
+        staging.unmap();
     }
 }

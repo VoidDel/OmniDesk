@@ -1761,12 +1761,13 @@ impl FrameSource for WindowsFrameSource {
         Ok((w, h, Some(std::borrow::Cow::Borrowed(&self.rgba_buf))))
     }
 
-    fn capture_and_encode_video(
+    fn capture_and_encode_video_with_options(
         &mut self,
         display_id: u32,
         encoder: &mut UnifiedVideoEncoder,
         chroma: ChromaSubsampling,
         force_keyframe: bool,
+        force_encode: bool,
     ) -> Result<(u32, u32, Option<EncodedVideoPacket>), CaptureEncodeError> {
         if display_id != self.active_display && (display_id as usize) < self.monitors.len() {
             self.active_display = display_id;
@@ -1826,7 +1827,7 @@ impl FrameSource for WindowsFrameSource {
             if produced {
                 let first = !self.has_frame;
                 self.has_frame = true;
-                if !changed && !first && !force_keyframe {
+                if !changed && !first && !force_keyframe && !force_encode {
                     return Ok((width, height, None));
                 }
                 let coded_w = width.div_ceil(16) * 16;
@@ -1897,7 +1898,7 @@ impl FrameSource for WindowsFrameSource {
         let (w, h, changed) = self
             .capture_bgrx_frame(display_id)
             .map_err(CaptureEncodeError::Capture)?;
-        if !changed && !force_keyframe {
+        if !changed && !force_keyframe && !force_encode {
             return Ok((w, h, None));
         }
         let pkt = encoder
