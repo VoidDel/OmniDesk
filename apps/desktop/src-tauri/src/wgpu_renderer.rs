@@ -16,7 +16,8 @@ use image::{ExtendedColorType, ImageEncoder};
 use omnidesk_media::yuv::Nv12Frame;
 use omnidesk_media::{DecodedVideoOutput, I420Frame, I444Frame};
 use serde::{Deserialize, Serialize};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak, mpsc};
 use tauri::{AppHandle, WebviewWindow};
 
 const MODE_RGBA: u32 = 0;
@@ -362,16 +363,16 @@ pub struct WgpuVideoCore {
     sharp_scaling: bool,
     display_size: (u32, u32),
     has_frame: bool,
+    /// Keeps the shared context alive (and therefore reused) while this core exists.
+    _gpu: Arc<SharedGpu>,
 }
 
 impl WgpuVideoCore {
-    pub fn new(
-        device: wgpu::Device,
-        queue: wgpu::Queue,
-        target_format: wgpu::TextureFormat,
-        backend_label: String,
-        adapter_name: String,
-    ) -> Self {
+    pub fn new(gpu: &Arc<SharedGpu>, target_format: wgpu::TextureFormat) -> Self {
+        let device = gpu.device.clone();
+        let queue = gpu.queue.clone();
+        let backend_label = format!("wgpu ({:?})", gpu.info.backend);
+        let adapter_name = gpu.info.name.clone();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("omnidesk-remote-video-wgsl"),
             source: wgpu::ShaderSource::Wgsl(REMOTE_DESKTOP_WGSL.into()),
@@ -499,6 +500,7 @@ impl WgpuVideoCore {
             sharp_scaling: false,
             display_size: (4, 4),
             has_frame: false,
+            _gpu: Arc::clone(gpu),
         }
     }
 
@@ -1330,6 +1332,102 @@ fn preferred_wgpu_backends() -> wgpu::Backends {
     }
 }
 
+/// One wgpu instance/adapter/device/queue shared by every session window in the process.
+///
+/// A device per window used to be created instead. On GPU-less hosts (RDP servers, VMs) DX12 falls
+/// back to WARP, and several WARP devices working at once in one process crash inside
+/// `d3d10warp.dll` on its own worker threads; a single device used from many threads is fine.
+/// Sharing also keeps one copy of the pipeline and driver state on real GPUs.
+pub struct SharedGpu {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    info: wgpu::AdapterInfo,
+    lost: Arc<AtomicBool>,
+}
+
+/// The live shared context. Held weakly: it is released with the last window (or core) using it.
+static SHARED_GPU: tokio::sync::Mutex<Weak<SharedGpu>> = tokio::sync::Mutex::const_new(Weak::new());
+
+impl SharedGpu {
+    /// Returns the shared context unless it is gone or its device was lost.
+    fn live(slot: &Weak<SharedGpu>) -> Option<Arc<SharedGpu>> {
+        slot.upgrade().filter(|g| !g.lost.load(Ordering::Acquire))
+    }
+
+    fn new_instance() -> wgpu::Instance {
+        wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: preferred_wgpu_backends(),
+            ..Default::default()
+        })
+    }
+
+    /// Picks the adapter (hardware first, then the fallback/WARP adapter) and opens the device.
+    async fn create(
+        instance: wgpu::Instance,
+        compatible_surface: Option<&wgpu::Surface<'_>>,
+    ) -> Result<Self, String> {
+        let adapter = match instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface,
+                force_fallback_adapter: false,
+            })
+            .await
+        {
+            Some(a) => a,
+            None => instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::None,
+                    compatible_surface,
+                    force_fallback_adapter: true,
+                })
+                .await
+                .ok_or_else(|| "no compatible wgpu GPU/fallback adapter found".to_owned())?,
+        };
+        let info = adapter.get_info();
+        let (device, queue) = adapter
+            .request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some("omnidesk-wgpu-device"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: wgpu::Limits::downlevel_webgl2_defaults()
+                        .using_resolution(adapter.limits()),
+                    memory_hints: wgpu::MemoryHints::Performance,
+                },
+                None,
+            )
+            .await
+            .map_err(|e| format!("wgpu request_device failed: {e}"))?;
+        let lost = Arc::new(AtomicBool::new(false));
+        let lost_flag = Arc::clone(&lost);
+        device.set_device_lost_callback(move |reason, msg| {
+            tracing::warn!("shared wgpu device lost ({reason:?}): {msg}");
+            lost_flag.store(true, Ordering::Release);
+        });
+        Ok(Self {
+            instance,
+            adapter,
+            device,
+            queue,
+            info,
+            lost,
+        })
+    }
+
+    /// Shared context for offscreen rendering (no window surface to be compatible with).
+    pub async fn headless() -> Result<Arc<SharedGpu>, String> {
+        let mut slot = SHARED_GPU.lock().await;
+        if let Some(gpu) = Self::live(&slot) {
+            return Ok(gpu);
+        }
+        let gpu = Arc::new(Self::create(Self::new_instance(), None).await?);
+        *slot = Arc::downgrade(&gpu);
+        Ok(gpu)
+    }
+}
+
 /// Window-bound `wgpu::Surface<'static>` presenter attached to a Tauri `WebviewWindow`.
 pub struct WgpuWindowPresenter {
     surface: wgpu::Surface<'static>,
@@ -1348,13 +1446,23 @@ impl WgpuWindowPresenter {
         window: WebviewWindow,
         initial_viewport: ViewportRect,
     ) -> Result<Self, String> {
+        // Held across the attach so two windows opening together still end up on one device.
+        let mut slot = SHARED_GPU.lock().await;
+        let existing = SharedGpu::live(&slot);
+        let existing_for_surface = existing.clone();
+
         let (surf_tx, surf_rx) = mpsc::sync_channel(1);
         let win_for_surface = window.clone();
         app.run_on_main_thread(move || {
-            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-                backends: preferred_wgpu_backends(),
-                ..Default::default()
-            });
+            // The surface must come from the instance whose adapter will present to it.
+            let fresh = existing_for_surface
+                .is_none()
+                .then(SharedGpu::new_instance);
+            let instance = match (&existing_for_surface, &fresh) {
+                (Some(gpu), _) => &gpu.instance,
+                (None, Some(instance)) => instance,
+                (None, None) => unreachable!("a fresh instance is created when none is shared"),
+            };
             #[cfg(target_os = "windows")]
             let res = {
                 match WindowsDcompHost::attach(&win_for_surface) {
@@ -1362,14 +1470,14 @@ impl WgpuWindowPresenter {
                         let target = wgpu::SurfaceTargetUnsafe::CompositionVisual(host.visual_raw());
                         // SAFETY: `host` retains the live `IDCompositionVisual` alongside `surface`.
                         unsafe { instance.create_surface_unsafe(target) }
-                            .map(|surface| (instance, surface, Some(host)))
+                            .map(|surface| (surface, Some(host)))
                             .map_err(|e| format!("wgpu create_surface_unsafe(DirectComposition) failed: {e}"))
                     }
                     Err(dcomp_err) => {
                         tracing::warn!("DirectComposition attach failed ({dcomp_err}), falling back to HWND surface");
                         instance
                             .create_surface(win_for_surface)
-                            .map(|surface| (instance, surface, None))
+                            .map(|surface| (surface, None))
                             .map_err(|e| format!("wgpu create_surface failed: {e}"))
                     }
                 }
@@ -1377,59 +1485,43 @@ impl WgpuWindowPresenter {
             #[cfg(not(target_os = "windows"))]
             let res = instance
                 .create_surface(win_for_surface)
-                .map(|surface| (instance, surface))
+                .map(|surface| (surface, ()))
                 .map_err(|e| format!("wgpu create_surface failed: {e}"));
-            let _ = surf_tx.send(res);
+            let _ = surf_tx.send(res.map(|(surface, host)| (fresh, surface, host)));
         })
         .map_err(|e| format!("run_on_main_thread failed: {e}"))?;
 
         #[cfg(target_os = "windows")]
-        let (instance, surface, dcomp_host) = surf_rx
+        let (fresh_instance, surface, dcomp_host) = surf_rx
             .recv()
             .map_err(|_| "main-thread surface creation channel closed".to_owned())??;
         #[cfg(not(target_os = "windows"))]
-        let (instance, surface) = surf_rx
+        let (fresh_instance, surface, ()) = surf_rx
             .recv()
             .map_err(|_| "main-thread surface creation channel closed".to_owned())??;
 
-        let adapter = match instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-            })
-            .await
-        {
-            Some(a) => a,
-            None => instance
-                .request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::None,
-                    compatible_surface: Some(&surface),
-                    force_fallback_adapter: true,
-                })
-                .await
-                .ok_or_else(|| "no compatible wgpu GPU/fallback adapter found".to_owned())?,
+        let gpu = match (existing, fresh_instance) {
+            (Some(gpu), _) => {
+                if !gpu.adapter.is_surface_supported(&surface) {
+                    return Err(format!(
+                        "shared wgpu adapter '{}' cannot present to this window",
+                        gpu.info.name
+                    ));
+                }
+                gpu
+            }
+            (None, Some(instance)) => {
+                let gpu = Arc::new(SharedGpu::create(instance, Some(&surface)).await?);
+                *slot = Arc::downgrade(&gpu);
+                gpu
+            }
+            (None, None) => return Err("wgpu instance missing for new shared context".to_owned()),
         };
+        drop(slot);
+        let adapter = &gpu.adapter;
+        let device = &gpu.device;
 
-        let info = adapter.get_info();
-        let backend_label = format!("wgpu ({:?})", info.backend);
-        let adapter_name = info.name.clone();
-
-        let (device, queue) = adapter
-            .request_device(
-                &wgpu::DeviceDescriptor {
-                    label: Some("omnidesk-wgpu-device"),
-                    required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::downlevel_webgl2_defaults()
-                        .using_resolution(adapter.limits()),
-                    memory_hints: wgpu::MemoryHints::Performance,
-                },
-                None,
-            )
-            .await
-            .map_err(|e| format!("wgpu request_device failed: {e}"))?;
-
-        let caps = surface.get_capabilities(&adapter);
+        let caps = surface.get_capabilities(adapter);
         if caps.formats.is_empty() {
             return Err("wgpu surface reported zero supported formats".to_owned());
         }
@@ -1482,13 +1574,13 @@ impl WgpuWindowPresenter {
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         };
-        surface.configure(&device, &surface_config);
+        surface.configure(device, &surface_config);
         #[cfg(target_os = "windows")]
         if let Some(ref host) = dcomp_host {
             host.commit();
         }
 
-        let core = WgpuVideoCore::new(device, queue, format, backend_label, adapter_name);
+        let core = WgpuVideoCore::new(&gpu, format);
         let mut presenter = Self {
             surface,
             surface_config,
@@ -1687,42 +1779,11 @@ mod tests {
     use super::*;
     use omnidesk_media::yuv::{rgba_to_i420, rgba_to_i444};
 
+    /// Tests run in parallel and share one device, like session windows do: separate devices
+    /// crash WARP (the adapter CI and GPU-less hosts get).
     async fn create_headless_core() -> Option<WgpuVideoCore> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: preferred_wgpu_backends(),
-            ..Default::default()
-        });
-        let adapter = match instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-            })
-            .await
-        {
-            Some(a) => a,
-            None => {
-                instance
-                    .request_adapter(&wgpu::RequestAdapterOptions {
-                        power_preference: wgpu::PowerPreference::None,
-                        compatible_surface: None,
-                        force_fallback_adapter: true,
-                    })
-                    .await?
-            }
-        };
-        let info = adapter.get_info();
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor::default(), None)
-            .await
-            .ok()?;
-        Some(WgpuVideoCore::new(
-            device,
-            queue,
-            wgpu::TextureFormat::Rgba8Unorm,
-            format!("wgpu ({:?})", info.backend),
-            info.name,
-        ))
+        let gpu = SharedGpu::headless().await.ok()?;
+        Some(WgpuVideoCore::new(&gpu, wgpu::TextureFormat::Rgba8Unorm))
     }
 
     #[tokio::test]
