@@ -1036,10 +1036,34 @@ impl WgpuVideoCore {
 }
 
 #[cfg(target_os = "windows")]
-struct WindowsDcompHost {
+struct HwndDcompSlot {
     _d3d_device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
-    _dcomp_device: windows::Win32::Graphics::DirectComposition::IDCompositionDevice,
-    _dcomp_target: windows::Win32::Graphics::DirectComposition::IDCompositionTarget,
+    dcomp_device: windows::Win32::Graphics::DirectComposition::IDCompositionDevice,
+    dcomp_target: windows::Win32::Graphics::DirectComposition::IDCompositionTarget,
+    active_visual_id: u64,
+}
+
+// SAFETY: Access to DirectComposition COM interfaces inside `HwndDcompSlot` is serialized via `parking_lot::Mutex`.
+#[cfg(target_os = "windows")]
+unsafe impl Send for HwndDcompSlot {}
+
+#[cfg(target_os = "windows")]
+fn hwnd_dcomp_registry() -> &'static parking_lot::Mutex<
+    std::collections::HashMap<isize, std::sync::Arc<parking_lot::Mutex<HwndDcompSlot>>>,
+> {
+    static REGISTRY: std::sync::OnceLock<
+        parking_lot::Mutex<
+            std::collections::HashMap<isize, std::sync::Arc<parking_lot::Mutex<HwndDcompSlot>>>,
+        >,
+    > = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(target_os = "windows")]
+struct WindowsDcompHost {
+    hwnd_key: isize,
+    visual_id: u64,
+    slot: std::sync::Arc<parking_lot::Mutex<HwndDcompSlot>>,
     dcomp_visual: windows::Win32::Graphics::DirectComposition::IDCompositionVisual,
 }
 
@@ -1049,6 +1073,8 @@ impl WindowsDcompHost {
     /// so Tauri's transparent WebView2 HUD renders cleanly on top of the DXGI/wgpu swapchain.
     fn attach(window: &WebviewWindow) -> Result<Self, String> {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
         use windows::Win32::Foundation::HWND;
         use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
         use windows::Win32::Graphics::Direct3D11::{
@@ -1058,7 +1084,10 @@ impl WindowsDcompHost {
             DCompositionCreateDevice, IDCompositionDevice,
         };
         use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
         use windows::core::Interface as _;
+
+        static NEXT_VISUAL_ID: AtomicU64 = AtomicU64::new(1);
 
         let handle = window
             .window_handle()
@@ -1067,67 +1096,97 @@ impl WindowsDcompHost {
             RawWindowHandle::Win32(h) => HWND(h.hwnd.get() as *mut std::ffi::c_void),
             other => return Err(format!("expected Win32 HWND, got {other:?}")),
         };
+        let hwnd_key = hwnd.0 as isize;
 
-        let mut d3d_dev = None;
-        // SAFETY: Standard D3D11 device creation with BGRA support for DirectComposition interop.
-        let hr = unsafe {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                Default::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut d3d_dev),
-                None,
-                None,
-            )
-        };
-        if hr.is_err() || d3d_dev.is_none() {
-            d3d_dev = None;
-            // SAFETY: WARP fallback when hardware D3D11 adapter is unavailable.
-            unsafe {
-                D3D11CreateDevice(
-                    None,
-                    D3D_DRIVER_TYPE_WARP,
-                    Default::default(),
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    None,
-                    D3D11_SDK_VERSION,
-                    Some(&mut d3d_dev),
-                    None,
-                    None,
-                )
+        let slot = {
+            let mut reg = hwnd_dcomp_registry().lock();
+            reg.retain(|&k, _| unsafe {
+                IsWindow(Some(HWND(k as *mut std::ffi::c_void))).as_bool()
+            });
+            if let Some(existing) = reg.get(&hwnd_key).cloned() {
+                existing
+            } else {
+                let mut d3d_dev = None;
+                // SAFETY: Standard D3D11 device creation with BGRA support for DirectComposition interop.
+                let hr = unsafe {
+                    D3D11CreateDevice(
+                        None,
+                        D3D_DRIVER_TYPE_HARDWARE,
+                        Default::default(),
+                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                        None,
+                        D3D11_SDK_VERSION,
+                        Some(&mut d3d_dev),
+                        None,
+                        None,
+                    )
+                };
+                if hr.is_err() || d3d_dev.is_none() {
+                    d3d_dev = None;
+                    // SAFETY: WARP fallback when hardware D3D11 adapter is unavailable.
+                    unsafe {
+                        D3D11CreateDevice(
+                            None,
+                            D3D_DRIVER_TYPE_WARP,
+                            Default::default(),
+                            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                            None,
+                            D3D11_SDK_VERSION,
+                            Some(&mut d3d_dev),
+                            None,
+                            None,
+                        )
+                    }
+                    .map_err(|e| format!("D3D11CreateDevice(WARP) failed: {e}"))?;
+                }
+                let d3d_dev =
+                    d3d_dev.ok_or_else(|| "D3D11CreateDevice returned null".to_owned())?;
+                let dxgi_dev: IDXGIDevice = d3d_dev
+                    .cast()
+                    .map_err(|e| format!("ID3D11Device -> IDXGIDevice cast failed: {e}"))?;
+                // SAFETY: `dxgi_dev` is a valid BGRA-capable IDXGIDevice; `DCompositionCreateDevice` returns retained device.
+                let dcomp_device: IDCompositionDevice =
+                    unsafe { DCompositionCreateDevice(&dxgi_dev) }
+                        .map_err(|e| format!("DCompositionCreateDevice failed: {e}"))?;
+                // SAFETY: `topmost = false` places this visual below the WebView2 HWND surface hierarchy.
+                let dcomp_target = unsafe { dcomp_device.CreateTargetForHwnd(hwnd, false) }
+                    .map_err(|e| format!("CreateTargetForHwnd failed: {e}"))?;
+
+                let created = Arc::new(parking_lot::Mutex::new(HwndDcompSlot {
+                    _d3d_device: d3d_dev,
+                    dcomp_device,
+                    dcomp_target,
+                    active_visual_id: 0,
+                }));
+                reg.insert(hwnd_key, Arc::clone(&created));
+                created
             }
-            .map_err(|e| format!("D3D11CreateDevice(WARP) failed: {e}"))?;
-        }
-        let d3d_dev = d3d_dev.ok_or_else(|| "D3D11CreateDevice returned null".to_owned())?;
-        let dxgi_dev: IDXGIDevice = d3d_dev
-            .cast()
-            .map_err(|e| format!("ID3D11Device -> IDXGIDevice cast failed: {e}"))?;
-        // SAFETY: `dxgi_dev` is a valid BGRA-capable IDXGIDevice; `DCompositionCreateDevice` returns retained device.
-        let dcomp_device: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi_dev) }
-            .map_err(|e| format!("DCompositionCreateDevice failed: {e}"))?;
-        // SAFETY: `topmost = false` places this visual below the WebView2 HWND surface hierarchy.
-        let dcomp_target = unsafe { dcomp_device.CreateTargetForHwnd(hwnd, false) }
-            .map_err(|e| format!("CreateTargetForHwnd failed: {e}"))?;
-        // SAFETY: Allocates child visual node.
-        let dcomp_visual = unsafe { dcomp_device.CreateVisual() }
-            .map_err(|e| format!("CreateVisual failed: {e}"))?;
-        // SAFETY: Attaches visual as root and commits composition graph.
-        unsafe {
-            dcomp_target
-                .SetRoot(&dcomp_visual)
-                .map_err(|e| format!("IDCompositionTarget::SetRoot failed: {e}"))?;
-            dcomp_device
-                .Commit()
-                .map_err(|e| format!("IDCompositionDevice::Commit failed: {e}"))?;
-        }
+        };
+
+        let visual_id = NEXT_VISUAL_ID.fetch_add(1, Ordering::Relaxed);
+        let dcomp_visual = {
+            let mut guard = slot.lock();
+            // SAFETY: Allocates child visual node and binds it as the root visual for `hwnd`.
+            let visual = unsafe { guard.dcomp_device.CreateVisual() }
+                .map_err(|e| format!("CreateVisual failed: {e}"))?;
+            unsafe {
+                guard
+                    .dcomp_target
+                    .SetRoot(&visual)
+                    .map_err(|e| format!("IDCompositionTarget::SetRoot failed: {e}"))?;
+                guard
+                    .dcomp_device
+                    .Commit()
+                    .map_err(|e| format!("IDCompositionDevice::Commit failed: {e}"))?;
+            }
+            guard.active_visual_id = visual_id;
+            visual
+        };
 
         Ok(Self {
-            _d3d_device: d3d_dev,
-            _dcomp_device: dcomp_device,
-            _dcomp_target: dcomp_target,
+            hwnd_key,
+            visual_id,
+            slot,
             dcomp_visual,
         })
     }
@@ -1136,9 +1195,40 @@ impl WindowsDcompHost {
         use windows::core::Interface as _;
         self.dcomp_visual.as_raw()
     }
+
+    /// Commits pending `IDCompositionVisual::SetContent` mutations issued by `wgpu::Surface::configure`
+    /// so DWM actually presents the newly created or resized DX12 composition swapchain.
+    fn commit(&self) {
+        let guard = self.slot.lock();
+        if let Err(e) = unsafe { guard.dcomp_device.Commit() } {
+            tracing::warn!("IDCompositionDevice::Commit after surface configure failed: {e}");
+        }
+    }
 }
 
-// SAFETY: DirectComposition COM interfaces held purely for lifetime retention until drop.
+#[cfg(target_os = "windows")]
+impl Drop for WindowsDcompHost {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+
+        {
+            let mut guard = self.slot.lock();
+            let _ = unsafe { self.dcomp_visual.SetContent(None) };
+            if guard.active_visual_id == self.visual_id {
+                let _ = unsafe { guard.dcomp_target.SetRoot(None) };
+                guard.active_visual_id = 0;
+            }
+            let _ = unsafe { guard.dcomp_device.Commit() };
+        }
+        let hwnd = HWND(self.hwnd_key as *mut std::ffi::c_void);
+        if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            hwnd_dcomp_registry().lock().remove(&self.hwnd_key);
+        }
+    }
+}
+
+// SAFETY: DirectComposition COM interfaces are synchronized via `HwndDcompSlot` mutex.
 #[cfg(target_os = "windows")]
 unsafe impl Send for WindowsDcompHost {}
 
@@ -1149,7 +1239,7 @@ pub struct WgpuWindowPresenter {
     pub core: WgpuVideoCore,
     viewport: ViewportRect,
     #[cfg(target_os = "windows")]
-    _dcomp_host: Option<WindowsDcompHost>,
+    dcomp_host: Option<WindowsDcompHost>,
 }
 
 impl WgpuWindowPresenter {
@@ -1286,6 +1376,10 @@ impl WgpuWindowPresenter {
             desired_maximum_frame_latency: 1,
         };
         surface.configure(&device, &surface_config);
+        #[cfg(target_os = "windows")]
+        if let Some(ref host) = dcomp_host {
+            host.commit();
+        }
 
         let core = WgpuVideoCore::new(device, queue, format, backend_label, adapter_name);
         let mut presenter = Self {
@@ -1294,7 +1388,7 @@ impl WgpuWindowPresenter {
             core,
             viewport: initial_viewport,
             #[cfg(target_os = "windows")]
-            _dcomp_host: dcomp_host,
+            dcomp_host,
         };
         presenter.present();
         Ok(presenter)
@@ -1316,6 +1410,10 @@ impl WgpuWindowPresenter {
             self.surface_config.height = ns_h;
             self.surface
                 .configure(&self.core.device, &self.surface_config);
+            #[cfg(target_os = "windows")]
+            if let Some(ref host) = self.dcomp_host {
+                host.commit();
+            }
         }
         self.viewport = vp;
     }
@@ -1330,6 +1428,10 @@ impl WgpuWindowPresenter {
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                 self.surface
                     .configure(&self.core.device, &self.surface_config);
+                #[cfg(target_os = "windows")]
+                if let Some(ref host) = self.dcomp_host {
+                    host.commit();
+                }
                 match self.surface.get_current_texture() {
                     Ok(f) => f,
                     Err(_) => return,

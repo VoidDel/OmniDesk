@@ -1896,24 +1896,22 @@ async fn open_session_window(
     let label = format!("session-{}", session_id.replace('-', ""));
     let url = format!("index.html?sessionId={session_id}&targetId={target_id}");
     let title = format!("OmniDesk — {target_id} ({remote_w}×{remote_h})");
-    let builder = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
+    let win = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
         .title(title)
         .inner_size(win_w, win_h)
         .min_inner_size(640.0, 420.0)
         .decorations(true)
-        .resizable(true);
-    #[cfg(target_os = "windows")]
-    let builder = builder
-        .background_color(tauri::window::Color(11, 14, 20, 255))
-        .visible(true);
-    #[cfg(not(target_os = "windows"))]
-    let builder = builder
+        .resizable(true)
         .transparent(true)
         .background_color(tauri::window::Color(0, 0, 0, 0))
-        .visible(true);
-    let win = builder
+        .visible(true)
         .build()
         .map_err(|e| format!("failed to open standalone session window: {e}"))?;
+
+    #[cfg(target_os = "windows")]
+    if let Ok(hwnd) = win.hwnd() {
+        win_dpi_icons::apply_to_hwnd(hwnd);
+    }
 
     let state_clone = Arc::clone(state.inner());
     let sid_clone = session_id.clone();
@@ -6365,6 +6363,133 @@ async fn begin_browser_auth(
     Ok(auth_url)
 }
 
+#[cfg(target_os = "windows")]
+mod win_dpi_icons {
+    use parking_lot::Mutex;
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateIconFromResourceEx, GetSystemMetrics, ICON_BIG, ICON_SMALL, LR_DEFAULTCOLOR,
+        SM_CXICON, SM_CXSMICON, SendMessageW, WM_SETICON,
+    };
+
+    const EMBEDDED_WIN_ICO: &[u8] = include_bytes!("../icons/icon.ico");
+
+    /// Selects the exact (or nearest larger) pre-supersampled PNG frame from `icon.ico`
+    /// (`[256, 128, 96, 64, 48, 40, 32, 24, 20, 16]`) so Windows never stretches a 16x16 icon
+    /// or crudely downscales 256x256 via GDI nearest-neighbor.
+    fn select_ico_png_frame(target_px: u32) -> Option<(u32, &'static [u8])> {
+        if EMBEDDED_WIN_ICO.len() < 6 {
+            return None;
+        }
+        let count = u16::from_le_bytes([EMBEDDED_WIN_ICO[4], EMBEDDED_WIN_ICO[5]]) as usize;
+        if EMBEDDED_WIN_ICO.len() < 6 + count * 16 {
+            return None;
+        }
+        let mut best_ge: Option<(u32, &'static [u8])> = None;
+        let mut largest: Option<(u32, &'static [u8])> = None;
+
+        for i in 0..count {
+            let off = 6 + i * 16;
+            let w = match EMBEDDED_WIN_ICO[off] {
+                0 => 256u32,
+                b => u32::from(b),
+            };
+            let len = u32::from_le_bytes([
+                EMBEDDED_WIN_ICO[off + 8],
+                EMBEDDED_WIN_ICO[off + 9],
+                EMBEDDED_WIN_ICO[off + 10],
+                EMBEDDED_WIN_ICO[off + 11],
+            ]) as usize;
+            let data_off = u32::from_le_bytes([
+                EMBEDDED_WIN_ICO[off + 12],
+                EMBEDDED_WIN_ICO[off + 13],
+                EMBEDDED_WIN_ICO[off + 14],
+                EMBEDDED_WIN_ICO[off + 15],
+            ]) as usize;
+            let Some(slice) = EMBEDDED_WIN_ICO.get(data_off..data_off.saturating_add(len)) else {
+                continue;
+            };
+            if largest.is_none_or(|(lw, _)| w > lw) {
+                largest = Some((w, slice));
+            }
+            if w >= target_px && best_ge.is_none_or(|(bw, _)| w < bw) {
+                best_ge = Some((w, slice));
+            }
+        }
+        best_ge.or(largest)
+    }
+
+    fn cached_hicon_for_size(target_px: i32) -> Option<isize> {
+        static CACHE: OnceLock<Mutex<HashMap<i32, isize>>> = OnceLock::new();
+        let px = target_px.clamp(16, 256);
+        let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(&h) = map.lock().get(&px) {
+            return Some(h);
+        }
+        let (_, png_bytes) = select_ico_png_frame(px as u32)?;
+        let hicon = unsafe {
+            CreateIconFromResourceEx(png_bytes, true, 0x0003_0000, px, px, LR_DEFAULTCOLOR).ok()?
+        };
+        if hicon.is_invalid() {
+            return None;
+        }
+        let raw = hicon.0 as isize;
+        map.lock().insert(px, raw);
+        Some(raw)
+    }
+
+    pub fn apply_to_hwnd(hwnd: HWND) {
+        if hwnd.0.is_null() {
+            return;
+        }
+        let dpi = unsafe {
+            let d = GetDpiForWindow(hwnd);
+            if d == 0 { 96 } else { d }
+        };
+        let cx_sm = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) }.clamp(16, 256);
+        let cx_big = unsafe { GetSystemMetricsForDpi(SM_CXICON, dpi) }.clamp(32, 256);
+        if let Some(h_sm) = cached_hicon_for_size(cx_sm) {
+            unsafe {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_SMALL as usize)),
+                    Some(LPARAM(h_sm)),
+                );
+            }
+        }
+        if let Some(h_big) = cached_hicon_for_size(cx_big) {
+            unsafe {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_BIG as usize)),
+                    Some(LPARAM(h_big)),
+                );
+            }
+        }
+    }
+
+    pub fn load_dpi_tray_icon() -> Option<tauri::image::Image<'static>> {
+        let cx_sm = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 256) as u32;
+        let (_, png_bytes) = select_ico_png_frame(cx_sm)?;
+        let decoded =
+            image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png).ok()?;
+        let rgba = if decoded.width() == cx_sm && decoded.height() == cx_sm {
+            decoded.into_rgba8()
+        } else {
+            decoded
+                .resize_exact(cx_sm, cx_sm, image::imageops::FilterType::Lanczos3)
+                .into_rgba8()
+        };
+        let (w, h) = (rgba.width(), rgba.height());
+        Some(tauri::image::Image::new_owned(rgba.into_raw(), w, h))
+    }
+}
+
 fn setup_tray_icon(app: &AppHandle) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "tray_show", "Show OmniDesk", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "tray_quit", "Quit OmniDesk", true, None::<&str>)?;
@@ -6399,6 +6524,13 @@ fn setup_tray_icon(app: &AppHandle) -> tauri::Result<()> {
                 let _ = win.set_focus();
             }
         });
+    #[cfg(target_os = "windows")]
+    if let Some(tray_icon) = win_dpi_icons::load_dpi_tray_icon() {
+        builder = builder.icon(tray_icon);
+    } else if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    #[cfg(not(target_os = "windows"))]
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }
@@ -6438,7 +6570,23 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .plugin(tauri_plugin_notification::init())
+        .on_page_load(|webview, payload| {
+            #[cfg(target_os = "windows")]
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
+                && let Ok(hwnd) = webview.window().hwnd()
+            {
+                win_dpi_icons::apply_to_hwnd(hwnd);
+            }
+            #[cfg(not(target_os = "windows"))]
+            let _ = (webview, payload);
+        })
         .on_window_event(move |window, event| {
+            #[cfg(target_os = "windows")]
+            if matches!(event, WindowEvent::ScaleFactorChanged { .. })
+                && let Ok(hwnd) = window.hwnd()
+            {
+                win_dpi_icons::apply_to_hwnd(hwnd);
+            }
             if window.label() == "main"
                 && let WindowEvent::CloseRequested { api, .. } = event
                 && close_state.settings.read().close_to_tray
@@ -6449,6 +6597,12 @@ pub fn run() {
         })
         .setup(move |app| {
             create_main_window(app.handle(), &initial_settings)?;
+            #[cfg(target_os = "windows")]
+            if let Some(main_win) = app.get_webview_window("main")
+                && let Ok(hwnd) = main_win.hwnd()
+            {
+                win_dpi_icons::apply_to_hwnd(hwnd);
+            }
             let _ = setup_tray_icon(app.handle());
             spawn_embedded_host_worker(Arc::clone(&setup_state));
             spawn_lan_discovery_worker(setup_state);

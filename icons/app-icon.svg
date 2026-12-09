@@ -1,107 +1,19 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
-    <!-- Rich deep-sapphire to royal-cobalt base tile -->
-    <linearGradient id="tileBg" x1="0.1" y1="0.04" x2="0.9" y2="0.96">
-      <stop offset="0" stop-color="#2563EB"/>
-      <stop offset="0.46" stop-color="#1D4ED8"/>
-      <stop offset="1" stop-color="#0B1D4D"/>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4C86F5"/>
+      <stop offset="1" stop-color="#2556C6"/>
     </linearGradient>
-
-    <!-- Upper-left luminous cyan-sky ambient glow -->
-    <radialGradient id="ambientGlow" cx="0.22" cy="0.16" r="0.72">
-      <stop offset="0" stop-color="#38BDF8" stop-opacity="0.54"/>
-      <stop offset="0.52" stop-color="#3B82F6" stop-opacity="0.18"/>
-      <stop offset="1" stop-color="#0B1D4D" stop-opacity="0"/>
-    </radialGradient>
-
-    <!-- Bottom-right subtle indigo depth -->
-    <radialGradient id="cornerDepth" cx="0.88" cy="0.9" r="0.6">
-      <stop offset="0" stop-color="#06102E" stop-opacity="0.45"/>
-      <stop offset="1" stop-color="#06102E" stop-opacity="0"/>
-    </radialGradient>
-
-    <!-- Specular outer glass rim -->
-    <linearGradient id="rimStroke" x1="0.18" y1="0" x2="0.82" y2="1">
-      <stop offset="0" stop-color="#E0F2FE" stop-opacity="0.58"/>
-      <stop offset="0.45" stop-color="#60A5FA" stop-opacity="0.18"/>
-      <stop offset="1" stop-color="#1E3A8A" stop-opacity="0.38"/>
+    <linearGradient id="shine" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="0.5" stop-color="#FFFFFF" stop-opacity="0"/>
     </linearGradient>
-
-    <!-- Rear remote host screen translucent frosted glass -->
-    <linearGradient id="rearGlass" x1="0" y1="0" x2="0.9" y2="1">
-      <stop offset="0" stop-color="#BAE6FD" stop-opacity="0.54"/>
-      <stop offset="1" stop-color="#38BDF8" stop-opacity="0.24"/>
-    </linearGradient>
-
-    <!-- Front active display crisp white bezel -->
-    <linearGradient id="frontBezel" x1="0.2" y1="0" x2="0.8" y2="1">
-      <stop offset="0" stop-color="#FFFFFF"/>
-      <stop offset="1" stop-color="#E8F1FF"/>
-    </linearGradient>
-
-    <!-- Front display deep-sapphire inner viewport -->
-    <linearGradient id="viewportBg" x1="0.15" y1="0.08" x2="0.85" y2="0.95">
-      <stop offset="0" stop-color="#081740"/>
-      <stop offset="1" stop-color="#123078"/>
-    </linearGradient>
-
-    <!-- Crisp cursor subtle gradient -->
-    <linearGradient id="cursorFill" x1="0.2" y1="0" x2="0.8" y2="1">
-      <stop offset="0" stop-color="#FFFFFF"/>
-      <stop offset="1" stop-color="#F0F7FF"/>
-    </linearGradient>
-
-    <clipPath id="tileClip">
-      <rect x="64" y="64" width="896" height="896" rx="208"/>
-    </clipPath>
-
-    <!-- Masks out the front display footprint from the rear glass screen so it never bleeds through knockouts -->
-    <mask id="rearOcclude">
-      <rect x="0" y="0" width="1024" height="1024" fill="#FFFFFF"/>
-      <rect x="286" y="304" width="536" height="388" rx="76" fill="#000000"/>
-    </mask>
-
-    <!-- True knockout mask on the white bezel only: carves a clean moat for the pointer without dark border stickers -->
-    <mask id="bezelKnockout">
-      <rect x="0" y="0" width="1024" height="1024" fill="#FFFFFF"/>
-      <rect x="342" y="360" width="424" height="276" rx="36" fill="#000000"/>
-      <path d="M 564 498 L 564 774 L 630 702 L 678 799 L 734 771 L 686 674 L 784 666 Z"
-            fill="#000000" stroke="#000000" stroke-width="62" stroke-linejoin="round"/>
-    </mask>
   </defs>
-
-  <g clip-path="url(#tileClip)">
-    <!-- 1. Multi-layered dimensional sapphire tile -->
-    <rect x="64" y="64" width="896" height="896" rx="208" fill="url(#tileBg)"/>
-    <rect x="64" y="64" width="896" height="896" rx="208" fill="url(#ambientGlow)"/>
-    <rect x="64" y="64" width="896" height="896" rx="208" fill="url(#cornerDepth)"/>
-
-    <!-- 2. Rear screen (Remote Host Desktop plane, cleanly occluded behind front display) -->
-    <g mask="url(#rearOcclude)">
-      <rect x="194" y="210" width="496" height="352" rx="72" fill="url(#rearGlass)"/>
-      <rect x="203" y="219" width="478" height="334" rx="63" fill="none" stroke="#E0F2FE" stroke-opacity="0.54" stroke-width="18"/>
-      <circle cx="260" cy="270" r="13" fill="#F0F9FF" fill-opacity="0.88"/>
-      <circle cx="300" cy="270" r="13" fill="#BAE6FD" fill-opacity="0.62"/>
-    </g>
-
-    <!-- 3. Front Controlled Display: elevation shadow + unbroken sapphire viewport + knockout white bezel ring -->
-    <rect x="270" y="298" width="560" height="408" rx="84" fill="#050F2C" fill-opacity="0.34"/>
-    <rect x="336" y="354" width="436" height="288" rx="42" fill="url(#viewportBg)"/>
-    <rect x="286" y="304" width="536" height="388" rx="76" fill="url(#frontBezel)" mask="url(#bezelKnockout)"/>
-
-    <!-- 4. Concentric P2P zero-latency signal ripples centered directly on cursor tip (564, 498) -->
-    <path d="M 468 490 A 96 96 0 0 1 581 404" fill="none" stroke="#38BDF8" stroke-opacity="0.52" stroke-width="20" stroke-linecap="round"/>
-    <path d="M 512 494 A 52 52 0 0 1 573 447" fill="none" stroke="#BAE6FD" stroke-opacity="0.95" stroke-width="20" stroke-linecap="round"/>
-
-    <!-- 5. Soft natural elevation shadow under pointer cursor -->
-    <path d="M 568 512 L 568 788 L 634 716 L 682 813 L 738 785 L 690 688 L 788 680 Z"
-          fill="#040D28" fill-opacity="0.34" stroke="#040D28" stroke-opacity="0.34" stroke-width="18" stroke-linejoin="round"/>
-
-    <!-- 6. Precision bisector-balanced pointer cursor -->
-    <path d="M 564 498 L 564 774 L 630 702 L 678 799 L 734 771 L 686 674 L 784 666 Z"
-          fill="url(#cursorFill)" stroke="#FFFFFF" stroke-width="16" stroke-linejoin="round"/>
+  <rect x="16" y="16" width="992" height="992" rx="228" fill="url(#bg)"/>
+  <rect x="16" y="16" width="992" height="992" rx="228" fill="url(#shine)"/>
+  <!-- Abstract "><" mark: two interlocked chevrons, staggered like a zipper path -->
+  <g fill="none" stroke="#FFFFFF" stroke-width="102" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M317 419 L472 574 L317 729"/>
+    <path d="M707 295 L552 450 L707 605" opacity="0.58"/>
   </g>
-
-  <!-- Specular inner rim highlight -->
-  <rect x="68" y="68" width="888" height="888" rx="204" fill="none" stroke="url(#rimStroke)" stroke-width="8"/>
 </svg>

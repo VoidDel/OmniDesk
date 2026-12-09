@@ -1,5 +1,18 @@
 # OmniDesk Release Notes
 
+## v0.2.5
+
+修复 Windows `wgpu (Dx12)` DirectComposition 远程桌面黑屏问题，并全面焕新全平台极简品牌图标与 Windows 高分屏多级 DPI 图标清晰度。
+
+### 🪟 Windows `wgpu (Dx12)` DirectComposition 渲染与透明合成修复
+- **补齐 DX12 交换链绑定后的 `IDCompositionDevice::Commit()` 提交**：修复 `wgpu::Surface::configure`（含首次建链、视口尺寸变更与 `SurfaceError::Lost / Outdated` 重建）调用 `IDCompositionVisual::SetContent` 后未触发 `IDCompositionDevice::Commit()` 导致 DWM 始终呈现空视觉节点的黑屏缺陷。
+- **按 `HWND` 复用的 DirectComposition 目标槽位管理**：新增 `HwndDcompSlot` 注册表与 `Drop` 自动解绑机制，支持同一窗口反复断开重连而不会触发 `DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED`。
+- **打通独立会话窗口与主窗口内嵌会话的透明挖空链路**：统一开启 Windows 独立远程控制窗口 `.transparent(true)` 与 `Color(0, 0, 0, 0)` 透明合成底色，并为 `data-wgpu-session="true"` 补齐主窗口 `.maincol` / `.content` 透明穿透（保留标题栏与状态栏主题底色）。
+
+### 🎨 全平台品牌图标焕新与 Windows HiDPI 清晰度优化
+- **全套极简远程桌面图标升级**：全面替换桌面端（Windows `.ico` / AppX、macOS `.icns`、Linux PNG）、Web 端及移动端（Android / iOS）应用图标为新版极简矢量风格，并将画布占比扩大至 `992 / 1024`（96.9%），解决小尺寸下图标偏小问题。
+- **修复 Windows 任务栏、标题栏与系统托盘图标模糊**：重构 10 层全 DPI 帧（`16/20/24/32/40/48/64/96/128/256`）`icon.ico` 并固定 `256×256` 为首帧（解决 `tauri-codegen` 默认读取第 0 帧 `16×16` 放大导致模糊的问题）；新增 Win32 Per-Monitor DPI 精确选帧（`GetDpiForWindow` + `GetSystemMetricsForDpi` + `WM_SETICON` 及 `SM_CXSMICON` 托盘图标加载）。
+
 ## v0.2.4
 
 全栈 QUIC 传输与五级 UDP 打洞升级、多节点智能调度及跨平台硬件编解码 / `wgpu` 渲染画质闭环版本。

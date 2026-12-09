@@ -350,6 +350,8 @@ button.card:focus-visible { outline-offset: 2px; }
 :root[data-wgpu-session="true"] #root,
 :root[data-wgpu-session="true"] .window,
 :root[data-wgpu-session="true"] .main,
+:root[data-wgpu-session="true"] .maincol,
+:root[data-wgpu-session="true"] .content,
 :root[data-wgpu-session="true"] .standalone-session-root,
 .session.wgpu-active,
 .session.wgpu-active .stage,
@@ -357,6 +359,10 @@ button.card:focus-visible { outline-offset: 2px; }
 .session.is-fullscreen.wgpu-active,
 .session.is-fullscreen.wgpu-active .stage {
   background: transparent !important;
+}
+:root[data-wgpu-session="true"] .titlebar,
+:root[data-wgpu-session="true"] .statusbar {
+  background: var(--bg-canvas);
 }
 .chat { width: 300px; flex: none; }
 .chat .panel-bd { flex: 1; min-height: 0; }

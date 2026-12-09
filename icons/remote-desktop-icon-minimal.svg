@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4C86F5"/>
+      <stop offset="1" stop-color="#2556C6"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="0.5" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect x="16" y="16" width="992" height="992" rx="228" fill="url(#bg)"/>
+  <rect x="16" y="16" width="992" height="992" rx="228" fill="url(#shine)"/>
+  <!-- Abstract "><" mark: two interlocked chevrons, staggered like a zipper path -->
+  <g fill="none" stroke="#FFFFFF" stroke-width="102" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M317 419 L472 574 L317 729"/>
+    <path d="M707 295 L552 450 L707 605" opacity="0.58"/>
+  </g>
+</svg>
