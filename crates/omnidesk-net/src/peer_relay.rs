@@ -75,14 +75,16 @@ impl BlindPeerRelayNode {
         Ok(())
     }
 
-    /// Processes a single incoming blind UDP datagram, returning `(destination_addr, packet_bytes)`
-    /// if both legs have paired and quota permits. Never inspects or decrypts `ciphertext`.
+    /// Processes a single incoming blind UDP datagram, returning the address to forward it to
+    /// if both legs have paired and quota permits. The caller forwards `datagram` unchanged: the
+    /// outer `[0x52 | session_tag | ciphertext]` framing is identical on both legs, so there is
+    /// nothing to re-encode or copy. Never inspects or decrypts `ciphertext`.
     pub fn route_datagram(
         &self,
         from: SocketAddr,
         datagram: &[u8],
         now_unix: i64,
-    ) -> Option<(SocketAddr, Vec<u8>)> {
+    ) -> Option<SocketAddr> {
         let (tag, ciphertext) = decode_blind_relay_packet(datagram).ok()?;
         let mut slot = self.slots.get_mut(&tag)?;
         if now_unix > slot.expires_at_unix {
@@ -122,7 +124,7 @@ impl BlindPeerRelayNode {
         }
         slot.window_bytes = next_window;
         slot.bytes_forwarded = next_bytes;
-        Some((dst, encode_blind_relay_packet(&tag, ciphertext).to_vec()))
+        Some(dst)
     }
 
     /// Evicts all active relay slots immediately (e.g. host watchdog triggered) and returns
@@ -152,8 +154,8 @@ impl BlindPeerRelayNode {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            if let Some((dst, out)) = self.route_datagram(src, &buf[..n], now) {
-                let _ = socket.send_to(&out, dst).await;
+            if let Some(dst) = self.route_datagram(src, &buf[..n], now) {
+                let _ = socket.send_to(&buf[..n], dst).await;
             }
         }
     }

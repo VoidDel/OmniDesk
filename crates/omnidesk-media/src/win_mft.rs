@@ -259,6 +259,27 @@ unsafe fn copy_sample_bytes(sample: &IMFSample) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Locks the sample's contiguous buffer and hands the bytes to `f` without copying them first.
+unsafe fn with_sample_bytes<R>(
+    sample: &IMFSample,
+    f: impl FnOnce(&[u8]) -> Result<R, String>,
+) -> Result<R, String> {
+    let buf = unsafe { sample.ConvertToContiguousBuffer() }
+        .map_err(|e| format!("ConvertToContiguousBuffer: {e}"))?;
+    let mut ptr: *mut u8 = std::ptr::null_mut();
+    let mut cur_len: u32 = 0;
+    unsafe { buf.Lock(&mut ptr, None, Some(&mut cur_len)) }
+        .map_err(|e| format!("Lock contiguous: {e}"))?;
+    let bytes: &[u8] = if ptr.is_null() || cur_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(ptr, cur_len as usize) }
+    };
+    let res = f(bytes);
+    let _ = unsafe { buf.Unlock() };
+    res
+}
+
 unsafe fn pull_one_output_sample(
     mft: &IMFTransform,
     fallback_alloc: u32,
@@ -1973,9 +1994,9 @@ unsafe fn extract_decoded_sample(
         }
     }
 
-    // 3. Contiguous 1D buffer fallback
-    let raw = unsafe { copy_sample_bytes(sample)? };
-    convert(&raw, cur_w as usize, cur_w, cur_h)
+    // 3. Contiguous 1D buffer fallback (system-memory output, e.g. no DXVA device): convert straight
+    //    from the locked buffer instead of copying the whole frame into a `Vec` first.
+    unsafe { with_sample_bytes(sample, |raw| convert(raw, cur_w as usize, cur_w, cur_h)) }
 }
 
 enum MftDecCmd {

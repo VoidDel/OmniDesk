@@ -4702,8 +4702,8 @@ async fn accept_incoming_p2p_session_with_options(
                 if raw.first() == Some(&PEER_RELAY_MAGIC)
                     && let Some(relay) = &peer_relay
                 {
-                    if let Some((dst, out)) = relay.route_datagram(src, raw, now_unix()) {
-                        let _ = send_to_compat(&socket, &out, dst).await;
+                    if let Some(dst) = relay.route_datagram(src, raw, now_unix()) {
+                        let _ = send_to_compat(&socket, raw, dst).await;
                     }
                     continue;
                 }

@@ -2,6 +2,7 @@
 
 pub mod audio;
 pub mod codec;
+mod hw_gate;
 pub mod hw_probe;
 pub mod mac_capture;
 #[cfg(target_os = "macos")]
