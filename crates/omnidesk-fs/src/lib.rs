@@ -13,8 +13,9 @@ pub use pacer::{
     ScavengerPacer,
 };
 pub use transfer::{
-    ClipboardFileDescriptor, DEFAULT_CHUNK_SIZE, FileTransferManifest, FsError,
-    LazyClipboardRegistry, ResumableReceiver, StreamingFileSender, TransferChunkWire,
+    ClipboardFileDescriptor, DEFAULT_CHUNK_SIZE, FILE_PREPARING_HEARTBEAT, FILE_PREPARING_MARKER,
+    FileTransferManifest, FsError, LazyClipboardRegistry, QUIC_STREAM_CHUNK_SIZE,
+    ResumableReceiver, StreamingFileSender, TransferChunkWire, blake3_file_hex,
     build_chunks_for_bytes, sanitize_relative_path, should_compress_extension,
 };
 
@@ -28,11 +29,60 @@ pub struct DirectoryEntryInfo {
     pub modified_ms: u64,
 }
 
+/// Pseudo-path that lists drive roots (`C:\\`, `D:\\`, ...) instead of a directory, so a browser
+/// can move between drives; on Unix it lists `/`.
+pub const DRIVES_PATH: &str = "::drives";
+
+/// The mounted drive roots of this machine as directory entries.
+pub fn list_drive_roots() -> Vec<DirectoryEntryInfo> {
+    let root = |path: String| DirectoryEntryInfo {
+        name: path.trim_end_matches(['\\', '/']).to_owned(),
+        path,
+        is_dir: true,
+        size_bytes: 0,
+        modified_ms: 0,
+    };
+    #[cfg(windows)]
+    {
+        (b'A'..=b'Z')
+            .map(|letter| format!("{}:\\", letter as char))
+            .filter(|path| fs::metadata(path).is_ok())
+            .map(root)
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        let mut roots = vec![DirectoryEntryInfo {
+            name: "/".to_owned(),
+            ..root("/".to_owned())
+        }];
+        roots.retain(|r| Path::new(&r.path).exists());
+        roots
+    }
+}
+
+/// Lists `path` (or the drive roots for [`DRIVES_PATH`]) and returns it with its absolute path, so a
+/// relative request such as `.` still lets the browser walk up to the parent directory.
+pub fn list_directory_or_drives(path: &str) -> Result<(String, Vec<DirectoryEntryInfo>), FsError> {
+    if path == DRIVES_PATH {
+        return Ok((DRIVES_PATH.to_owned(), list_drive_roots()));
+    }
+    let target = std::path::absolute(Path::new(path)).unwrap_or_else(|_| Path::new(path).into());
+    let entries = list_local_directory(&target)?;
+    Ok((target.display().to_string(), entries))
+}
+
+/// Lists one directory, directories first. Entries whose metadata cannot be read (locked system
+/// files, dangling links) are skipped rather than failing the whole listing.
 pub fn list_local_directory(dir: &Path) -> Result<Vec<DirectoryEntryInfo>, FsError> {
     let mut items = Vec::new();
     for entry_res in fs::read_dir(dir)? {
-        let entry = entry_res?;
-        let meta = entry.metadata()?;
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
         let modified_ms = meta
             .modified()
             .ok()
@@ -70,6 +120,22 @@ pub fn get_system_clipboard_text() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drive_roots_and_absolute_listing() {
+        let roots = list_drive_roots();
+        assert!(!roots.is_empty());
+        assert!(
+            roots
+                .iter()
+                .all(|r| r.is_dir && Path::new(&r.path).exists())
+        );
+        let (current, _) = list_directory_or_drives(".").unwrap();
+        assert!(Path::new(&current).is_absolute());
+        let (drives, entries) = list_directory_or_drives(DRIVES_PATH).unwrap();
+        assert_eq!(drives, DRIVES_PATH);
+        assert_eq!(entries.len(), roots.len());
+    }
 
     #[test]
     fn target_queue_is_sub_frame() {

@@ -6,10 +6,73 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 use thiserror::Error;
 
 pub const DEFAULT_CHUNK_SIZE: usize = 256 * 1024;
+/// `FileTransferComplete { success: true, message }` heartbeat a host sends every few seconds while
+/// it hashes a large file before the download offer, so the receiver's idle timeout keeps waiting.
+pub const FILE_PREPARING_MARKER: &str = "OMNIDESK_FILE_PREPARING";
+/// Interval of [`FILE_PREPARING_MARKER`] heartbeats.
+pub const FILE_PREPARING_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Chunk size for reliable QUIC bulk streams: large writes, few per-chunk hashes and headers.
+pub const QUIC_STREAM_CHUNK_SIZE: usize = 256 * 1024;
+/// Whole-file hashing block: large enough for `update_rayon` to spread one block across cores.
+const HASH_BLOCK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Reads until `buf` is full or the reader is exhausted; returns the bytes read.
+fn read_fill(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+/// Streams a reader through BLAKE3 in 4 MiB blocks hashed on all cores, in `O(4 MiB)` RAM.
+fn blake3_reader_hex(reader: &mut impl Read) -> Result<String, FsError> {
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; HASH_BLOCK_BYTES];
+    loop {
+        let n = read_fill(reader, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update_rayon(&buf[..n]);
+        if n < buf.len() {
+            break;
+        }
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// Whole-file BLAKE3 digest (hex), streamed and multi-threaded.
+pub fn blake3_file_hex(path: &Path) -> Result<String, FsError> {
+    blake3_reader_hex(&mut File::open(path)?)
+}
+
+/// Positional read that fills `buf` from `offset` without moving a shared cursor.
+fn read_full_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let pos = offset + filled as u64;
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::read_at(file, &mut buf[filled..], pos)?;
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_read(file, &mut buf[filled..], pos)?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
+}
 
 #[derive(Debug, Error)]
 pub enum FsError {
@@ -124,7 +187,19 @@ pub struct TransferChunkWire {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct PartSidecar {
     file_blake3_hex: String,
+    /// Chunk numbering the completed set refers to; a resume with another chunk size (QUIC stream
+    /// vs. UDP lane) must start over. Sidecars written before this field read as 0 and restart.
+    #[serde(default)]
+    chunk_size: u32,
     completed_chunks: BTreeSet<u32>,
+}
+
+fn total_chunks_for(total_bytes: u64, step: usize) -> u32 {
+    if total_bytes == 0 {
+        1
+    } else {
+        total_bytes.div_ceil(step as u64) as u32
+    }
 }
 
 pub fn build_chunks_for_bytes(
@@ -175,11 +250,12 @@ pub fn build_chunks_for_bytes(
     Ok((manifest, chunks))
 }
 
-/// Zero-bloat chunked file sender that computes the whole-file BLAKE3 digest by streaming in
-/// 256 KiB buffers and lazily reads + compresses individual chunks on demand (`O(chunk_size)` RAM).
+/// Zero-bloat chunked file sender: computes the whole-file BLAKE3 digest once (streamed,
+/// multi-threaded) and lazily reads + compresses individual chunks on demand (`O(chunk_size)` RAM)
+/// through one shared handle with positional reads.
 #[derive(Debug, Clone)]
 pub struct StreamingFileSender {
-    path: PathBuf,
+    file: Arc<File>,
     manifest: FileTransferManifest,
     compress: bool,
 }
@@ -196,7 +272,8 @@ impl StreamingFileSender {
         let compress = should_compress_extension(&clean_str);
         let step = chunk_size.max(1024);
 
-        let meta = fs::metadata(path)?;
+        let file = File::open(path)?;
+        let meta = file.metadata()?;
         let total_bytes = meta.len();
         let mtime_unix = meta
             .modified()
@@ -205,25 +282,11 @@ impl StreamingFileSender {
             .and_then(|d| i64::try_from(d.as_secs()).ok())
             .unwrap_or(0);
 
-        let mut f = File::open(path)?;
-        let mut hasher = blake3::Hasher::new();
-        let mut buf = vec![0u8; 256 * 1024];
-        loop {
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        let file_blake3_hex = hasher.finalize().to_hex().to_string();
-        let total_chunks = if total_bytes == 0 {
-            1
-        } else {
-            total_bytes.div_ceil(step as u64) as u32
-        };
+        let file_blake3_hex = blake3_reader_hex(&mut &file)?;
+        let total_chunks = total_chunks_for(total_bytes, step);
 
         Ok(Self {
-            path: path.to_path_buf(),
+            file: Arc::new(file),
             manifest: FileTransferManifest {
                 transfer_id: transfer_id.into(),
                 relative_path: clean_str,
@@ -242,6 +305,20 @@ impl StreamingFileSender {
         &self.manifest
     }
 
+    /// The same file re-split into `chunk_size` chunks without hashing it again (the digest covers
+    /// the whole file), e.g. once the transport turns out to be a QUIC stream.
+    pub fn with_chunk_size(&self, chunk_size: usize) -> Self {
+        let step = chunk_size.max(1024);
+        let mut manifest = self.manifest.clone();
+        manifest.chunk_size = step as u32;
+        manifest.total_chunks = total_chunks_for(manifest.total_bytes, step);
+        Self {
+            file: Arc::clone(&self.file),
+            manifest,
+            compress: self.compress,
+        }
+    }
+
     pub fn read_chunk(&self, chunk_index: u32) -> Result<TransferChunkWire, FsError> {
         let total = self.manifest.total_chunks;
         if chunk_index >= total {
@@ -252,17 +329,9 @@ impl StreamingFileSender {
         }
         let step = u64::from(self.manifest.chunk_size);
         let offset = u64::from(chunk_index).saturating_mul(step);
-        let mut f = File::open(&self.path)?;
-        f.seek(SeekFrom::Start(offset))?;
-        let mut slice = vec![0u8; step as usize];
-        let mut read_len = 0usize;
-        while read_len < slice.len() {
-            let n = f.read(&mut slice[read_len..])?;
-            if n == 0 {
-                break;
-            }
-            read_len += n;
-        }
+        let remaining = self.manifest.total_bytes.saturating_sub(offset);
+        let mut slice = vec![0u8; step.min(remaining) as usize];
+        let read_len = read_full_at(&self.file, &mut slice, offset)?;
         slice.truncate(read_len);
         let digest = *blake3::hash(&slice).as_bytes();
         let (payload, used_lz4) = if self.compress && !slice.is_empty() {
@@ -311,7 +380,9 @@ impl ResumableReceiver {
             let raw = fs::read(&digest_path)?;
             let parsed: PartSidecar =
                 serde_json::from_slice(&raw).unwrap_or_else(|_| PartSidecar::default());
-            if parsed.file_blake3_hex == manifest.file_blake3_hex {
+            if parsed.file_blake3_hex == manifest.file_blake3_hex
+                && parsed.chunk_size == manifest.chunk_size
+            {
                 let f = OpenOptions::new().read(true).write(true).open(&part_path)?;
                 (parsed, f)
             } else {
@@ -325,6 +396,7 @@ impl ResumableReceiver {
                 (
                     PartSidecar {
                         file_blake3_hex: manifest.file_blake3_hex.clone(),
+                        chunk_size: manifest.chunk_size,
                         completed_chunks: BTreeSet::new(),
                     },
                     f,
@@ -341,6 +413,7 @@ impl ResumableReceiver {
             (
                 PartSidecar {
                     file_blake3_hex: manifest.file_blake3_hex.clone(),
+                    chunk_size: manifest.chunk_size,
                     completed_chunks: BTreeSet::new(),
                 },
                 f,
@@ -381,13 +454,15 @@ impl ResumableReceiver {
         if self.sidecar.completed_chunks.contains(&chunk.chunk_index) {
             return Ok(());
         }
-        let raw = if chunk.compressed {
-            decompress_size_prepended(&chunk.payload)
-                .map_err(|e| FsError::Decompress(e.to_string()))?
+        let decompressed;
+        let raw: &[u8] = if chunk.compressed {
+            decompressed = decompress_size_prepended(&chunk.payload)
+                .map_err(|e| FsError::Decompress(e.to_string()))?;
+            &decompressed
         } else {
-            chunk.payload.clone()
+            &chunk.payload
         };
-        if blake3::hash(&raw).as_bytes() != &chunk.chunk_blake3 {
+        if blake3::hash(raw).as_bytes() != &chunk.chunk_blake3 {
             return Err(FsError::ChunkHashMismatch(chunk.chunk_index));
         }
 
@@ -397,7 +472,7 @@ impl ResumableReceiver {
             .as_mut()
             .ok_or_else(|| FsError::Manifest("part file already closed".into()))?;
         f.seek(SeekFrom::Start(offset))?;
-        f.write_all(&raw)?;
+        f.write_all(raw)?;
 
         self.sidecar.completed_chunks.insert(chunk.chunk_index);
         self.sidecar_dirty = true;
@@ -414,8 +489,8 @@ impl ResumableReceiver {
             f.flush()?;
         }
         self.sidecar_dirty = false;
-        let bytes = fs::read(&self.part_path)?;
-        let actual_hex = blake3::hash(&bytes).to_hex().to_string();
+        // Streamed: the old `fs::read` held the whole file in RAM (multi-GB downloads ran out).
+        let actual_hex = blake3_file_hex(&self.part_path)?;
         if actual_hex != self.manifest.file_blake3_hex {
             return Err(FsError::FileDigestMismatch);
         }
@@ -568,6 +643,65 @@ mod tests {
         for idx in 0..manifest.total_chunks {
             let ch = sender.read_chunk(idx).unwrap();
             rx.write_chunk(&ch).unwrap();
+        }
+        let out_path = rx.finalize().unwrap();
+        assert_eq!(fs::read(out_path).unwrap(), data);
+    }
+
+    /// A partial download resumed with a different chunk size must not trust the old completed
+    /// chunk numbers (it would skip data and fail the whole-file digest).
+    #[test]
+    fn resume_with_different_chunk_size_restarts_cleanly() {
+        let src_dir = tempfile::tempdir().expect("src dir");
+        let dst_dir = tempfile::tempdir().expect("dst dir");
+        let src_path = src_dir.path().join("mixed.bin");
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        fs::write(&src_path, &data).unwrap();
+
+        let big = StreamingFileSender::open("tx-mix", &src_path, "mixed.bin", 64 * 1024).unwrap();
+        {
+            let mut rx = ResumableReceiver::open(dst_dir.path(), big.manifest().clone()).unwrap();
+            rx.write_chunk(&big.read_chunk(0).unwrap()).unwrap();
+            rx.write_chunk(&big.read_chunk(1).unwrap()).unwrap();
+        }
+        let small = big.with_chunk_size(16 * 1024);
+        let mut rx = ResumableReceiver::open(dst_dir.path(), small.manifest().clone()).unwrap();
+        assert_eq!(
+            rx.missing_chunks().len() as u32,
+            small.manifest().total_chunks
+        );
+        for idx in 0..small.manifest().total_chunks {
+            rx.write_chunk(&small.read_chunk(idx).unwrap()).unwrap();
+        }
+        assert_eq!(fs::read(rx.finalize().unwrap()).unwrap(), data);
+    }
+
+    /// Multi-block (> 4 MiB) multi-threaded hashing must equal a one-shot digest, and a sender
+    /// re-chunked for QUIC streams must still round-trip and pass whole-file verification.
+    #[test]
+    fn rechunked_multi_block_sender_roundtrips_with_streamed_digest() {
+        let src_dir = tempfile::tempdir().expect("src dir");
+        let dst_dir = tempfile::tempdir().expect("dst dir");
+        let src_path = src_dir.path().join("big.bin");
+        let data: Vec<u8> = (0..(9 * 1024 * 1024 + 4321u32))
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        fs::write(&src_path, &data).unwrap();
+
+        let small = StreamingFileSender::open("tx-big", &src_path, "big.bin", 24 * 1024).unwrap();
+        assert_eq!(
+            small.manifest().file_blake3_hex,
+            blake3::hash(&data).to_hex().to_string()
+        );
+        let sender = small.with_chunk_size(QUIC_STREAM_CHUNK_SIZE);
+        let manifest = sender.manifest().clone();
+        assert_eq!(manifest.chunk_size as usize, QUIC_STREAM_CHUNK_SIZE);
+        assert_eq!(manifest.total_chunks, 37);
+        assert_eq!(manifest.file_blake3_hex, small.manifest().file_blake3_hex);
+
+        let mut rx = ResumableReceiver::open(dst_dir.path(), manifest.clone()).unwrap();
+        for idx in (0..manifest.total_chunks).rev() {
+            rx.write_chunk(&sender.read_chunk(idx).unwrap()).unwrap();
         }
         let out_path = rx.finalize().unwrap();
         assert_eq!(fs::read(out_path).unwrap(), data);

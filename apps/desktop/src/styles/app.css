@@ -397,6 +397,15 @@ button.card:focus-visible { outline-offset: 2px; }
 .xfer-scroll { flex: 1; min-height: 240px; overflow: auto; position: relative; }
 .xfer .trow .act { display: flex; justify-content: flex-end; }
 .xfer .trow .act .btn { height: 26px; padding: 0 8px; font-size: .8rem; }
+/* Transfer queue: one row per send/pull with live progress. */
+.xfer-queue { display: grid; max-height: 260px; overflow: auto; padding: 4px 8px 8px; }
+.xq-row { display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 8px 10px; border-radius: 8px; }
+.xq-row + .xq-row { border-top: 1px solid var(--border-subtle); }
+.xq-main { display: grid; gap: 6px; min-width: 0; }
+.xq-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.xq-meta { display: flex; gap: 14px; font-size: .78rem; }
+.xq-row.failed .progress i { background: var(--danger); }
+.xq-row.cancelled .progress i { opacity: .45; }
 .pacer-stats { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 
 /* Standalone popup remote control window */

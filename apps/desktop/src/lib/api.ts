@@ -208,7 +208,14 @@ export interface TransferMonitorEntry {
   bytesTransferred: number;
   status: string;
   startedAtMs: number;
+  /** Smoothed rate in bytes/s while running; 0 otherwise. */
+  rateBps: number;
 }
+
+/** Pseudo-path that lists drive roots (Windows) or `/` instead of a directory. */
+export const DRIVES_PATH = '::drives';
+/** Error string a transfer command rejects with when the user cancelled it. */
+export const TRANSFER_CANCELLED = 'TRANSFER_CANCELLED';
 
 export interface SshMonitorEntry {
   ptyId: string;
@@ -912,11 +919,13 @@ export const api = {
     sessionId: string,
     localPath: string,
     remoteDir?: string,
+    transferId?: string,
   ): Promise<string> {
     return invoke<string>('send_file_to_remote', {
       sessionId,
       localPath,
       remoteDir: remoteDir ?? null,
+      transferId: transferId ?? null,
     });
   },
 
@@ -924,12 +933,29 @@ export const api = {
     sessionId: string,
     remotePath: string,
     localDestDir?: string,
+    transferId?: string,
   ): Promise<string> {
     return invoke<string>('pull_file_from_remote', {
       sessionId,
       remotePath,
       localDestDir: localDestDir ?? null,
+      transferId: transferId ?? null,
     });
+  },
+
+  /** Asks a running send/pull to stop; resolves false when the id is unknown or already finished. */
+  async cancelFileTransfer(transferId: string): Promise<boolean> {
+    if (!isTauri()) return false;
+    return invoke<boolean>('cancel_file_transfer', { transferId });
+  },
+
+  /** Subscribes to throttled `transfer-progress` events; returns the unsubscribe function. */
+  async onTransferProgress(
+    handler: (entry: TransferMonitorEntry) => void,
+  ): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    const { listen } = await import('@tauri-apps/api/event');
+    return listen<TransferMonitorEntry>('transfer-progress', (ev) => handler(ev.payload));
   },
 
   async openP2pTcpTunnel(

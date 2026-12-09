@@ -477,14 +477,32 @@
       "sent": "已傳送 {{name}}",
       "pulling": "正在下載 {{name}}",
       "pulled": "已下載 {{name}}",
-      "failed": "傳輸失敗：{{reason}}"
+      "failed": "傳輸失敗：{{reason}}",
+      "cancelled": "已取消 {{name}}"
     },
     "sftpChannel": "russh-sftp 加密子系統",
     "udpChannel": "Bulk-UDP 雙平面通道",
     "sftpDesc": "可建立 P2P 雙平面遠端連線，或直接使用下方純 Rust russh-sftp 連線遠端主機",
     "sftpHost": "SFTP 主機",
     "sftpConnect": "連線 SFTP",
-    "sftpConnected": "已建立 russh-sftp 安全檔案傳輸工作階段"
+    "sftpConnected": "已建立 russh-sftp 安全檔案傳輸工作階段",
+    "drives": "本機",
+    "queue": {
+      "title": "傳輸任務",
+      "desc": "{{active}} 個進行中 · 共 {{total}} 個",
+      "clear": "清除已結束",
+      "cancel": "取消傳輸",
+      "dismiss": "移除",
+      "eta": "剩餘 {{time}}"
+    },
+    "status": {
+      "preparing": "準備中",
+      "running": "傳輸中",
+      "verifying": "校驗中",
+      "completed": "已完成",
+      "failed": "失敗",
+      "cancelled": "已取消"
+    }
   },
   "network": {
     "tabs": {

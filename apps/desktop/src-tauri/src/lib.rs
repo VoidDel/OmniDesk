@@ -12,9 +12,9 @@ use omnidesk_crypto::{
     generate_identity_keypair, generate_one_time_code, open_vault_blob, seal_vault_blob,
 };
 use omnidesk_fs::{
-    DirectoryEntryInfo, FileTransferManifest, PacerMode, PacerSnapshot, PacerTelemetryInput,
-    ResumableReceiver, ScavengerPacer, StreamingFileSender, TransferChunkWire,
-    list_local_directory,
+    DirectoryEntryInfo, FILE_PREPARING_MARKER, FileTransferManifest, PacerMode, PacerSnapshot,
+    PacerTelemetryInput, QUIC_STREAM_CHUNK_SIZE, ResumableReceiver, ScavengerPacer,
+    StreamingFileSender, TransferChunkWire, list_directory_or_drives,
 };
 use omnidesk_input::{KeyboardMode, build_key_message};
 use omnidesk_media::{
@@ -46,7 +46,7 @@ use serde::{Deserialize, Serialize};
 use settings::Settings;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -738,6 +738,8 @@ pub struct TransferMonitorEntry {
     pub bytes_transferred: u64,
     pub status: String,
     pub started_at_ms: u64,
+    /// Smoothed transfer rate while running (bytes/s); 0 otherwise.
+    pub rate_bps: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -842,6 +844,8 @@ pub struct AppState {
     pub hud_snapshots: Mutex<HashMap<String, SessionHudSnapshot>>,
     pub session_meta: Mutex<HashMap<String, SessionMonitorEntry>>,
     pub transfer_records: Mutex<Vec<TransferMonitorEntry>>,
+    /// Cancel flags of running controller-side transfers, by transfer id.
+    pub transfer_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub ssh_records: Mutex<HashMap<String, SshMonitorEntry>>,
     pub privacy: PrivacyManager,
     pub audit: AuditLogRing,
@@ -1004,6 +1008,7 @@ impl AppState {
             hud_snapshots: Mutex::new(HashMap::new()),
             session_meta: Mutex::new(HashMap::new()),
             transfer_records: Mutex::new(Vec::new()),
+            transfer_cancels: Mutex::new(HashMap::new()),
             ssh_records: Mutex::new(HashMap::new()),
             privacy: PrivacyManager::with_system_adapter(),
             audit,
@@ -2378,6 +2383,7 @@ async fn get_controlled_monitor_snapshot(
                 bytes_transferred: tr.bytes_transferred,
                 status: tr.status,
                 started_at_ms: tr.started_at_ms,
+                rate_bps: 0,
             });
         }
     }
@@ -4364,14 +4370,24 @@ async fn send_session_key(
 #[tauri::command]
 fn browse_local_directory(path: Option<String>) -> Result<RemoteDirListingPayload, String> {
     let target = match path.filter(|s| !s.trim().is_empty()) {
-        Some(p) => std::path::PathBuf::from(p),
-        None => std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf()),
+        Some(p) => p,
+        None => default_browse_dir().display().to_string(),
     };
-    let entries = list_local_directory(&target).map_err(|e| e.to_string())?;
+    let (current_path, entries) = list_directory_or_drives(&target).map_err(|e| e.to_string())?;
     Ok(RemoteDirListingPayload {
-        current_path: target.display().to_string(),
+        current_path,
         entries,
     })
+}
+
+/// Where a file browser opens: the user's home folder, not the app's install directory.
+fn default_browse_dir() -> std::path::PathBuf {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir())
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| Path::new(".").to_path_buf())
 }
 
 #[tauri::command]
@@ -4480,12 +4496,336 @@ fn pace_bulk_target_kbps(state: &AppState, session_id: &str, is_direct: bool) ->
     }
 }
 
+/// Status of a transfer while its file is being hashed, before any byte is sent.
+const TRANSFER_PREPARING: &str = "preparing";
+const TRANSFER_RUNNING: &str = "running";
+/// Waiting for the receiving side to verify the whole-file BLAKE3 digest.
+const TRANSFER_VERIFYING: &str = "verifying";
+const TRANSFER_CANCELLED_STATUS: &str = "cancelled";
+/// Error string a cancelled transfer command returns; the UI shows it as a cancellation.
+const TRANSFER_CANCELLED: &str = "TRANSFER_CANCELLED";
+/// How often a running transfer pushes `transfer-progress` to the UI.
+const TRANSFER_PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
+/// A transfer is abandoned after this long without data. Not a whole-file limit: the old 12s/30s
+/// total deadlines cut off every download that took longer.
+const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+/// An older host ignores a download request on a QUIC stream; fall back after this long.
+const QUIC_DOWNLOAD_FIRST_REPLY: Duration = Duration::from_secs(5);
+/// The receiver verifies the whole file before confirming; allow for multi-GB files.
+const TRANSFER_VERIFY_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// The UI's transfer id when it is a plausible id, otherwise a fresh one.
+fn client_transfer_id(raw: Option<String>) -> String {
+    raw.filter(|id| {
+        (8..=64).contains(&id.len())
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    })
+    .unwrap_or_else(|| Uuid::new_v4().to_string())
+}
+
+/// Live state of one controller-side transfer: kept in `transfer_records` while it runs, pushed to
+/// the UI as throttled `transfer-progress` events, and cancellable through `cancel_file_transfer`.
+/// Dropped without `finish` (an early `?` return), it records the transfer as failed.
+struct TransferTracker {
+    app: tauri::AppHandle,
+    state: Arc<AppState>,
+    entry: TransferMonitorEntry,
+    cancel: Arc<AtomicBool>,
+    last_emit: Instant,
+    rate_mark: (Instant, u64),
+}
+
+impl TransferTracker {
+    fn start(app: &tauri::AppHandle, state: &Arc<AppState>, entry: TransferMonitorEntry) -> Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        state
+            .transfer_cancels
+            .lock()
+            .insert(entry.transfer_id.clone(), Arc::clone(&cancel));
+        let mut tracker = Self {
+            app: app.clone(),
+            state: Arc::clone(state),
+            entry,
+            cancel,
+            last_emit: Instant::now(),
+            rate_mark: (Instant::now(), 0),
+        };
+        tracker.publish();
+        tracker
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    fn set_total(&mut self, total: u64) {
+        self.entry.bytes_total = total;
+    }
+
+    fn set_status(&mut self, status: &str) {
+        self.entry.status = status.to_owned();
+        self.publish();
+    }
+
+    /// Starts counting again from zero (a fallback path resends the file).
+    fn restart(&mut self) {
+        self.entry.bytes_transferred = 0;
+        self.rate_mark = (Instant::now(), 0);
+    }
+
+    fn add_bytes(&mut self, bytes: u64) {
+        self.entry.bytes_transferred = self
+            .entry
+            .bytes_transferred
+            .saturating_add(bytes)
+            .min(self.entry.bytes_total.max(self.entry.bytes_transferred));
+        if self.last_emit.elapsed() >= TRANSFER_PROGRESS_INTERVAL {
+            self.publish();
+        }
+    }
+
+    fn finish(&mut self, status: &str) {
+        self.entry.status = status.to_owned();
+        if status == "completed" {
+            self.entry.bytes_transferred = self.entry.bytes_total;
+        }
+        self.entry.rate_bps = 0;
+        self.publish();
+    }
+
+    fn publish(&mut self) {
+        use tauri::Emitter as _;
+        let (mark_at, mark_bytes) = self.rate_mark;
+        let dt = mark_at.elapsed().as_secs_f64();
+        if dt >= 0.5 && self.entry.status == TRANSFER_RUNNING {
+            let instant = (self.entry.bytes_transferred.saturating_sub(mark_bytes)) as f64 / dt;
+            let smoothed = if self.entry.rate_bps == 0 {
+                instant
+            } else {
+                0.6 * self.entry.rate_bps as f64 + 0.4 * instant
+            };
+            self.entry.rate_bps = smoothed as u64;
+            self.rate_mark = (Instant::now(), self.entry.bytes_transferred);
+        }
+        {
+            let mut list = self.state.transfer_records.lock();
+            if let Some(existing) = list
+                .iter_mut()
+                .find(|e| e.transfer_id == self.entry.transfer_id)
+            {
+                *existing = self.entry.clone();
+            } else {
+                list.insert(0, self.entry.clone());
+                list.truncate(64);
+            }
+        }
+        let _ = self.app.emit("transfer-progress", &self.entry);
+        self.last_emit = Instant::now();
+    }
+}
+
+impl Drop for TransferTracker {
+    fn drop(&mut self) {
+        if matches!(
+            self.entry.status.as_str(),
+            TRANSFER_PREPARING | TRANSFER_RUNNING | TRANSFER_VERIFYING
+        ) {
+            let status = if self.is_cancelled() {
+                TRANSFER_CANCELLED_STATUS
+            } else {
+                "failed"
+            };
+            self.finish(status);
+        }
+        self.state
+            .transfer_cancels
+            .lock()
+            .remove(&self.entry.transfer_id);
+    }
+}
+
+enum WaitOutcome<T> {
+    Ready(T),
+    TimedOut,
+    Cancelled,
+}
+
+/// Awaits `fut` for at most `limit`, checking the cancel flag every 250 ms.
+async fn wait_cancellable<T>(
+    fut: impl std::future::Future<Output = T>,
+    limit: Duration,
+    cancel: &AtomicBool,
+) -> WaitOutcome<T> {
+    tokio::pin!(fut);
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return WaitOutcome::Cancelled;
+        }
+        let tick = (tokio::time::Instant::now() + Duration::from_millis(250)).min(deadline);
+        tokio::select! {
+            value = &mut fut => return WaitOutcome::Ready(value),
+            () = tokio::time::sleep_until(tick) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return WaitOutcome::TimedOut;
+                }
+            }
+        }
+    }
+}
+
+enum DownloadStep {
+    Continue,
+    Done(Result<String, String>),
+}
+
+/// Controller side of one download: opens the receiver on the host's offer, writes chunks, and
+/// verifies the whole file off the async workers on completion.
+struct DownloadReceiver {
+    dest: PathBuf,
+    active_tid: String,
+    rx: Option<ResumableReceiver>,
+    acknowledged: bool,
+}
+
+impl DownloadReceiver {
+    fn new(dest: &str, request_id: u64) -> Self {
+        Self {
+            dest: PathBuf::from(dest),
+            active_tid: format!("dl-{request_id}"),
+            rx: None,
+            acknowledged: false,
+        }
+    }
+
+    /// The host answered (heartbeat or offer), so it supports this path.
+    fn started(&self) -> bool {
+        self.acknowledged || self.rx.is_some()
+    }
+
+    fn cancel_message(&self) -> SessionMessage {
+        SessionMessage::FileTransferComplete {
+            transfer_id: self.active_tid.clone(),
+            success: false,
+            message: Some("Cancelled by receiver".to_owned()),
+        }
+    }
+
+    async fn handle(&mut self, msg: SessionMessage, tracker: &mut TransferTracker) -> DownloadStep {
+        match msg {
+            SessionMessage::FileTransferOffer {
+                transfer_id,
+                relative_path,
+                total_bytes,
+                chunk_size,
+                total_chunks,
+                mtime_unix,
+                file_blake3_hex,
+                compressed,
+            } => {
+                self.active_tid = transfer_id.clone();
+                tracker.set_total(total_bytes);
+                tracker.restart();
+                let manifest = FileTransferManifest {
+                    transfer_id,
+                    relative_path,
+                    total_bytes,
+                    chunk_size,
+                    total_chunks,
+                    mtime_unix,
+                    file_blake3_hex,
+                    compressed,
+                };
+                match ResumableReceiver::open(&self.dest, manifest) {
+                    Ok(rx) => {
+                        self.rx = Some(rx);
+                        tracker.set_status(TRANSFER_RUNNING);
+                        DownloadStep::Continue
+                    }
+                    Err(e) => {
+                        DownloadStep::Done(Err(format!("failed to open local receiver: {e}")))
+                    }
+                }
+            }
+            SessionMessage::FileTransferChunk {
+                transfer_id,
+                chunk_index,
+                uncompressed_len,
+                chunk_blake3,
+                compressed,
+                payload,
+            } if transfer_id == self.active_tid => {
+                if let Some(rx) = self.rx.as_mut() {
+                    let wire = TransferChunkWire {
+                        chunk_index,
+                        uncompressed_len,
+                        chunk_blake3,
+                        compressed,
+                        payload,
+                    };
+                    if let Err(e) = rx.write_chunk(&wire) {
+                        return DownloadStep::Done(Err(format!("chunk verify/write failed: {e}")));
+                    }
+                    tracker.add_bytes(u64::from(uncompressed_len));
+                }
+                DownloadStep::Continue
+            }
+            SessionMessage::FileTransferComplete {
+                transfer_id,
+                success,
+                message,
+            } if transfer_id == self.active_tid => {
+                if success && self.rx.is_none() && message.as_deref() == Some(FILE_PREPARING_MARKER)
+                {
+                    // The host is still hashing a large file before its offer.
+                    self.acknowledged = true;
+                    return DownloadStep::Continue;
+                }
+                if !success {
+                    return DownloadStep::Done(Err(
+                        message.unwrap_or_else(|| "Remote host download failed".to_owned())
+                    ));
+                }
+                let Some(rx) = self.rx.take() else {
+                    return DownloadStep::Done(Err(
+                        "Remote host completed without sending the file".to_owned(),
+                    ));
+                };
+                tracker.set_status(TRANSFER_VERIFYING);
+                DownloadStep::Done(
+                    match tokio::task::spawn_blocking(move || rx.finalize()).await {
+                        Ok(Ok(path)) => Ok(path.display().to_string()),
+                        Ok(Err(e)) => Err(format!("BLAKE3 verification failed: {e}")),
+                        Err(e) => Err(e.to_string()),
+                    },
+                )
+            }
+            _ => DownloadStep::Continue,
+        }
+    }
+}
+
+#[tauri::command]
+fn cancel_file_transfer(state: State<'_, Arc<AppState>>, transfer_id: String) -> bool {
+    match state.transfer_cancels.lock().get(&transfer_id) {
+        Some(flag) => {
+            flag.store(true, Ordering::Relaxed);
+            true
+        }
+        None => false,
+    }
+}
+
 #[tauri::command]
 async fn send_file_to_remote(
+    app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     session_id: String,
     local_path: String,
     remote_dir: Option<String>,
+    transfer_id: Option<String>,
 ) -> Result<String, String> {
     let p = Path::new(&local_path);
     let file_name = p
@@ -4528,6 +4868,7 @@ async fn send_file_to_remote(
             bytes_transferred: size,
             status: "completed".to_owned(),
             started_at_ms: now_epoch_ms(),
+            rate_bps: 0,
         };
         {
             let mut list = state.transfer_records.lock();
@@ -4543,7 +4884,7 @@ async fn send_file_to_remote(
         return Ok(format!("Uploaded via SFTP to {dest_path}"));
     }
 
-    let transfer_id = Uuid::new_v4().to_string();
+    let transfer_id = client_transfer_id(transfer_id);
     let peer_id = state
         .session_meta
         .lock()
@@ -4566,16 +4907,61 @@ async fn send_file_to_remote(
         }
         None => file_name.clone(),
     };
-    let sender = StreamingFileSender::open(&transfer_id, p, &relative_target, 24 * 1024)
-        .map_err(|e| format!("failed to open local file for streaming transfer: {e}"))?;
+    let size_hint = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let mut tracker = TransferTracker::start(
+        &app,
+        state.inner(),
+        TransferMonitorEntry {
+            transfer_id: transfer_id.clone(),
+            session_id: session_id.clone(),
+            peer_device_id: peer_id.clone(),
+            direction: "upload".to_owned(),
+            file_name: file_name.clone(),
+            source_path: local_path.clone(),
+            target_path: format!("remote:/{relative_target}"),
+            bytes_total: size_hint,
+            bytes_transferred: 0,
+            status: TRANSFER_PREPARING.to_owned(),
+            started_at_ms: now_epoch_ms(),
+            rate_bps: 0,
+        },
+    );
+    // Hashing a multi-GB file takes seconds: keep it off the async workers.
+    let sender = {
+        let path = p.to_path_buf();
+        let tid = transfer_id.clone();
+        let rel = relative_target.clone();
+        tokio::task::spawn_blocking(move || StreamingFileSender::open(&tid, &path, &rel, 24 * 1024))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("failed to open local file for streaming transfer: {e}"))?
+    };
+    if tracker.is_cancelled() {
+        tracker.finish(TRANSFER_CANCELLED_STATUS);
+        return Err(TRANSFER_CANCELLED.to_owned());
+    }
     let manifest = sender.manifest().clone();
     let size = manifest.total_bytes;
+    tracker.set_total(size);
+    tracker.set_status(TRANSFER_RUNNING);
+    let cancel_msg = |tid: &str| SessionMessage::FileTransferComplete {
+        transfer_id: tid.to_owned(),
+        success: false,
+        message: Some("Cancelled by sender".to_owned()),
+    };
 
-    let session_arc = state.sessions.lock().get(&session_id).cloned();
+    let session_arc = state
+        .sessions
+        .lock()
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "No active session for file upload".to_owned())?;
     let mut final_status = "completed".to_owned();
     let mut result_msg = format!("Uploaded {file_name} ({size} bytes)");
+    let mut cancelled = false;
 
-    if let Some(arc) = session_arc {
+    {
+        let arc = session_arc;
         // 1. Prefer lock-free QUIC Multi-Stream Bulk-Plane (works identically over DirectUdp,
         //    BlindRelay, and TCP-WS with BBR flow control and zero RT-Plane mutex contention),
         //    or legacy decoupled Bulk-UDP-Plane for non-QUIC peers.
@@ -4599,18 +4985,22 @@ async fn send_file_to_remote(
         if let Some(qp) = quic_peer
             && let Ok((mut q_send, mut q_recv)) = qp.open_bulk_stream().await
         {
+            // A reliable stream carries 256 KiB chunks: ten times fewer frames, chunk hashes and
+            // pacer steps than the 24 KiB chunks the datagram lanes need.
+            let q_sender = sender.with_chunk_size(QUIC_STREAM_CHUNK_SIZE);
+            let qm = q_sender.manifest().clone();
             let offer_ok = q_send.write_all(QUIC_STREAM_TAG_FILE).await.is_ok()
                 && write_quic_stream_msg(
                     &mut q_send,
                     &SessionMessage::FileTransferOffer {
-                        transfer_id: manifest.transfer_id.clone(),
-                        relative_path: manifest.relative_path.clone(),
-                        total_bytes: manifest.total_bytes,
-                        chunk_size: manifest.chunk_size,
-                        total_chunks: manifest.total_chunks,
-                        mtime_unix: manifest.mtime_unix,
-                        file_blake3_hex: manifest.file_blake3_hex.clone(),
-                        compressed: manifest.compressed,
+                        transfer_id: qm.transfer_id.clone(),
+                        relative_path: qm.relative_path.clone(),
+                        total_bytes: qm.total_bytes,
+                        chunk_size: qm.chunk_size,
+                        total_chunks: qm.total_chunks,
+                        mtime_unix: qm.mtime_unix,
+                        file_blake3_hex: qm.file_blake3_hex.clone(),
+                        compressed: qm.compressed,
                     },
                 )
                 .await
@@ -4620,8 +5010,12 @@ async fn send_file_to_remote(
                 let mut chunks_ok = true;
                 let mut pacer =
                     BulkBurstPacer::new(pace_bulk_target_kbps(&state, &session_id, is_direct_path));
-                for idx in 0..manifest.total_chunks {
-                    let ch = sender
+                for idx in 0..qm.total_chunks {
+                    if tracker.is_cancelled() {
+                        cancelled = true;
+                        break;
+                    }
+                    let ch = q_sender
                         .read_chunk(idx)
                         .map_err(|e| format!("failed reading chunk {idx}: {e}"))?;
                     pacer.set_target_kbps(pace_bulk_target_kbps(
@@ -4630,10 +5024,11 @@ async fn send_file_to_remote(
                         is_direct_path,
                     ));
                     let payload_len = ch.payload.len();
+                    let raw_len = u64::from(ch.uncompressed_len);
                     if write_quic_stream_msg(
                         &mut q_send,
                         &SessionMessage::FileTransferChunk {
-                            transfer_id: manifest.transfer_id.clone(),
+                            transfer_id: qm.transfer_id.clone(),
                             chunk_index: ch.chunk_index,
                             uncompressed_len: ch.uncompressed_len,
                             chunk_blake3: ch.chunk_blake3,
@@ -4647,13 +5042,17 @@ async fn send_file_to_remote(
                         chunks_ok = false;
                         break;
                     }
+                    tracker.add_bytes(raw_len);
                     pacer.pace_bytes(payload_len).await;
                 }
-                if chunks_ok
+                if cancelled {
+                    let _ = write_quic_stream_msg(&mut q_send, &cancel_msg(&qm.transfer_id)).await;
+                    let _ = q_send.finish();
+                } else if chunks_ok
                     && write_quic_stream_msg(
                         &mut q_send,
                         &SessionMessage::FileTransferComplete {
-                            transfer_id: manifest.transfer_id.clone(),
+                            transfer_id: qm.transfer_id.clone(),
                             success: true,
                             message: None,
                         },
@@ -4662,16 +5061,18 @@ async fn send_file_to_remote(
                     .is_ok()
                 {
                     let _ = q_send.finish();
-                    if let Ok(Ok(Some(SessionMessage::FileTransferComplete {
+                    tracker.set_status(TRANSFER_VERIFYING);
+                    if let WaitOutcome::Ready(Ok(Some(SessionMessage::FileTransferComplete {
                         transfer_id: tid,
                         success,
                         message,
-                    }))) = tokio::time::timeout(
-                        Duration::from_secs(15),
+                    }))) = wait_cancellable(
                         read_quic_stream_msg(&mut q_recv),
+                        TRANSFER_VERIFY_TIMEOUT,
+                        &tracker.cancel,
                     )
                     .await
-                        && tid == manifest.transfer_id
+                        && tid == qm.transfer_id
                     {
                         sent_via_bulk_plane = true;
                         if !success {
@@ -4682,11 +5083,19 @@ async fn send_file_to_remote(
                             result_msg = format!("Saved remotely (QUIC-Stream) at {m}");
                         }
                     }
+                    if tracker.is_cancelled() && !sent_via_bulk_plane {
+                        cancelled = true;
+                    }
                 }
             }
         }
 
-        if !sent_via_bulk_plane && let Some(lane) = bulk_lane {
+        if !sent_via_bulk_plane
+            && !cancelled
+            && let Some(lane) = bulk_lane
+        {
+            tracker.restart();
+            tracker.set_status(TRANSFER_RUNNING);
             let offer_ok = lane
                 .send_message(&SessionMessage::FileTransferOffer {
                     transfer_id: manifest.transfer_id.clone(),
@@ -4706,11 +5115,16 @@ async fn send_file_to_remote(
                 let mut pacer =
                     BulkBurstPacer::new(pace_bulk_target_kbps(&state, &session_id, true));
                 for idx in 0..manifest.total_chunks {
+                    if tracker.is_cancelled() {
+                        cancelled = true;
+                        break;
+                    }
                     let ch = sender
                         .read_chunk(idx)
                         .map_err(|e| format!("failed reading chunk {idx}: {e}"))?;
                     pacer.set_target_kbps(pace_bulk_target_kbps(&state, &session_id, true));
                     let payload_len = ch.payload.len();
+                    let raw_len = u64::from(ch.uncompressed_len);
                     if lane
                         .send_message(&SessionMessage::FileTransferChunk {
                             transfer_id: manifest.transfer_id.clone(),
@@ -4726,9 +5140,12 @@ async fn send_file_to_remote(
                         chunks_ok = false;
                         break;
                     }
+                    tracker.add_bytes(raw_len);
                     pacer.pace_bytes(payload_len).await;
                 }
-                if chunks_ok
+                if cancelled {
+                    let _ = lane.send_message(&cancel_msg(&manifest.transfer_id)).await;
+                } else if chunks_ok
                     && lane
                         .send_message(&SessionMessage::FileTransferComplete {
                             transfer_id: manifest.transfer_id.clone(),
@@ -4738,17 +5155,31 @@ async fn send_file_to_remote(
                         .await
                         .is_ok()
                 {
+                    tracker.set_status(TRANSFER_VERIFYING);
                     for _round in 0..8 {
-                        let (tid, success, message) =
-                            match lane.recv_message(Duration::from_secs(6)).await {
-                                Ok(SessionMessage::FileTransferComplete {
-                                    transfer_id,
-                                    success,
-                                    message,
-                                }) => (transfer_id, success, message),
-                                Ok(_) => continue,
-                                Err(_) => break,
-                            };
+                        let reply = match wait_cancellable(
+                            lane.recv_message(TRANSFER_VERIFY_TIMEOUT),
+                            TRANSFER_VERIFY_TIMEOUT,
+                            &tracker.cancel,
+                        )
+                        .await
+                        {
+                            WaitOutcome::Ready(reply) => reply,
+                            WaitOutcome::Cancelled => {
+                                cancelled = true;
+                                break;
+                            }
+                            WaitOutcome::TimedOut => break,
+                        };
+                        let (tid, success, message) = match reply {
+                            Ok(SessionMessage::FileTransferComplete {
+                                transfer_id,
+                                success,
+                                message,
+                            }) => (transfer_id, success, message),
+                            Ok(_) => continue,
+                            Err(_) => break,
+                        };
                         if tid != manifest.transfer_id {
                             continue;
                         }
@@ -4798,9 +5229,11 @@ async fn send_file_to_remote(
         }
 
         // 2. Automatic fallback to primary E2EE session channel if auxiliary UDP port is firewalled
-        if !sent_via_bulk_plane {
+        if !sent_via_bulk_plane && !cancelled {
             let mut guard = arc.lock().await;
             if let ActiveRemoteSession::P2p(live) = &mut *guard {
+                tracker.restart();
+                tracker.set_status(TRANSFER_RUNNING);
                 live.session
                     .send_message(&SessionMessage::FileTransferOffer {
                         transfer_id: manifest.transfer_id.clone(),
@@ -4818,11 +5251,16 @@ async fn send_file_to_remote(
                 let mut pacer =
                     BulkBurstPacer::new(pace_bulk_target_kbps(&state, &session_id, is_direct));
                 for idx in 0..manifest.total_chunks {
+                    if tracker.is_cancelled() {
+                        cancelled = true;
+                        break;
+                    }
                     let ch = sender
                         .read_chunk(idx)
                         .map_err(|e| format!("failed reading chunk {idx}: {e}"))?;
                     pacer.set_target_kbps(pace_bulk_target_kbps(&state, &session_id, is_direct));
                     let payload_len = ch.payload.len();
+                    let raw_len = u64::from(ch.uncompressed_len);
                     live.session
                         .send_message(&SessionMessage::FileTransferChunk {
                             transfer_id: manifest.transfer_id.clone(),
@@ -4833,100 +5271,102 @@ async fn send_file_to_remote(
                             payload: ch.payload,
                         })
                         .await?;
+                    tracker.add_bytes(raw_len);
                     pacer.pace_bytes(payload_len).await;
                 }
 
-                live.session
-                    .send_message(&SessionMessage::FileTransferComplete {
-                        transfer_id: manifest.transfer_id.clone(),
-                        success: true,
-                        message: None,
-                    })
-                    .await?;
+                if cancelled {
+                    let _ = live
+                        .session
+                        .send_message(&cancel_msg(&manifest.transfer_id))
+                        .await;
+                } else {
+                    live.session
+                        .send_message(&SessionMessage::FileTransferComplete {
+                            transfer_id: manifest.transfer_id.clone(),
+                            success: true,
+                            message: None,
+                        })
+                        .await?;
+                    tracker.set_status(TRANSFER_VERIFYING);
 
-                let target_tid = manifest.transfer_id.clone();
-                for _round in 0..4 {
-                    let Ok(SessionMessage::FileTransferComplete {
-                        success, message, ..
-                    }) = live
-                        .recv_matching(
-                            &session_id,
-                            &state.session_chats,
-                            Duration::from_secs(10),
-                            |m| {
-                                matches!(
-                                    m,
-                                    SessionMessage::FileTransferComplete { transfer_id, .. }
-                                        if *transfer_id == target_tid
-                                )
-                            },
-                        )
-                        .await
-                    else {
-                        break;
-                    };
-                    if !success
-                        && let Some(ref m) = message
-                        && let Some(csv) = m.strip_prefix("MISSING_CHUNKS:")
-                    {
-                        for part in csv.split(',') {
-                            if let Ok(idx) = part.trim().parse::<u32>()
-                                && let Ok(ch) = sender.read_chunk(idx)
-                            {
-                                let payload_len = ch.payload.len();
-                                live.session
-                                    .send_message(&SessionMessage::FileTransferChunk {
-                                        transfer_id: manifest.transfer_id.clone(),
-                                        chunk_index: ch.chunk_index,
-                                        uncompressed_len: ch.uncompressed_len,
-                                        chunk_blake3: ch.chunk_blake3,
-                                        compressed: ch.compressed,
-                                        payload: ch.payload,
-                                    })
-                                    .await?;
-                                pacer.pace_bytes(payload_len).await;
+                    let target_tid = manifest.transfer_id.clone();
+                    for _round in 0..4 {
+                        let Ok(SessionMessage::FileTransferComplete {
+                            success, message, ..
+                        }) = live
+                            .recv_matching(
+                                &session_id,
+                                &state.session_chats,
+                                Duration::from_secs(10),
+                                |m| {
+                                    matches!(
+                                        m,
+                                        SessionMessage::FileTransferComplete { transfer_id, .. }
+                                            if *transfer_id == target_tid
+                                    )
+                                },
+                            )
+                            .await
+                        else {
+                            break;
+                        };
+                        if !success
+                            && let Some(ref m) = message
+                            && let Some(csv) = m.strip_prefix("MISSING_CHUNKS:")
+                        {
+                            for part in csv.split(',') {
+                                if let Ok(idx) = part.trim().parse::<u32>()
+                                    && let Ok(ch) = sender.read_chunk(idx)
+                                {
+                                    let payload_len = ch.payload.len();
+                                    live.session
+                                        .send_message(&SessionMessage::FileTransferChunk {
+                                            transfer_id: manifest.transfer_id.clone(),
+                                            chunk_index: ch.chunk_index,
+                                            uncompressed_len: ch.uncompressed_len,
+                                            chunk_blake3: ch.chunk_blake3,
+                                            compressed: ch.compressed,
+                                            payload: ch.payload,
+                                        })
+                                        .await?;
+                                    pacer.pace_bytes(payload_len).await;
+                                }
                             }
+                            live.session
+                                .send_message(&SessionMessage::FileTransferComplete {
+                                    transfer_id: manifest.transfer_id.clone(),
+                                    success: true,
+                                    message: None,
+                                })
+                                .await?;
+                            continue;
                         }
-                        live.session
-                            .send_message(&SessionMessage::FileTransferComplete {
-                                transfer_id: manifest.transfer_id.clone(),
-                                success: true,
-                                message: None,
-                            })
-                            .await?;
-                        continue;
+                        if !success {
+                            final_status = "failed".to_owned();
+                            result_msg = message
+                                .unwrap_or_else(|| "Remote host rejected file transfer".to_owned());
+                        } else if let Some(m) = message {
+                            result_msg = format!("Saved remotely at {m}");
+                        }
+                        break;
                     }
-                    if !success {
-                        final_status = "failed".to_owned();
-                        result_msg = message
-                            .unwrap_or_else(|| "Remote host rejected file transfer".to_owned());
-                    } else if let Some(m) = message {
-                        result_msg = format!("Saved remotely at {m}");
-                    }
-                    break;
                 }
             }
         }
     }
 
-    let rec = TransferMonitorEntry {
-        transfer_id,
-        session_id: session_id.clone(),
-        peer_device_id: peer_id.clone(),
-        direction: "upload".to_owned(),
-        file_name: file_name.clone(),
-        source_path: local_path,
-        target_path: format!("remote:/{file_name}"),
-        bytes_total: size,
-        bytes_transferred: if final_status == "completed" { size } else { 0 },
-        status: final_status.clone(),
-        started_at_ms: now_epoch_ms(),
-    };
-    {
-        let mut list = state.transfer_records.lock();
-        list.insert(0, rec);
-        list.truncate(64);
+    if cancelled {
+        tracker.finish(TRANSFER_CANCELLED_STATUS);
+        state.audit.record(
+            now_epoch_ms(),
+            AuditKind::SessionAccepted,
+            &peer_id,
+            format!("File upload cancelled: {file_name}"),
+        );
+        return Err(TRANSFER_CANCELLED.to_owned());
     }
+    tracker.finish(&final_status);
     state.audit.record(
         now_epoch_ms(),
         AuditKind::SessionAccepted,
@@ -4942,10 +5382,12 @@ async fn send_file_to_remote(
 
 #[tauri::command]
 async fn pull_file_from_remote(
+    app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     session_id: String,
     remote_path: String,
     local_dest_dir: Option<String>,
+    transfer_id: Option<String>,
 ) -> Result<String, String> {
     let file_name = Path::new(&remote_path)
         .file_name()
@@ -4986,6 +5428,7 @@ async fn pull_file_from_remote(
             bytes_transferred: size,
             status: "completed".to_owned(),
             started_at_ms: now_epoch_ms(),
+            rate_bps: 0,
         };
         {
             let mut list = state.transfer_records.lock();
@@ -5015,243 +5458,206 @@ async fn pull_file_from_remote(
         .cloned()
         .ok_or_else(|| "No active session for file download".to_owned())?;
 
+    let transfer_id = client_transfer_id(transfer_id);
+    let mut tracker = TransferTracker::start(
+        &app,
+        state.inner(),
+        TransferMonitorEntry {
+            transfer_id,
+            session_id: session_id.clone(),
+            peer_device_id: peer_id.clone(),
+            direction: "download".to_owned(),
+            file_name: file_name.clone(),
+            source_path: remote_path.clone(),
+            target_path: dest.clone(),
+            bytes_total: 0,
+            bytes_transferred: 0,
+            status: TRANSFER_PREPARING.to_owned(),
+            started_at_ms: now_epoch_ms(),
+            rate_bps: 0,
+        },
+    );
+    let cancel = Arc::clone(&tracker.cancel);
     let req_id = now_epoch_ms();
-    let mut bytes_total = 0u64;
-    let mut bytes_transferred = 0u64;
-    let mut final_status = "failed".to_owned();
-    let mut saved_path_str = dest.clone();
+    let request = SessionMessage::FileDownloadRequest {
+        request_id: req_id,
+        remote_path: remote_path.clone(),
+    };
 
-    let bulk_lane = {
+    let (quic_peer, bulk_lane) = {
         let guard = session_arc.lock().await;
         if let ActiveRemoteSession::P2p(live) = &*guard {
-            live.bulk_lane
-                .as_ref()
-                .filter(|l| l.peer_addr().is_some())
-                .cloned()
+            (
+                live.session.quic_peer(),
+                live.bulk_lane
+                    .as_ref()
+                    .filter(|l| l.peer_addr().is_some())
+                    .cloned(),
+            )
         } else {
-            None
+            (None, None)
         }
     };
 
-    let mut completed_via_bulk = false;
-    if let Some(lane) = bulk_lane
-        && lane
-            .send_message(&SessionMessage::FileDownloadRequest {
-                request_id: req_id,
-                remote_path: remote_path.clone(),
-            })
-            .await
-            .is_ok()
+    // `None` while the next path should be tried; `Some` once the download succeeded or failed.
+    let mut outcome: Option<Result<String, String>> = None;
+
+    // 1. QUIC bulk stream: the host serves it on its own task in 256 KiB chunks. An older host
+    //    ignores the request, which shows as no reply within `QUIC_DOWNLOAD_FIRST_REPLY`.
+    if let Some(qp) = quic_peer
+        && let Ok((mut q_send, mut q_recv)) = qp.open_bulk_stream().await
+        && q_send.write_all(QUIC_STREAM_TAG_FILE).await.is_ok()
+        && write_quic_stream_msg(&mut q_send, &request).await.is_ok()
     {
-        let mut receiver: Option<ResumableReceiver> = None;
-        let mut active_tid = format!("dl-{req_id}");
-        let deadline = Instant::now() + Duration::from_secs(12);
-        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
-            match lane.recv_message(rem).await {
-                Ok(SessionMessage::FileTransferOffer {
-                    transfer_id,
-                    relative_path,
-                    total_bytes,
-                    chunk_size,
-                    total_chunks,
-                    mtime_unix,
-                    file_blake3_hex,
-                    compressed,
-                }) => {
-                    active_tid = transfer_id.clone();
-                    bytes_total = total_bytes;
-                    let manifest = FileTransferManifest {
-                        transfer_id,
-                        relative_path,
-                        total_bytes,
-                        chunk_size,
-                        total_chunks,
-                        mtime_unix,
-                        file_blake3_hex,
-                        compressed,
-                    };
-                    receiver = Some(
-                        ResumableReceiver::open(Path::new(&dest), manifest)
-                            .map_err(|e| format!("failed to open local receiver: {e}"))?,
-                    );
-                }
-                Ok(SessionMessage::FileTransferChunk {
-                    transfer_id,
-                    chunk_index,
-                    uncompressed_len,
-                    chunk_blake3,
-                    compressed,
-                    payload,
-                }) if transfer_id == active_tid => {
-                    if let Some(rx) = receiver.as_mut() {
-                        rx.write_chunk(&TransferChunkWire {
-                            chunk_index,
-                            uncompressed_len,
-                            chunk_blake3,
-                            compressed,
-                            payload,
-                        })
-                        .map_err(|e| format!("chunk verify/write failed: {e}"))?;
-                        bytes_transferred = bytes_transferred
-                            .saturating_add(u64::from(uncompressed_len))
-                            .min(bytes_total);
-                    }
-                }
-                Ok(SessionMessage::FileTransferComplete {
-                    transfer_id,
-                    success,
-                    message,
-                }) if transfer_id == active_tid => {
-                    if !success {
-                        return Err(
-                            message.unwrap_or_else(|| "Remote host download failed".to_owned())
-                        );
-                    }
-                    if let Some(rx) = receiver.take() {
-                        let final_path = rx
-                            .finalize()
-                            .map_err(|e| format!("BLAKE3 verification failed: {e}"))?;
-                        saved_path_str = final_path.display().to_string();
-                        bytes_transferred = bytes_total;
-                        final_status = "completed".to_owned();
-                        completed_via_bulk = true;
-                    }
-                    break;
-                }
-                Ok(_) => continue,
-                Err(_) => break,
-            }
-        }
-    }
-
-    if !completed_via_bulk {
-        let mut guard = session_arc.lock().await;
-        if let ActiveRemoteSession::P2p(live) = &mut *guard {
-            live.session
-                .send_message(&SessionMessage::FileDownloadRequest {
-                    request_id: req_id,
-                    remote_path: remote_path.clone(),
-                })
-                .await?;
-
-            let mut receiver: Option<ResumableReceiver> = None;
-            let mut active_tid = format!("dl-{req_id}");
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
-                let next_msg = live
-                    .recv_matching(&session_id, &state.session_chats, rem, |m| {
-                        matches!(
-                            m,
-                            SessionMessage::FileTransferOffer { .. }
-                                | SessionMessage::FileTransferChunk { .. }
-                                | SessionMessage::FileTransferComplete { .. }
-                        )
-                    })
-                    .await;
-                match next_msg {
-                    Ok(SessionMessage::FileTransferOffer {
-                        transfer_id,
-                        relative_path,
-                        total_bytes,
-                        chunk_size,
-                        total_chunks,
-                        mtime_unix,
-                        file_blake3_hex,
-                        compressed,
-                    }) => {
-                        active_tid = transfer_id.clone();
-                        bytes_total = total_bytes;
-                        let manifest = FileTransferManifest {
-                            transfer_id,
-                            relative_path,
-                            total_bytes,
-                            chunk_size,
-                            total_chunks,
-                            mtime_unix,
-                            file_blake3_hex,
-                            compressed,
-                        };
-                        receiver = Some(
-                            ResumableReceiver::open(Path::new(&dest), manifest)
-                                .map_err(|e| format!("failed to open local receiver: {e}"))?,
-                        );
-                    }
-                    Ok(SessionMessage::FileTransferChunk {
-                        transfer_id,
-                        chunk_index,
-                        uncompressed_len,
-                        chunk_blake3,
-                        compressed,
-                        payload,
-                    }) if transfer_id == active_tid => {
-                        if let Some(rx) = receiver.as_mut() {
-                            rx.write_chunk(&TransferChunkWire {
-                                chunk_index,
-                                uncompressed_len,
-                                chunk_blake3,
-                                compressed,
-                                payload,
-                            })
-                            .map_err(|e| format!("chunk verify/write failed: {e}"))?;
-                            bytes_transferred = bytes_transferred
-                                .saturating_add(u64::from(uncompressed_len))
-                                .min(bytes_total);
-                        }
-                    }
-                    Ok(SessionMessage::FileTransferComplete {
-                        transfer_id,
-                        success,
-                        message,
-                    }) if transfer_id == active_tid => {
-                        if !success {
-                            return Err(
-                                message.unwrap_or_else(|| "Remote host download failed".to_owned())
-                            );
-                        }
-                        if let Some(rx) = receiver.take() {
-                            let final_path = rx
-                                .finalize()
-                                .map_err(|e| format!("BLAKE3 verification failed: {e}"))?;
-                            saved_path_str = final_path.display().to_string();
-                            bytes_transferred = bytes_total;
-                            final_status = "completed".to_owned();
-                        }
+        let mut rx = DownloadReceiver::new(&dest, req_id);
+        loop {
+            let limit = if rx.started() {
+                TRANSFER_IDLE_TIMEOUT
+            } else {
+                QUIC_DOWNLOAD_FIRST_REPLY
+            };
+            match wait_cancellable(read_quic_stream_msg(&mut q_recv), limit, &cancel).await {
+                WaitOutcome::Ready(Ok(Some(msg))) => {
+                    if let DownloadStep::Done(res) = rx.handle(msg, &mut tracker).await {
+                        outcome = Some(res);
                         break;
                     }
-                    Ok(_) => continue,
-                    Err(e) => return Err(format!("download timed out: {e}")),
+                }
+                WaitOutcome::Cancelled => {
+                    outcome = Some(Err(TRANSFER_CANCELLED.to_owned()));
+                    break;
+                }
+                // Stalled or closed mid-file: the lane / session paths below resume the
+                // `.omnipart` (same digest) instead of starting over.
+                _ => break,
+            }
+        }
+        let _ = q_send.finish();
+    }
+
+    // 2. Bulk-UDP lane: the host streams from a background task.
+    if outcome.is_none()
+        && let Some(lane) = bulk_lane
+        && lane.send_message(&request).await.is_ok()
+    {
+        let mut rx = DownloadReceiver::new(&dest, req_id);
+        loop {
+            match wait_cancellable(
+                lane.recv_message(TRANSFER_IDLE_TIMEOUT),
+                TRANSFER_IDLE_TIMEOUT,
+                &cancel,
+            )
+            .await
+            {
+                WaitOutcome::Ready(Ok(msg)) => {
+                    if let DownloadStep::Done(res) = rx.handle(msg, &mut tracker).await {
+                        outcome = Some(res);
+                        break;
+                    }
+                }
+                WaitOutcome::Cancelled => {
+                    let _ = lane.send_message(&rx.cancel_message()).await;
+                    outcome = Some(Err(TRANSFER_CANCELLED.to_owned()));
+                    break;
+                }
+                _ => {
+                    // Stop the host's lane task before falling back to the session channel.
+                    let _ = lane.send_message(&rx.cancel_message()).await;
+                    break;
                 }
             }
-        } else {
-            return Err("Current session mode does not host P2P file transfers".to_owned());
         }
     }
 
-    let rec = TransferMonitorEntry {
-        transfer_id: format!("dl-{req_id}"),
-        session_id: session_id.clone(),
-        peer_device_id: peer_id.clone(),
-        direction: "download".to_owned(),
-        file_name: file_name.clone(),
-        source_path: remote_path,
-        target_path: saved_path_str.clone(),
-        bytes_total,
-        bytes_transferred,
-        status: final_status.clone(),
-        started_at_ms: now_epoch_ms(),
-    };
-    {
-        let mut list = state.transfer_records.lock();
-        list.insert(0, rec);
-        list.truncate(64);
+    // 3. Primary E2EE session channel.
+    if outcome.is_none() {
+        let mut guard = session_arc.lock().await;
+        if let ActiveRemoteSession::P2p(live) = &mut *guard {
+            live.session.send_message(&request).await?;
+            let mut rx = DownloadReceiver::new(&dest, req_id);
+            let mut last_rx = Instant::now();
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = live.session.send_message(&rx.cancel_message()).await;
+                    outcome = Some(Err(TRANSFER_CANCELLED.to_owned()));
+                    break;
+                }
+                let next_msg = live
+                    .recv_matching(
+                        &session_id,
+                        &state.session_chats,
+                        Duration::from_millis(500),
+                        |m| {
+                            matches!(
+                                m,
+                                SessionMessage::FileTransferOffer { .. }
+                                    | SessionMessage::FileTransferChunk { .. }
+                                    | SessionMessage::FileTransferComplete { .. }
+                            )
+                        },
+                    )
+                    .await;
+                match next_msg {
+                    Ok(msg) => {
+                        last_rx = Instant::now();
+                        if let DownloadStep::Done(res) = rx.handle(msg, &mut tracker).await {
+                            outcome = Some(res);
+                            break;
+                        }
+                    }
+                    Err(e) if e.starts_with("timed out") => {
+                        if last_rx.elapsed() >= TRANSFER_IDLE_TIMEOUT {
+                            outcome = Some(Err(format!(
+                                "download timed out: no data for {}s",
+                                TRANSFER_IDLE_TIMEOUT.as_secs()
+                            )));
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        outcome = Some(Err(e));
+                        break;
+                    }
+                }
+            }
+        } else {
+            outcome = Some(Err(
+                "Current session mode does not host P2P file transfers".to_owned()
+            ));
+        }
     }
-    state.audit.record(
-        now_epoch_ms(),
-        AuditKind::SessionAccepted,
-        &peer_id,
-        format!("File download {final_status}: {file_name} -> {saved_path_str}"),
-    );
-    Ok(format!("Downloaded to {saved_path_str}"))
+
+    match outcome.unwrap_or_else(|| Err("download failed".to_owned())) {
+        Ok(saved_path) => {
+            tracker.entry.target_path = saved_path.clone();
+            tracker.finish("completed");
+            state.audit.record(
+                now_epoch_ms(),
+                AuditKind::SessionAccepted,
+                &peer_id,
+                format!("File download completed: {file_name} -> {saved_path}"),
+            );
+            Ok(format!("Downloaded to {saved_path}"))
+        }
+        Err(err) => {
+            let cancelled = err == TRANSFER_CANCELLED;
+            tracker.finish(if cancelled {
+                TRANSFER_CANCELLED_STATUS
+            } else {
+                "failed"
+            });
+            state.audit.record(
+                now_epoch_ms(),
+                AuditKind::SessionAccepted,
+                &peer_id,
+                format!(
+                    "File download {}: {file_name}",
+                    if cancelled { "cancelled" } else { "failed" }
+                ),
+            );
+            Err(err)
+        }
+    }
 }
 
 fn parse_user_host_port(raw: &str, default_port: u16) -> (Option<String>, String, u16) {
@@ -6443,10 +6849,12 @@ async fn close_pty_session(
 #[tauri::command]
 fn list_directory_entries(path: Option<String>) -> Result<Vec<DirectoryEntryInfo>, String> {
     let target = match path.filter(|s| !s.trim().is_empty()) {
-        Some(p) => std::path::PathBuf::from(p),
-        None => std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf()),
+        Some(p) => p,
+        None => default_browse_dir().display().to_string(),
     };
-    list_local_directory(&target).map_err(|e| e.to_string())
+    list_directory_or_drives(&target)
+        .map(|(_, entries)| entries)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -7156,6 +7564,7 @@ pub fn run() {
             list_remote_directory,
             send_file_to_remote,
             pull_file_from_remote,
+            cancel_file_transfer,
             open_p2p_tcp_tunnel,
             launch_rdp_session,
             evaluate_scavenger_pacer,

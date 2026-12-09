@@ -1,16 +1,19 @@
 import { formatBytes, formatDeviceId } from '@omnidesk/ui-shared';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { FileIcon, Icon } from '../../components/Icon';
 import { EmptyState, Field, Panel, Pill } from '../../components/layout';
-import { PasswordInput, Segmented } from '../../components/ui';
+import { PasswordInput, ProgressBar, Segmented } from '../../components/ui';
 import {
   api,
+  DRIVES_PATH,
+  TRANSFER_CANCELLED,
   type DirectoryEntryInfo,
   type PacerModeWire,
   type PacerSnapshot,
+  type TransferMonitorEntry,
 } from '../../lib/api';
 import { useApp } from '../../store/app';
 
@@ -22,14 +25,58 @@ const PACER_MODE: Record<UiPacerChoice, PacerModeWire> = {
   unlimited: { mode: 'unlimited' },
 };
 
+const ACTIVE_STATUSES = new Set(['preparing', 'running', 'verifying']);
+
+/** Parent of `currentPath`; a Windows drive root goes up to the drive list, `/` has no parent. */
 function parentDirOf(currentPath: string): string | null {
+  if (!currentPath || currentPath === DRIVES_PATH) return null;
   const normalized = currentPath.replace(/[/\\]+$/, '');
+  if (/^[A-Za-z]:$/.test(normalized)) return DRIVES_PATH;
   if (!normalized) return null;
   const slashIdx = Math.max(normalized.lastIndexOf('/'), normalized.lastIndexOf('\\'));
-  if (slashIdx <= 0) return null;
+  if (slashIdx < 0) return null;
+  if (slashIdx === 0) return '/';
   const parent = normalized.slice(0, slashIdx);
   if (/^[A-Za-z]:$/.test(parent)) return `${parent}\\`;
   return parent;
+}
+
+function newTransferId(): string {
+  return typeof crypto !== 'undefined' && 'randomUUID' in crypto
+    ? crypto.randomUUID()
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+function formatEta(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '';
+  const s = Math.ceil(seconds);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${String(s % 60).padStart(2, '0')}s`;
+  return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`;
+}
+
+function placeholderEntry(
+  transferId: string,
+  direction: 'upload' | 'download',
+  item: DirectoryEntryInfo,
+  sessionId: string,
+  peerDeviceId: string,
+): TransferMonitorEntry {
+  return {
+    transferId,
+    sessionId,
+    peerDeviceId,
+    direction,
+    fileName: item.name,
+    sourcePath: item.path,
+    targetPath: '',
+    bytesTotal: item.sizeBytes,
+    bytesTransferred: 0,
+    status: 'preparing',
+    startedAtMs: Date.now(),
+    rateBps: 0,
+  };
 }
 
 export function FileTransferView({
@@ -108,19 +155,28 @@ export function FileTransferView({
   const [entries, setEntries] = useState<DirectoryEntryInfo[]>([]);
   const [remotePath, setRemotePath] = useState('');
   const [remoteEntries, setRemoteEntries] = useState<DirectoryEntryInfo[]>([]);
-  const [busyFile, setBusyFile] = useState<string | null>(null);
+  /** Transfers started from this view, newest first, updated from `transfer-progress` events. */
+  const [transfers, setTransfers] = useState<TransferMonitorEntry[]>([]);
+  const ownIdsRef = useRef(new Set<string>());
   const [choice, setChoice] = useState<UiPacerChoice>('auto');
   const [snapshot, setSnapshot] = useState<PacerSnapshot | null>(null);
 
-  const loadLocal = useCallback(async (targetPath?: string) => {
-    const res = await api.browseLocalDirectory(targetPath);
-    setLocalPath(res.currentPath);
-    setEntries(
-      [...res.entries].sort(
-        (a, b) => Number(b.isDir) - Number(a.isDir) || a.name.localeCompare(b.name),
-      ),
-    );
-  }, []);
+  const loadLocal = useCallback(
+    async (targetPath?: string) => {
+      try {
+        const res = await api.browseLocalDirectory(targetPath);
+        setLocalPath(res.currentPath);
+        setEntries(
+          [...res.entries].sort(
+            (a, b) => Number(b.isDir) - Number(a.isDir) || a.name.localeCompare(b.name),
+          ),
+        );
+      } catch (err) {
+        notify(t('transfers.toast.failed', { reason: String(err) }), 'error');
+      }
+    },
+    [notify, t],
+  );
 
   const loadRemote = useCallback(
     async (targetPath?: string) => {
@@ -153,6 +209,43 @@ export function FileTransferView({
   }, [loadRemote]);
 
   useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void api
+      .onTransferProgress((entry) => {
+        if (!ownIdsRef.current.has(entry.transferId)) return;
+        setTransfers((list) =>
+          list.map((cur) =>
+            // A late event must not revive a transfer the command already settled.
+            cur.transferId === entry.transferId &&
+            (ACTIVE_STATUSES.has(cur.status) || !ACTIVE_STATUSES.has(entry.status))
+              ? entry
+              : cur,
+          ),
+        );
+      })
+      .then((off) => {
+        if (disposed) off();
+        else unlisten = off;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  const activeTransfers = useMemo(
+    () => transfers.filter((x) => ACTIVE_STATUSES.has(x.status)),
+    [transfers],
+  );
+  const busyPaths = useMemo(
+    () => new Set(activeTransfers.map((x) => x.sourcePath)),
+    [activeTransfers],
+  );
+  const hasActive = activeTransfers.length > 0;
+
+  useEffect(() => {
     let alive = true;
     const refreshPacer = async () => {
       let videoTargetKbps = 1_200;
@@ -174,7 +267,7 @@ export function FileTransferView({
         estimatedLinkKbps: 60_000,
         videoTargetKbps,
         rtQueuingDelayMs: rtQueueMs,
-        bulkQueuingDelayMs: busyFile ? Math.max(4.5, rtQueueMs) : 1.5,
+        bulkQueuingDelayMs: hasActive ? Math.max(4.5, rtQueueMs) : 1.5,
         screenInMotion: inMotion,
       });
       if (alive) setSnapshot(snap);
@@ -185,7 +278,7 @@ export function FileTransferView({
       alive = false;
       window.clearInterval(timer);
     };
-  }, [choice, activeSession, busyFile]);
+  }, [choice, activeSession, hasActive]);
 
   const localVirtualizer = useVirtualizer({
     count: entries.length,
@@ -201,46 +294,106 @@ export function FileTransferView({
     overscan: 8,
   });
 
-  const sendFile = async (item: DirectoryEntryInfo) => {
+  const patchTransfer = (transferId: string, patch: Partial<TransferMonitorEntry>) =>
+    setTransfers((list) =>
+      list.map((cur) => (cur.transferId === transferId ? { ...cur, ...patch } : cur)),
+    );
+
+  /** Runs one send/pull with its own id so several can be in flight and each can be cancelled. */
+  const runTransfer = async (
+    direction: 'upload' | 'download',
+    item: DirectoryEntryInfo,
+    start: (transferId: string) => Promise<string>,
+    after: () => Promise<void>,
+  ) => {
     if (!activeSession) return;
-    setBusyFile(item.path);
-    notify(t('transfers.toast.queued', { name: item.name }), 'info');
-    try {
-      await api.sendFileToRemote(
+    const transferId = newTransferId();
+    ownIdsRef.current.add(transferId);
+    setTransfers((list) => [
+      placeholderEntry(
+        transferId,
+        direction,
+        item,
         activeSession.sessionId,
-        item.path,
-        remotePath || undefined,
+        activeSession.targetId,
+      ),
+      ...list,
+    ]);
+    try {
+      await start(transferId);
+      patchTransfer(transferId, { status: 'completed', rateBps: 0 });
+      notify(
+        t(direction === 'upload' ? 'transfers.toast.sent' : 'transfers.toast.pulled', {
+          name: item.name,
+        }),
+        'success',
       );
-      notify(t('transfers.toast.sent', { name: item.name }), 'success');
-      await loadRemote(remotePath || undefined);
+      await after();
     } catch (err) {
-      notify(t('transfers.toast.failed', { reason: String(err) }), 'error');
-    } finally {
-      setBusyFile(null);
+      const reason = String(err);
+      if (reason.includes(TRANSFER_CANCELLED)) {
+        patchTransfer(transferId, { status: 'cancelled', rateBps: 0 });
+        notify(t('transfers.toast.cancelled', { name: item.name }), 'info');
+      } else {
+        patchTransfer(transferId, { status: 'failed', rateBps: 0 });
+        notify(t('transfers.toast.failed', { reason }), 'error');
+      }
     }
   };
 
-  const pullFile = async (item: DirectoryEntryInfo) => {
+  const sendFile = (item: DirectoryEntryInfo) => {
     if (!activeSession) return;
-    setBusyFile(item.path);
-    notify(t('transfers.toast.pulling', { name: item.name }), 'info');
-    try {
-      await api.pullFileFromRemote(
-        activeSession.sessionId,
-        item.path,
-        localPath || undefined,
-      );
-      notify(t('transfers.toast.pulled', { name: item.name }), 'success');
-      await loadLocal(localPath || undefined);
-    } catch (err) {
-      notify(t('transfers.toast.failed', { reason: String(err) }), 'error');
-    } finally {
-      setBusyFile(null);
-    }
+    const sessionId = activeSession.sessionId;
+    const dir = remotePath && remotePath !== DRIVES_PATH ? remotePath : undefined;
+    void runTransfer(
+      'upload',
+      item,
+      (id) => api.sendFileToRemote(sessionId, item.path, dir, id),
+      () => loadRemote(remotePath || undefined),
+    );
+  };
+
+  const pullFile = (item: DirectoryEntryInfo) => {
+    if (!activeSession) return;
+    const sessionId = activeSession.sessionId;
+    const dir = localPath && localPath !== DRIVES_PATH ? localPath : undefined;
+    void runTransfer(
+      'download',
+      item,
+      (id) => api.pullFileFromRemote(sessionId, item.path, dir, id),
+      () => loadLocal(localPath || undefined),
+    );
+  };
+
+  const cancelTransfer = (transferId: string) => {
+    void api.cancelFileTransfer(transferId).catch(() => {});
+  };
+
+  const dismissTransfer = (transferId: string) => {
+    ownIdsRef.current.delete(transferId);
+    setTransfers((list) => list.filter((x) => x.transferId !== transferId));
+  };
+
+  const clearFinished = () => {
+    setTransfers((list) => {
+      const keep = list.filter((x) => ACTIVE_STATUSES.has(x.status));
+      ownIdsRef.current = new Set(keep.map((x) => x.transferId));
+      return keep;
+    });
   };
 
   const localParent = parentDirOf(localPath);
   const remoteParent = parentDirOf(remotePath);
+  const atLocalDrives = localPath === DRIVES_PATH;
+  const atRemoteDrives = remotePath === DRIVES_PATH;
+  const statusTone = (status: string) =>
+    status === 'completed'
+      ? 'ok'
+      : status === 'failed'
+        ? 'danger'
+        : status === 'cancelled'
+          ? 'muted'
+          : 'accent';
 
   return (
     <div className={standalone ? 'pg fill standalone-pg' : 'pg fill'}>
@@ -310,11 +463,21 @@ export function FileTransferView({
           title={t('transfers.local.title')}
           desc={
             localPath
-              ? `${localPath} · ${t('transfers.local.count', { count: entries.length })}`
+              ? `${atLocalDrives ? t('transfers.drives') : localPath} · ${t('transfers.local.count', { count: entries.length })}`
               : t('transfers.local.count', { count: entries.length })
           }
           actions={
             <>
+              <button
+                type="button"
+                className="iconbtn sm"
+                disabled={atLocalDrives}
+                title={t('transfers.drives')}
+                aria-label={t('transfers.drives')}
+                onClick={() => void loadLocal(DRIVES_PATH)}
+              >
+                <Icon name="drive" />
+              </button>
               <button
                 type="button"
                 className="iconbtn sm"
@@ -373,9 +536,9 @@ export function FileTransferView({
                         <button
                           type="button"
                           className="btn outline"
-                          disabled={!activeSession || busyFile === item.path}
+                          disabled={!activeSession || busyPaths.has(item.path)}
                           title={activeSession ? undefined : t('transfers.needSession')}
-                          onClick={() => void sendFile(item)}
+                          onClick={() => sendFile(item)}
                         >
                           <Icon name="upload" />
                           <span>{t('transfers.send')}</span>
@@ -396,7 +559,7 @@ export function FileTransferView({
           desc={
             activeSession
               ? remotePath
-                ? `${formatDeviceId(activeSession.targetId)} · ${remotePath}`
+                ? `${formatDeviceId(activeSession.targetId)} · ${atRemoteDrives ? t('transfers.drives') : remotePath}`
                 : t('transfers.remote.connected', {
                     id: formatDeviceId(activeSession.targetId),
                   })
@@ -405,6 +568,18 @@ export function FileTransferView({
           actions={
             activeSession ? (
               <>
+                {!isSftpMode && (
+                  <button
+                    type="button"
+                    className="iconbtn sm"
+                    disabled={atRemoteDrives}
+                    title={t('transfers.drives')}
+                    aria-label={t('transfers.drives')}
+                    onClick={() => void loadRemote(DRIVES_PATH)}
+                  >
+                    <Icon name="drive" />
+                  </button>
+                )}
                 <button
                   type="button"
                   className="iconbtn sm"
@@ -561,8 +736,8 @@ export function FileTransferView({
                             <button
                               type="button"
                               className="btn outline"
-                              disabled={busyFile === item.path}
-                              onClick={() => void pullFile(item)}
+                              disabled={busyPaths.has(item.path)}
+                              onClick={() => pullFile(item)}
                             >
                               <Icon name="download" />
                               <span>{t('transfers.pull')}</span>
@@ -578,6 +753,94 @@ export function FileTransferView({
           )}
         </Panel>
       </div>
+
+      {transfers.length > 0 && (
+        <Panel
+          icon="history"
+          title={t('transfers.queue.title')}
+          desc={t('transfers.queue.desc', {
+            active: activeTransfers.length,
+            total: transfers.length,
+          })}
+          actions={
+            <button
+              type="button"
+              className="btn outline"
+              disabled={activeTransfers.length === transfers.length}
+              onClick={clearFinished}
+            >
+              <Icon name="trash" />
+              <span>{t('transfers.queue.clear')}</span>
+            </button>
+          }
+          list
+        >
+          <div className="xfer-queue">
+            {transfers.map((x) => {
+              const active = ACTIVE_STATUSES.has(x.status);
+              const fraction =
+                x.status === 'completed'
+                  ? 1
+                  : x.bytesTotal > 0
+                    ? x.bytesTransferred / x.bytesTotal
+                    : 0;
+              const eta =
+                x.status === 'running' && x.rateBps > 0
+                  ? formatEta((x.bytesTotal - x.bytesTransferred) / x.rateBps)
+                  : '';
+              return (
+                <div key={x.transferId} className={`xq-row ${x.status}`}>
+                  <Icon name={x.direction === 'upload' ? 'upload' : 'download'} />
+                  <div className="xq-main">
+                    <div className="xq-head">
+                      <span className="ellipsis" title={x.sourcePath}>
+                        {x.fileName}
+                      </span>
+                      <Pill tone={statusTone(x.status)} dot={active}>
+                        {t(`transfers.status.${x.status}`, { defaultValue: x.status })}
+                      </Pill>
+                    </div>
+                    <ProgressBar
+                      value={fraction}
+                      indeterminate={x.status === 'preparing' || x.status === 'verifying'}
+                    />
+                    <div className="xq-meta num dim">
+                      <span>
+                        {formatBytes(x.bytesTransferred)} / {formatBytes(x.bytesTotal)}
+                      </span>
+                      {x.status === 'running' && x.rateBps > 0 && (
+                        <span>{formatBytes(x.rateBps)}/s</span>
+                      )}
+                      {eta && <span>{t('transfers.queue.eta', { time: eta })}</span>}
+                    </div>
+                  </div>
+                  {active ? (
+                    <button
+                      type="button"
+                      className="iconbtn sm"
+                      title={t('transfers.queue.cancel')}
+                      aria-label={t('transfers.queue.cancel')}
+                      onClick={() => cancelTransfer(x.transferId)}
+                    >
+                      <Icon name="stop" />
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="iconbtn sm"
+                      title={t('transfers.queue.dismiss')}
+                      aria-label={t('transfers.queue.dismiss')}
+                      onClick={() => dismissTransfer(x.transferId)}
+                    >
+                      <Icon name="x" />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </Panel>
+      )}
     </div>
   );
 }

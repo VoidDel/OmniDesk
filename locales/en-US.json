@@ -477,14 +477,32 @@
       "sent": "Sent {{name}}",
       "pulling": "Downloading {{name}}",
       "pulled": "Downloaded {{name}}",
-      "failed": "Transfer failed: {{reason}}"
+      "failed": "Transfer failed: {{reason}}",
+      "cancelled": "Cancelled {{name}}"
     },
     "sftpChannel": "russh-sftp encrypted subsystem",
     "udpChannel": "Bulk-UDP dual-plane channel",
     "sftpDesc": "Open a P2P dual-plane connection, or connect straight to a host with the pure-Rust russh-sftp client below.",
     "sftpHost": "SFTP host",
     "sftpConnect": "Connect SFTP",
-    "sftpConnected": "russh-sftp file transfer session established"
+    "sftpConnected": "russh-sftp file transfer session established",
+    "drives": "This PC",
+    "queue": {
+      "title": "Transfers",
+      "desc": "{{active}} active · {{total}} total",
+      "clear": "Clear finished",
+      "cancel": "Cancel transfer",
+      "dismiss": "Remove",
+      "eta": "{{time}} left"
+    },
+    "status": {
+      "preparing": "Preparing",
+      "running": "Transferring",
+      "verifying": "Verifying",
+      "completed": "Completed",
+      "failed": "Failed",
+      "cancelled": "Cancelled"
+    }
   },
   "network": {
     "tabs": {

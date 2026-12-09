@@ -477,14 +477,32 @@
       "sent": "{{name}} を送信しました",
       "pulling": "{{name}} をダウンロードしています",
       "pulled": "{{name}} をダウンロードしました",
-      "failed": "転送に失敗しました：{{reason}}"
+      "failed": "転送に失敗しました：{{reason}}",
+      "cancelled": "{{name}} をキャンセルしました"
     },
     "sftpChannel": "russh-sftp 暗号化サブシステム",
     "udpChannel": "Bulk-UDP デュアルプレーン",
     "sftpDesc": "P2P デュアルプレーン接続を開くか、下の純 Rust 製 russh-sftp でホストに直接接続します。",
     "sftpHost": "SFTP ホスト",
     "sftpConnect": "SFTP に接続",
-    "sftpConnected": "russh-sftp ファイル転送セッションを確立しました"
+    "sftpConnected": "russh-sftp ファイル転送セッションを確立しました",
+    "drives": "PC",
+    "queue": {
+      "title": "転送タスク",
+      "desc": "{{active}} 件実行中 · 全 {{total}} 件",
+      "clear": "完了分をクリア",
+      "cancel": "転送をキャンセル",
+      "dismiss": "削除",
+      "eta": "残り {{time}}"
+    },
+    "status": {
+      "preparing": "準備中",
+      "running": "転送中",
+      "verifying": "検証中",
+      "completed": "完了",
+      "failed": "失敗",
+      "cancelled": "キャンセル済み"
+    }
   },
   "network": {
     "tabs": {
