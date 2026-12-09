@@ -18,8 +18,9 @@ use omnidesk_net::{
     BulkBurstPacer, BulkUdpLane, ConsoleNetClient, DaemonControllerInfo, DaemonIpcEnvelope,
     DaemonIpcRequest, DaemonIpcResponse, DaemonPendingConsent, DaemonStatusSnapshot,
     DaemonTransferInfo, EncryptedUdpPeerSession, HostAuthPolicy, NodeScheduler, P2pTransportPath,
-    authenticate_host_session, load_or_generate_access_code, load_or_generate_device_identity,
-    load_or_generate_ipc_token, local_ip_facing_peer, resolve_peer_bulk_addr, verify_ipc_token,
+    QUIC_STREAM_TAG_FILE, QuicPeerSession, authenticate_host_session, load_or_generate_access_code,
+    load_or_generate_device_identity, load_or_generate_ipc_token, local_ip_facing_peer,
+    read_quic_stream_msg, resolve_peer_bulk_addr, verify_ipc_token, write_quic_stream_msg,
 };
 #[cfg(unix)]
 use omnidesk_net::{DEFAULT_UNIX_IPC_SOCKET, FALLBACK_UNIX_IPC_SOCKET};
@@ -2135,9 +2136,11 @@ pub async fn run_host_daemon_with_reload(
                 {
                     let tok = tok_arc.read().clone();
                     let peer_id = session.peer_device_id.clone();
-                    let transport_str = match &session.path {
-                        P2pTransportPath::DirectUdp(_) => "direct_udp",
-                        P2pTransportPath::BlindRelay { .. } => "blind_relay",
+                    let transport_str = match (&session.path, session.is_quic()) {
+                        (P2pTransportPath::DirectUdp(_), true) => "quic_direct_udp",
+                        (P2pTransportPath::DirectUdp(_), false) => "direct_udp",
+                        (P2pTransportPath::BlindRelay { .. }, true) => "quic_blind_relay",
+                        (P2pTransportPath::BlindRelay { .. }, false) => "blind_relay",
                     };
                     let _ = c
                         .report_session_event(
@@ -2151,7 +2154,11 @@ pub async fn run_host_daemon_with_reload(
                 }
 
                 let session_id_str = session.session_id.to_string();
-                let path_desc = format!("{:?}", session.path);
+                let path_desc = if session.is_quic() {
+                    format!("QUIC {:?}", session.path)
+                } else {
+                    format!("{:?}", session.path)
+                };
                 runtime.controllers.write().push(DaemonControllerInfo {
                     session_id: session_id_str.clone(),
                     peer_device_id: session.peer_device_id.clone(),
@@ -2159,7 +2166,9 @@ pub async fn run_host_daemon_with_reload(
                     auth_method: auth_method.to_owned(),
                     width: enc_w,
                     height: enc_h,
-                    rtt_ms: session.handshake_rtt_ms as f64,
+                    rtt_ms: session
+                        .quic_rtt_ms()
+                        .unwrap_or(session.handshake_rtt_ms as f64),
                     connected_at_ms: now_epoch_ms(),
                     privacy_active: false,
                 });
@@ -2174,8 +2183,18 @@ pub async fn run_host_daemon_with_reload(
                     HashMap::new();
                 let (session_out_tx, mut session_out_rx) = mpsc::channel::<SessionMessage>(256);
 
-                let bulk_lane = if let Some((bulk_token, bulk_cipher)) = session.take_bulk_cipher()
-                {
+                let quic_bulk_accept_task = session.quic_peer().map(|quic_peer| {
+                    spawn_quic_bulk_file_acceptor(
+                        quic_peer,
+                        Arc::clone(&runtime),
+                        recv_dir.clone(),
+                        session_id_str.clone(),
+                        session.peer_device_id.clone(),
+                    )
+                });
+                let bulk_lane = if session.is_quic() {
+                    None
+                } else if let Some((bulk_token, bulk_cipher)) = session.take_bulk_cipher() {
                     let hint = match session.path {
                         P2pTransportPath::DirectUdp(addr) => addr,
                         P2pTransportPath::BlindRelay { relay_addr, .. } => relay_addr,
@@ -2192,9 +2211,11 @@ pub async fn run_host_daemon_with_reload(
                     peer = %session.peer_device_id,
                     auth_method = %auth_method,
                     path = ?session.path,
+                    quic = session.is_quic(),
                     live_capture = is_real_capture,
                     capture = format!("{enc_w}x{enc_h}"),
                     bulk_udp_ready = bulk_lane.is_some(),
+                    quic_bulk_streams_ready = quic_bulk_accept_task.is_some(),
                     "Authenticated and established E2EE P2P remote session"
                 );
 
@@ -2244,6 +2265,24 @@ pub async fn run_host_daemon_with_reload(
                                 );
                                 let _ = session.send_message(&SessionMessage::SessionClose).await;
                                 break;
+                            }
+                            if let Some(c) = runtime
+                                .controllers
+                                .write()
+                                .iter_mut()
+                                .find(|c| c.session_id == session_id_str)
+                            {
+                                let live_path = if session.is_quic() {
+                                    format!("QUIC {:?}", session.path)
+                                } else {
+                                    format!("{:?}", session.path)
+                                };
+                                if c.transport_path != live_path {
+                                    c.transport_path = live_path;
+                                }
+                                if let Some(rtt) = session.quic_rtt_ms() {
+                                    c.rtt_ms = rtt;
+                                }
                             }
                             if privacy.poll_watchdog(now_epoch_ms()) {
                                 if let Some(c) = runtime
@@ -3263,6 +3302,9 @@ pub async fn run_host_daemon_with_reload(
                     }
                     let _ = privacy.heartbeat(privacy_session_tag, now_epoch_ms());
                 }
+                if let Some(task) = quic_bulk_accept_task {
+                    task.abort();
+                }
                 {
                     let (sd_tx, sd_rx) = tokio::sync::oneshot::channel();
                     if video_cmd_tx
@@ -3303,9 +3345,11 @@ pub async fn run_host_daemon_with_reload(
                 {
                     let tok = tok_arc.read().clone();
                     let peer_id = session.peer_device_id.clone();
-                    let transport_str = match &session.path {
-                        P2pTransportPath::DirectUdp(_) => "direct_udp",
-                        P2pTransportPath::BlindRelay { .. } => "blind_relay",
+                    let transport_str = match (&session.path, session.is_quic()) {
+                        (P2pTransportPath::DirectUdp(_), true) => "quic_direct_udp",
+                        (P2pTransportPath::DirectUdp(_), false) => "direct_udp",
+                        (P2pTransportPath::BlindRelay { .. }, true) => "quic_blind_relay",
+                        (P2pTransportPath::BlindRelay { .. }, false) => "blind_relay",
                     };
                     let _ = c
                         .report_session_event(
@@ -3323,4 +3367,194 @@ pub async fn run_host_daemon_with_reload(
             }
         }
     }
+}
+
+/// Accepts dedicated QUIC Bulk-Plane bidirectional streams (`b"FILE"`) for concurrent, lock-free
+/// file uploads that run completely in parallel with RT-Plane video, audio, and input datagrams.
+fn spawn_quic_bulk_file_acceptor(
+    quic_peer: QuicPeerSession,
+    runtime: Arc<HostRuntimeState>,
+    recv_dir: PathBuf,
+    session_id_str: String,
+    peer_device_id: String,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Ok((mut send, mut recv)) = quic_peer.accept_bulk_stream().await {
+            let rt = Arc::clone(&runtime);
+            let dir = recv_dir.clone();
+            let sid = session_id_str.clone();
+            let peer = peer_device_id.clone();
+            tokio::spawn(async move {
+                let mut tag = [0u8; 4];
+                if recv.read_exact(&mut tag).await.is_err() || &tag != QUIC_STREAM_TAG_FILE {
+                    return;
+                }
+                let mut active_rx: Option<(String, ResumableReceiver)> = None;
+                while let Ok(Some(msg)) = read_quic_stream_msg(&mut recv).await {
+                    match msg {
+                        SessionMessage::FileTransferOffer {
+                            transfer_id,
+                            relative_path,
+                            total_bytes,
+                            chunk_size,
+                            total_chunks,
+                            mtime_unix,
+                            file_blake3_hex,
+                            compressed,
+                        } => {
+                            if !rt.policy.read().allow_file_transfer {
+                                let _ = write_quic_stream_msg(
+                                    &mut send,
+                                    &SessionMessage::FileTransferComplete {
+                                        transfer_id,
+                                        success: false,
+                                        message: Some(
+                                            "File transfer disabled by host policy".into(),
+                                        ),
+                                    },
+                                )
+                                .await;
+                                let _ = send.finish();
+                                return;
+                            }
+                            let manifest = FileTransferManifest {
+                                transfer_id: transfer_id.clone(),
+                                relative_path: relative_path.clone(),
+                                total_bytes,
+                                chunk_size,
+                                total_chunks,
+                                mtime_unix,
+                                file_blake3_hex,
+                                compressed,
+                            };
+                            match ResumableReceiver::open(&dir, manifest) {
+                                Ok(rx) => {
+                                    active_rx = Some((transfer_id.clone(), rx));
+                                    let mut transfers = rt.transfers.write();
+                                    transfers.insert(
+                                        0,
+                                        DaemonTransferInfo {
+                                            transfer_id,
+                                            session_id: sid.clone(),
+                                            peer_device_id: peer.clone(),
+                                            direction: "upload".to_owned(),
+                                            file_name: relative_path.clone(),
+                                            source_path: "remote".to_owned(),
+                                            target_path: dir
+                                                .join(&relative_path)
+                                                .display()
+                                                .to_string(),
+                                            bytes_total: total_bytes,
+                                            bytes_transferred: 0,
+                                            status: "in_progress".to_owned(),
+                                            started_at_ms: now_epoch_ms(),
+                                        },
+                                    );
+                                    transfers.truncate(64);
+                                }
+                                Err(err) => {
+                                    let _ = write_quic_stream_msg(
+                                        &mut send,
+                                        &SessionMessage::FileTransferComplete {
+                                            transfer_id,
+                                            success: false,
+                                            message: Some(err.to_string()),
+                                        },
+                                    )
+                                    .await;
+                                    let _ = send.finish();
+                                    return;
+                                }
+                            }
+                        }
+                        SessionMessage::FileTransferChunk {
+                            transfer_id,
+                            chunk_index,
+                            uncompressed_len,
+                            chunk_blake3,
+                            compressed,
+                            payload,
+                        } => {
+                            if let Some((ref active_id, ref mut rx)) = active_rx
+                                && active_id == &transfer_id
+                            {
+                                let wire = TransferChunkWire {
+                                    chunk_index,
+                                    uncompressed_len,
+                                    chunk_blake3,
+                                    compressed,
+                                    payload,
+                                };
+                                match rx.write_chunk(&wire) {
+                                    Ok(()) => {
+                                        if let Some(t) = rt
+                                            .transfers
+                                            .write()
+                                            .iter_mut()
+                                            .find(|t| t.transfer_id == transfer_id)
+                                        {
+                                            t.bytes_transferred = t
+                                                .bytes_transferred
+                                                .saturating_add(u64::from(uncompressed_len))
+                                                .min(t.bytes_total);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            transfer_id = %transfer_id,
+                                            error = %err,
+                                            "Failed writing QUIC bulk stream file chunk"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        SessionMessage::FileTransferComplete {
+                            transfer_id,
+                            success,
+                            ..
+                        } => {
+                            if let Some((active_id, rx)) = active_rx.take()
+                                && active_id == transfer_id
+                            {
+                                let (ok, msg) = if success {
+                                    match rx.finalize() {
+                                        Ok(final_path) => {
+                                            (true, Some(final_path.display().to_string()))
+                                        }
+                                        Err(err) => (false, Some(err.to_string())),
+                                    }
+                                } else {
+                                    (false, Some("Upload cancelled by sender".to_owned()))
+                                };
+                                if let Some(t) = rt
+                                    .transfers
+                                    .write()
+                                    .iter_mut()
+                                    .find(|t| t.transfer_id == transfer_id)
+                                {
+                                    t.status = if ok { "completed" } else { "failed" }.to_owned();
+                                    if ok {
+                                        t.bytes_transferred = t.bytes_total;
+                                    }
+                                }
+                                let _ = write_quic_stream_msg(
+                                    &mut send,
+                                    &SessionMessage::FileTransferComplete {
+                                        transfer_id,
+                                        success: ok,
+                                        message: msg,
+                                    },
+                                )
+                                .await;
+                                let _ = send.finish();
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    })
 }

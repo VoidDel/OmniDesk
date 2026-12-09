@@ -39,6 +39,10 @@ use crate::punch::{
     punch_hard_side_birthday, punch_udp_pair, recv_from_compat, send_to_compat,
     should_activate_hard_side, try_into_std_udp_socket,
 };
+use crate::quic_transport::{
+    OmniQuicSocket, QuicDualPlaneRuntime, QuicEphemeralCert, QuicPeerSession,
+    is_rt_datagram_message,
+};
 use crate::scheduler::{ClientProbeSample, NodeScheduler, evaluate_node_cost};
 
 /// Network feature flags passed from `Settings.network` into NAT probing, dual-stack binding,
@@ -1404,6 +1408,7 @@ pub struct EncryptedUdpPeerSession {
     draining_relay: Option<(Arc<UdpSocket>, [u8; 16], Instant)>,
     upgraded_to_direct: bool,
     last_upgrade_duration_ms: Option<u64>,
+    quic: Option<QuicDualPlaneRuntime>,
 }
 
 impl Drop for EncryptedUdpPeerSession {
@@ -1636,6 +1641,7 @@ impl EncryptedUdpPeerSession {
             draining_relay: None,
             upgraded_to_direct: false,
             last_upgrade_duration_ms: None,
+            quic: None,
         };
         let client = Self {
             session_id,
@@ -1663,8 +1669,209 @@ impl EncryptedUdpPeerSession {
             draining_relay: None,
             upgraded_to_direct: false,
             last_upgrade_duration_ms: None,
+            quic: None,
         };
         Ok((host, client))
+    }
+
+    /// Establishes a full native `quinn` QUIC TLS 1.3 Dual-Plane loopback pair (`OmniQuicSocket`
+    /// + pinned BLAKE3 `SignedHello.dtls_fingerprint` + BBR + 0-RTT + RT Datagrams + Bulk Bi-Streams).
+    pub async fn establish_quic_loopback_pair() -> Result<(Self, Self), String> {
+        let (root_sk, root_vk) = generate_identity_keypair();
+        let (host_sk, host_vk) = generate_identity_keypair();
+        let (client_sk, client_vk) = generate_identity_keypair();
+        let host_id = derive_device_id(host_vk.as_bytes());
+        let client_id = derive_device_id(client_vk.as_bytes());
+        let quic_cert = QuicEphemeralCert::generate()?;
+        let fp = quic_cert.fingerprint();
+
+        let cert = issue_host_certificate(&root_sk, &host_id, host_vk.to_bytes(), 1_750_000_000);
+        let (responder, hello) = HostHandshake::begin(&host_sk, cert, Some(fp));
+        let (client_keys, kx_reply) =
+            client_complete_handshake(&root_vk, &host_id, &client_sk, &hello, Some(fp))
+                .map_err(|e| e.to_string())?;
+        let (host_keys, verified_client) =
+            responder.finish(&kx_reply).map_err(|e| e.to_string())?;
+        let peer_id = if verified_client.is_empty() {
+            client_id
+        } else {
+            verified_client
+        };
+
+        let host_sock = Arc::new(bind_dual_stack_udp_socket(true, 0)?);
+        let client_sock = Arc::new(bind_dual_stack_udp_socket(true, 0)?);
+        let host_addr = SocketAddr::from((
+            [127, 0, 0, 1],
+            host_sock.local_addr().map_err(|e| e.to_string())?.port(),
+        ));
+        let client_addr = SocketAddr::from((
+            [127, 0, 0, 1],
+            client_sock.local_addr().map_err(|e| e.to_string())?.port(),
+        ));
+        let session_id = Uuid::new_v4();
+
+        let host_omni = OmniQuicSocket::new(
+            Arc::clone(&host_sock),
+            P2pTransportPath::DirectUdp(client_addr),
+        );
+        let client_omni = OmniQuicSocket::new(
+            Arc::clone(&client_sock),
+            P2pTransportPath::DirectUdp(host_addr),
+        );
+        let (host_quic, client_quic) = tokio::try_join!(
+            QuicDualPlaneRuntime::establish_host(host_omni, &quic_cert, Duration::from_secs(5)),
+            QuicDualPlaneRuntime::establish_client(client_omni, fp, Duration::from_secs(5)),
+        )?;
+
+        let host = Self {
+            session_id,
+            local_device_id: host_id.clone(),
+            peer_device_id: peer_id.clone(),
+            path: P2pTransportPath::DirectUdp(client_addr),
+            handshake_rtt_ms: 0,
+            transcript_hash: host_keys.transcript_hash,
+            bulk_channel_token: host_keys.bulk_channel_token,
+            socket: host_sock,
+            cipher: AeadSessionCipher::new(&host_keys.tx_rt_key, &host_keys.rx_rt_key),
+            bulk_cipher: Some(AeadSessionCipher::new(
+                &host_keys.tx_bulk_key,
+                &host_keys.rx_bulk_key,
+            )),
+            next_msg_id: 1,
+            reassembly: HashMap::new(),
+            sent_cache: SentChunkRing::default(),
+            pending_kx_reply: None,
+            _ws_bridge: None,
+            _port_map_guard: None,
+            upgrade_ping_task: None,
+            hard_upgrade_rx: None,
+            relay_release_ctx: None,
+            draining_relay: None,
+            upgraded_to_direct: false,
+            last_upgrade_duration_ms: None,
+            quic: Some(host_quic),
+        };
+        let client = Self {
+            session_id,
+            local_device_id: peer_id,
+            peer_device_id: host_id,
+            path: P2pTransportPath::DirectUdp(host_addr),
+            handshake_rtt_ms: 0,
+            transcript_hash: client_keys.transcript_hash,
+            bulk_channel_token: client_keys.bulk_channel_token,
+            socket: client_sock,
+            cipher: AeadSessionCipher::new(&client_keys.tx_rt_key, &client_keys.rx_rt_key),
+            bulk_cipher: Some(AeadSessionCipher::new(
+                &client_keys.tx_bulk_key,
+                &client_keys.rx_bulk_key,
+            )),
+            next_msg_id: 1,
+            reassembly: HashMap::new(),
+            sent_cache: SentChunkRing::default(),
+            pending_kx_reply: None,
+            _ws_bridge: None,
+            _port_map_guard: None,
+            upgrade_ping_task: None,
+            hard_upgrade_rx: None,
+            relay_release_ctx: None,
+            draining_relay: None,
+            upgraded_to_direct: false,
+            last_upgrade_duration_ms: None,
+            quic: Some(client_quic),
+        };
+        Ok((host, client))
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_established_quic(
+        session_id: Uuid,
+        local_device_id: String,
+        peer_device_id: String,
+        socket: Arc<UdpSocket>,
+        path: P2pTransportPath,
+        cipher: AeadSessionCipher,
+        handshake_rtt_ms: u64,
+        quic: QuicDualPlaneRuntime,
+    ) -> Self {
+        Self {
+            session_id,
+            local_device_id,
+            peer_device_id,
+            path,
+            handshake_rtt_ms,
+            transcript_hash: [0u8; 32],
+            bulk_channel_token: [0u8; 16],
+            socket,
+            cipher,
+            bulk_cipher: None,
+            next_msg_id: 1,
+            reassembly: HashMap::new(),
+            sent_cache: SentChunkRing::default(),
+            pending_kx_reply: None,
+            _ws_bridge: None,
+            _port_map_guard: None,
+            upgrade_ping_task: None,
+            hard_upgrade_rx: None,
+            relay_release_ctx: None,
+            draining_relay: None,
+            upgraded_to_direct: false,
+            last_upgrade_duration_ms: None,
+            quic: Some(quic),
+        }
+    }
+
+    /// Returns `true` when this session is running on native `quinn` QUIC Dual-Plane transport.
+    pub fn is_quic(&self) -> bool {
+        self.quic.is_some()
+    }
+
+    /// Returns native QUIC smoothed RTT in milliseconds when QUIC transport is active.
+    pub fn quic_rtt_ms(&self) -> Option<f64> {
+        self.quic
+            .as_ref()
+            .map(|q| q.peer.rtt().as_secs_f64() * 1000.0)
+    }
+
+    /// Returns a lock-free cloneable [`QuicPeerSession`] handle for concurrent multi-stream Bulk-Plane
+    /// transfers or zero-lock RT datagram dispatch.
+    pub fn quic_peer(&self) -> Option<QuicPeerSession> {
+        self.quic.as_ref().map(|q| q.peer.clone())
+    }
+
+    /// Opens an independent flow-controlled QUIC bidirectional stream (Bulk-Plane) if QUIC is active.
+    pub async fn open_quic_bulk_stream(
+        &self,
+    ) -> Option<Result<(quinn::SendStream, quinn::RecvStream), String>> {
+        match self.quic.as_ref() {
+            Some(q) => Some(q.open_bulk_stream().await),
+            None => None,
+        }
+    }
+
+    /// Accepts an incoming independent QUIC bidirectional stream (Bulk-Plane) if QUIC is active.
+    pub async fn accept_quic_bulk_stream(
+        &self,
+    ) -> Option<Result<(quinn::SendStream, quinn::RecvStream), String>> {
+        match self.quic.as_ref() {
+            Some(q) => Some(q.accept_bulk_stream().await),
+            None => None,
+        }
+    }
+
+    /// Performs zero-drop QUIC network roaming onto a fresh OS UDP socket (e.g., Wi-Fi -> 5G)
+    /// using `rebind_abstract` while keeping the active QUIC session alive.
+    pub fn migrate_quic_network_socket(&mut self, enable_ipv6: bool) -> Result<SocketAddr, String> {
+        let Some(ref mut quic) = self.quic else {
+            return Err("session is not running over QUIC".to_owned());
+        };
+        let new_udp = Arc::new(bind_dual_stack_udp_socket(enable_ipv6, 0)?);
+        let bound = new_udp.local_addr().map_err(|e| e.to_string())?;
+        let new_omni = OmniQuicSocket::new(Arc::clone(&new_udp), self.path.clone());
+        quic.endpoint.migrate_abstract_socket(new_omni.clone())?;
+        quic.omni_socket = new_omni;
+        self.socket = new_udp;
+        Ok(bound)
     }
 
     /// Attaches an optional `LocalWsUdpBridge` so the TCP/WS tunnel stays alive for the session's lifetime.
@@ -1711,6 +1918,10 @@ impl EncryptedUdpPeerSession {
             prev.abort();
         }
         self.relay_release_ctx = Some((cfg.server_addr, cfg.relay_session_tag));
+
+        if let Some(ref mut quic) = self.quic {
+            quic.direct_hit_rx = Some(quic.omni_socket.arm_direct_upgrade_watcher(self.session_id));
+        }
 
         if should_activate_hard_side(cfg.my_nat_mapping, cfg.peer_profile.mapping) {
             let easy_targets =
@@ -1792,6 +2003,11 @@ impl EncryptedUdpPeerSession {
             P2pTransportPath::BlindRelay { session_tag, .. } => Some(session_tag),
             P2pTransportPath::DirectUdp(_) => None,
         };
+        if let Some(ref mut quic) = self.quic {
+            quic.direct_hit_rx = None;
+            quic.omni_socket
+                .swap_route(new_socket.clone(), P2pTransportPath::DirectUdp(direct_peer));
+        }
         if let Some(sock) = new_socket {
             self.socket = sock;
         }
@@ -1836,6 +2052,16 @@ impl EncryptedUdpPeerSession {
         if let Some(hit) = ready {
             self.complete_direct_upgrade(Some(hit.socket), hit.peer_addr)
                 .await;
+        }
+        let quic_direct_hit = if let Some(ref mut quic) = self.quic
+            && let Some(ref mut rx) = quic.direct_hit_rx
+        {
+            rx.try_recv().ok()
+        } else {
+            None
+        };
+        if let Some(hit) = quic_direct_hit {
+            self.complete_direct_upgrade(None, hit.peer_addr).await;
         }
         if let Some((_, _, since)) = &self.draining_relay
             && since.elapsed() >= RELAY_DRAIN_GRACE
@@ -1890,6 +2116,11 @@ impl EncryptedUdpPeerSession {
 
     async fn send_encrypted_plain_packet(&mut self, plain: &[u8]) -> Result<usize, String> {
         self.poll_pending_hard_upgrade().await;
+        if let Some(ref quic) = self.quic {
+            quic.peer
+                .send_raw_datagram(bytes::Bytes::copy_from_slice(plain))?;
+            return Ok(plain.len());
+        }
         let sealed = self.cipher.seal_packet(plain).map_err(|e| e.to_string())?;
         match self.path {
             P2pTransportPath::DirectUdp(peer_addr) => {
@@ -2017,11 +2248,24 @@ impl EncryptedUdpPeerSession {
     }
 
     pub async fn send_message(&mut self, msg: &SessionMessage) -> Result<usize, String> {
+        self.poll_pending_hard_upgrade().await;
+        if let Some(ref quic) = self.quic
+            && !is_rt_datagram_message(msg)
+        {
+            // Bulk-Plane / Control / Auth / File / PTY / RDP Tunnel -> reliable ordered QUIC stream!
+            return quic.send_reliable_message(msg).await;
+        }
+
         let framed = encode_frame(msg).map_err(|e| e.to_string())?;
         let msg_id = self.next_msg_id;
         self.next_msg_id = self.next_msg_id.wrapping_add(1);
 
-        let max_chunk = if self.is_ws_bridged() {
+        let max_chunk = if let Some(ref quic) = self.quic {
+            quic.peer
+                .max_datagram_size()
+                .saturating_sub(8)
+                .clamp(512, MAX_UDP_CHUNK_PAYLOAD)
+        } else if self.is_ws_bridged() {
             WS_BRIDGE_CHUNK_PAYLOAD
         } else {
             MAX_UDP_CHUNK_PAYLOAD
@@ -2047,8 +2291,7 @@ impl EncryptedUdpPeerSession {
         }
 
         // Token-bucket pacing on raw UDP multi-chunk frames (>12 chunks) so WAN routers do not
-        // drop 100-400 packet I-frame micro-bursts. Sleeps instead of spinning; if the OS timer
-        // oversleeps, the bucket refills and the next burst catches up, keeping throughput.
+        // drop 100-400 packet I-frame micro-bursts.
         let pace_rate = if total_chunks > 12 && !self.is_ws_bridged() {
             match self.path {
                 P2pTransportPath::DirectUdp(_) => Some(PACE_DIRECT_CHUNKS_PER_MS),
@@ -2087,7 +2330,250 @@ impl EncryptedUdpPeerSession {
         Ok(total_wire_bytes)
     }
 
+    async fn process_rt_plain_datagram(
+        &mut self,
+        plain: &[u8],
+    ) -> Result<Option<SessionMessage>, String> {
+        if plain.len() < 8 {
+            return Ok(None);
+        }
+        let msg_id = u32::from_be_bytes([plain[0], plain[1], plain[2], plain[3]]);
+        let raw_chunk_u16 = u16::from_be_bytes([plain[4], plain[5]]);
+        let chunk_idx = usize::from(raw_chunk_u16);
+        let total_chunks = u16::from_be_bytes([plain[6], plain[7]]);
+        let chunk_data = &plain[8..];
+
+        if total_chunks <= 1 {
+            let (msg, _) = decode_frame::<SessionMessage>(chunk_data).map_err(|e| e.to_string())?;
+            return Ok(Some(msg));
+        }
+        if raw_chunk_u16 == NACK_CHUNK_IDX {
+            self.handle_incoming_nack(msg_id, chunk_data).await;
+            return Ok(None);
+        }
+        let is_ws = self.is_ws_bridged();
+        let mut immediate_nack: Option<Vec<u16>> = None;
+        if chunk_idx >= usize::from(total_chunks) {
+            let groups = fec_group_count(usize::from(total_chunks));
+            let group = chunk_idx - usize::from(total_chunks);
+            if group >= groups {
+                return Ok(None);
+            }
+            if self.reassembly.len() > 256 {
+                self.reassembly
+                    .retain(|&id, _| msg_id.wrapping_sub(id) < 128);
+            }
+            let entry = self
+                .reassembly
+                .entry(msg_id)
+                .or_insert_with(|| FragmentEntry::new(usize::from(total_chunks), groups));
+            entry.highest_wire_idx = entry.highest_wire_idx.max(chunk_idx);
+            entry.last_rx_at = Instant::now();
+            if entry.parity.len() != groups || entry.parity[group].is_some() {
+                return Ok(None);
+            }
+            entry.parity[group] = Some(chunk_data.to_vec());
+            if fec_try_recover(&mut entry.slots, &entry.parity, group).is_some() {
+                entry.got += 1;
+            }
+            if !is_ws
+                && entry.got < total_chunks
+                && entry.nack_rounds < NACK_MAX_ROUNDS_PER_MSG
+                && entry
+                    .last_nack_at
+                    .is_none_or(|t| t.elapsed() >= NACK_MIN_INTERVAL)
+            {
+                let cands = Self::collect_gap_nack_candidates(entry, total_chunks);
+                if !cands.is_empty() {
+                    entry.last_nack_at = Some(Instant::now());
+                    entry.nack_rounds += 1;
+                    immediate_nack = Some(cands);
+                }
+            }
+        } else {
+            if self.reassembly.len() > 256 {
+                self.reassembly
+                    .retain(|&id, _| msg_id.wrapping_sub(id) < 128);
+            }
+            let groups = fec_group_count(usize::from(total_chunks));
+            let entry = self
+                .reassembly
+                .entry(msg_id)
+                .or_insert_with(|| FragmentEntry::new(usize::from(total_chunks), groups));
+            entry.highest_wire_idx = entry.highest_wire_idx.max(chunk_idx);
+            entry.last_rx_at = Instant::now();
+            if entry.slots.len() != usize::from(total_chunks) || entry.slots[chunk_idx].is_some() {
+                return Ok(None);
+            }
+            entry.slots[chunk_idx] = Some(chunk_data.to_vec());
+            entry.got += 1;
+            if groups > 0
+                && fec_try_recover(&mut entry.slots, &entry.parity, chunk_idx % groups).is_some()
+            {
+                entry.got += 1;
+            }
+            if !is_ws
+                && entry.got < total_chunks
+                && entry.nack_rounds < NACK_MAX_ROUNDS_PER_MSG
+                && entry
+                    .last_nack_at
+                    .is_none_or(|t| t.elapsed() >= NACK_MIN_INTERVAL)
+            {
+                let cands = Self::collect_gap_nack_candidates(entry, total_chunks);
+                if !cands.is_empty() {
+                    entry.last_nack_at = Some(Instant::now());
+                    entry.nack_rounds += 1;
+                    immediate_nack = Some(cands);
+                }
+            }
+        }
+        if let Some(missing) = immediate_nack {
+            let _ = self
+                .send_selective_nack(msg_id, total_chunks, &missing)
+                .await;
+        }
+        if self
+            .reassembly
+            .get(&msg_id)
+            .is_some_and(|e| e.got == total_chunks)
+            && let Some(entry) = self.reassembly.remove(&msg_id)
+        {
+            let mut assembled = Vec::new();
+            for part in entry.slots.into_iter().flatten() {
+                assembled.extend_from_slice(&part);
+            }
+            let (msg, _) = decode_frame::<SessionMessage>(&assembled).map_err(|e| e.to_string())?;
+            return Ok(Some(msg));
+        }
+        Ok(None)
+    }
+
+    async fn sweep_tail_stall_nacks(&mut self) {
+        if self.is_ws_bridged() {
+            return;
+        }
+        let now = Instant::now();
+        let mut pending_nacks: Vec<(u32, u16, Vec<u16>)> = Vec::new();
+        for (&mid, entry) in &mut self.reassembly {
+            let total = entry.slots.len() as u16;
+            if total >= 2
+                && entry.got < total
+                && entry.nack_rounds < NACK_MAX_ROUNDS_PER_MSG
+                && now.saturating_duration_since(entry.last_rx_at) >= NACK_TAIL_STALL
+                && entry
+                    .last_nack_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= NACK_MIN_INTERVAL)
+            {
+                let missing: Vec<u16> = entry
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| s.is_none().then_some(i as u16))
+                    .take(NACK_MAX_INDICES_PER_PKT)
+                    .collect();
+                if !missing.is_empty() {
+                    entry.last_nack_at = Some(now);
+                    entry.nack_rounds += 1;
+                    pending_nacks.push((mid, total, missing));
+                }
+            }
+        }
+        for (mid, total, missing) in pending_nacks {
+            let _ = self.send_selective_nack(mid, total, &missing).await;
+        }
+    }
+
+    async fn recv_message_quic(&mut self, timeout: Duration) -> Result<SessionMessage, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.poll_pending_hard_upgrade().await;
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err("timed out waiting for encrypted peer message".into());
+            }
+            let wait_slice = if !self.is_ws_bridged() && !self.reassembly.is_empty() {
+                rem.min(NACK_TAIL_STALL)
+            } else {
+                rem
+            };
+
+            enum QuicEvent {
+                HardHit(Option<HardSidePunchHit>),
+                DirectHit(Option<crate::quic_transport::OmniQuicDirectHit>),
+                Datagram(Result<bytes::Bytes, String>),
+                Control(Result<SessionMessage, String>),
+                TimeoutSlice,
+            }
+
+            let ev = {
+                let quic = self.quic.as_mut().expect("quic runtime present");
+                let peer = quic.peer.clone();
+                let direct_hit_rx = &mut quic.direct_hit_rx;
+                let control_rx = &mut quic.control_rx;
+                let sleep_fut = tokio::time::sleep(wait_slice);
+                tokio::pin!(sleep_fut);
+                let hard_rx = &mut self.hard_upgrade_rx;
+                tokio::select! {
+                    biased;
+                    hard_res = async {
+                        match hard_rx {
+                            Some(rx) => rx.await.ok(),
+                            None => std::future::pending().await,
+                        }
+                    } => QuicEvent::HardHit(hard_res),
+                    direct_res = async {
+                        match direct_hit_rx.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => QuicEvent::DirectHit(direct_res),
+                    dgram_res = peer.recv_raw_datagram() => QuicEvent::Datagram(dgram_res),
+                    ctrl_res = async {
+                        control_rx
+                            .recv()
+                            .await
+                            .ok_or_else(|| "QUIC control stream closed".to_owned())?
+                    } => QuicEvent::Control(ctrl_res),
+                    _ = &mut sleep_fut => QuicEvent::TimeoutSlice,
+                }
+            };
+
+            match ev {
+                QuicEvent::HardHit(hit_opt) => {
+                    self.hard_upgrade_rx = None;
+                    if let Some(hit) = hit_opt {
+                        self.complete_direct_upgrade(Some(hit.socket), hit.peer_addr)
+                            .await;
+                    }
+                }
+                QuicEvent::DirectHit(hit_opt) => {
+                    if let Some(hit) = hit_opt {
+                        self.complete_direct_upgrade(None, hit.peer_addr).await;
+                    } else if let Some(ref mut quic) = self.quic {
+                        quic.direct_hit_rx = None;
+                    }
+                }
+                QuicEvent::Datagram(Ok(raw)) => {
+                    if let Some(msg) = self.process_rt_plain_datagram(&raw).await? {
+                        return Ok(msg);
+                    }
+                }
+                QuicEvent::Datagram(Err(err)) => return Err(err),
+                QuicEvent::Control(res) => return res,
+                QuicEvent::TimeoutSlice => {
+                    if Instant::now() >= deadline {
+                        return Err("timed out waiting for encrypted peer message".to_owned());
+                    }
+                    self.sweep_tail_stall_nacks().await;
+                }
+            }
+        }
+    }
+
     pub async fn recv_message(&mut self, timeout: Duration) -> Result<SessionMessage, String> {
+        if self.quic.is_some() {
+            return self.recv_message_quic(timeout).await;
+        }
         let mut buf = vec![0u8; 65_536];
         let deadline = Instant::now() + timeout;
         loop {
@@ -3083,19 +3569,37 @@ async fn connect_to_remote_host_inner(
         }
         Err(err) => return Err(err),
     };
+    let host_quic_fp = match &hello {
+        SessionMessage::SignedHello {
+            dtls_fingerprint, ..
+        } => *dtls_fingerprint,
+        _ => None,
+    };
     let (client_keys, kx_reply) = client_complete_handshake_with_identity(
         Some(&server_vk),
         target_device_id,
         client_sk,
         &hello,
-        None,
+        host_quic_fp,
     )
     .map_err(|e| format!("E2EE handshake verification failed: {e}"))?;
     send_framed_on_path(&socket, &path, &kx_reply).await?;
-    // Send a quick redundant copy of `ClientKeyExchange` after 25ms to survive single-packet UDP loss
+    // Send a quick redundant copy of `ClientKeyExchange` after 20ms to survive single-packet UDP loss
     // across cross-border links, and retain it in `pending_kx_reply` for automatic retransmission on duplicate `SignedHello`.
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
     let _ = send_framed_on_path(&socket, &path, &kx_reply).await;
+
+    // Upgrade to native `quinn` QUIC Dual-Plane transport whenever host advertised a signed TLS 1.3
+    // BLAKE3 certificate fingerprint (`SignedHello.dtls_fingerprint = Some(fp)`).
+    let quic_runtime = if let Some(fp) = host_quic_fp {
+        let omni_sock = OmniQuicSocket::new(Arc::clone(&socket), path.clone());
+        let rt = QuicDualPlaneRuntime::establish_client(omni_sock, fp, Duration::from_secs(5))
+            .await
+            .map_err(|e| format!("QUIC Dual-Plane handshake failed: {e}"))?;
+        Some(rt)
+    } else {
+        None
+    };
 
     let handshake_rtt_ms = punch_start.elapsed().as_millis() as u64;
     let keep_ws_bridge = if matches!(path, P2pTransportPath::DirectUdp(_)) {
@@ -3124,7 +3628,11 @@ async fn connect_to_remote_host_inner(
         next_msg_id: 1,
         reassembly: HashMap::new(),
         sent_cache: SentChunkRing::default(),
-        pending_kx_reply: Some(kx_reply),
+        pending_kx_reply: if quic_runtime.is_some() {
+            None
+        } else {
+            Some(kx_reply)
+        },
         _ws_bridge: keep_ws_bridge,
         _port_map_guard: None,
         upgrade_ping_task: None,
@@ -3133,6 +3641,7 @@ async fn connect_to_remote_host_inner(
         draining_relay: None,
         upgraded_to_direct: false,
         last_upgrade_duration_ms: None,
+        quic: quic_runtime,
     };
     if effective_mode == ConnectionMode::Auto
         && let Some(relay_session_tag) = relay_tag_opt
@@ -3891,11 +4400,16 @@ async fn accept_incoming_p2p_session_with_options(
         }
     };
 
-    // Host initiates E2EE SignedHello and waits for ClientKeyExchange.
-    // Retransmit for 8s (controller listens up to 6s, and may start late). If the
-    // controller abandons a one-sided direct punch, PeerRelayReady arrives here and
-    // the same SignedHello moves onto the relay instead of dying on the direct path.
-    let (responder, hello) = HostHandshake::begin(host_sk, host_cert, None);
+    // Host initiates E2EE SignedHello embedding an ephemeral QUIC TLS 1.3 BLAKE3 certificate
+    // fingerprint (`dtls_fingerprint = Some(fp)`) signed by the host Ed25519 key.
+    let quic_cert = QuicEphemeralCert::generate()?;
+    let (responder, hello) =
+        HostHandshake::begin(host_sk, host_cert, Some(quic_cert.fingerprint()));
+    let likely_browser_ws_client = requested_mode == ConnectionMode::PeerRelay
+        && controller_profile.public_v4.is_none()
+        && controller_profile.public_v6.is_none()
+        && controller_profile.upnp_mapped_v4.is_none()
+        && controller_profile.lan_addrs.is_empty();
     let hello_deadline = Instant::now() + Duration::from_secs(8);
     loop {
         if Instant::now() >= hello_deadline {
@@ -3916,6 +4430,30 @@ async fn accept_incoming_p2p_session_with_options(
                 let relay_tag_opt = match path {
                     P2pTransportPath::BlindRelay { session_tag, .. } => Some(session_tag),
                     P2pTransportPath::DirectUdp(_) => None,
+                };
+                // Establish native `quinn` QUIC Dual-Plane transport over `OmniQuicSocket`.
+                // Browser WebSocket clients (empty NatProfile + PeerRelay) do not speak raw UDP QUIC
+                // and transparently fall back after a brief 350ms peek without breaking web control.
+                let omni_sock = OmniQuicSocket::new(Arc::clone(&socket), path.clone());
+                let quic_wait = if likely_browser_ws_client {
+                    Duration::from_millis(350)
+                } else {
+                    Duration::from_secs(4)
+                };
+                let quic_runtime = match QuicDualPlaneRuntime::establish_host(
+                    omni_sock, &quic_cert, quic_wait,
+                )
+                .await
+                {
+                    Ok(rt) => Some(rt),
+                    Err(err) if likely_browser_ws_client => {
+                        tracing::debug!(
+                            error = %err,
+                            "Peer did not initiate QUIC (browser/legacy client); continuing on AEAD-UDP session"
+                        );
+                        None
+                    }
+                    Err(err) => return Err(format!("QUIC host handshake failed: {err}")),
                 };
                 let mut session = EncryptedUdpPeerSession {
                     session_id,
@@ -3947,6 +4485,7 @@ async fn accept_incoming_p2p_session_with_options(
                     draining_relay: None,
                     upgraded_to_direct: false,
                     last_upgrade_duration_ms: None,
+                    quic: quic_runtime,
                 };
                 if requested_mode == ConnectionMode::Auto
                     && let Some(relay_session_tag) = relay_tag_opt
@@ -4889,6 +5428,7 @@ mod auth_tests {
             draining_relay: None,
             upgraded_to_direct: false,
             last_upgrade_duration_ms: None,
+            quic: None,
         };
         let mut client = EncryptedUdpPeerSession {
             session_id: host.session_id,
@@ -4913,6 +5453,7 @@ mod auth_tests {
             draining_relay: None,
             upgraded_to_direct: false,
             last_upgrade_duration_ms: None,
+            quic: None,
         };
 
         // Inject an unauthenticated stray packet (matching DIRECT_E2EE_MAGIC) before valid video chunks.
@@ -4997,6 +5538,7 @@ mod auth_tests {
             draining_relay: None,
             upgraded_to_direct: false,
             last_upgrade_duration_ms: None,
+            quic: None,
         };
         let client = EncryptedUdpPeerSession {
             session_id: sid,
@@ -5021,6 +5563,7 @@ mod auth_tests {
             draining_relay: None,
             upgraded_to_direct: false,
             last_upgrade_duration_ms: None,
+            quic: None,
         };
         (host, client)
     }
@@ -5631,6 +6174,361 @@ mod fec_tests {
         let released_tag = tokio::time::timeout(Duration::from_secs(1), release_rx)
             .await
             .expect("server must receive PeerRelayRelease")
+            .unwrap();
+        assert_eq!(released_tag, session_tag);
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn quic_loopback_session_delivers_rt_video_with_fec_and_concurrent_bulk_streams() {
+        let (mut host, mut client) = EncryptedUdpPeerSession::establish_quic_loopback_pair()
+            .await
+            .expect("QUIC loopback pair");
+        assert!(host.is_quic());
+        assert!(client.is_quic());
+        assert!(host.quic_rtt_ms().is_some());
+        assert!(client.quic_rtt_ms().is_some());
+
+        let host_qp = host.quic_peer().expect("host quic peer");
+        let client_qp = client.quic_peer().expect("client quic peer");
+
+        // Concurrent Bulk-Plane Bi-Stream (128 KiB framed file transfer) while RT Video + Control run!
+        let bulk_host = tokio::spawn(async move {
+            let (mut send, mut recv) = host_qp.accept_bulk_stream().await.expect("accept bulk");
+            let mut tag = [0u8; 4];
+            recv.read_exact(&mut tag).await.expect("tag");
+            assert_eq!(&tag, crate::quic_transport::QUIC_STREAM_TAG_FILE);
+            let msg = crate::quic_transport::read_quic_stream_msg(&mut recv)
+                .await
+                .expect("read bulk msg")
+                .expect("some bulk msg");
+            match msg {
+                SessionMessage::FileTransferChunk {
+                    transfer_id,
+                    payload,
+                    ..
+                } => {
+                    assert_eq!(transfer_id, "quic-bulk-1");
+                    assert_eq!(payload.len(), 128 * 1024);
+                    crate::quic_transport::write_quic_stream_msg(
+                        &mut send,
+                        &SessionMessage::FileTransferComplete {
+                            transfer_id,
+                            success: true,
+                            message: Some("saved-via-quic-stream".into()),
+                        },
+                    )
+                    .await
+                    .expect("write ack");
+                    send.finish().expect("finish");
+                }
+                other => panic!("unexpected bulk msg: {other:?}"),
+            }
+        });
+
+        let bulk_client = tokio::spawn(async move {
+            let (mut send, mut recv) = client_qp.open_bulk_stream().await.expect("open bulk");
+            send.write_all(crate::quic_transport::QUIC_STREAM_TAG_FILE)
+                .await
+                .expect("write tag");
+            crate::quic_transport::write_quic_stream_msg(
+                &mut send,
+                &SessionMessage::FileTransferChunk {
+                    transfer_id: "quic-bulk-1".into(),
+                    chunk_index: 0,
+                    uncompressed_len: 128 * 1024,
+                    chunk_blake3: [0x11; 32],
+                    compressed: false,
+                    payload: vec![0xCD; 128 * 1024],
+                },
+            )
+            .await
+            .expect("write chunk");
+            send.finish().expect("finish");
+            let ack = crate::quic_transport::read_quic_stream_msg(&mut recv)
+                .await
+                .expect("read ack")
+                .expect("some ack");
+            assert!(matches!(
+                ack,
+                SessionMessage::FileTransferComplete {
+                    success: true,
+                    message: Some(ref m),
+                    ..
+                } if m == "saved-via-quic-stream"
+            ));
+        });
+
+        // Send a 120 KiB multi-chunk VideoFrame (RT-Plane QUIC datagrams + 10% XOR FEC) + reliable control!
+        let large_frame = SessionMessage::VideoFrame {
+            seq: 42,
+            pts_us: 123_456,
+            display_id: 0,
+            width: 1920,
+            height: 1080,
+            codec: omnidesk_proto::CodecFormat::H264,
+            chroma: omnidesk_proto::ChromaSubsampling::Yuv420,
+            keyframe: true,
+            tiles: Vec::new(),
+            bitstream: vec![0x5A; 120 * 1024],
+        };
+        host.send_message(&large_frame).await.expect("send video");
+        host.send_message(&SessionMessage::ClipboardText {
+            text: "quic-reliable-ctrl".into(),
+        })
+        .await
+        .expect("send ctrl");
+
+        let mut got_video = false;
+        let mut got_ctrl = false;
+        for _ in 0..4 {
+            if got_video && got_ctrl {
+                break;
+            }
+            match client
+                .recv_message(Duration::from_secs(3))
+                .await
+                .expect("recv")
+            {
+                SessionMessage::VideoFrame { seq, bitstream, .. } => {
+                    assert_eq!(seq, 42);
+                    assert_eq!(bitstream.len(), 120 * 1024);
+                    got_video = true;
+                }
+                SessionMessage::ClipboardText { text } => {
+                    assert_eq!(text, "quic-reliable-ctrl");
+                    got_ctrl = true;
+                }
+                other => panic!("unexpected msg: {other:?}"),
+            }
+        }
+        assert!(got_video && got_ctrl);
+
+        bulk_host.await.expect("bulk host");
+        bulk_client.await.expect("bulk client");
+
+        // Test live 0-RTT QUIC network socket roaming (Wi-Fi -> 5G simulation)
+        let migrated_addr = client
+            .migrate_quic_network_socket(true)
+            .expect("migrate quic socket");
+        assert_ne!(migrated_addr.port(), 0);
+        client
+            .send_message(&SessionMessage::ClipboardText {
+                text: "after-roam".into(),
+            })
+            .await
+            .expect("send after roam");
+        let roamed = host
+            .recv_message(Duration::from_secs(3))
+            .await
+            .expect("recv roam");
+        assert_eq!(
+            roamed,
+            SessionMessage::ClipboardText {
+                text: "after-roam".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn quic_session_upgrades_from_blind_relay_to_direct_udp_under_50ms_and_releases_slot() {
+        let session_tag = [0x8Cu8; 16];
+        let relay_srv = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let relay_addr = relay_srv.local_addr().unwrap();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<[u8; 16]>();
+        let srv_sock = Arc::clone(&relay_srv);
+        let srv_task = tokio::spawn(async move {
+            let mut release_tx = Some(release_tx);
+            let mut leg_a: Option<SocketAddr> = None;
+            let mut leg_b: Option<SocketAddr> = None;
+            let mut buf = vec![0u8; 65_536];
+            loop {
+                let Ok((n, src)) = srv_sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let raw = &buf[..n];
+                if raw.first() == Some(&PEER_RELAY_MAGIC)
+                    && let Ok((tag, _)) = decode_blind_relay_packet(raw)
+                    && tag == session_tag
+                {
+                    if leg_a.is_none() || leg_a == Some(src) {
+                        leg_a = Some(src);
+                        if let Some(b) = leg_b {
+                            let _ = srv_sock.send_to(raw, b).await;
+                        }
+                    } else if leg_b.is_none() || leg_b == Some(src) {
+                        leg_b = Some(src);
+                        if let Some(a) = leg_a {
+                            let _ = srv_sock.send_to(raw, a).await;
+                        }
+                    }
+                    continue;
+                }
+                if let Ok((
+                    SignalEnvelope::PeerRelayRelease {
+                        session_tag: rel_tag,
+                        ..
+                    },
+                    _,
+                )) = decode_frame::<SignalEnvelope>(raw)
+                    && let Some(tx) = release_tx.take()
+                {
+                    let _ = tx.send(rel_tag);
+                }
+            }
+        });
+
+        let host_sock = Arc::new(bind_dual_stack_udp_socket(true, 0).expect("host sock"));
+        let client_sock = Arc::new(bind_dual_stack_udp_socket(true, 0).expect("client sock"));
+        let host_direct_addr =
+            SocketAddr::from(([127, 0, 0, 1], host_sock.local_addr().unwrap().port()));
+        let client_direct_addr =
+            SocketAddr::from(([127, 0, 0, 1], client_sock.local_addr().unwrap().port()));
+
+        // Prime both relay legs
+        let prime = encode_blind_relay_packet(&session_tag, b"prime");
+        send_to_compat(&host_sock, &prime, relay_addr)
+            .await
+            .unwrap();
+        send_to_compat(&client_sock, &prime, relay_addr)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let relay_path = P2pTransportPath::BlindRelay {
+            relay_addr,
+            session_tag,
+        };
+        let cert = QuicEphemeralCert::generate().expect("cert");
+        let fp = cert.fingerprint();
+        let host_omni = OmniQuicSocket::new(Arc::clone(&host_sock), relay_path.clone());
+        let client_omni = OmniQuicSocket::new(Arc::clone(&client_sock), relay_path.clone());
+
+        let host_rt_task = tokio::spawn({
+            let omni = host_omni.clone();
+            async move {
+                QuicDualPlaneRuntime::establish_host(omni, &cert, Duration::from_secs(5)).await
+            }
+        });
+        let client_rt =
+            QuicDualPlaneRuntime::establish_client(client_omni.clone(), fp, Duration::from_secs(5))
+                .await
+                .expect("client QUIC over BlindRelay");
+        let host_rt = host_rt_task
+            .await
+            .expect("host join")
+            .expect("host QUIC over BlindRelay");
+
+        let sid = Uuid::new_v4();
+        let key = [0x42u8; 32];
+        let mut host = EncryptedUdpPeerSession::from_established_quic(
+            sid,
+            "host-quic".into(),
+            "client-quic".into(),
+            Arc::clone(&host_sock),
+            relay_path.clone(),
+            AeadSessionCipher::new(&key, &key),
+            1,
+            host_rt,
+        );
+        let mut client = EncryptedUdpPeerSession::from_established_quic(
+            sid,
+            "client-quic".into(),
+            "host-quic".into(),
+            Arc::clone(&client_sock),
+            relay_path,
+            AeadSessionCipher::new(&key, &key),
+            1,
+            client_rt,
+        );
+        host.relay_release_ctx = Some((relay_addr, session_tag));
+        client.relay_release_ctx = Some((relay_addr, session_tag));
+
+        // Arm direct upgrade watchers on both OmniQuicSockets
+        if let Some(ref mut q) = host.quic {
+            q.direct_hit_rx = Some(q.omni_socket.arm_direct_upgrade_watcher(sid));
+        }
+        if let Some(ref mut q) = client.quic {
+            q.direct_hit_rx = Some(q.omni_socket.arm_direct_upgrade_watcher(sid));
+        }
+
+        // 1. Exchange message over QUIC BlindRelay first
+        host.send_message(&SessionMessage::ClipboardText {
+            text: "quic-via-relay".into(),
+        })
+        .await
+        .unwrap();
+        let m1 = client.recv_message(Duration::from_secs(2)).await.unwrap();
+        assert_eq!(
+            m1,
+            SessionMessage::ClipboardText {
+                text: "quic-via-relay".into()
+            }
+        );
+
+        // 2. Fire direct Disco Ping from client -> host to trigger live < 50ms QUIC path cutover!
+        let ping = encode_frame(&DiscoPacket::Ping {
+            tx_id: [0x77; 12],
+            session_id: sid,
+            sender_device_id: "client-quic".into(),
+            sent_at_us: 2_000,
+        })
+        .unwrap();
+        send_to_compat(&client_sock, &ping, host_direct_addr)
+            .await
+            .unwrap();
+
+        let host_task = tokio::spawn(async move {
+            let msg = host.recv_message(Duration::from_secs(3)).await.unwrap();
+            assert_eq!(
+                msg,
+                SessionMessage::ClipboardText {
+                    text: "quic-after-direct-upgrade".into()
+                }
+            );
+            assert!(matches!(host.path, P2pTransportPath::DirectUdp(_)));
+            assert!(host.is_upgraded_to_direct());
+            assert!(host.last_upgrade_duration_ms().unwrap_or(999) < 50);
+            host.send_message(&SessionMessage::ClipboardText {
+                text: "quic-host-direct-ack".into(),
+            })
+            .await
+            .unwrap();
+            host
+        });
+
+        // Client pumps recv briefly so OmniQuicSocket catches host's direct Disco Pong and swaps route!
+        let _ = client.recv_message(Duration::from_millis(120)).await;
+        assert!(
+            matches!(client.path, P2pTransportPath::DirectUdp(addr) if addr.port() == host_direct_addr.port()),
+            "client QUIC should upgrade to DirectUdp, got {:?}",
+            client.path
+        );
+        assert!(client.is_upgraded_to_direct());
+        assert!(client.last_upgrade_duration_ms().unwrap_or(999) < 50);
+
+        client
+            .send_message(&SessionMessage::ClipboardText {
+                text: "quic-after-direct-upgrade".into(),
+            })
+            .await
+            .unwrap();
+        let ack = client.recv_message(Duration::from_secs(3)).await.unwrap();
+        assert_eq!(
+            ack,
+            SessionMessage::ClipboardText {
+                text: "quic-host-direct-ack".into()
+            }
+        );
+
+        let host_done = host_task.await.unwrap();
+        assert!(
+            matches!(host_done.path, P2pTransportPath::DirectUdp(addr) if addr.port() == client_direct_addr.port())
+        );
+
+        let released_tag = tokio::time::timeout(Duration::from_secs(1), release_rx)
+            .await
+            .expect("server must receive PeerRelayRelease after QUIC upgrade")
             .unwrap();
         assert_eq!(released_tag, session_tag);
         srv_task.abort();

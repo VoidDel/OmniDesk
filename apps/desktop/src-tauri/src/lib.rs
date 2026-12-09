@@ -24,8 +24,9 @@ use omnidesk_media::{
 use omnidesk_net::{
     BulkBurstPacer, BulkUdpLane, BulkUdpRouteKind, ConsoleNetClient, DaemonIpcRequest,
     DaemonIpcResponse, EncryptedUdpPeerSession, NodeScheduler, P2pTransportPath,
-    authenticate_client_session, load_or_generate_access_code, load_or_generate_device_identity,
-    local_ip_facing_peer, plan_dual_plane_routes, resolve_peer_bulk_addr, send_daemon_ipc_request,
+    QUIC_STREAM_TAG_FILE, authenticate_client_session, load_or_generate_access_code,
+    load_or_generate_device_identity, local_ip_facing_peer, plan_dual_plane_routes,
+    read_quic_stream_msg, resolve_peer_bulk_addr, send_daemon_ipc_request, write_quic_stream_msg,
 };
 use omnidesk_privacy::{PrivacyManager, PrivacyState};
 use omnidesk_proto::{
@@ -1585,10 +1586,13 @@ async fn establish_remote_session_internal(
         Err(auth_err) => return Err(auth_err),
     };
     if let Some(tok) = audit_token {
-        let transport_str = match (&p2p.path, p2p.is_ws_bridged()) {
-            (P2pTransportPath::DirectUdp(_), _) => "direct_udp",
-            (P2pTransportPath::BlindRelay { .. }, true) => "tcp_ws_relay",
-            (P2pTransportPath::BlindRelay { .. }, false) => "blind_relay",
+        let transport_str = match (&p2p.path, p2p.is_ws_bridged(), p2p.is_quic()) {
+            (P2pTransportPath::DirectUdp(_), _, true) => "quic_direct_udp",
+            (P2pTransportPath::DirectUdp(_), _, false) => "direct_udp",
+            (P2pTransportPath::BlindRelay { .. }, true, true) => "quic_tcp_ws_relay",
+            (P2pTransportPath::BlindRelay { .. }, true, false) => "tcp_ws_relay",
+            (P2pTransportPath::BlindRelay { .. }, false, true) => "quic_blind_relay",
+            (P2pTransportPath::BlindRelay { .. }, false, false) => "blind_relay",
         };
         let _ = client
             .report_session_event(
@@ -1603,15 +1607,17 @@ async fn establish_remote_session_internal(
     let (init_w, init_h) = displays
         .first()
         .map_or((1280, 720), |d| (d.width.max(320), d.height.max(200)));
+    let path_prefix = if p2p.is_quic() { "QUIC " } else { "" };
     let path_desc = if p2p.is_ws_bridged() {
-        format!("{:?} (TCP-WS)", p2p.path)
+        format!("{path_prefix}{:?} (TCP-WS)", p2p.path)
     } else {
-        format!("{:?}", p2p.path)
+        format!("{path_prefix}{:?}", p2p.path)
     };
-    let handshake_rtt = p2p.handshake_rtt_ms as f64;
+    let handshake_rtt = p2p.quic_rtt_ms().unwrap_or(p2p.handshake_rtt_ms as f64);
 
-    // Negotiate Dual-Plane Bulk-UDP socket on DirectUdp sessions so file transfers never block RT-Plane video/input/PTY!
-    let can_use_raw_bulk_udp = matches!(p2p.path, P2pTransportPath::DirectUdp(_));
+    // Native QUIC sessions multiplex Bulk-Plane transfers natively over independent QUIC Bi-Streams.
+    // Only negotiate legacy auxiliary Bulk-UDP sockets for non-QUIC (v0.2.3) peers on DirectUdp!
+    let can_use_raw_bulk_udp = !p2p.is_quic() && matches!(p2p.path, P2pTransportPath::DirectUdp(_));
     let mut bulk_lane = None;
     if can_use_raw_bulk_udp && let Some((bulk_token, bulk_cipher)) = p2p.take_bulk_cipher() {
         let (direct_peer, direct_opt, relay_opt, peer_hint) = match p2p.path {
@@ -2969,11 +2975,20 @@ async fn poll_session_frame_native(
 
                     let eff_privacy = live.remote_privacy_active.unwrap_or(privacy_active);
                     let net_rtt_ms = live.net_rtt_ms;
+                    let live_path_prefix = if live.session.is_quic() { "QUIC " } else { "" };
+                    let live_path_desc = if live.session.is_ws_bridged() {
+                        format!("{live_path_prefix}{:?} (TCP-WS)", live.session.path)
+                    } else {
+                        format!("{live_path_prefix}{:?}", live.session.path)
+                    };
                     if let Some(meta) = state.session_meta.lock().get_mut(session_id) {
                         meta.width = width;
                         meta.height = height;
                         meta.rtt_ms = net_rtt_ms;
                         meta.privacy_active = eff_privacy;
+                        if meta.transport_path != live_path_desc {
+                            meta.transport_path = live_path_desc;
+                        }
                     }
                     let seq = live.seq;
                     live.seq += 1;
@@ -4014,21 +4029,113 @@ async fn send_file_to_remote(
     let mut result_msg = format!("Uploaded {file_name} ({size} bytes)");
 
     if let Some(arc) = session_arc {
-        // 1. Prefer decoupled Bulk-UDP-Plane (`DualPlaneTransport`) with zero RT-Plane mutex lock!
-        let bulk_lane = {
+        // 1. Prefer lock-free QUIC Multi-Stream Bulk-Plane (works identically over DirectUdp,
+        //    BlindRelay, and TCP-WS with BBR flow control and zero RT-Plane mutex contention),
+        //    or legacy decoupled Bulk-UDP-Plane for non-QUIC peers.
+        let (quic_peer, is_direct_path, bulk_lane) = {
             let guard = arc.lock().await;
             if let ActiveRemoteSession::P2p(live) = &*guard {
-                live.bulk_lane
+                let qp = live.session.quic_peer();
+                let is_direct = matches!(live.session.path, P2pTransportPath::DirectUdp(_));
+                let bl = live
+                    .bulk_lane
                     .as_ref()
                     .filter(|l| l.peer_addr().is_some())
-                    .cloned()
+                    .cloned();
+                (qp, is_direct, bl)
             } else {
-                None
+                (None, false, None)
             }
         };
 
         let mut sent_via_bulk_plane = false;
-        if let Some(lane) = bulk_lane {
+        if let Some(qp) = quic_peer
+            && let Ok((mut q_send, mut q_recv)) = qp.open_bulk_stream().await
+        {
+            let offer_ok = q_send.write_all(QUIC_STREAM_TAG_FILE).await.is_ok()
+                && write_quic_stream_msg(
+                    &mut q_send,
+                    &SessionMessage::FileTransferOffer {
+                        transfer_id: manifest.transfer_id.clone(),
+                        relative_path: manifest.relative_path.clone(),
+                        total_bytes: manifest.total_bytes,
+                        chunk_size: manifest.chunk_size,
+                        total_chunks: manifest.total_chunks,
+                        mtime_unix: manifest.mtime_unix,
+                        file_blake3_hex: manifest.file_blake3_hex.clone(),
+                        compressed: manifest.compressed,
+                    },
+                )
+                .await
+                .is_ok();
+
+            if offer_ok {
+                let mut chunks_ok = true;
+                let mut pacer =
+                    BulkBurstPacer::new(pace_bulk_target_kbps(&state, &session_id, is_direct_path));
+                for ch in &chunks {
+                    pacer.set_target_kbps(pace_bulk_target_kbps(
+                        &state,
+                        &session_id,
+                        is_direct_path,
+                    ));
+                    if write_quic_stream_msg(
+                        &mut q_send,
+                        &SessionMessage::FileTransferChunk {
+                            transfer_id: manifest.transfer_id.clone(),
+                            chunk_index: ch.chunk_index,
+                            uncompressed_len: ch.uncompressed_len,
+                            chunk_blake3: ch.chunk_blake3,
+                            compressed: ch.compressed,
+                            payload: ch.payload.clone(),
+                        },
+                    )
+                    .await
+                    .is_err()
+                    {
+                        chunks_ok = false;
+                        break;
+                    }
+                    pacer.pace_bytes(ch.payload.len()).await;
+                }
+                if chunks_ok
+                    && write_quic_stream_msg(
+                        &mut q_send,
+                        &SessionMessage::FileTransferComplete {
+                            transfer_id: manifest.transfer_id.clone(),
+                            success: true,
+                            message: None,
+                        },
+                    )
+                    .await
+                    .is_ok()
+                {
+                    let _ = q_send.finish();
+                    if let Ok(Ok(Some(SessionMessage::FileTransferComplete {
+                        transfer_id: tid,
+                        success,
+                        message,
+                    }))) = tokio::time::timeout(
+                        Duration::from_secs(15),
+                        read_quic_stream_msg(&mut q_recv),
+                    )
+                    .await
+                        && tid == manifest.transfer_id
+                    {
+                        sent_via_bulk_plane = true;
+                        if !success {
+                            final_status = "failed".to_owned();
+                            result_msg = message
+                                .unwrap_or_else(|| "Remote host rejected file transfer".to_owned());
+                        } else if let Some(m) = message {
+                            result_msg = format!("Saved remotely (QUIC-Stream) at {m}");
+                        }
+                    }
+                }
+            }
+        }
+
+        if !sent_via_bulk_plane && let Some(lane) = bulk_lane {
             let offer_ok = lane
                 .send_message(&SessionMessage::FileTransferOffer {
                     transfer_id: manifest.transfer_id.clone(),
