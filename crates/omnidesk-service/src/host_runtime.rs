@@ -6,8 +6,8 @@ use omnidesk_crypto::generate_one_time_code;
 use omnidesk_fs::{
     FILE_PREPARING_HEARTBEAT, FILE_PREPARING_MARKER, FileTransferManifest, PacerMode,
     PacerTelemetryInput, QUIC_STREAM_CHUNK_SIZE, ResumableReceiver, ScavengerPacer,
-    StreamingFileSender, TransferChunkWire, get_system_clipboard_text, list_directory_or_drives,
-    set_system_clipboard_text,
+    StreamingFileSender, TransferChunkWire, default_remote_browse_path, get_system_clipboard_text,
+    list_directory_or_drives, set_system_clipboard_text,
 };
 use omnidesk_input::{InputSink, RecordedInputSink};
 use omnidesk_media::{
@@ -3017,7 +3017,7 @@ pub async fn run_host_daemon_with_reload(
                         Ok(SessionMessage::DirectoryListRequest { request_id, path }) => {
                             let target = path
                                 .filter(|p| !p.trim().is_empty())
-                                .unwrap_or_else(|| ".".to_owned());
+                                .unwrap_or_else(default_remote_browse_path);
                             let resp = match list_directory_or_drives(&target) {
                                 Ok((current_path, entries)) => {
                                     SessionMessage::DirectoryListResponse {

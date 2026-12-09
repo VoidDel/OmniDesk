@@ -119,11 +119,18 @@ export function FileTransferView({
   const [sftpPassword, setSftpPassword] = useState('');
   const [sftpConnecting, setSftpConnecting] = useState(false);
 
-  const activeSession =
-    sftpSession ??
-    (propSessionId && propTargetId
-      ? { sessionId: propSessionId, targetId: propTargetId }
-      : storeSession ?? discoveredSession);
+  // Memoized on the ids: a fresh object every render made `loadRemote` change every render, so
+  // the initial-listing effect re-listed the default folder after each render. That overrode
+  // every click (drive, folder, up) and flooded the host and the session lock with listings.
+  const activeSession = useMemo(
+    () =>
+      sftpSession ??
+      (propSessionId && propTargetId
+        ? { sessionId: propSessionId, targetId: propTargetId }
+        : storeSession ?? discoveredSession),
+    [sftpSession, propSessionId, propTargetId, storeSession, discoveredSession],
+  );
+  const activeSessionId = activeSession?.sessionId;
   const isSftpMode = Boolean(activeSession?.sessionId.startsWith('ssh-'));
 
   useEffect(() => {
@@ -134,11 +141,14 @@ export function FileTransferView({
         const snap = await api.getControlledMonitorSnapshot();
         if (!alive) return;
         const first = snap.controllers[0];
-        if (first) {
-          setDiscoveredSession({ sessionId: first.sessionId, targetId: first.peerDeviceId });
-        } else {
-          setDiscoveredSession(null);
-        }
+        // Keep the same object while the session is unchanged so polling does not reset browsing.
+        setDiscoveredSession((prev) =>
+          !first
+            ? null
+            : prev?.sessionId === first.sessionId && prev.targetId === first.peerDeviceId
+              ? prev
+              : { sessionId: first.sessionId, targetId: first.peerDeviceId },
+        );
       } catch {
         // Ignore
       }
@@ -158,13 +168,19 @@ export function FileTransferView({
   /** Transfers started from this view, newest first, updated from `transfer-progress` events. */
   const [transfers, setTransfers] = useState<TransferMonitorEntry[]>([]);
   const ownIdsRef = useRef(new Set<string>());
+  // Listings can resolve out of order (fast clicks, a slow drive); only the latest one may land.
+  const localSeqRef = useRef(0);
+  const remoteSeqRef = useRef(0);
+  const [remoteLoading, setRemoteLoading] = useState(false);
   const [choice, setChoice] = useState<UiPacerChoice>('auto');
   const [snapshot, setSnapshot] = useState<PacerSnapshot | null>(null);
 
   const loadLocal = useCallback(
     async (targetPath?: string) => {
+      const seq = ++localSeqRef.current;
       try {
         const res = await api.browseLocalDirectory(targetPath);
+        if (seq !== localSeqRef.current) return;
         setLocalPath(res.currentPath);
         setEntries(
           [...res.entries].sort(
@@ -172,6 +188,7 @@ export function FileTransferView({
           ),
         );
       } catch (err) {
+        if (seq !== localSeqRef.current) return;
         notify(t('transfers.toast.failed', { reason: String(err) }), 'error');
       }
     },
@@ -180,13 +197,17 @@ export function FileTransferView({
 
   const loadRemote = useCallback(
     async (targetPath?: string) => {
-      if (!activeSession) {
+      const seq = ++remoteSeqRef.current;
+      if (!activeSessionId) {
         setRemotePath('');
         setRemoteEntries([]);
+        setRemoteLoading(false);
         return;
       }
+      setRemoteLoading(true);
       try {
-        const res = await api.listRemoteDirectory(activeSession.sessionId, targetPath);
+        const res = await api.listRemoteDirectory(activeSessionId, targetPath);
+        if (seq !== remoteSeqRef.current) return;
         setRemotePath(res.currentPath);
         setRemoteEntries(
           [...res.entries].sort(
@@ -194,10 +215,13 @@ export function FileTransferView({
           ),
         );
       } catch (err) {
+        if (seq !== remoteSeqRef.current) return;
         notify(t('transfers.toast.failed', { reason: String(err) }), 'error');
+      } finally {
+        if (seq === remoteSeqRef.current) setRemoteLoading(false);
       }
     },
-    [activeSession, notify, t],
+    [activeSessionId, notify, t],
   );
 
   useEffect(() => {
@@ -515,6 +539,7 @@ export function FileTransferView({
                     key={item.path}
                     className="trow"
                     style={{ transform: `translateY(${vRow.start}px)`, height: vRow.size }}
+                    onDoubleClick={item.isDir ? () => void loadLocal(item.path) : undefined}
                   >
                     <span className="nm">
                       <FileIcon name={item.name} isDir={item.isDir} />
@@ -558,7 +583,9 @@ export function FileTransferView({
           title={t('transfers.remote.title')}
           desc={
             activeSession
-              ? remotePath
+              ? remoteLoading
+                ? t('transfers.remote.loading')
+                : remotePath
                 ? `${formatDeviceId(activeSession.targetId)} · ${atRemoteDrives ? t('transfers.drives') : remotePath}`
                 : t('transfers.remote.connected', {
                     id: formatDeviceId(activeSession.targetId),
@@ -593,6 +620,7 @@ export function FileTransferView({
                 <button
                   type="button"
                   className="iconbtn sm"
+                  disabled={remoteLoading}
                   title={t('transfers.refresh')}
                   aria-label={t('transfers.refresh')}
                   onClick={() => void loadRemote(remotePath || undefined)}
@@ -711,6 +739,7 @@ export function FileTransferView({
                       <div
                         key={`remote-${item.path}`}
                         className="trow"
+                        onDoubleClick={item.isDir ? () => void loadRemote(item.path) : undefined}
                         style={{
                           transform: `translateY(${vRow.start}px)`,
                           height: vRow.size,

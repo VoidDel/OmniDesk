@@ -4441,7 +4441,11 @@ async fn list_remote_directory(
                     &session_id,
                     &state.session_chats,
                     Duration::from_secs(6),
-                    |m| matches!(m, SessionMessage::DirectoryListResponse { .. }),
+                    // A reply to an earlier request that timed out must not be shown for this one.
+                    |m| {
+                        matches!(m, SessionMessage::DirectoryListResponse { request_id, .. }
+                            if *request_id == req_id)
+                    },
                 )
                 .await?;
             match resp {

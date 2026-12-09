@@ -44,9 +44,18 @@ pub fn list_drive_roots() -> Vec<DirectoryEntryInfo> {
     };
     #[cfg(windows)]
     {
-        (b'A'..=b'Z')
-            .map(|letter| format!("{}:\\", letter as char))
-            .filter(|path| fs::metadata(path).is_ok())
+        // The drive bitmask needs no disk I/O. Probing each root instead (`fs::metadata`) blocks
+        // for seconds on empty optical drives and disconnected network shares, long enough for a
+        // remote listing request to time out.
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetLogicalDrives() -> u32;
+        }
+        // SAFETY: no arguments; returns a bitmask (bit 0 = A:) or 0 on failure.
+        let mask = unsafe { GetLogicalDrives() };
+        (0u8..26)
+            .filter(|bit| mask & (1u32 << bit) != 0)
+            .map(|bit| format!("{}:\\", (b'A' + bit) as char))
             .map(root)
             .collect()
     }
@@ -63,6 +72,19 @@ pub fn list_drive_roots() -> Vec<DirectoryEntryInfo> {
 
 /// Lists `path` (or the drive roots for [`DRIVES_PATH`]) and returns it with its absolute path, so a
 /// relative request such as `.` still lets the browser walk up to the parent directory.
+/// Where a remote browser starts when it names no path. A host running as a service has
+/// `C:\Windows\System32` as its working directory, so `.` is no use: Windows starts at the drive
+/// list, other systems at the home directory.
+pub fn default_remote_browse_path() -> String {
+    if cfg!(windows) {
+        return DRIVES_PATH.to_owned();
+    }
+    std::env::var("HOME")
+        .ok()
+        .filter(|home| Path::new(home).is_dir())
+        .unwrap_or_else(|| "/".to_owned())
+}
+
 pub fn list_directory_or_drives(path: &str) -> Result<(String, Vec<DirectoryEntryInfo>), FsError> {
     if path == DRIVES_PATH {
         return Ok((DRIVES_PATH.to_owned(), list_drive_roots()));
@@ -125,11 +147,9 @@ mod tests {
     fn drive_roots_and_absolute_listing() {
         let roots = list_drive_roots();
         assert!(!roots.is_empty());
-        assert!(
-            roots
-                .iter()
-                .all(|r| r.is_dir && Path::new(&r.path).exists())
-        );
+        assert!(roots.iter().all(|r| r.is_dir));
+        // Empty optical drives are listed (without media) but at least the system drive is readable.
+        assert!(roots.iter().any(|r| Path::new(&r.path).exists()));
         let (current, _) = list_directory_or_drives(".").unwrap();
         assert!(Path::new(&current).is_absolute());
         let (drives, entries) = list_directory_or_drives(DRIVES_PATH).unwrap();

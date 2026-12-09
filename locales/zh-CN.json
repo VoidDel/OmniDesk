@@ -460,7 +460,8 @@
       "idle": "未连接",
       "emptyTitle": "请先连接一台设备",
       "emptyDesc": "开始远程会话后即可浏览和互传文件。",
-      "connect": "前往远程控制"
+      "connect": "前往远程控制",
+      "loading": "正在读取…"
     },
     "col": {
       "name": "名称",

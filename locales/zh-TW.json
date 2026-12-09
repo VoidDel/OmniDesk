@@ -460,7 +460,8 @@
       "idle": "未連線",
       "emptyTitle": "請先連線一台裝置",
       "emptyDesc": "開始遠端工作階段後即可瀏覽與互傳檔案。",
-      "connect": "前往遠端控制"
+      "connect": "前往遠端控制",
+      "loading": "正在讀取…"
     },
     "col": {
       "name": "名稱",

@@ -460,7 +460,8 @@
       "idle": "Not connected",
       "emptyTitle": "Connect to a device first",
       "emptyDesc": "Start a remote session to browse and exchange files.",
-      "connect": "Go to Remote Control"
+      "connect": "Go to Remote Control",
+      "loading": "Loading…"
     },
     "col": {
       "name": "Name",
