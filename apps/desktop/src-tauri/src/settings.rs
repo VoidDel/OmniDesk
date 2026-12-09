@@ -54,7 +54,7 @@ impl Default for NetworkSettings {
             bootstrap_servers: Vec::new(),
             enable_ipv6: true,
             enable_upnp: true,
-            peer_relay_assist: true,
+            peer_relay_assist: false,
             max_peer_relay_mbps: 4,
         }
     }

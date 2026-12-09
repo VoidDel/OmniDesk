@@ -11,8 +11,9 @@ use omnidesk_crypto::{
 };
 use omnidesk_proto::{
     CodecFormat, ConnectionMode, DiscoPacket, DisplayInfoWire, HostCertificateWire, NatMappingKind,
-    NatProfile, NodeLifecycle, PEER_RELAY_MAGIC, SessionMessage, SignalEnvelope, SignedNetMap,
-    decode_blind_relay_packet, decode_frame, encode_blind_relay_packet, encode_frame,
+    NatProfile, NodeLifecycle, NodeTelemetry, PEER_RELAY_MAGIC, SessionMessage, SignalEnvelope,
+    SignedNetMap, SignedRelayTicket, decode_blind_relay_packet, decode_frame,
+    encode_blind_relay_packet, encode_frame,
 };
 use parking_lot::RwLock;
 use rand::RngCore;
@@ -29,7 +30,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use uuid::Uuid;
 
 use crate::netmap::NetMapStore;
-use crate::peer_relay::BlindPeerRelayNode;
+use crate::peer_relay::{BlindPeerRelayNode, punch_reverse_candidates};
 use crate::port_map::{PortMapLeaseGuard, map_udp_port_with_renewal, try_map_udp_port};
 use crate::punch::{
     BIRTHDAY_HARD_SOCKETS, HardSidePunchHit, MAX_PUNCH_PACKETS_PER_SEC, PUNCH_BURST_PACKETS,
@@ -43,14 +44,17 @@ use crate::quic_transport::{
     OmniQuicSocket, QuicDualPlaneRuntime, QuicEphemeralCert, QuicPeerSession,
     is_rt_datagram_message,
 };
-use crate::scheduler::{ClientProbeSample, NodeScheduler, evaluate_node_cost};
+use crate::scheduler::{
+    ClientProbeSample, NodeScheduler, estimate_packet_pair_mbps, evaluate_node_cost,
+};
 
-/// Network feature flags passed from `Settings.network` into NAT probing, dual-stack binding,
+/// Network feature flags and optional VIP ticket passed into NAT probing, dual-stack binding,
 /// and 5-stage UDP hole punching.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct P2pNetworkOptions {
     pub enable_ipv6: bool,
     pub enable_upnp: bool,
+    pub vip_relay_ticket: Option<SignedRelayTicket>,
 }
 
 impl Default for P2pNetworkOptions {
@@ -58,6 +62,7 @@ impl Default for P2pNetworkOptions {
         Self {
             enable_ipv6: true,
             enable_upnp: true,
+            vip_relay_ticket: None,
         }
     }
 }
@@ -593,35 +598,51 @@ async fn punch_direct_for_pair(
     }
 }
 
-/// Probes one signal node: native UDP STUN echo first (skipped when routed via a local TUN
-/// proxy), falling back to a WebSocket `/ws/session` echo that measures real application RTT.
-async fn probe_single_signal_node(addr: SocketAddr, ws_port_hint: u16) -> ClientProbeSample {
+/// Probes one signal node via 5-packet UDP micro-burst (3 RTT/loss echoes + 2x1200B back-to-back
+/// packet-pair dispersion probe for `estimate_packet_pair_mbps`), falling back to WebSocket
+/// `/ws/session` echo when UDP is blocked or routed via a local TUN proxy.
+async fn probe_single_signal_node(
+    addr: SocketAddr,
+    ws_port_hint: u16,
+) -> (ClientProbeSample, Option<NodeTelemetry>) {
     let tun_routed = is_routed_via_tun_proxy(addr);
     let Ok(sock) = bind_dual_stack_udp_socket(true, 0) else {
-        return ClientProbeSample::default();
+        return (ClientProbeSample::default(), None);
     };
-    let mut rtts = Vec::with_capacity(2);
+    let mut rtts = Vec::with_capacity(3);
+    let mut live_telemetry: Option<NodeTelemetry> = None;
     if !tun_routed {
-        for _ in 0..2 {
-            if let Some((_, rtt)) = probe_stun_echo(&sock, addr, Duration::from_millis(350)).await {
+        for _ in 0..3 {
+            if let Some((_, rtt, tel)) =
+                probe_stun_echo_with_telemetry(&sock, addr, Duration::from_millis(320)).await
+            {
                 rtts.push(rtt);
+                live_telemetry = Some(tel);
             }
         }
     }
     if !rtts.is_empty() {
         let avg = rtts.iter().sum::<f64>() / rtts.len() as f64;
-        let jitter = if rtts.len() == 2 {
-            (rtts[1] - rtts[0]).abs()
+        let jitter = if rtts.len() >= 2 {
+            let mut sum_diff = 0.0;
+            for w in rtts.windows(2) {
+                sum_diff += (w[1] - w[0]).abs();
+            }
+            sum_diff / ((rtts.len() - 1) as f64)
         } else {
             1.0
         };
-        let loss = (2 - rtts.len()) as f64 / 2.0;
-        return ClientProbeSample {
-            rtt_ewma_ms: avg,
-            jitter_ewma_ms: jitter,
-            loss_ratio: loss,
-            estimated_downlink_mbps: 100.0,
-        };
+        let loss = (3 - rtts.len()) as f64 / 3.0;
+        let est_mbps = probe_packet_pair_downlink_mbps(&sock, addr).await;
+        return (
+            ClientProbeSample {
+                rtt_ewma_ms: avg,
+                jitter_ewma_ms: jitter,
+                loss_ratio: loss,
+                estimated_downlink_mbps: est_mbps,
+            },
+            live_telemetry,
+        );
     }
     // WebSocket `/ws/session` echo fallback (UDP blocked by firewall or local TUN proxy). Measures
     // real end-to-end application RTT so TUN SYN-ACK spoofing (`<1ms` fake TCP connect) never
@@ -640,33 +661,104 @@ async fn probe_single_signal_node(addr: SocketAddr, ws_port_hint: u16) -> Client
         LocalWsUdpBridge::connect(ws_url),
     )
     .await
-        && let Some((_, ws_rtt)) =
-            probe_stun_echo(&sock, bridge.local_server_addr, Duration::from_millis(900)).await
+        && let Some((_, ws_rtt, tel)) = probe_stun_echo_with_telemetry(
+            &sock,
+            bridge.local_server_addr,
+            Duration::from_millis(900),
+        )
+        .await
     {
         // Prefer direct physical nodes over TUN-proxied ones; WebSocket/TCP is lossless.
         let penalty_ms = if tun_routed { 20.0 } else { 8.0 };
-        ClientProbeSample {
-            rtt_ewma_ms: ws_rtt + penalty_ms,
-            jitter_ewma_ms: 2.0,
-            loss_ratio: 0.0,
-            estimated_downlink_mbps: 80.0,
-        }
+        (
+            ClientProbeSample {
+                rtt_ewma_ms: ws_rtt + penalty_ms,
+                jitter_ewma_ms: 2.0,
+                loss_ratio: 0.0,
+                estimated_downlink_mbps: 80.0,
+            },
+            Some(tel),
+        )
     } else {
-        ClientProbeSample {
-            rtt_ewma_ms: 999.0,
-            jitter_ewma_ms: 50.0,
-            loss_ratio: 1.0,
-            estimated_downlink_mbps: 1.0,
-        }
+        (
+            ClientProbeSample {
+                rtt_ewma_ms: 999.0,
+                jitter_ewma_ms: 50.0,
+                loss_ratio: 1.0,
+                estimated_downlink_mbps: 1.0,
+            },
+            None,
+        )
     }
 }
 
-/// Sends a single `SignalEnvelope::StunEchoRequest` and returns `(observed_public_addr, rtt_ms)`.
-pub async fn probe_stun_echo(
+async fn probe_packet_pair_downlink_mbps(socket: &UdpSocket, server_addr: SocketAddr) -> f64 {
+    let mut tx_id = [0u8; 12];
+    OsRng.fill_bytes(&mut tx_id);
+    let sent_at_us = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as u64);
+    for seq in [0u8, 1u8] {
+        let probe = SignalEnvelope::StunPacketPairProbe {
+            tx_id,
+            seq,
+            sent_at_us,
+            padding: vec![0xA5; 1140],
+        };
+        let Ok(wire) = encode_frame(&probe) else {
+            return 100.0;
+        };
+        if send_to_compat(socket, &wire, server_addr).await.is_err() {
+            return 100.0;
+        }
+    }
+    let normalized_server = normalize_socket_addr(server_addr);
+    let deadline = Instant::now() + Duration::from_millis(300);
+    let mut buf = [0u8; 2048];
+    let mut recv_times: [Option<(u64, Instant)>; 2] = [None, None];
+    while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+        let Ok(Ok((n, src))) = tokio::time::timeout(rem, recv_from_compat(socket, &mut buf)).await
+        else {
+            break;
+        };
+        if src != normalized_server {
+            continue;
+        }
+        if let Ok((
+            SignalEnvelope::StunPacketPairReply {
+                tx_id: rx_id,
+                seq,
+                server_recv_us,
+                ..
+            },
+            _,
+        )) = decode_frame::<SignalEnvelope>(&buf[..n])
+            && rx_id == tx_id
+            && let Some(slot) = recv_times.get_mut(seq as usize)
+        {
+            *slot = Some((server_recv_us, Instant::now()));
+            if recv_times[0].is_some() && recv_times[1].is_some() {
+                break;
+            }
+        }
+    }
+    match (recv_times[0], recv_times[1]) {
+        (Some((srv0, cli0)), Some((srv1, cli1))) => {
+            let srv_disp = srv1.saturating_sub(srv0);
+            let cli_disp = cli1.saturating_duration_since(cli0).as_micros() as u64;
+            let disp_us = if srv_disp > 0 { srv_disp } else { cli_disp };
+            estimate_packet_pair_mbps(1200, disp_us)
+        }
+        _ => 100.0,
+    }
+}
+
+/// Sends a single `SignalEnvelope::StunEchoRequest` and returns `(observed_public_addr, rtt_ms, telemetry)`.
+pub async fn probe_stun_echo_with_telemetry(
     socket: &UdpSocket,
     server_addr: SocketAddr,
     timeout: Duration,
-) -> Option<(SocketAddr, f64)> {
+) -> Option<(SocketAddr, f64, NodeTelemetry)> {
     let mut tx_id = [0u8; 12];
     OsRng.fill_bytes(&mut tx_id);
     let sent_at_us = SystemTime::now()
@@ -692,6 +784,7 @@ pub async fn probe_stun_echo(
             SignalEnvelope::StunEchoResponse {
                 tx_id: rx_tx_id,
                 observed_addr,
+                telemetry,
                 ..
             },
             _,
@@ -699,10 +792,60 @@ pub async fn probe_stun_echo(
             && rx_tx_id == tx_id
         {
             let rtt_ms = started.elapsed().as_secs_f64() * 1000.0;
-            return Some((normalize_socket_addr(observed_addr), rtt_ms));
+            return Some((normalize_socket_addr(observed_addr), rtt_ms, telemetry));
         }
     }
     None
+}
+
+/// Sends a single `SignalEnvelope::StunEchoRequest` and returns `(observed_public_addr, rtt_ms)`.
+pub async fn probe_stun_echo(
+    socket: &UdpSocket,
+    server_addr: SocketAddr,
+    timeout: Duration,
+) -> Option<(SocketAddr, f64)> {
+    let (addr, rtt, _) = probe_stun_echo_with_telemetry(socket, server_addr, timeout).await?;
+    Some((addr, rtt))
+}
+
+/// L3 topology self-bootstrap from any reachable signaling node (`SignalEnvelope::NetMapSyncRequest`)
+/// when `RegisterAck.netmap_revision` indicates the local topology cache is stale.
+pub async fn sync_netmap_from_signal_node(
+    signal_addr: SocketAddr,
+    current_revision: u64,
+    root_vk: Option<&VerifyingKey>,
+) -> Result<Option<SignedNetMap>, String> {
+    let sock = bind_dual_stack_udp_socket(true, 0)?;
+    let req = encode_frame(&SignalEnvelope::NetMapSyncRequest { current_revision })
+        .map_err(|e| e.to_string())?;
+    send_to_compat(&sock, &req, signal_addr)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let normalized_server = normalize_socket_addr(signal_addr);
+    let mut buf = vec![0u8; 65_535];
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+        let Ok(Ok((n, src))) = tokio::time::timeout(rem, recv_from_compat(&sock, &mut buf)).await
+        else {
+            break;
+        };
+        if src != normalized_server {
+            continue;
+        }
+        if let Ok((SignalEnvelope::NetMapPush { netmap }, _)) =
+            decode_frame::<SignalEnvelope>(&buf[..n])
+        {
+            if let Some(vk) = root_vk {
+                let store = NetMapStore::new(*vk);
+                store
+                    .apply_update(netmap.clone(), now_unix())
+                    .map_err(|e| format!("L3 NetMap verification failed: {e}"))?;
+            }
+            return Ok(Some(netmap));
+        }
+    }
+    Ok(None)
 }
 
 /// Runs RFC 5780 3-endpoint UDP STUN probing (primary port, server alt port, and optional
@@ -813,6 +956,7 @@ pub async fn probe_nat_profile(
         P2pNetworkOptions {
             enable_ipv6: true,
             enable_upnp: false,
+            vip_relay_ticket: None,
         },
         None,
     )
@@ -1125,6 +1269,41 @@ impl ConsoleNetClient {
             .map_err(|e| format!("decode SignedNetMap failed: {e}"))
     }
 
+    /// Conditional L2 account NetMap fetch with `ETag` / `If-None-Match` and `?rev=` (`304 Not Modified` -> `Ok(None)`).
+    pub async fn fetch_account_netmap_conditional(
+        &self,
+        access_token: &str,
+        cached_rev: u64,
+    ) -> Result<Option<SignedNetMap>, String> {
+        let mut req = self
+            .http
+            .get(format!(
+                "{}/api/v1/account/netmap?rev={cached_rev}",
+                self.base_url
+            ))
+            .bearer_auth(access_token);
+        if cached_rev > 0 {
+            req = req.header(
+                reqwest::header::IF_NONE_MATCH,
+                format!("\"rev-{cached_rev}\""),
+            );
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("fetch account netmap conditional failed: {e}"))?;
+        if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(format!("fetch account netmap HTTP {}", resp.status()));
+        }
+        resp.json::<SignedNetMap>()
+            .await
+            .map(Some)
+            .map_err(|e| format!("decode SignedNetMap failed: {e}"))
+    }
+
     pub async fn fetch_public_netmap(&self) -> Result<SignedNetMap, String> {
         let resp = self
             .http
@@ -1138,6 +1317,58 @@ impl ConsoleNetClient {
         resp.json::<SignedNetMap>()
             .await
             .map_err(|e| format!("decode public SignedNetMap failed: {e}"))
+    }
+
+    /// Conditional L2 public NetMap fetch with `ETag` / `If-None-Match` and `?rev=` (`304 Not Modified` -> `Ok(None)`).
+    pub async fn fetch_public_netmap_conditional(
+        &self,
+        cached_rev: u64,
+    ) -> Result<Option<SignedNetMap>, String> {
+        let mut req = self
+            .http
+            .get(format!("{}/api/v1/netmap?rev={cached_rev}", self.base_url));
+        if cached_rev > 0 {
+            req = req.header(
+                reqwest::header::IF_NONE_MATCH,
+                format!("\"rev-{cached_rev}\""),
+            );
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("fetch public netmap conditional failed: {e}"))?;
+        if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(format!("fetch public netmap HTTP {}", resp.status()));
+        }
+        resp.json::<SignedNetMap>()
+            .await
+            .map(Some)
+            .map_err(|e| format!("decode public SignedNetMap failed: {e}"))
+    }
+
+    /// Requests a short-lived Ed25519-signed VIP relay ticket (`POST /api/v1/relay/ticket`).
+    pub async fn request_vip_relay_ticket(
+        &self,
+        access_token: &str,
+    ) -> Result<SignedRelayTicket, String> {
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/relay/ticket", self.base_url))
+            .bearer_auth(access_token)
+            .send()
+            .await
+            .map_err(|e| format!("request VIP relay ticket failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("request VIP relay ticket HTTP {status}: {text}"));
+        }
+        resp.json::<SignedRelayTicket>()
+            .await
+            .map_err(|e| format!("decode SignedRelayTicket failed: {e}"))
     }
 
     pub fn select_online_node(netmap: &SignedNetMap) -> Result<DiscoveredSignalNode, String> {
@@ -1217,7 +1448,7 @@ impl ConsoleNetClient {
             let _ = fs::write(cp, bytes);
         }
 
-        // Probe every signal node concurrently (was sequential: N nodes x up to ~2.4s each).
+        // Probe every signal node concurrently (5-pkt burst + live server telemetry overlay).
         let probe_futs = netmap.payload.signal_nodes.iter().filter_map(|n| {
             let addr = n
                 .ipv4_addrs
@@ -1228,9 +1459,28 @@ impl ConsoleNetClient {
             let ws_port = n.ws_port;
             Some(async move { (node_id, probe_single_signal_node(addr, ws_port).await) })
         });
-        let probes: HashMap<String, ClientProbeSample> = futures_util::future::join_all(probe_futs)
-            .await
-            .into_iter()
+        let results: Vec<(String, (ClientProbeSample, Option<NodeTelemetry>))> =
+            futures_util::future::join_all(probe_futs).await;
+        let mut probes: HashMap<String, ClientProbeSample> = HashMap::with_capacity(results.len());
+        let mut live_telemetry_map: HashMap<String, NodeTelemetry> =
+            HashMap::with_capacity(results.len());
+        for (node_id, (sample, tel_opt)) in results {
+            probes.insert(node_id.clone(), sample);
+            if let Some(tel) = tel_opt {
+                live_telemetry_map.insert(node_id, tel);
+            }
+        }
+        let nodes_with_live_tel: Vec<omnidesk_proto::SignalNodeInfo> = netmap
+            .payload
+            .signal_nodes
+            .iter()
+            .cloned()
+            .map(|mut n| {
+                if let Some(tel) = live_telemetry_map.get(&n.node_id) {
+                    n.telemetry = tel.clone();
+                }
+                n
+            })
             .collect();
 
         let to_discovered = |node_id: &str| -> Option<DiscoveredSignalNode> {
@@ -1253,7 +1503,7 @@ impl ConsoleNetClient {
             })
         };
 
-        if let Some(sel) = scheduler.select(&netmap.payload.signal_nodes, &probes)
+        if let Some(sel) = scheduler.select(&nodes_with_live_tel, &probes)
             && let Some(home) = to_discovered(&sel.home_node_id)
         {
             let backup = sel.backup_node_id.as_deref().and_then(to_discovered);
@@ -1887,6 +2137,57 @@ impl EncryptedUdpPeerSession {
     /// Duration in milliseconds of the BlindRelay -> DirectUdp switchover, if an upgrade occurred.
     pub fn last_upgrade_duration_ms(&self) -> Option<u64> {
         self.last_upgrade_duration_ms
+    }
+
+    /// Performs Make-Before-Break QUIC blind-relay migration onto a healthy backup relay node
+    /// (`new_relay_addr`, `new_session_tag`) within `< 50ms` while retaining a 250ms drain grace
+    /// window for in-flight packets on the old relay leg and sending `PeerRelayRelease` for the old slot.
+    pub async fn migrate_relay_make_before_break(
+        &mut self,
+        new_relay_addr: SocketAddr,
+        new_session_tag: [u8; 16],
+        old_signal_addr: Option<SocketAddr>,
+    ) -> Result<u64, String> {
+        let started = Instant::now();
+        let target_relay = normalize_socket_addr(new_relay_addr);
+        // 1. Prime the new relay leg BEFORE shifting the outbound transport path (Make-Before-Break).
+        let prime = encode_blind_relay_packet(&new_session_tag, &[]);
+        let _ = send_to_compat(&self.socket, &prime, target_relay).await;
+
+        let old_tag = match self.path {
+            P2pTransportPath::BlindRelay { session_tag, .. } => Some(session_tag),
+            P2pTransportPath::DirectUdp(_) => None,
+        };
+        let new_path = P2pTransportPath::BlindRelay {
+            relay_addr: target_relay,
+            session_tag: new_session_tag,
+        };
+        if let Some(ref mut quic) = self.quic {
+            quic.omni_socket.swap_route(None, new_path.clone());
+        }
+        self.path = new_path;
+        self.relay_release_ctx = Some((target_relay, new_session_tag));
+
+        if let Some(tag) = old_tag {
+            self.draining_relay = Some((Arc::clone(&self.socket), tag, Instant::now()));
+            if let Some(sig_addr) = old_signal_addr {
+                let rel = SignalEnvelope::PeerRelayRelease {
+                    session_id: self.session_id,
+                    session_tag: tag,
+                };
+                if let Ok(bytes) = encode_frame(&rel) {
+                    let _ = send_to_compat(&self.socket, &bytes, sig_addr).await;
+                }
+            }
+        }
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        tracing::info!(
+            session_id = %self.session_id,
+            new_relay = %target_relay,
+            switchover_ms = elapsed_ms,
+            "Executed Make-Before-Break QUIC relay migration"
+        );
+        Ok(elapsed_ms)
     }
 
     /// Extracts the underlying UDP socket as `std::net::UdpSocket` (after canceling any background
@@ -3170,12 +3471,22 @@ async fn request_dedicated_relay_path(
     my_device_id: &str,
     target_device_id: &str,
     group_hash: Option<[u8; 32]>,
+    vip_ticket: Option<&SignedRelayTicket>,
 ) -> Result<P2pTransportPath, String> {
-    let req = SignalEnvelope::DedicatedRelayRequest {
-        session_id,
-        requester_device_id: my_device_id.to_owned(),
-        target_device_id: target_device_id.to_owned(),
-        group_hash,
+    let req = if let Some(ticket) = vip_ticket {
+        SignalEnvelope::DedicatedRelayTicketRequest {
+            session_id,
+            requester_device_id: my_device_id.to_owned(),
+            target_device_id: target_device_id.to_owned(),
+            ticket: ticket.clone(),
+        }
+    } else {
+        SignalEnvelope::DedicatedRelayRequest {
+            session_id,
+            requester_device_id: my_device_id.to_owned(),
+            target_device_id: target_device_id.to_owned(),
+            group_hash,
+        }
     };
     request_relay_path_inner(socket, server_addr, session_id, req).await
 }
@@ -3230,7 +3541,7 @@ pub async fn connect_to_remote_host_with_options(
         target_device_id,
         group_hash,
         mode,
-        options,
+        options.clone(),
         prefer_tcp_ws,
     )
     .await
@@ -3329,7 +3640,7 @@ async fn connect_to_remote_host_inner(
             server_node.stun_alt_addr(),
             secondary_stun_addr,
             local_port,
-            options,
+            options.clone(),
             None,
         )
         .await
@@ -3477,6 +3788,7 @@ async fn connect_to_remote_host_inner(
                 &my_device_id,
                 target_device_id,
                 group_hash,
+                options.vip_relay_ticket.as_ref(),
             )
             .await?
         }
@@ -3489,7 +3801,7 @@ async fn connect_to_remote_host_inner(
                 &host_profile,
                 Duration::from_secs(4),
                 true,
-                options,
+                options.clone(),
             )
             .await
             {
@@ -3517,7 +3829,7 @@ async fn connect_to_remote_host_inner(
                 &host_profile,
                 punch_budget,
                 false,
-                options,
+                options.clone(),
             )
             .await
             {
@@ -3715,7 +4027,7 @@ pub async fn connect_to_remote_host_across_nodes_with_options(
             target_device_id,
             group_hash,
             mode,
-            options,
+            options.clone(),
         )
         .await
         {
@@ -3983,6 +4295,7 @@ pub async fn accept_incoming_p2p_session_multi_node_with_options(
             .find(|other| other.addr.ip() != node.addr.ip())
             .or_else(|| nodes.iter().find(|other| other.addr != node.addr))
             .map(|other| other.addr);
+        let node_options = options.clone();
 
         set.spawn(async move {
             let peer_relay = if enable_peer_relay {
@@ -3993,6 +4306,7 @@ pub async fn accept_incoming_p2p_session_multi_node_with_options(
                 None
             };
             loop {
+                let options = node_options.clone();
                 let socket = match bind_dual_stack_udp_socket(options.enable_ipv6, 0) {
                     Ok(s) => Arc::new(s),
                     Err(e) => {
@@ -4037,7 +4351,7 @@ pub async fn accept_incoming_p2p_session_multi_node_with_options(
                         node.stun_alt_addr(),
                         secondary_stun_addr,
                         local_port,
-                        options,
+                        options.clone(),
                         pre_mapped_upnp,
                     )
                     .await
@@ -4358,6 +4672,12 @@ async fn accept_incoming_p2p_session_with_options(
                                 }
                             }
                         }
+                        SignalEnvelope::PeerRelayReversePunch {
+                            session_tag,
+                            peer_candidates,
+                        } if peer_relay.is_some() => {
+                            punch_reverse_candidates(&socket, session_tag, &peer_candidates).await;
+                        }
                         _ => {}
                     }
                 }
@@ -4379,7 +4699,7 @@ async fn accept_incoming_p2p_session_with_options(
                 &controller_profile,
                 Duration::from_secs(4),
                 true,
-                options,
+                options.clone(),
             )
             .await?;
             socket = outcome.socket;
@@ -5983,12 +6303,20 @@ mod fec_tests {
         let opts = P2pNetworkOptions {
             enable_ipv6: true,
             enable_upnp: false,
+            vip_relay_ticket: None,
         };
 
         // 1. Single-port observation must report `Unknown` (never falsely assume `EndpointIndependent`)
-        let (single_prof, rtt_single) =
-            probe_nat_profile_with_options(&client_sock, a1, None, None, local_port, opts, None)
-                .await;
+        let (single_prof, rtt_single) = probe_nat_profile_with_options(
+            &client_sock,
+            a1,
+            None,
+            None,
+            local_port,
+            opts.clone(),
+            None,
+        )
+        .await;
         assert!(rtt_single.is_some());
         assert_eq!(single_prof.mapping, NatMappingKind::Unknown);
 
@@ -6532,5 +6860,198 @@ mod fec_tests {
             .unwrap();
         assert_eq!(released_tag, session_tag);
         srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn three_node_quic_make_before_break_migrates_from_draining_relay_without_drops() {
+        let old_tag = [0x1Au8; 16];
+        let new_tag = [0x2Bu8; 16];
+
+        // Spawn Relay A (captures PeerRelayRelease) and Relay B (healthy backup)
+        let relay_a_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let relay_a_addr = relay_a_sock.local_addr().unwrap();
+        let (rel_tx, rel_rx) = tokio::sync::oneshot::channel::<[u8; 16]>();
+        let relay_a_task = {
+            let sock = Arc::clone(&relay_a_sock);
+            tokio::spawn(async move {
+                let mut rel_tx = Some(rel_tx);
+                let mut leg_a: Option<SocketAddr> = None;
+                let mut leg_b: Option<SocketAddr> = None;
+                let mut buf = vec![0u8; 65_536];
+                while let Ok((n, src)) = sock.recv_from(&mut buf).await {
+                    let raw = &buf[..n];
+                    if raw.first() == Some(&PEER_RELAY_MAGIC)
+                        && let Ok((tag, _)) = decode_blind_relay_packet(raw)
+                        && tag == old_tag
+                    {
+                        if leg_a.is_none() || leg_a == Some(src) {
+                            leg_a = Some(src);
+                            if let Some(b) = leg_b {
+                                let _ = sock.send_to(raw, b).await;
+                            }
+                        } else if leg_b.is_none() || leg_b == Some(src) {
+                            leg_b = Some(src);
+                            if let Some(a) = leg_a {
+                                let _ = sock.send_to(raw, a).await;
+                            }
+                        }
+                        continue;
+                    }
+                    if let Ok((SignalEnvelope::PeerRelayRelease { session_tag, .. }, _)) =
+                        decode_frame::<SignalEnvelope>(raw)
+                        && session_tag == old_tag
+                        && let Some(tx) = rel_tx.take()
+                    {
+                        let _ = tx.send(session_tag);
+                    }
+                }
+            })
+        };
+
+        let relay_b_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let relay_b_addr = relay_b_sock.local_addr().unwrap();
+        let relay_b_task = {
+            let sock = Arc::clone(&relay_b_sock);
+            tokio::spawn(async move {
+                let mut leg_a: Option<SocketAddr> = None;
+                let mut leg_b: Option<SocketAddr> = None;
+                let mut buf = vec![0u8; 65_536];
+                while let Ok((n, src)) = sock.recv_from(&mut buf).await {
+                    let raw = &buf[..n];
+                    if raw.first() == Some(&PEER_RELAY_MAGIC)
+                        && let Ok((tag, _)) = decode_blind_relay_packet(raw)
+                        && tag == new_tag
+                    {
+                        if leg_a.is_none() || leg_a == Some(src) {
+                            leg_a = Some(src);
+                            if let Some(b) = leg_b {
+                                let _ = sock.send_to(raw, b).await;
+                            }
+                        } else if leg_b.is_none() || leg_b == Some(src) {
+                            leg_b = Some(src);
+                            if let Some(a) = leg_a {
+                                let _ = sock.send_to(raw, a).await;
+                            }
+                        }
+                    }
+                }
+            })
+        };
+
+        let host_sock = Arc::new(bind_dual_stack_udp_socket(true, 0).expect("host sock"));
+        let client_sock = Arc::new(bind_dual_stack_udp_socket(true, 0).expect("client sock"));
+        let prime = encode_blind_relay_packet(&old_tag, b"prime");
+        send_to_compat(&host_sock, &prime, relay_a_addr)
+            .await
+            .unwrap();
+        send_to_compat(&client_sock, &prime, relay_a_addr)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let path_a = P2pTransportPath::BlindRelay {
+            relay_addr: relay_a_addr,
+            session_tag: old_tag,
+        };
+        let cert = QuicEphemeralCert::generate().unwrap();
+        let fp = cert.fingerprint();
+        let host_rt_task = tokio::spawn({
+            let omni = OmniQuicSocket::new(Arc::clone(&host_sock), path_a.clone());
+            async move {
+                QuicDualPlaneRuntime::establish_host(omni, &cert, Duration::from_secs(5)).await
+            }
+        });
+        let client_rt = QuicDualPlaneRuntime::establish_client(
+            OmniQuicSocket::new(Arc::clone(&client_sock), path_a.clone()),
+            fp,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("client QUIC over Relay A");
+        let host_rt = host_rt_task.await.unwrap().expect("host QUIC over Relay A");
+
+        let sid = Uuid::new_v4();
+        let key = [0x51u8; 32];
+        let mut host = EncryptedUdpPeerSession::from_established_quic(
+            sid,
+            "host".into(),
+            "client".into(),
+            Arc::clone(&host_sock),
+            path_a.clone(),
+            AeadSessionCipher::new(&key, &key),
+            1,
+            host_rt,
+        );
+        let mut client = EncryptedUdpPeerSession::from_established_quic(
+            sid,
+            "client".into(),
+            "host".into(),
+            Arc::clone(&client_sock),
+            path_a,
+            AeadSessionCipher::new(&key, &key),
+            1,
+            client_rt,
+        );
+
+        host.send_message(&SessionMessage::ClipboardText {
+            text: "via-relay-a".into(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            client.recv_message(Duration::from_secs(2)).await.unwrap(),
+            SessionMessage::ClipboardText {
+                text: "via-relay-a".into()
+            }
+        );
+
+        // Execute Make-Before-Break migration to Relay B on both sides (< 50ms) and verify zero drops!
+        let h_ms = host
+            .migrate_relay_make_before_break(relay_b_addr, new_tag, Some(relay_a_addr))
+            .await
+            .expect("host migrate");
+        let c_ms = client
+            .migrate_relay_make_before_break(relay_b_addr, new_tag, None)
+            .await
+            .expect("client migrate");
+        assert!(h_ms < 50 && c_ms < 50);
+
+        host.send_message(&SessionMessage::ClipboardText {
+            text: "ctrl-via-relay-b".into(),
+        })
+        .await
+        .unwrap();
+        host.send_message(&SessionMessage::RequestFrame { keyframe: true })
+            .await
+            .unwrap();
+
+        let mut got_ctrl = false;
+        let mut got_rt = false;
+        for _ in 0..4 {
+            if got_ctrl && got_rt {
+                break;
+            }
+            match client.recv_message(Duration::from_secs(2)).await.unwrap() {
+                SessionMessage::ClipboardText { text } => {
+                    assert_eq!(text, "ctrl-via-relay-b");
+                    got_ctrl = true;
+                }
+                SessionMessage::RequestFrame { keyframe } => {
+                    assert!(keyframe);
+                    got_rt = true;
+                }
+                other => panic!("unexpected msg after Make-Before-Break: {other:?}"),
+            }
+        }
+        assert!(got_ctrl && got_rt);
+
+        let released = tokio::time::timeout(Duration::from_secs(1), rel_rx)
+            .await
+            .expect("Relay A must receive PeerRelayRelease")
+            .unwrap();
+        assert_eq!(released, old_tag);
+
+        relay_a_task.abort();
+        relay_b_task.abort();
     }
 }

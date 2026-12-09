@@ -1,10 +1,11 @@
 //! Dynamic Ed25519-signed `NetMap` synchronization, disk cache, and DNS TXT bootstrap parser.
 
-use ed25519_dalek::VerifyingKey;
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use omnidesk_crypto::verify_netmap;
 use omnidesk_proto::{NodeLifecycle, SignalNodeInfo, SignedNetMap};
 use parking_lot::RwLock;
 use std::path::Path;
+use std::time::Duration;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -52,6 +53,101 @@ pub fn parse_dns_bootstrap_txt(txt: &str) -> Result<DnsBootstrapHint, NetMapErro
         endpoint_url: url.ok_or(NetMapError::BadBootstrapRecord)?,
         signature_hex: sig.ok_or(NetMapError::BadBootstrapRecord)?,
     })
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn decode_hex_bytes(raw: &str) -> Option<Vec<u8>> {
+    let s = raw.trim();
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let (pairs, _) = s.as_bytes().as_chunks::<2>();
+    for chunk in pairs {
+        let hex_pair = std::str::from_utf8(chunk).ok()?;
+        let val = u8::from_str_radix(hex_pair, 16).ok()?;
+        out.push(val);
+    }
+    Some(out)
+}
+
+fn dns_bootstrap_canonical_payload(revision: u64, endpoint_url: &str) -> String {
+    format!("v=omnidesk1;rev={revision};url={endpoint_url}")
+}
+
+/// Signs a DNS TXT bootstrap hint (`v=omnidesk1;rev=...;url=...`) with the cluster root key.
+pub fn sign_dns_bootstrap_hint(root_sk: &SigningKey, revision: u64, endpoint_url: &str) -> String {
+    let msg = dns_bootstrap_canonical_payload(revision, endpoint_url);
+    let sig = root_sk.sign(msg.as_bytes());
+    encode_hex_lower(&sig.to_bytes())
+}
+
+/// Verifies a parsed DNS TXT bootstrap record using the hardcoded offline root Ed25519 public key.
+pub fn verify_dns_bootstrap_hint(
+    root_vk: &VerifyingKey,
+    hint: &DnsBootstrapHint,
+) -> Result<(), NetMapError> {
+    let sig_bytes = decode_hex_bytes(&hint.signature_hex).ok_or(NetMapError::VerificationFailed)?;
+    let sig = Signature::from_slice(&sig_bytes).map_err(|_| NetMapError::VerificationFailed)?;
+    let msg = dns_bootstrap_canonical_payload(hint.revision, &hint.endpoint_url);
+    root_vk
+        .verify(msg.as_bytes(), &sig)
+        .map_err(|_| NetMapError::VerificationFailed)
+}
+
+/// Queries `_omnidesk-bootstrap.<domain>` DNS TXT over HTTPS (`application/dns-json`)
+/// and verifies the Ed25519 signature against the offline root public key.
+pub async fn query_dns_bootstrap_txt(
+    domain: &str,
+    root_vk: &VerifyingKey,
+) -> Result<DnsBootstrapHint, NetMapError> {
+    let clean = domain.trim().trim_end_matches('.');
+    if clean.is_empty() {
+        return Err(NetMapError::BadBootstrapRecord);
+    }
+    let url =
+        format!("https://cloudflare-dns.com/dns-query?name=_omnidesk-bootstrap.{clean}&type=TXT");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .map_err(|e| NetMapError::Io(e.to_string()))?;
+    let resp = client
+        .get(url)
+        .header("Accept", "application/dns-json")
+        .send()
+        .await
+        .map_err(|e| NetMapError::Io(e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(NetMapError::Io(format!("DoH HTTP {}", resp.status())));
+    }
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| NetMapError::Io(e.to_string()))?;
+    let answers = json
+        .get("Answer")
+        .and_then(|v| v.as_array())
+        .ok_or(NetMapError::BadBootstrapRecord)?;
+    for item in answers {
+        let Some(data) = item.get("data").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let unquoted = data.trim().trim_matches('"').replace("\" \"", "");
+        if let Ok(hint) = parse_dns_bootstrap_txt(&unquoted)
+            && verify_dns_bootstrap_hint(root_vk, &hint).is_ok()
+        {
+            return Ok(hint);
+        }
+    }
+    Err(NetMapError::VerificationFailed)
 }
 
 /// Thread-safe dynamic server topology store enforcing Ed25519 signature verification and anti-rollback.
@@ -193,10 +289,16 @@ mod tests {
 
     #[test]
     fn parses_dns_txt_bootstrap_record() {
-        let parsed =
-            parse_dns_bootstrap_txt("v=omnidesk1;rev=9;url=https://ctrl.omnidesk.org;sig=abcd")
-                .unwrap();
+        let (root_sk, root_vk) = generate_identity_keypair();
+        let sig_hex = sign_dns_bootstrap_hint(&root_sk, 9, "https://ctrl.omnidesk.org");
+        let txt = format!("v=omnidesk1;rev=9;url=https://ctrl.omnidesk.org;sig={sig_hex}");
+        let parsed = parse_dns_bootstrap_txt(&txt).unwrap();
         assert_eq!(parsed.revision, 9);
         assert_eq!(parsed.endpoint_url, "https://ctrl.omnidesk.org");
+        verify_dns_bootstrap_hint(&root_vk, &parsed).expect("valid root signature");
+
+        let mut tampered = parsed;
+        tampered.endpoint_url = "https://evil.example".into();
+        assert!(verify_dns_bootstrap_hint(&root_vk, &tampered).is_err());
     }
 }

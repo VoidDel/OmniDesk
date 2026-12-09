@@ -4,7 +4,7 @@ use lz4_flex::{compress_prepend_size, decompress_size_prepended};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, FileTimes, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 use thiserror::Error;
@@ -173,6 +173,116 @@ pub fn build_chunks_for_bytes(
         compressed: compress,
     };
     Ok((manifest, chunks))
+}
+
+/// Zero-bloat chunked file sender that computes the whole-file BLAKE3 digest by streaming in
+/// 256 KiB buffers and lazily reads + compresses individual chunks on demand (`O(chunk_size)` RAM).
+#[derive(Debug, Clone)]
+pub struct StreamingFileSender {
+    path: PathBuf,
+    manifest: FileTransferManifest,
+    compress: bool,
+}
+
+impl StreamingFileSender {
+    pub fn open(
+        transfer_id: impl Into<String>,
+        path: &Path,
+        relative_path: &str,
+        chunk_size: usize,
+    ) -> Result<Self, FsError> {
+        let clean = sanitize_relative_path(relative_path)?;
+        let clean_str = clean.to_string_lossy().into_owned();
+        let compress = should_compress_extension(&clean_str);
+        let step = chunk_size.max(1024);
+
+        let meta = fs::metadata(path)?;
+        let total_bytes = meta.len();
+        let mtime_unix = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .unwrap_or(0);
+
+        let mut f = File::open(path)?;
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let file_blake3_hex = hasher.finalize().to_hex().to_string();
+        let total_chunks = if total_bytes == 0 {
+            1
+        } else {
+            total_bytes.div_ceil(step as u64) as u32
+        };
+
+        Ok(Self {
+            path: path.to_path_buf(),
+            manifest: FileTransferManifest {
+                transfer_id: transfer_id.into(),
+                relative_path: clean_str,
+                total_bytes,
+                chunk_size: step as u32,
+                total_chunks,
+                mtime_unix,
+                file_blake3_hex,
+                compressed: compress,
+            },
+            compress,
+        })
+    }
+
+    pub fn manifest(&self) -> &FileTransferManifest {
+        &self.manifest
+    }
+
+    pub fn read_chunk(&self, chunk_index: u32) -> Result<TransferChunkWire, FsError> {
+        let total = self.manifest.total_chunks;
+        if chunk_index >= total {
+            return Err(FsError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("chunk index {chunk_index} out of bounds (total {total})"),
+            )));
+        }
+        let step = u64::from(self.manifest.chunk_size);
+        let offset = u64::from(chunk_index).saturating_mul(step);
+        let mut f = File::open(&self.path)?;
+        f.seek(SeekFrom::Start(offset))?;
+        let mut slice = vec![0u8; step as usize];
+        let mut read_len = 0usize;
+        while read_len < slice.len() {
+            let n = f.read(&mut slice[read_len..])?;
+            if n == 0 {
+                break;
+            }
+            read_len += n;
+        }
+        slice.truncate(read_len);
+        let digest = *blake3::hash(&slice).as_bytes();
+        let (payload, used_lz4) = if self.compress && !slice.is_empty() {
+            let c = compress_prepend_size(&slice);
+            if c.len() < slice.len() {
+                (c, true)
+            } else {
+                (slice, false)
+            }
+        } else {
+            (slice, false)
+        };
+        Ok(TransferChunkWire {
+            chunk_index,
+            uncompressed_len: read_len as u32,
+            chunk_blake3: digest,
+            compressed: used_lz4,
+            payload,
+        })
+    }
 }
 
 /// Manages `.omnipart` + `.omnipart.digest` resumable writes and atomic completion.
@@ -435,5 +545,31 @@ mod tests {
         assert!(!should_compress_extension("archive.7z"));
         assert!(!should_compress_extension("movie.mp4"));
         assert!(should_compress_extension("source.rs"));
+    }
+
+    #[test]
+    fn streaming_file_sender_roundtrips_into_resumable_receiver() {
+        let src_dir = tempfile::tempdir().expect("src dir");
+        let dst_dir = tempfile::tempdir().expect("dst dir");
+        let src_path = src_dir.path().join("payload.log");
+        let mut data = Vec::new();
+        for i in 0..4000u32 {
+            data.extend_from_slice(&format!("stream-chunk-row-{i:05}\n").into_bytes());
+        }
+        fs::write(&src_path, &data).unwrap();
+
+        let sender =
+            StreamingFileSender::open("tx-stream-1", &src_path, "logs/stream.log", 8192).unwrap();
+        let manifest = sender.manifest().clone();
+        assert_eq!(manifest.total_bytes, data.len() as u64);
+        assert!(manifest.total_chunks >= 8);
+
+        let mut rx = ResumableReceiver::open(dst_dir.path(), manifest.clone()).unwrap();
+        for idx in 0..manifest.total_chunks {
+            let ch = sender.read_chunk(idx).unwrap();
+            rx.write_chunk(&ch).unwrap();
+        }
+        let out_path = rx.finalize().unwrap();
+        assert_eq!(fs::read(out_path).unwrap(), data);
     }
 }

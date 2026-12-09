@@ -24,7 +24,10 @@ pub use dual_plane::{
     BULK_UDP_MAGIC, BulkBurstPacer, BulkUdpLane, BulkUdpRouteKind, DualPlaneRoutes, RtRouteKind,
     local_ip_facing_peer, plan_dual_plane_routes, resolve_peer_bulk_addr,
 };
-pub use netmap::{DnsBootstrapHint, NetMapError, NetMapStore, parse_dns_bootstrap_txt};
+pub use netmap::{
+    DnsBootstrapHint, NetMapError, NetMapStore, parse_dns_bootstrap_txt, query_dns_bootstrap_txt,
+    sign_dns_bootstrap_hint, verify_dns_bootstrap_hint,
+};
 pub use p2p_session::{
     AUTO_RACE_BUDGET, CLIENT_USER_AGENT, ConsoleAuthSession, ConsoleNetClient, DEFAULT_CONSOLE_URL,
     DIRECT_E2EE_MAGIC, DirectUpgradeConfig, DiscoveredSignalNode, EncryptedUdpPeerSession,
@@ -38,10 +41,14 @@ pub use p2p_session::{
     connect_to_remote_host_with_mode, connect_to_remote_host_with_options, is_lan_peer,
     is_routed_via_tun_proxy, load_or_generate_access_code, load_or_generate_device_identity,
     probe_nat_profile, probe_nat_profile_with_options, probe_stun_echo,
-    register_with_signal_server, register_with_signal_server_with_options,
-    should_failover_signal_node,
+    probe_stun_echo_with_telemetry, register_with_signal_server,
+    register_with_signal_server_with_options, should_failover_signal_node,
+    sync_netmap_from_signal_node,
 };
-pub use peer_relay::{BlindPeerRelayNode, RelayProvider};
+pub use peer_relay::{
+    BlindPeerRelayNode, PeerRelayWatchdogConfig, PeerRelayWatchdogState, RelayProvider,
+    punch_reverse_candidates,
+};
 pub use port_map::{
     PortMapLeaseGuard, PortMapProtocol, PortMappingLease, discover_gateway_candidates,
     map_udp_port_with_renewal, primary_local_ipv4, request_natpmp_mapping, request_pcp_mapping,
@@ -64,7 +71,8 @@ pub use quic_transport::{
     is_rt_datagram_message, read_quic_stream_msg, write_quic_stream_msg,
 };
 pub use scheduler::{
-    ClientProbeSample, NodeScheduler, NodeSelection, estimate_packet_pair_mbps, evaluate_node_cost,
+    ClientProbeSample, NodeScheduler, NodeSelection, SchedulerRole, estimate_packet_pair_mbps,
+    evaluate_node_cost, evaluate_node_cost_for_role, select_pair_relay,
 };
 
 #[derive(Debug, Clone)]
@@ -79,7 +87,7 @@ impl Default for NetConfig {
         Self {
             preferred_mode: ConnectionMode::Auto,
             enable_ipv6: true,
-            enable_peer_relay_assist: true,
+            enable_peer_relay_assist: false,
         }
     }
 }
@@ -93,5 +101,6 @@ mod tests {
         let cfg = NetConfig::default();
         assert_eq!(cfg.preferred_mode, ConnectionMode::Auto);
         assert!(cfg.enable_ipv6);
+        assert!(!cfg.enable_peer_relay_assist);
     }
 }

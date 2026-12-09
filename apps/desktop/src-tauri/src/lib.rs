@@ -13,7 +13,7 @@ use omnidesk_crypto::{
 };
 use omnidesk_fs::{
     DirectoryEntryInfo, FileTransferManifest, PacerMode, PacerSnapshot, PacerTelemetryInput,
-    ResumableReceiver, ScavengerPacer, TransferChunkWire, build_chunks_for_bytes,
+    ResumableReceiver, ScavengerPacer, StreamingFileSender, TransferChunkWire,
     list_local_directory,
 };
 use omnidesk_input::{KeyboardMode, build_key_message};
@@ -1018,6 +1018,7 @@ async fn get_network_status(
                 omnidesk_net::P2pNetworkOptions {
                     enable_ipv6: net.enable_ipv6,
                     enable_upnp: net.enable_upnp,
+                    vip_relay_ticket: None,
                 }
             };
             if let Some((home, backup, _)) = &selected_and_probes
@@ -1453,6 +1454,7 @@ async fn establish_remote_session_internal(
     let cache_path = data_dir.join("netmap.cache.bin");
     let audit_token = access_token.clone().filter(|t| !t.trim().is_empty());
 
+    let active_token = access_token.clone().filter(|t| !t.trim().is_empty());
     let (netmap, group_hash) = if let Some(tok) = access_token.filter(|t| !t.trim().is_empty()) {
         let nm = match client.fetch_account_netmap(&tok).await {
             Ok(nm) => nm,
@@ -1512,23 +1514,30 @@ async fn establish_remote_session_internal(
         &probes,
         preferred_node_id.as_deref(),
     );
-    let (preferred_mode, net_options) = {
+    let (preferred_mode, mut net_options) = {
         let net = &state.settings.read().network;
         (
             connection_mode.unwrap_or(net.connection_mode),
             omnidesk_net::P2pNetworkOptions {
                 enable_ipv6: net.enable_ipv6,
                 enable_upnp: net.enable_upnp,
+                vip_relay_ticket: None,
             },
         )
     };
+    if preferred_mode == omnidesk_proto::ConnectionMode::ForceRelay
+        && let Some(ref tok) = active_token
+        && let Ok(ticket) = client.request_vip_relay_ticket(tok).await
+    {
+        net_options.vip_relay_ticket = Some(ticket);
+    }
     let (mut p2p, node) = match omnidesk_net::connect_to_remote_host_across_nodes_with_options(
         &candidate_nodes,
         &sk,
         &clean_target,
         group_hash,
         preferred_mode,
-        net_options,
+        net_options.clone(),
     )
     .await
     {
@@ -3936,10 +3945,10 @@ async fn send_file_to_remote(
         .and_then(|n| n.to_str())
         .unwrap_or(&local_path)
         .to_owned();
-    let bytes = std::fs::read(p).map_err(|e| format!("failed to read local file: {e}"))?;
-    let size = bytes.len() as u64;
 
     if session_id.starts_with("ssh-") {
+        let bytes = std::fs::read(p).map_err(|e| format!("failed to read local file: {e}"))?;
+        let size = bytes.len() as u64;
         let base = remote_dir
             .as_deref()
             .map(str::trim)
@@ -3986,12 +3995,6 @@ async fn send_file_to_remote(
         return Ok(format!("Uploaded via SFTP to {dest_path}"));
     }
 
-    let mtime_unix = std::fs::metadata(p)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs() as i64);
-
     let transfer_id = Uuid::new_v4().to_string();
     let peer_id = state
         .session_meta
@@ -4015,14 +4018,10 @@ async fn send_file_to_remote(
         }
         None => file_name.clone(),
     };
-    let (manifest, chunks) = build_chunks_for_bytes(
-        &transfer_id,
-        &relative_target,
-        &bytes,
-        mtime_unix,
-        24 * 1024,
-    )
-    .map_err(|e| format!("failed to chunk file: {e}"))?;
+    let sender = StreamingFileSender::open(&transfer_id, p, &relative_target, 24 * 1024)
+        .map_err(|e| format!("failed to open local file for streaming transfer: {e}"))?;
+    let manifest = sender.manifest().clone();
+    let size = manifest.total_bytes;
 
     let session_arc = state.sessions.lock().get(&session_id).cloned();
     let mut final_status = "completed".to_owned();
@@ -4073,12 +4072,16 @@ async fn send_file_to_remote(
                 let mut chunks_ok = true;
                 let mut pacer =
                     BulkBurstPacer::new(pace_bulk_target_kbps(&state, &session_id, is_direct_path));
-                for ch in &chunks {
+                for idx in 0..manifest.total_chunks {
+                    let ch = sender
+                        .read_chunk(idx)
+                        .map_err(|e| format!("failed reading chunk {idx}: {e}"))?;
                     pacer.set_target_kbps(pace_bulk_target_kbps(
                         &state,
                         &session_id,
                         is_direct_path,
                     ));
+                    let payload_len = ch.payload.len();
                     if write_quic_stream_msg(
                         &mut q_send,
                         &SessionMessage::FileTransferChunk {
@@ -4087,7 +4090,7 @@ async fn send_file_to_remote(
                             uncompressed_len: ch.uncompressed_len,
                             chunk_blake3: ch.chunk_blake3,
                             compressed: ch.compressed,
-                            payload: ch.payload.clone(),
+                            payload: ch.payload,
                         },
                     )
                     .await
@@ -4096,7 +4099,7 @@ async fn send_file_to_remote(
                         chunks_ok = false;
                         break;
                     }
-                    pacer.pace_bytes(ch.payload.len()).await;
+                    pacer.pace_bytes(payload_len).await;
                 }
                 if chunks_ok
                     && write_quic_stream_msg(
@@ -4154,8 +4157,12 @@ async fn send_file_to_remote(
                 let mut chunks_ok = true;
                 let mut pacer =
                     BulkBurstPacer::new(pace_bulk_target_kbps(&state, &session_id, true));
-                for ch in &chunks {
+                for idx in 0..manifest.total_chunks {
+                    let ch = sender
+                        .read_chunk(idx)
+                        .map_err(|e| format!("failed reading chunk {idx}: {e}"))?;
                     pacer.set_target_kbps(pace_bulk_target_kbps(&state, &session_id, true));
+                    let payload_len = ch.payload.len();
                     if lane
                         .send_message(&SessionMessage::FileTransferChunk {
                             transfer_id: manifest.transfer_id.clone(),
@@ -4163,7 +4170,7 @@ async fn send_file_to_remote(
                             uncompressed_len: ch.uncompressed_len,
                             chunk_blake3: ch.chunk_blake3,
                             compressed: ch.compressed,
-                            payload: ch.payload.clone(),
+                            payload: ch.payload,
                         })
                         .await
                         .is_err()
@@ -4171,7 +4178,7 @@ async fn send_file_to_remote(
                         chunks_ok = false;
                         break;
                     }
-                    pacer.pace_bytes(ch.payload.len()).await;
+                    pacer.pace_bytes(payload_len).await;
                 }
                 if chunks_ok
                     && lane
@@ -4202,9 +4209,10 @@ async fn send_file_to_remote(
                             && let Some(csv) = m.strip_prefix("MISSING_CHUNKS:")
                         {
                             for part in csv.split(',') {
-                                if let Ok(idx) = part.trim().parse::<usize>()
-                                    && let Some(ch) = chunks.get(idx)
+                                if let Ok(idx) = part.trim().parse::<u32>()
+                                    && let Ok(ch) = sender.read_chunk(idx)
                                 {
+                                    let payload_len = ch.payload.len();
                                     let _ = lane
                                         .send_message(&SessionMessage::FileTransferChunk {
                                             transfer_id: manifest.transfer_id.clone(),
@@ -4212,10 +4220,10 @@ async fn send_file_to_remote(
                                             uncompressed_len: ch.uncompressed_len,
                                             chunk_blake3: ch.chunk_blake3,
                                             compressed: ch.compressed,
-                                            payload: ch.payload.clone(),
+                                            payload: ch.payload,
                                         })
                                         .await;
-                                    pacer.pace_bytes(ch.payload.len()).await;
+                                    pacer.pace_bytes(payload_len).await;
                                 }
                             }
                             let _ = lane
@@ -4261,8 +4269,12 @@ async fn send_file_to_remote(
                 let is_direct = matches!(live.session.path, P2pTransportPath::DirectUdp(_));
                 let mut pacer =
                     BulkBurstPacer::new(pace_bulk_target_kbps(&state, &session_id, is_direct));
-                for ch in &chunks {
+                for idx in 0..manifest.total_chunks {
+                    let ch = sender
+                        .read_chunk(idx)
+                        .map_err(|e| format!("failed reading chunk {idx}: {e}"))?;
                     pacer.set_target_kbps(pace_bulk_target_kbps(&state, &session_id, is_direct));
+                    let payload_len = ch.payload.len();
                     live.session
                         .send_message(&SessionMessage::FileTransferChunk {
                             transfer_id: manifest.transfer_id.clone(),
@@ -4270,10 +4282,10 @@ async fn send_file_to_remote(
                             uncompressed_len: ch.uncompressed_len,
                             chunk_blake3: ch.chunk_blake3,
                             compressed: ch.compressed,
-                            payload: ch.payload.clone(),
+                            payload: ch.payload,
                         })
                         .await?;
-                    pacer.pace_bytes(ch.payload.len()).await;
+                    pacer.pace_bytes(payload_len).await;
                 }
 
                 live.session
@@ -4310,9 +4322,10 @@ async fn send_file_to_remote(
                         && let Some(csv) = m.strip_prefix("MISSING_CHUNKS:")
                     {
                         for part in csv.split(',') {
-                            if let Ok(idx) = part.trim().parse::<usize>()
-                                && let Some(ch) = chunks.get(idx)
+                            if let Ok(idx) = part.trim().parse::<u32>()
+                                && let Ok(ch) = sender.read_chunk(idx)
                             {
+                                let payload_len = ch.payload.len();
                                 live.session
                                     .send_message(&SessionMessage::FileTransferChunk {
                                         transfer_id: manifest.transfer_id.clone(),
@@ -4320,10 +4333,10 @@ async fn send_file_to_remote(
                                         uncompressed_len: ch.uncompressed_len,
                                         chunk_blake3: ch.chunk_blake3,
                                         compressed: ch.compressed,
-                                        payload: ch.payload.clone(),
+                                        payload: ch.payload,
                                     })
                                     .await?;
-                                pacer.pace_bytes(ch.payload.len()).await;
+                                pacer.pace_bytes(payload_len).await;
                             }
                         }
                         live.session

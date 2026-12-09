@@ -125,6 +125,25 @@ impl BlindPeerRelayNode {
         Some((dst, encode_blind_relay_packet(&tag, ciphertext).to_vec()))
     }
 
+    /// Evicts all active relay slots immediately (e.g. host watchdog triggered) and returns
+    /// `(session_tag, known_peer_addrs)` so peers receive `PeerRelayEvict` notifications.
+    pub fn evict_all(&self) -> Vec<([u8; 16], Vec<SocketAddr>)> {
+        let keys: Vec<[u8; 16]> = self.slots.iter().map(|e| *e.key()).collect();
+        let mut evicted = Vec::with_capacity(keys.len());
+        for tag in keys {
+            if let Some((t, slot)) = self.slots.remove(&tag) {
+                let mut addrs = Vec::new();
+                for addr in [slot.leg_a, slot.leg_b].into_iter().flatten() {
+                    if !addrs.contains(&addr) {
+                        addrs.push(addr);
+                    }
+                }
+                evicted.push((t, addrs));
+            }
+        }
+        evicted
+    }
+
     /// Runs the async UDP blind-forwarding loop until cancelled.
     pub async fn serve_udp(self: Arc<Self>, socket: Arc<UdpSocket>) {
         let mut buf = [0u8; 65535];
@@ -137,6 +156,60 @@ impl BlindPeerRelayNode {
                 let _ = socket.send_to(&out, dst).await;
             }
         }
+    }
+}
+
+/// Zero-disturbance host watchdog determining when an opt-in `PeerRelay` helper should
+/// gracefully evict active splice slots (`< 300ms` migration target).
+#[derive(Debug, Clone, Copy)]
+pub struct PeerRelayWatchdogConfig {
+    pub max_cpu_ratio: f32,
+    pub forbid_metered: bool,
+    pub forbid_fullscreen: bool,
+}
+
+impl Default for PeerRelayWatchdogConfig {
+    fn default() -> Self {
+        Self {
+            max_cpu_ratio: 0.70,
+            forbid_metered: true,
+            forbid_fullscreen: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PeerRelayWatchdogState {
+    pub cpu_ratio: f32,
+    pub metered_network: bool,
+    pub fullscreen_active: bool,
+}
+
+impl PeerRelayWatchdogConfig {
+    pub fn should_evict(&self, state: &PeerRelayWatchdogState) -> Option<&'static str> {
+        if self.forbid_metered && state.metered_network {
+            return Some("metered network active");
+        }
+        if self.forbid_fullscreen && state.fullscreen_active {
+            return Some("host fullscreen app active");
+        }
+        if state.cpu_ratio > self.max_cpu_ratio {
+            return Some("host CPU load exceeded threshold");
+        }
+        None
+    }
+}
+
+/// Sends empty `[0x52 | session_tag]` pinhole packets to both session peers so a Helper
+/// sitting behind Restricted-Cone NAT punches outbound return paths before traffic arrives.
+pub async fn punch_reverse_candidates(
+    socket: &UdpSocket,
+    session_tag: [u8; 16],
+    candidates: &[SocketAddr],
+) {
+    let bind_pkt = encode_blind_relay_packet(&session_tag, &[]);
+    for &addr in candidates {
+        let _ = crate::punch::send_to_compat(socket, &bind_pkt, addr).await;
     }
 }
 
@@ -228,5 +301,40 @@ mod tests {
         assert_eq!(h_cipher.open_packet(rx_ct).unwrap(), secret_payload);
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn peer_relay_watchdog_and_reverse_pinhole_punch_work() {
+        let cfg = PeerRelayWatchdogConfig::default();
+        assert!(
+            cfg.should_evict(&PeerRelayWatchdogState::default())
+                .is_none()
+        );
+        assert_eq!(
+            cfg.should_evict(&PeerRelayWatchdogState {
+                cpu_ratio: 0.85,
+                ..Default::default()
+            }),
+            Some("host CPU load exceeded threshold")
+        );
+        assert_eq!(
+            cfg.should_evict(&PeerRelayWatchdogState {
+                metered_network: true,
+                ..Default::default()
+            }),
+            Some("metered network active")
+        );
+
+        let helper = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let tag = [0x3Cu8; 16];
+        punch_reverse_candidates(&helper, tag, &[target_addr]).await;
+
+        let mut buf = [0u8; 128];
+        let (n, _) = target.recv_from(&mut buf).await.unwrap();
+        let (rx_tag, payload) = decode_blind_relay_packet(&buf[..n]).unwrap();
+        assert_eq!(rx_tag, tag);
+        assert!(payload.is_empty());
     }
 }

@@ -14,8 +14,8 @@ pub use pacer::{
 };
 pub use transfer::{
     ClipboardFileDescriptor, DEFAULT_CHUNK_SIZE, FileTransferManifest, FsError,
-    LazyClipboardRegistry, ResumableReceiver, TransferChunkWire, build_chunks_for_bytes,
-    sanitize_relative_path, should_compress_extension,
+    LazyClipboardRegistry, ResumableReceiver, StreamingFileSender, TransferChunkWire,
+    build_chunks_for_bytes, sanitize_relative_path, should_compress_extension,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

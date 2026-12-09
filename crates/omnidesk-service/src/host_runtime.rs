@@ -4,8 +4,9 @@
 
 use omnidesk_crypto::generate_one_time_code;
 use omnidesk_fs::{
-    FileTransferManifest, ResumableReceiver, TransferChunkWire, build_chunks_for_bytes,
-    get_system_clipboard_text, list_local_directory, set_system_clipboard_text,
+    FileTransferManifest, PacerMode, PacerTelemetryInput, ResumableReceiver, ScavengerPacer,
+    StreamingFileSender, TransferChunkWire, get_system_clipboard_text, list_local_directory,
+    set_system_clipboard_text,
 };
 use omnidesk_input::{InputSink, RecordedInputSink};
 use omnidesk_media::{
@@ -168,6 +169,8 @@ fn spawn_console_ws_agent(
     local_device_id: String,
     data_dir: PathBuf,
     root_vk: Option<ed25519_dalek::VerifyingKey>,
+    live_netmap: Arc<RwLock<Option<omnidesk_proto::SignedNetMap>>>,
+    netmap_notify: Arc<tokio::sync::Notify>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         use futures_util::StreamExt as _;
@@ -247,9 +250,11 @@ fn spawn_console_ws_agent(
                                         .map_or(0, |d| d.as_secs() as i64);
                                     if store.apply_update(signed.clone(), now).is_ok() {
                                         let _ = store.save_cache(&cache_path);
+                                        *live_netmap.write() = Some(signed.clone());
+                                        netmap_notify.notify_waiters();
                                         tracing::debug!(
                                             revision = signed.payload.revision,
-                                            "Verified and saved L1 SignedNetMap cache"
+                                            "Verified, saved, and signaled L1 SignedNetMap hot-reload"
                                         );
                                     } else {
                                         tracing::warn!("Rejected unverified L1 SignedNetMap push");
@@ -257,6 +262,8 @@ fn spawn_console_ws_agent(
                                 } else if let Ok(raw) = bincode::serialize(&signed) {
                                     let _ = std::fs::create_dir_all(&data_dir);
                                     let _ = std::fs::write(&cache_path, raw);
+                                    *live_netmap.write() = Some(signed);
+                                    netmap_notify.notify_waiters();
                                 }
                             }
                         }
@@ -795,7 +802,7 @@ impl HostRuntimePolicy {
             auto_lock_on_disconnect: cfg.auto_lock_on_disconnect,
             require_2fa: false,
             require_manual_consent: false,
-            peer_relay_assist: true,
+            peer_relay_assist: false,
             max_peer_relay_mbps: 4,
             access_code_mode: default_access_code_mode(),
             temp_code_rotation: default_temp_code_rotation(),
@@ -1860,10 +1867,14 @@ pub async fn run_host_daemon_with_reload(
         }
     };
     let node = resolved.node;
-    let healthy_host_nodes = resolved.healthy_host_nodes;
+    let mut healthy_host_nodes = resolved.healthy_host_nodes;
     let group_hash = resolved.group_hash;
     *runtime.signal_server.write() = node.addr.to_string();
 
+    let live_netmap: Arc<RwLock<Option<omnidesk_proto::SignedNetMap>>> =
+        Arc::new(RwLock::new(None));
+    let netmap_notify = Arc::new(tokio::sync::Notify::new());
+    let mut host_scheduler = NodeScheduler::default();
     let nat_kind_shared = Arc::new(RwLock::new("unknown".to_owned()));
     let shared_console_token = cfg
         .shared_access_token
@@ -1890,6 +1901,8 @@ pub async fn run_host_daemon_with_reload(
             device_id.clone(),
             cfg.data_dir.clone(),
             resolved.root_vk,
+            Arc::clone(&live_netmap),
+            Arc::clone(&netmap_notify),
         ));
         bg_tasks.0.push(spawn_console_device_agent(
             cfg.console_url.clone(),
@@ -1929,6 +1942,7 @@ pub async fn run_host_daemon_with_reload(
                 omnidesk_net::P2pNetworkOptions {
                     enable_ipv6: p.enable_ipv6,
                     enable_upnp: p.enable_upnp,
+                    vip_relay_ticket: None,
                 },
             )
         };
@@ -1944,6 +1958,34 @@ pub async fn run_host_daemon_with_reload(
                     }
                     continue;
                 }
+                _ = netmap_notify.notified() => {
+                    handle.abort();
+                    let next_map = live_netmap.write().take();
+                    if let Some(updated_nm) = next_map
+                        && let Ok((primary, backup, probes)) = ConsoleNetClient::probe_and_select_nodes(
+                            &updated_nm,
+                            resolved.root_vk.as_ref(),
+                            None,
+                            &mut host_scheduler,
+                        )
+                        .await
+                    {
+                        healthy_host_nodes = ConsoleNetClient::healthy_host_nodes(
+                            &updated_nm,
+                            &primary,
+                            backup.as_ref(),
+                            &probes,
+                            4,
+                        );
+                        *runtime.signal_server.write() = primary.addr.to_string();
+                        tracing::info!(
+                            revision = updated_nm.payload.revision,
+                            nodes = ?healthy_host_nodes.iter().map(|n| &n.node_id).collect::<Vec<_>>(),
+                            "Hot-reloaded host signal nodes from L1 SignedNetMap push"
+                        );
+                    }
+                    continue;
+                }
                 joined = &mut handle => joined.unwrap_or_else(|err| Err(format!("host listener task panicked: {err}"))),
             }
         } else {
@@ -1955,13 +1997,40 @@ pub async fn run_host_daemon_with_reload(
                 }
                 continue;
             }
+            _ = netmap_notify.notified() => {
+                let next_map = live_netmap.write().take();
+                if let Some(updated_nm) = next_map
+                    && let Ok((primary, backup, probes)) = ConsoleNetClient::probe_and_select_nodes(
+                        &updated_nm,
+                        resolved.root_vk.as_ref(),
+                        None,
+                        &mut host_scheduler,
+                    )
+                    .await
+                {
+                    healthy_host_nodes = ConsoleNetClient::healthy_host_nodes(
+                        &updated_nm,
+                        &primary,
+                        backup.as_ref(),
+                        &probes,
+                        4,
+                    );
+                    *runtime.signal_server.write() = primary.addr.to_string();
+                    tracing::info!(
+                        revision = updated_nm.payload.revision,
+                        nodes = ?healthy_host_nodes.iter().map(|n| &n.node_id).collect::<Vec<_>>(),
+                        "Hot-reloaded host signal nodes from L1 SignedNetMap push"
+                    );
+                }
+                continue;
+            }
             res = omnidesk_net::accept_incoming_p2p_session_multi_node_with_options(
                 &healthy_host_nodes,
                 &sk,
                 &device_id,
                 group_hash,
                 enable_peer_relay,
-                net_options,
+                net_options.clone(),
                 Arc::clone(&nat_kind_shared),
                 Arc::clone(&runtime.observed_public_addr),
             ) => res,
@@ -2176,7 +2245,10 @@ pub async fn run_host_daemon_with_reload(
                 // Clear any pending disconnect trigger before entering active session loop.
                 let _ = disconnect_rx.borrow_and_update();
                 let mut active_receivers: HashMap<String, ResumableReceiver> = HashMap::new();
-                let mut active_downloads: HashMap<String, Vec<TransferChunkWire>> = HashMap::new();
+                let mut active_download_senders: HashMap<String, StreamingFileSender> =
+                    HashMap::new();
+                let mut host_download_pacer =
+                    ScavengerPacer::new(PacerMode::AutoScavenger, 24_000, 120_000);
                 let privacy_session_tag = (session.session_id.as_u128() as u64).max(1);
                 let mux = Arc::new(PortForwardMux::new());
                 let mut tunnel_writers: HashMap<u32, mpsc::UnboundedSender<Vec<u8>>> =
@@ -2236,7 +2308,7 @@ pub async fn run_host_daemon_with_reload(
                         listen_id.clone(),
                         group_hash,
                         enable_peer_relay,
-                        net_options,
+                        net_options.clone(),
                         Arc::clone(&listen_nat),
                         Arc::clone(&listen_pub),
                     )
@@ -3041,17 +3113,24 @@ pub async fn run_host_daemon_with_reload(
                                 && let Some(ref msg_str) = message
                                 && let Some(csv) = msg_str.strip_prefix("MISSING_CHUNKS:")
                             {
-                                if let Some(cached) = active_downloads.get(&transfer_id) {
+                                if let Some(sender) = active_download_senders.get(&transfer_id) {
                                     let is_direct =
                                         matches!(session.path, P2pTransportPath::DirectUdp(_));
-                                    let mut pacer = BulkBurstPacer::new(if is_direct {
-                                        120_000
-                                    } else {
-                                        32_000
+                                    let cap_kbps = if is_direct { 120_000 } else { 32_000 };
+                                    let snap = host_download_pacer.update(PacerTelemetryInput {
+                                        estimated_link_kbps: cap_kbps,
+                                        video_target_kbps: u64::from(initial_bitrate_kbps),
+                                        rt_queuing_delay_ms: session.quic_rtt_ms().unwrap_or(5.0)
+                                            * 0.25,
+                                        bulk_queuing_delay_ms: 4.0,
+                                        screen_in_motion: true,
                                     });
+                                    let mut pacer = BulkBurstPacer::new(
+                                        snap.allowed_bulk_kbps.clamp(512, cap_kbps),
+                                    );
                                     for part in csv.split(',') {
-                                        if let Ok(idx) = part.trim().parse::<usize>()
-                                            && let Some(ch) = cached.get(idx)
+                                        if let Ok(idx) = part.trim().parse::<u32>()
+                                            && let Ok(ch) = sender.read_chunk(idx)
                                         {
                                             let len = ch.payload.len();
                                             send_file_plane_message(
@@ -3063,7 +3142,7 @@ pub async fn run_host_daemon_with_reload(
                                                     uncompressed_len: ch.uncompressed_len,
                                                     chunk_blake3: ch.chunk_blake3,
                                                     compressed: ch.compressed,
-                                                    payload: ch.payload.clone(),
+                                                    payload: ch.payload,
                                                 },
                                             )
                                             .await;
@@ -3083,8 +3162,10 @@ pub async fn run_host_daemon_with_reload(
                                 }
                                 continue;
                             }
-                            if success && let Some(cached) = active_downloads.remove(&transfer_id) {
-                                drop(cached);
+                            if success
+                                && let Some(sender) = active_download_senders.remove(&transfer_id)
+                            {
+                                drop(sender);
                             }
                             let missing = active_receivers
                                 .get(&transfer_id)
@@ -3165,94 +3246,89 @@ pub async fn run_host_daemon_with_reload(
                                 .and_then(|n| n.to_str())
                                 .unwrap_or("download.bin")
                                 .to_owned();
-                            match std::fs::read(path) {
-                                Ok(bytes) => {
-                                    let mtime_unix = std::fs::metadata(path)
-                                        .and_then(|m| m.modified())
-                                        .ok()
-                                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                                        .map_or(0, |d| d.as_secs() as i64);
-                                    match build_chunks_for_bytes(
-                                        &transfer_id,
-                                        &file_name,
-                                        &bytes,
-                                        mtime_unix,
-                                        24 * 1024,
-                                    ) {
-                                        Ok((manifest, chunks)) => {
-                                            send_file_plane_message(
-                                                &mut session,
-                                                bulk_lane.as_ref(),
-                                                &SessionMessage::FileTransferOffer {
-                                                    transfer_id: manifest.transfer_id.clone(),
-                                                    relative_path: manifest.relative_path.clone(),
-                                                    total_bytes: manifest.total_bytes,
-                                                    chunk_size: manifest.chunk_size,
-                                                    total_chunks: manifest.total_chunks,
-                                                    mtime_unix: manifest.mtime_unix,
-                                                    file_blake3_hex: manifest.file_blake3_hex,
-                                                    compressed: manifest.compressed,
-                                                },
-                                            )
-                                            .await;
-                                            let is_direct = matches!(
-                                                session.path,
-                                                P2pTransportPath::DirectUdp(_)
-                                            );
-                                            let mut pacer = BulkBurstPacer::new(if is_direct {
-                                                120_000
-                                            } else {
-                                                32_000
+                            match StreamingFileSender::open(
+                                &transfer_id,
+                                path,
+                                &file_name,
+                                24 * 1024,
+                            ) {
+                                Ok(sender) => {
+                                    let manifest = sender.manifest().clone();
+                                    send_file_plane_message(
+                                        &mut session,
+                                        bulk_lane.as_ref(),
+                                        &SessionMessage::FileTransferOffer {
+                                            transfer_id: manifest.transfer_id.clone(),
+                                            relative_path: manifest.relative_path.clone(),
+                                            total_bytes: manifest.total_bytes,
+                                            chunk_size: manifest.chunk_size,
+                                            total_chunks: manifest.total_chunks,
+                                            mtime_unix: manifest.mtime_unix,
+                                            file_blake3_hex: manifest.file_blake3_hex,
+                                            compressed: manifest.compressed,
+                                        },
+                                    )
+                                    .await;
+                                    let is_direct =
+                                        matches!(session.path, P2pTransportPath::DirectUdp(_));
+                                    let cap_kbps = if is_direct { 120_000 } else { 32_000 };
+                                    let mut pacer = BulkBurstPacer::new(cap_kbps);
+                                    for idx in 0..manifest.total_chunks {
+                                        let Ok(ch) = sender.read_chunk(idx) else {
+                                            break;
+                                        };
+                                        let snap =
+                                            host_download_pacer.update(PacerTelemetryInput {
+                                                estimated_link_kbps: cap_kbps,
+                                                video_target_kbps: u64::from(initial_bitrate_kbps),
+                                                rt_queuing_delay_ms: session
+                                                    .quic_rtt_ms()
+                                                    .unwrap_or(5.0)
+                                                    * 0.25,
+                                                bulk_queuing_delay_ms: 4.0,
+                                                screen_in_motion: true,
                                             });
-                                            for ch in &chunks {
-                                                let len = ch.payload.len();
-                                                send_file_plane_message(
-                                                    &mut session,
-                                                    bulk_lane.as_ref(),
-                                                    &SessionMessage::FileTransferChunk {
-                                                        transfer_id: manifest.transfer_id.clone(),
-                                                        chunk_index: ch.chunk_index,
-                                                        uncompressed_len: ch.uncompressed_len,
-                                                        chunk_blake3: ch.chunk_blake3,
-                                                        compressed: ch.compressed,
-                                                        payload: ch.payload.clone(),
-                                                    },
-                                                )
-                                                .await;
-                                                pacer.pace_bytes(len).await;
-                                            }
-                                            if active_downloads.len() >= 4 {
-                                                active_downloads.clear();
-                                            }
-                                            active_downloads
-                                                .insert(manifest.transfer_id.clone(), chunks);
-                                            send_file_plane_message(
-                                                &mut session,
-                                                bulk_lane.as_ref(),
-                                                &SessionMessage::FileTransferComplete {
-                                                    transfer_id: manifest.transfer_id,
-                                                    success: true,
-                                                    message: Some(format!(
-                                                        "Sent {} bytes",
-                                                        manifest.total_bytes
-                                                    )),
-                                                },
-                                            )
-                                            .await;
+                                        if snap.yielding_to_screen {
+                                            pacer.set_target_kbps(
+                                                snap.allowed_bulk_kbps.clamp(512, cap_kbps),
+                                            );
+                                        } else {
+                                            pacer.set_target_kbps(cap_kbps);
                                         }
-                                        Err(err) => {
-                                            send_file_plane_message(
-                                                &mut session,
-                                                bulk_lane.as_ref(),
-                                                &SessionMessage::FileTransferComplete {
-                                                    transfer_id,
-                                                    success: false,
-                                                    message: Some(err.to_string()),
-                                                },
-                                            )
-                                            .await;
-                                        }
+                                        let len = ch.payload.len();
+                                        send_file_plane_message(
+                                            &mut session,
+                                            bulk_lane.as_ref(),
+                                            &SessionMessage::FileTransferChunk {
+                                                transfer_id: manifest.transfer_id.clone(),
+                                                chunk_index: ch.chunk_index,
+                                                uncompressed_len: ch.uncompressed_len,
+                                                chunk_blake3: ch.chunk_blake3,
+                                                compressed: ch.compressed,
+                                                payload: ch.payload,
+                                            },
+                                        )
+                                        .await;
+                                        pacer.pace_bytes(len).await;
                                     }
+                                    if active_download_senders.len() >= 4 {
+                                        active_download_senders.clear();
+                                    }
+                                    active_download_senders
+                                        .insert(manifest.transfer_id.clone(), sender);
+                                    send_file_plane_message(
+                                        &mut session,
+                                        bulk_lane.as_ref(),
+                                        &SessionMessage::FileTransferComplete {
+                                            transfer_id: manifest.transfer_id,
+                                            success: true,
+                                            message: Some(format!(
+                                                "Sent {} bytes",
+                                                manifest.total_bytes
+                                            )),
+                                        },
+                                    )
+                                    .await;
                                 }
                                 Err(err) => {
                                     send_file_plane_message(
