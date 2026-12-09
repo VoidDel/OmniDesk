@@ -55,7 +55,7 @@ fn fxhash_slice(mut hash: u64, bytes: &[u8]) -> u64 {
     const K: u64 = 0x517cc1b727220a95;
     let (chunks, rem) = bytes.as_chunks::<8>();
     for chunk in chunks {
-        let word = u64::from_ne_bytes(*chunk);
+        let word = u64::from_le_bytes(*chunk);
         hash = (hash.rotate_left(5) ^ word).wrapping_mul(K);
     }
     for &b in rem {
@@ -64,11 +64,30 @@ fn fxhash_slice(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Hashes packed `BGRX8` / `BGRA8` pixels while masking out the unused 4th byte (`X`/`A`),
+/// since `encode_bgrx` forces output alpha to `255` and undefined `X` bits must never trigger
+/// false dirty-tile transmissions.
+#[inline]
+fn fxhash_bgrx_rgb_slice(mut hash: u64, bytes: &[u8]) -> u64 {
+    const K: u64 = 0x517cc1b727220a95;
+    const RGB_PAIR_MASK_LE: u64 = 0x00FF_FFFF_00FF_FFFF;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk) & RGB_PAIR_MASK_LE;
+        hash = (hash.rotate_left(5) ^ word).wrapping_mul(K);
+    }
+    if rem.len() >= 4 {
+        let px = u32::from_le_bytes([rem[0], rem[1], rem[2], 0]);
+        hash = (hash.rotate_left(5) ^ u64::from(px)).wrapping_mul(K);
+    }
+    hash
+}
+
 /// Pure-Rust dirty-tile LZ4 screen encoder supporting zero-byte skip on static regions.
 pub struct TileDeltaEncoder {
     width: u32,
     height: u32,
-    tile_hashes: Vec<u64>,
+    tile_hashes: Vec<Option<u64>>,
 }
 
 impl TileDeltaEncoder {
@@ -78,8 +97,12 @@ impl TileDeltaEncoder {
         Self {
             width,
             height,
-            tile_hashes: vec![0; cols * rows],
+            tile_hashes: vec![None; cols * rows],
         }
+    }
+
+    pub fn reset(&mut self) {
+        self.tile_hashes.fill(None);
     }
 
     /// Ultra-fast zero-copy BGRX/BGRA dirty-tile encoder (ideal for Linux X11 MIT-SHM shared memory).
@@ -109,19 +132,19 @@ impl TileDeltaEncoder {
                 let th = (self.height - y0).min(TILE_SIZE);
                 let row_bytes = (tw * 4) as usize;
 
-                // Hash BGRX directly in-place — zero allocation & zero swizzle for unchanged tiles!
+                // Hash BGRX RGB channels directly in-place — zero allocation & zero swizzle for unchanged tiles!
                 let mut digest: u64 = 0xcbf29ce484222325;
                 let mut offset = (y0 as usize) * stride + (x0 as usize) * 4;
                 for _ in 0..th {
-                    digest = fxhash_slice(digest, &bgrx[offset..offset + row_bytes]);
+                    digest = fxhash_bgrx_rgb_slice(digest, &bgrx[offset..offset + row_bytes]);
                     offset += stride;
                 }
 
                 let idx = (ty * cols + tx) as usize;
-                if !force_keyframe && self.tile_hashes[idx] == digest {
+                if !force_keyframe && self.tile_hashes[idx] == Some(digest) {
                     continue;
                 }
-                self.tile_hashes[idx] = digest;
+                self.tile_hashes[idx] = Some(digest);
 
                 // Convert BGRX -> RGBA ONLY for this dirty 64x64 tile (16 KB!)
                 raw_tile.clear();
@@ -184,10 +207,10 @@ impl TileDeltaEncoder {
                 }
 
                 let idx = (ty * cols + tx) as usize;
-                if !force_keyframe && self.tile_hashes[idx] == digest {
+                if !force_keyframe && self.tile_hashes[idx] == Some(digest) {
                     continue;
                 }
-                self.tile_hashes[idx] = digest;
+                self.tile_hashes[idx] = Some(digest);
 
                 // Only copy & LZ4-compress tiles that actually changed!
                 raw_tile.clear();
@@ -302,5 +325,50 @@ mod tests {
             .unwrap();
         assert_eq!(delta.len(), 1);
         assert_eq!(dec.apply_tiles(&delta).unwrap(), frame.as_slice());
+    }
+
+    #[test]
+    fn encode_bgrx_ignores_unused_alpha_noise_and_seeds_uninitialized_tiles() {
+        let w = 128;
+        let h = 64;
+        let mut bgrx = vec![0u8; (w * h * 4) as usize];
+        for px in 0..(w * h) as usize {
+            bgrx[px * 4] = 40; // B
+            bgrx[px * 4 + 1] = 80; // G
+            bgrx[px * 4 + 2] = 120; // R
+            bgrx[px * 4 + 3] = 0x00; // GDI/DXGI undefined X byte
+        }
+        let mut enc = TileDeltaEncoder::new(w, h);
+        let mut dec = TileDeltaDecoder::new(w, h);
+
+        // Even with force_keyframe=false on a fresh encoder, Option<u64> ensures every tile seeds.
+        let init_tiles = enc
+            .encode_bgrx(&bgrx, false, ChromaSubsampling::Yuv444)
+            .unwrap();
+        assert_eq!(init_tiles.len(), 2);
+        let canvas = dec.apply_tiles(&init_tiles).unwrap();
+        assert_eq!(&canvas[0..4], &[120, 80, 40, 0xFF]);
+
+        // Changing only the undefined BGRX 4th byte must emit 0 false dirty tiles.
+        for px in 0..(w * h) as usize {
+            bgrx[px * 4 + 3] = (px as u8).wrapping_mul(37) ^ 0xFF;
+        }
+        let noisy_alpha_tiles = enc
+            .encode_bgrx(&bgrx, false, ChromaSubsampling::Yuv444)
+            .unwrap();
+        assert!(noisy_alpha_tiles.is_empty());
+
+        // Changing 1 RGB byte in the second 64x64 tile emits only that single tile.
+        let second_tile_px = 70usize;
+        bgrx[second_tile_px * 4 + 2] = 222;
+        let delta = enc
+            .encode_bgrx(&bgrx, false, ChromaSubsampling::Yuv444)
+            .unwrap();
+        assert_eq!(delta.len(), 1);
+        assert_eq!(delta[0].x, 64);
+        assert_eq!(delta[0].y, 0);
+        let updated = dec.apply_tiles(&delta).unwrap();
+        assert_eq!(updated[second_tile_px * 4], 222);
+        assert_eq!(updated[second_tile_px * 4 + 3], 0xFF);
     }
 }

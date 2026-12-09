@@ -1307,6 +1307,7 @@ fn spawn_host_video_worker(
                 "Initialized host video worker with hardware codec probe"
             );
             let mut frame_seq: u64 = 0;
+            let mut force_next_keyframe = true;
             let mut cursor_cache = CursorShapeCache::default();
             let mut last_cursor_state: Option<(u64, i32, i32, bool)> = None;
             let mut resolution_modified = false;
@@ -1341,14 +1342,16 @@ fn spawn_host_video_worker(
                     } => {
                         active_codec = codec;
                         active_chroma = chroma;
-                        if codec != CodecFormat::TileLz4 {
+                        if codec == CodecFormat::TileLz4 {
+                            encoder.reset();
+                        } else {
                             video_encoder.reconfigure_with_chroma(
                                 codec,
                                 chroma,
                                 target_bitrate_kbps,
                             );
                         }
-                        frame_seq = 0;
+                        force_next_keyframe = true;
                     }
                     HostVideoCmd::SetResolution {
                         width,
@@ -1362,7 +1365,7 @@ fn spawn_host_video_worker(
                             enc_h = new_h;
                             *shared_dims.write() = (new_w, new_h);
                             encoder = TileDeltaEncoder::new(new_w, new_h);
-                            frame_seq = 0;
+                            force_next_keyframe = true;
                         }
                         let _ = reply.send(res);
                     }
@@ -1375,7 +1378,7 @@ fn spawn_host_video_worker(
                             enc_h = d.height;
                             *shared_dims.write() = (enc_w, enc_h);
                             encoder = TileDeltaEncoder::new(enc_w, enc_h);
-                            frame_seq = 0;
+                            force_next_keyframe = true;
                         }
                         let _ = reply.send(picked);
                     }
@@ -1403,7 +1406,7 @@ fn spawn_host_video_worker(
                                             enc_h = d.height;
                                             *shared_dims.write() = (enc_w, enc_h);
                                             encoder = TileDeltaEncoder::new(enc_w, enc_h);
-                                            frame_seq = 0;
+                                            force_next_keyframe = true;
                                             new_dims = Some((enc_w, enc_h));
                                         }
                                         source = Box::new(fresh);
@@ -1468,9 +1471,9 @@ fn spawn_host_video_worker(
                             enc_h = cur_h;
                             *shared_dims.write() = (cur_w, cur_h);
                             encoder = TileDeltaEncoder::new(cur_w, cur_h);
-                            frame_seq = 0;
+                            force_next_keyframe = true;
                         }
-                        let is_kf = keyframe || frame_seq == 0;
+                        let is_kf = keyframe || frame_seq == 0 || force_next_keyframe;
 
                         if let Some(cur) = source.capture_cursor(active_display_id) {
                             if !cur.visible {
@@ -1513,8 +1516,19 @@ fn spawn_host_video_worker(
                                 active_chroma,
                             ) {
                                 Ok((w, h, tiles)) => {
+                                    if is_kf {
+                                        force_next_keyframe = false;
+                                    }
+                                    let has_payload = is_kf || !tiles.is_empty();
+                                    let wire_seq = if has_payload {
+                                        let s = frame_seq;
+                                        frame_seq += 1;
+                                        s
+                                    } else {
+                                        frame_seq.saturating_sub(1)
+                                    };
                                     let msg = SessionMessage::VideoFrame {
-                                        seq: frame_seq,
+                                        seq: wire_seq,
                                         pts_us: av_clock.now_pts_us(),
                                         display_id: active_display_id,
                                         width: w,
@@ -1525,7 +1539,6 @@ fn spawn_host_video_worker(
                                         tiles,
                                         bitstream: Vec::new(),
                                     };
-                                    frame_seq += 1;
                                     if out_tx.send(msg).is_err() {
                                         break;
                                     }
@@ -1543,9 +1556,11 @@ fn spawn_host_video_worker(
                             ) {
                                 Ok((w, h, None)) => {
                                     // Static desktop: emit a 60-byte idle VideoFrame with 0 CPU
-                                    // color-space conversion, 0 GPU/CPU encode, and 0 IPC pixels!
+                                    // color-space conversion, 0 GPU/CPU encode, and 0 IPC pixels.
+                                    // Do NOT advance `frame_seq` so a dropped UDP static keepalive
+                                    // never creates a false P-frame reference gap!
                                     let msg = SessionMessage::VideoFrame {
-                                        seq: frame_seq,
+                                        seq: frame_seq.saturating_sub(1),
                                         pts_us: av_clock.now_pts_us(),
                                         display_id: active_display_id,
                                         width: w,
@@ -1556,12 +1571,14 @@ fn spawn_host_video_worker(
                                         tiles: Vec::new(),
                                         bitstream: Vec::new(),
                                     };
-                                    frame_seq += 1;
                                     if out_tx.send(msg).is_err() {
                                         break;
                                     }
                                 }
                                 Ok((_w, _h, Some(pkt))) => {
+                                    if pkt.keyframe {
+                                        force_next_keyframe = false;
+                                    }
                                     let msg = SessionMessage::VideoFrame {
                                         seq: frame_seq,
                                         pts_us: av_clock.now_pts_us(),
@@ -1601,6 +1618,9 @@ fn spawn_host_video_worker(
                                             true,
                                         )
                                     {
+                                        if pkt.keyframe {
+                                            force_next_keyframe = false;
+                                        }
                                         let msg = SessionMessage::VideoFrame {
                                             seq: frame_seq,
                                             pts_us: av_clock.now_pts_us(),
@@ -1629,6 +1649,7 @@ fn spawn_host_video_worker(
                                         true,
                                         active_chroma,
                                     ) {
+                                        force_next_keyframe = false;
                                         let msg = SessionMessage::VideoFrame {
                                             seq: frame_seq,
                                             pts_us: av_clock.now_pts_us(),
@@ -1670,6 +1691,9 @@ fn spawn_host_video_worker(
                                             true,
                                         )
                                     {
+                                        if pkt.keyframe {
+                                            force_next_keyframe = false;
+                                        }
                                         let msg = SessionMessage::VideoFrame {
                                             seq: frame_seq,
                                             pts_us: av_clock.now_pts_us(),

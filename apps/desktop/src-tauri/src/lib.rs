@@ -96,6 +96,241 @@ fn encode_cursor_png_data_url(width: u16, height: u16, rgba: &[u8]) -> Option<St
     Some(format!("data:image/png;base64,{b64}"))
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct PendingOrderedFrame {
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub codec: CodecFormat,
+    pub chroma: ChromaSubsampling,
+    pub keyframe: bool,
+    pub tiles: Vec<omnidesk_proto::VideoTileWire>,
+    pub bitstream: Vec<u8>,
+}
+
+impl PendingOrderedFrame {
+    pub(crate) fn is_bitstream(&self) -> bool {
+        !self.bitstream.is_empty() && self.codec != CodecFormat::TileLz4
+    }
+
+    pub(crate) fn has_payload(&self) -> bool {
+        self.keyframe || self.is_bitstream() || !self.tiles.is_empty()
+    }
+}
+
+pub(crate) const MAX_REORDER_FRAMES: usize = 4;
+
+#[derive(Debug)]
+pub(crate) enum SeqOrderDecision {
+    /// One or more consecutive payload frames ready to decode/apply in exact `seq` order.
+    Ready(Vec<PendingOrderedFrame>),
+    /// Static 0-byte keepalive, duplicate stale packet, or out-of-order frame buffered within grace budget.
+    NoOpIdle,
+    /// Unrecovered reference frame gap: caller must reset reference state and request an IDR keyframe.
+    NeedKeyframeGap { expected_seq: u64, got_seq: u64 },
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct VideoSeqTracker {
+    pub last_seq: Option<u64>,
+    pub reorder_buf: std::collections::BTreeMap<u64, PendingOrderedFrame>,
+    pub gap_since: Option<Instant>,
+    pub seq_reset_pending: bool,
+    /// True once the host exhibits v0.2.7+ non-incrementing static keepalives (`seq == last_seq`).
+    pub host_static_seq_fixed: bool,
+    /// Holds a single `seq == prev + 1` 0-byte keepalive until the next packet disambiguates v0.2.6 vs v0.2.7+.
+    pub tentative_legacy_keepalive_seq: Option<u64>,
+}
+
+impl VideoSeqTracker {
+    pub(crate) fn reset_stream_state(&mut self) {
+        self.last_seq = None;
+        self.reorder_buf.clear();
+        self.gap_since = None;
+        self.seq_reset_pending = false;
+        self.tentative_legacy_keepalive_seq = None;
+    }
+
+    pub(crate) fn mark_remote_epoch_reset(&mut self) {
+        self.seq_reset_pending = true;
+    }
+
+    fn insert_reorder_bounded(&mut self, frame: PendingOrderedFrame) {
+        if !frame.has_payload() || self.reorder_buf.contains_key(&frame.seq) {
+            return;
+        }
+        if self.reorder_buf.len() >= MAX_REORDER_FRAMES
+            && let Some(&oldest_key) = self.reorder_buf.keys().next()
+        {
+            self.reorder_buf.remove(&oldest_key);
+        }
+        self.reorder_buf.insert(frame.seq, frame);
+    }
+
+    fn drain_consecutive_after(
+        &mut self,
+        mut cur_seq: u64,
+        ready: &mut Vec<PendingOrderedFrame>,
+    ) -> u64 {
+        while let Some(next) = self.reorder_buf.remove(&(cur_seq + 1)) {
+            cur_seq += 1;
+            if next.has_payload() {
+                ready.push(next);
+            }
+        }
+        cur_seq
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        frame: PendingOrderedFrame,
+        awaiting_keyframe: bool,
+        now: Instant,
+        reorder_budget: Duration,
+    ) -> SeqOrderDecision {
+        let is_real_kf = frame.keyframe
+            && (frame.is_bitstream()
+                || !frame.tiles.is_empty()
+                || frame.codec == CodecFormat::TileLz4);
+        let has_payload = frame.has_payload();
+
+        // 1. Keyframes reset the reference chain independently of prior sequence history.
+        if is_real_kf {
+            self.seq_reset_pending = false;
+            self.tentative_legacy_keepalive_seq = None;
+            let base_seq = frame.seq;
+            let max_follow = base_seq.saturating_add((MAX_REORDER_FRAMES as u64) * 2);
+            self.reorder_buf
+                .retain(|&k, _| k > base_seq && k <= max_follow);
+            let mut ready = vec![frame];
+            let final_seq = self.drain_consecutive_after(base_seq, &mut ready);
+            self.last_seq = Some(final_seq);
+            self.gap_since = if self.reorder_buf.is_empty() {
+                None
+            } else {
+                Some(now)
+            };
+            return SeqOrderDecision::Ready(ready);
+        }
+
+        // 2. While awaiting an IDR keyframe, hold up to 4 early inter frames in case a small
+        //    P-frame `N+1` overtook a multi-chunk IDR `N` currently completing NACK reassembly.
+        if awaiting_keyframe {
+            self.insert_reorder_bounded(frame);
+            return SeqOrderDecision::NoOpIdle;
+        }
+
+        let Some(mut prev) = self.last_seq else {
+            if !has_payload {
+                return SeqOrderDecision::NoOpIdle;
+            }
+            let got = frame.seq;
+            self.insert_reorder_bounded(frame);
+            return SeqOrderDecision::NeedKeyframeGap {
+                expected_seq: 0,
+                got_seq: got,
+            };
+        };
+
+        // Resolve any tentative v0.2.6 vs v0.2.7+ static keepalive from the preceding packet.
+        if let Some(t_seq) = self.tentative_legacy_keepalive_seq {
+            if !has_payload && frame.seq == t_seq {
+                // Same keepalive seq repeated -> v0.2.7+ host whose motion frame `t_seq` hasn't arrived!
+                self.tentative_legacy_keepalive_seq = None;
+                self.host_static_seq_fixed = true;
+            } else if has_payload && frame.seq == t_seq {
+                // Motion frame `t_seq` arrived right after keepalive `t_seq` -> v0.2.7+ host!
+                self.tentative_legacy_keepalive_seq = None;
+                self.host_static_seq_fixed = true;
+            } else if frame.seq > t_seq {
+                // Next packet advanced past `t_seq` -> legacy v0.2.5/v0.2.6 host consumed `t_seq` on keepalive.
+                self.tentative_legacy_keepalive_seq = None;
+                prev = t_seq;
+                self.last_seq = Some(prev);
+                if self.reorder_buf.is_empty() {
+                    self.gap_since = None;
+                }
+            }
+        }
+
+        // Legacy v0.2.5/v0.2.6 hosts reset `frame_seq = 0` on SetVideoCodec / SelectDisplay / SetResolution:
+        // if post-reset P-frame `1..7` overtakes post-reset keyframe `0`, hold it briefly for keyframe `0`.
+        if self.seq_reset_pending && prev >= 8 && frame.seq > 0 && frame.seq < 8 && has_payload {
+            self.insert_reorder_bounded(frame);
+            let gap_started = *self.gap_since.get_or_insert(now);
+            if now.saturating_duration_since(gap_started) >= reorder_budget {
+                let got = self.reorder_buf.keys().next().copied().unwrap_or(1);
+                self.reset_stream_state();
+                return SeqOrderDecision::NeedKeyframeGap {
+                    expected_seq: 0,
+                    got_seq: got,
+                };
+            }
+            return SeqOrderDecision::NoOpIdle;
+        }
+
+        // 3. Static 0-byte keepalive handling.
+        if !has_payload {
+            if frame.seq <= prev {
+                if frame.seq == prev {
+                    self.host_static_seq_fixed = true;
+                }
+                return SeqOrderDecision::NoOpIdle;
+            }
+            if !self.host_static_seq_fixed && frame.seq == prev + 1 && self.reorder_buf.is_empty() {
+                self.tentative_legacy_keepalive_seq = Some(frame.seq);
+                self.gap_since.get_or_insert(now);
+                return SeqOrderDecision::NoOpIdle;
+            }
+            // Either `host_static_seq_fixed` is true (so `frame.seq > prev` proves payload frame
+            // `prev + 1..=frame.seq` was emitted by the host), or `frame.seq > prev + 1`.
+            let gap_started = *self.gap_since.get_or_insert(now);
+            if now.saturating_duration_since(gap_started) >= reorder_budget {
+                let got = frame.seq;
+                self.reset_stream_state();
+                return SeqOrderDecision::NeedKeyframeGap {
+                    expected_seq: prev + 1,
+                    got_seq: got,
+                };
+            }
+            return SeqOrderDecision::NoOpIdle;
+        }
+
+        // 4. Payload inter-frame / delta-tile ordering.
+        if frame.seq <= prev {
+            // Late duplicate or stale pre-keyframe delta: drop silently without corrupting decoder DPB!
+            return SeqOrderDecision::NoOpIdle;
+        }
+
+        if frame.seq == prev + 1 {
+            let mut ready = vec![frame];
+            let final_seq = self.drain_consecutive_after(prev + 1, &mut ready);
+            self.last_seq = Some(final_seq);
+            self.gap_since = if self.reorder_buf.is_empty() {
+                None
+            } else {
+                Some(now)
+            };
+            return SeqOrderDecision::Ready(ready);
+        }
+
+        // `frame.seq > prev + 1`: out-of-order future frame! Buffer while NACK recovers `prev + 1`.
+        let got_seq = frame.seq;
+        self.reorder_buf.entry(got_seq).or_insert(frame);
+        let gap_started = *self.gap_since.get_or_insert(now);
+        if self.reorder_buf.len() > MAX_REORDER_FRAMES
+            || now.saturating_duration_since(gap_started) >= reorder_budget
+        {
+            self.reset_stream_state();
+            return SeqOrderDecision::NeedKeyframeGap {
+                expected_seq: prev + 1,
+                got_seq,
+            };
+        }
+        SeqOrderDecision::NoOpIdle
+    }
+}
+
 pub struct LiveP2pGuiSession {
     pub session: EncryptedUdpPeerSession,
     pub decoder: Option<TileDeltaDecoder>,
@@ -109,6 +344,7 @@ pub struct LiveP2pGuiSession {
     pub width: u32,
     pub height: u32,
     pub seq: u64,
+    pub(crate) seq_tracker: VideoSeqTracker,
     pub force_keyframe: bool,
     pub inflight_frame_requests: u8,
     /// Send times of outstanding `RequestFrame`s (FIFO), for request-to-frame latency.
@@ -170,6 +406,7 @@ impl LiveP2pGuiSession {
     /// Forces remote hosts (including older v0.2.0 Windows MFT encoders that only emit H.264
     /// SPS/PPS on encoder creation) to recreate their H.264 encoder and emit inline SPS+PPS+IDR.
     pub async fn force_remote_h264_header_reset(&mut self, target_bitrate_kbps: u32) {
+        self.seq_tracker.reset_stream_state();
         let _ = self
             .session
             .send_message(&SessionMessage::SetVideoCodec {
@@ -212,6 +449,13 @@ impl LiveP2pGuiSession {
             } else {
                 if let Some(mv) = pending_move.take() {
                     let _ = self.session.send_message(&mv).await;
+                }
+                if matches!(cmd, SessionMessage::SelectWindowsSession { .. }) {
+                    self.seq_tracker.reset_stream_state();
+                    self.video_decoder.reset();
+                    self.awaiting_keyframe = true;
+                    self.force_keyframe = true;
+                    self.keyframe_requested_at = None;
                 }
                 let _ = self.session.send_message(&cmd).await;
             }
@@ -406,6 +650,10 @@ impl LiveP2pGuiSession {
                     self.windows_session_id = *session_id;
                     self.windows_session_ok = *ok;
                     self.windows_session_detail = Some(detail.clone());
+                    if *ok {
+                        self.seq_tracker.mark_remote_epoch_reset();
+                        self.force_keyframe = true;
+                    }
                     if !displays.is_empty() {
                         self.displays = displays.clone();
                         if let Some(d) = displays
@@ -1750,6 +1998,7 @@ async fn establish_remote_session_internal(
                 width: init_w,
                 height: init_h,
                 seq: 0,
+                seq_tracker: VideoSeqTracker::default(),
                 force_keyframe: true,
                 inflight_frame_requests: 0,
                 request_sent_at: std::collections::VecDeque::new(),
@@ -2391,8 +2640,12 @@ async fn set_session_resolution(
     match &mut *guard {
         ActiveRemoteSession::Loopback(pipe) => pipe.send_input(&msg).map(|_| ()),
         ActiveRemoteSession::P2p(live) => {
-            live.session.send_message(&msg).await?;
+            live.seq_tracker.reset_stream_state();
+            live.video_decoder.reset();
+            live.awaiting_keyframe = true;
             live.force_keyframe = true;
+            live.keyframe_requested_at = None;
+            live.session.send_message(&msg).await?;
             Ok(())
         }
         ActiveRemoteSession::Rdp(_) => Ok(()),
@@ -2465,6 +2718,81 @@ enum NativeFramePixels {
     Decoded(DecodedVideoOutput),
     FullRgba(Vec<u8>),
     DirtyTiles(Vec<(u16, u16, u16, u16, Vec<u8>)>),
+}
+
+/// Extracts sub-rectangle `DirtyTiles` from an IronRDP RGBA framebuffer whenever `< 50%` of the
+/// screen area changed after frame 0, avoiding full 33 MB (at 4K) CPU clones and GPU texture uploads.
+fn extract_rdp_dirty_pixels(
+    rgba: &[u8],
+    fb_w: u32,
+    fb_h: u32,
+    seq: u64,
+    rects: &[omnidesk_rdp::RdpDirtyRect],
+) -> (NativeFramePixels, usize, usize) {
+    let expected_len = (fb_w as usize)
+        .saturating_mul(fb_h as usize)
+        .saturating_mul(4);
+    if seq == 0 || fb_w == 0 || fb_h == 0 || rects.is_empty() || rgba.len() < expected_len {
+        return (
+            NativeFramePixels::FullRgba(rgba.to_vec()),
+            rects.len().max(1),
+            rgba.len(),
+        );
+    }
+
+    let mut clamped = Vec::with_capacity(rects.len());
+    let mut dirty_area: u64 = 0;
+    for r in rects {
+        let x0 = u32::from(r.x).min(fb_w);
+        let y0 = u32::from(r.y).min(fb_h);
+        let x1 = x0.saturating_add(u32::from(r.width)).min(fb_w);
+        let y1 = y0.saturating_add(u32::from(r.height)).min(fb_h);
+        let rw = x1.saturating_sub(x0);
+        let rh = y1.saturating_sub(y0);
+        if rw > 0
+            && rh > 0
+            && let (Ok(ux), Ok(uy), Ok(uw), Ok(uh)) = (
+                u16::try_from(x0),
+                u16::try_from(y0),
+                u16::try_from(rw),
+                u16::try_from(rh),
+            )
+        {
+            dirty_area = dirty_area.saturating_add(u64::from(rw) * u64::from(rh));
+            clamped.push((ux, uy, uw, uh));
+        }
+    }
+
+    if clamped.is_empty() {
+        return (NativeFramePixels::DirtyTiles(Vec::new()), 0, 0);
+    }
+
+    let total_area = u64::from(fb_w) * u64::from(fb_h);
+    if clamped.len() > 256 || dirty_area.saturating_mul(2) >= total_area {
+        return (
+            NativeFramePixels::FullRgba(rgba.to_vec()),
+            clamped.len(),
+            rgba.len(),
+        );
+    }
+
+    let stride = (fb_w as usize) * 4;
+    let mut tiles = Vec::with_capacity(clamped.len());
+    let mut total_bytes = 0usize;
+    for (ux, uy, uw, uh) in clamped {
+        let x_bytes = (ux as usize) * 4;
+        let row_bytes = (uw as usize) * 4;
+        let rows = uh as usize;
+        let mut sub = Vec::with_capacity(row_bytes * rows);
+        for row in 0..rows {
+            let off = ((uy as usize) + row) * stride + x_bytes;
+            sub.extend_from_slice(&rgba[off..off + row_bytes]);
+        }
+        total_bytes += sub.len();
+        tiles.push((ux, uy, uw, uh, sub));
+    }
+    let count = tiles.len();
+    (NativeFramePixels::DirtyTiles(tiles), count, total_bytes)
 }
 
 struct NativeFrameResult {
@@ -2584,15 +2912,13 @@ async fn poll_session_frame_native(
                 RdpFrameOutcome::Terminated => {
                     return Err("RDP server terminated session".to_owned());
                 }
-                RdpFrameOutcome::Updated(rects) => {
-                    let rgba = rdp.client.rgba_bytes().to_vec();
-                    let bytes_len = rgba.len();
-                    (
-                        NativeFramePixels::FullRgba(rgba),
-                        rects.len().max(1),
-                        bytes_len,
-                    )
-                }
+                RdpFrameOutcome::Updated(rects) => extract_rdp_dirty_pixels(
+                    rdp.client.rgba_bytes(),
+                    rdp.width,
+                    rdp.height,
+                    seq,
+                    &rects,
+                ),
                 RdpFrameOutcome::Idle if seq == 0 => {
                     let rgba = rdp.client.rgba_bytes().to_vec();
                     let bytes_len = rgba.len();
@@ -2730,11 +3056,13 @@ async fn poll_session_frame_native(
             }
             let desired_pipeline: u8 = if is_kf { 1 } else { credits };
             if is_kf {
-                // Throttle: while draining stale in-flight frames, at most one keyframe request
-                // per 1.5s so a bad link never gets flooded with 100-300KB IDR frames.
+                // RTT-adaptive keyframe retry throttle: heals lost recovery keyframes quickly on
+                // LAN/WAN (350 ms floor) without flooding high-latency relays with back-to-back IDRs.
+                let kf_retry_interval =
+                    Duration::from_millis((live.net_rtt_ms * 3.0).clamp(350.0, 1200.0) as u64);
                 if live
                     .keyframe_requested_at
-                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(1500))
+                    .is_none_or(|t| t.elapsed() >= kf_retry_interval)
                 {
                     live.session
                         .send_message(&SessionMessage::RequestFrame { keyframe: true })
@@ -2765,6 +3093,7 @@ async fn poll_session_frame_native(
                 .ok();
             match next_video {
                 Some(SessionMessage::VideoFrame {
+                    seq: wire_seq,
                     width,
                     height,
                     tiles,
@@ -2794,6 +3123,8 @@ async fn poll_session_frame_native(
                             received = ?codec,
                             "Host substituted video codec; adopting host codec"
                         );
+                        live.video_decoder.reset();
+                        live.seq_tracker.reset_stream_state();
                         live.requested_codec = codec;
                         live.requested_codec_confirmed = true;
                         live.awaiting_keyframe = false;
@@ -2806,6 +3137,7 @@ async fn poll_session_frame_native(
                         live.force_keyframe = true;
                         if live.stale_codec_frames % 8 == 0 {
                             // SetVideoCodec may have been lost on a lossy UDP path: resend it.
+                            live.seq_tracker.mark_remote_epoch_reset();
                             let _ = live
                                 .session
                                 .send_message(&SessionMessage::SetVideoCodec {
@@ -2829,136 +3161,252 @@ async fn poll_session_frame_native(
                         );
                         live.requested_codec = codec;
                         live.video_decoder.reset();
+                        live.seq_tracker.reset_stream_state();
                         live.awaiting_keyframe = true;
                     }
                     live.stale_codec_frames = 0;
-                    if live.awaiting_keyframe && is_bitstream && !keyframe {
-                        // Stale inter frame requested before the decoder reset: drop it silently
-                        // without counting it as a decode failure.
-                        live.force_keyframe = true;
-                        return Err("正在等待远端关键帧...".to_owned());
-                    }
-                    live.force_keyframe = false;
-                    live.negotiated_codec = codec;
-                    if live.width != width || live.height != height {
-                        live.width = width;
-                        live.height = height;
-                        live.qos.set_dimensions(width, height);
-                    }
 
-                    let (pixels, dirty_tiles, wire_bytes) = if !bitstream.is_empty()
-                        && codec != CodecFormat::TileLz4
-                    {
-                        if let Some((rec, started, _)) = live.recorder.as_mut() {
-                            let offset_ms =
-                                started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
-                            let _ = rec.write_chunk(offset_ms, &bitstream);
+                    let reorder_budget =
+                        Duration::from_millis((live.net_rtt_ms * 0.65).clamp(25.0, 65.0) as u64);
+                    let seq_decision = live.seq_tracker.push(
+                        PendingOrderedFrame {
+                            seq: wire_seq,
+                            width,
+                            height,
+                            codec,
+                            chroma,
+                            keyframe,
+                            tiles,
+                            bitstream,
+                        },
+                        live.awaiting_keyframe,
+                        Instant::now(),
+                        reorder_budget,
+                    );
+
+                    let mut out_width = width.max(1);
+                    let mut out_height = height.max(1);
+                    let mut out_codec = codec;
+                    let mut out_chroma = chroma;
+
+                    let (pixels, dirty_tiles, wire_bytes) = match seq_decision {
+                        SeqOrderDecision::NoOpIdle => {
+                            live.force_keyframe = live.awaiting_keyframe;
+                            if live.width > 0 && live.height > 0 {
+                                out_width = live.width;
+                                out_height = live.height;
+                            }
+                            (NativeFramePixels::DirtyTiles(Vec::new()), 0usize, 0usize)
                         }
-                        // Zero-CPU-conversion planar I420/I444 for H.264/VP9, RGBA for HEVC/AV1!
-                        let decoded = match live
-                            .video_decoder
-                            .decode_native(codec, width, height, keyframe, &bitstream)
-                        {
-                            Ok(d) => {
-                                live.consecutive_decode_errors = 0;
-                                live.awaiting_keyframe = false;
-                                if codec == live.requested_codec {
-                                    live.requested_codec_confirmed = true;
-                                }
-                                if keyframe {
-                                    live.keyframe_requested_at = None;
-                                }
-                                d
-                            }
-                            Err(err) => {
-                                live.consecutive_decode_errors =
-                                    live.consecutive_decode_errors.saturating_add(1);
-                                live.inflight_frame_requests = 0;
-                                live.request_sent_at.clear();
+                        SeqOrderDecision::NeedKeyframeGap {
+                            expected_seq,
+                            got_seq,
+                        } => {
+                            tracing::warn!(
+                                session_id,
+                                expected_seq,
+                                got_seq,
+                                ?codec,
+                                rtt_ms = live.net_rtt_ms,
+                                "VideoFrame sequence gap detected; resetting reference chain and requesting IDR keyframe"
+                            );
+                            if codec != CodecFormat::TileLz4 {
                                 live.video_decoder.reset();
-                                live.awaiting_keyframe = true;
-                                live.force_keyframe = true;
-                                live.keyframe_requested_at = None;
-                                let fallback_kbps = live.last_target_bitrate_kbps.clamp(400, 1_200);
-                                live.last_target_bitrate_kbps = fallback_kbps;
-
-                                // Only true keyframe failures reach here (stale inter frames are
-                                // discarded above), so each step is a real escalation signal.
-                                // Stage 0 retries H.264 once with a remote encoder header reset;
-                                // later stages walk H.265 -> VP9 -> TileLz4 exactly once each.
-                                let next = if codec == CodecFormat::H264
-                                    && live.requested_codec == CodecFormat::H264
-                                    && live.codec_fallback_stage == 0
-                                    && live.consecutive_decode_errors == 1
-                                {
-                                    None
-                                } else {
-                                    let mut target = codec;
-                                    while target == codec && live.codec_fallback_stage < 3 {
-                                        live.codec_fallback_stage += 1;
-                                        target = match live.codec_fallback_stage {
-                                            1 => CodecFormat::H265,
-                                            2 => CodecFormat::Vp9,
-                                            _ => CodecFormat::TileLz4,
-                                        };
-                                    }
-                                    Some(target)
-                                };
-                                match next {
-                                    None => {
-                                        tracing::warn!(
-                                            session_id,
-                                            ?codec,
-                                            width,
-                                            height,
-                                            keyframe,
-                                            bytes = bitstream.len(),
-                                            error = %err,
-                                            "H.264 keyframe decode failed; resetting remote H.264 encoder headers"
-                                        );
-                                        live.force_remote_h264_header_reset(fallback_kbps).await;
-                                    }
-                                    Some(target) if target != codec => {
-                                        tracing::warn!(
-                                            session_id,
-                                            from_codec = ?codec,
-                                            to_codec = ?target,
-                                            stage = live.codec_fallback_stage,
-                                            error = %err,
-                                            "Keyframe decode failed; escalating remote codec fallback"
-                                        );
-                                        live.negotiated_codec = target;
-                                        live.requested_codec = target;
-                                        live.requested_codec_confirmed = false;
-                                        let _ = live
-                                            .session
-                                            .send_message(&SessionMessage::SetVideoCodec {
-                                                codec: target,
-                                                chroma: live.chroma,
-                                                target_bitrate_kbps: fallback_kbps,
-                                            })
-                                            .await;
-                                    }
-                                    Some(_) => {}
-                                }
-                                return Err(format!(
-                                    "远端视频流自动恢复中 (第 {} 次, 当前编码 {:?})...",
-                                    live.consecutive_decode_errors, live.requested_codec
-                                ));
                             }
-                        };
-                        (NativeFramePixels::Decoded(decoded), 1usize, bitstream.len())
-                    } else if codec == CodecFormat::TileLz4 || !tiles.is_empty() {
-                        live.awaiting_keyframe = false;
-                        let dt = tiles.len();
-                        let wb: usize = tiles.iter().map(|t| t.lz4_rgba.len()).sum();
-                        let dec_tiles = TileDeltaDecoder::decode_dirty_tiles(&tiles)
-                            .map_err(|e| e.to_string())?;
-                        (NativeFramePixels::DirtyTiles(dec_tiles), dt, wb)
-                    } else {
-                        // 0-byte unchanged keepalive frame: preserve `live.awaiting_keyframe`!
-                        (NativeFramePixels::DirtyTiles(Vec::new()), 0, 0)
+                            live.awaiting_keyframe = true;
+                            live.force_keyframe = true;
+                            let gap_kf_throttle = Duration::from_millis(
+                                (live.net_rtt_ms * 1.5).clamp(120.0, 600.0) as u64,
+                            );
+                            if live
+                                .keyframe_requested_at
+                                .is_none_or(|t| t.elapsed() >= gap_kf_throttle)
+                                && live
+                                    .session
+                                    .send_message(&SessionMessage::RequestFrame { keyframe: true })
+                                    .await
+                                    .is_ok()
+                            {
+                                live.inflight_frame_requests =
+                                    live.inflight_frame_requests.saturating_add(1);
+                                live.request_sent_at.push_back(Instant::now());
+                                live.keyframe_requested_at = Some(Instant::now());
+                            }
+                            if live.width > 0 && live.height > 0 {
+                                out_width = live.width;
+                                out_height = live.height;
+                            }
+                            (NativeFramePixels::DirtyTiles(Vec::new()), 0usize, 0usize)
+                        }
+                        SeqOrderDecision::Ready(ordered_frames) => {
+                            live.force_keyframe = false;
+                            let mut latest_decoded: Option<DecodedVideoOutput> = None;
+                            let mut accumulated_tiles: Vec<(u16, u16, u16, u16, Vec<u8>)> =
+                                Vec::new();
+                            let mut total_dirty_units = 0usize;
+                            let mut total_wire_bytes = 0usize;
+
+                            for f in ordered_frames {
+                                out_width = f.width;
+                                out_height = f.height;
+                                out_codec = f.codec;
+                                out_chroma = f.chroma;
+                                live.negotiated_codec = f.codec;
+                                if live.width != f.width || live.height != f.height {
+                                    live.width = f.width;
+                                    live.height = f.height;
+                                    live.qos.set_dimensions(f.width, f.height);
+                                }
+
+                                if !f.bitstream.is_empty() && f.codec != CodecFormat::TileLz4 {
+                                    if let Some((rec, started, _)) = live.recorder.as_mut() {
+                                        let offset_ms =
+                                            started.elapsed().as_millis().min(u128::from(u32::MAX))
+                                                as u32;
+                                        let _ = rec.write_chunk(offset_ms, &f.bitstream);
+                                    }
+                                    match live.video_decoder.decode_native(
+                                        f.codec,
+                                        f.width,
+                                        f.height,
+                                        f.keyframe,
+                                        &f.bitstream,
+                                    ) {
+                                        Ok(d) => {
+                                            live.consecutive_decode_errors = 0;
+                                            live.awaiting_keyframe = false;
+                                            if f.codec == live.requested_codec {
+                                                live.requested_codec_confirmed = true;
+                                            }
+                                            if f.keyframe {
+                                                live.keyframe_requested_at = None;
+                                            }
+                                            total_wire_bytes += f.bitstream.len();
+                                            total_dirty_units += 1;
+                                            accumulated_tiles.clear();
+                                            latest_decoded = Some(d);
+                                        }
+                                        Err(err) => {
+                                            live.consecutive_decode_errors =
+                                                live.consecutive_decode_errors.saturating_add(1);
+                                            live.inflight_frame_requests = 0;
+                                            live.request_sent_at.clear();
+                                            live.video_decoder.reset();
+                                            live.seq_tracker.reset_stream_state();
+                                            live.awaiting_keyframe = true;
+                                            live.force_keyframe = true;
+                                            live.keyframe_requested_at = None;
+                                            let fallback_kbps =
+                                                live.last_target_bitrate_kbps.clamp(400, 1_200);
+                                            live.last_target_bitrate_kbps = fallback_kbps;
+
+                                            // Only true decode failures on sequence-verified frames
+                                            // reach here, so each step is a genuine escalation signal.
+                                            let next = if f.codec == CodecFormat::H264
+                                                && live.requested_codec == CodecFormat::H264
+                                                && live.codec_fallback_stage == 0
+                                                && live.consecutive_decode_errors == 1
+                                            {
+                                                None
+                                            } else {
+                                                let mut target = f.codec;
+                                                while target == f.codec
+                                                    && live.codec_fallback_stage < 3
+                                                {
+                                                    live.codec_fallback_stage += 1;
+                                                    target = match live.codec_fallback_stage {
+                                                        1 => CodecFormat::H265,
+                                                        2 => CodecFormat::Vp9,
+                                                        _ => CodecFormat::TileLz4,
+                                                    };
+                                                }
+                                                Some(target)
+                                            };
+                                            match next {
+                                                None => {
+                                                    tracing::warn!(
+                                                        session_id,
+                                                        codec = ?f.codec,
+                                                        width = f.width,
+                                                        height = f.height,
+                                                        keyframe = f.keyframe,
+                                                        bytes = f.bitstream.len(),
+                                                        error = %err,
+                                                        "H.264 keyframe decode failed; resetting remote H.264 encoder headers"
+                                                    );
+                                                    live.force_remote_h264_header_reset(
+                                                        fallback_kbps,
+                                                    )
+                                                    .await;
+                                                }
+                                                Some(target) if target != f.codec => {
+                                                    tracing::warn!(
+                                                        session_id,
+                                                        from_codec = ?f.codec,
+                                                        to_codec = ?target,
+                                                        stage = live.codec_fallback_stage,
+                                                        error = %err,
+                                                        "Keyframe decode failed; escalating remote codec fallback"
+                                                    );
+                                                    live.negotiated_codec = target;
+                                                    live.requested_codec = target;
+                                                    live.requested_codec_confirmed = false;
+                                                    live.seq_tracker.mark_remote_epoch_reset();
+                                                    let _ = live
+                                                        .session
+                                                        .send_message(
+                                                            &SessionMessage::SetVideoCodec {
+                                                                codec: target,
+                                                                chroma: live.chroma,
+                                                                target_bitrate_kbps: fallback_kbps,
+                                                            },
+                                                        )
+                                                        .await;
+                                                }
+                                                Some(_) => {}
+                                            }
+                                            return Err(format!(
+                                                "远端视频流自动恢复中 (第 {} 次, 当前编码 {:?})...",
+                                                live.consecutive_decode_errors,
+                                                live.requested_codec
+                                            ));
+                                        }
+                                    }
+                                } else if f.codec == CodecFormat::TileLz4 || !f.tiles.is_empty() {
+                                    live.awaiting_keyframe = false;
+                                    if f.keyframe {
+                                        live.keyframe_requested_at = None;
+                                        accumulated_tiles.clear();
+                                    }
+                                    let wb: usize = f.tiles.iter().map(|t| t.lz4_rgba.len()).sum();
+                                    let dec_tiles = TileDeltaDecoder::decode_dirty_tiles(&f.tiles)
+                                        .map_err(|e| e.to_string())?;
+                                    total_dirty_units += dec_tiles.len();
+                                    total_wire_bytes += wb;
+                                    latest_decoded = None;
+                                    accumulated_tiles.extend(dec_tiles);
+                                }
+                            }
+
+                            if let Some(d) = latest_decoded {
+                                (
+                                    NativeFramePixels::Decoded(d),
+                                    total_dirty_units.max(1),
+                                    total_wire_bytes,
+                                )
+                            } else {
+                                (
+                                    NativeFramePixels::DirtyTiles(accumulated_tiles),
+                                    total_dirty_units,
+                                    total_wire_bytes,
+                                )
+                            }
+                        }
                     };
+                    let width = out_width;
+                    let height = out_height;
+                    let codec = out_codec;
+                    let chroma = out_chroma;
 
                     let frame_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     let elapsed_ms = live.last_frame_at.elapsed().as_millis() as u64;
@@ -3090,6 +3538,7 @@ async fn poll_session_frame_native(
                         live.requested_codec_confirmed = false;
                         live.awaiting_keyframe = true;
                         live.video_decoder.reset();
+                        live.seq_tracker.reset_stream_state();
                         let _ = live
                             .session
                             .send_message(&SessionMessage::SetVideoCodec {
@@ -3111,6 +3560,7 @@ async fn poll_session_frame_native(
                         live.force_remote_h264_header_reset(next_bitrate).await;
                     } else {
                         // Re-assert the requested codec (also repairs a lost SetVideoCodec).
+                        live.seq_tracker.mark_remote_epoch_reset();
                         let _ = live
                             .session
                             .send_message(&SessionMessage::SetVideoCodec {
@@ -3605,6 +4055,7 @@ async fn configure_session_media(
             live.chroma = chroma;
             live.keyboard_mode = keyboard_mode;
             live.video_decoder.reset();
+            live.seq_tracker.reset_stream_state();
             live.force_keyframe = true;
             live.awaiting_keyframe = true;
             live.keyframe_requested_at = None;
@@ -3671,6 +4122,7 @@ async fn set_session_quality(
         live.last_target_fps = live.qos.max_fps().clamp(15, 144);
         let target_kbps = live.qos.current_bitrate_kbps();
         live.last_sent_bitrate_kbps = target_kbps;
+        live.seq_tracker.mark_remote_epoch_reset();
         let msg = SessionMessage::SetVideoCodec {
             codec: live.requested_codec,
             chroma: live.chroma,
@@ -3761,7 +4213,11 @@ async fn select_session_display(
     let mut guard = handle.lock().await;
     if let ActiveRemoteSession::P2p(live) = &mut *guard {
         live.active_display_id = display_id;
+        live.seq_tracker.reset_stream_state();
+        live.video_decoder.reset();
+        live.awaiting_keyframe = true;
         live.force_keyframe = true;
+        live.keyframe_requested_at = None;
         live.session
             .send_message(&SessionMessage::SelectDisplay { display_id })
             .await?;
@@ -6738,5 +7194,186 @@ mod tests {
         let mut out = Vec::new();
         pack_strided_plane(&mut out, &src, 4, 3, 6);
         assert_eq!(out, vec![10, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33]);
+    }
+
+    fn dummy_h264_frame(seq: u64, keyframe: bool, payload: bool) -> PendingOrderedFrame {
+        PendingOrderedFrame {
+            seq,
+            width: 1920,
+            height: 1080,
+            codec: CodecFormat::H264,
+            chroma: ChromaSubsampling::Yuv420,
+            keyframe,
+            tiles: Vec::new(),
+            bitstream: if payload {
+                vec![0, 0, 0, 1, seq as u8]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    #[test]
+    fn video_seq_tracker_reorders_jittered_p_frames_and_recovers_on_gap() {
+        let mut tracker = VideoSeqTracker::default();
+        let t0 = Instant::now();
+        let budget = Duration::from_millis(40);
+
+        // Initial keyframe seq=0 ready immediately.
+        match tracker.push(dummy_h264_frame(0, true, true), false, t0, budget) {
+            SeqOrderDecision::Ready(frames) => {
+                assert_eq!(frames.iter().map(|f| f.seq).collect::<Vec<_>>(), vec![0]);
+            }
+            other => panic!("expected Ready([0]), got {other:?}"),
+        }
+
+        // Out-of-order P-frame seq=2 arrives before seq=1: must hold in reorder_buf, NOT decode!
+        assert!(matches!(
+            tracker.push(dummy_h264_frame(2, false, true), false, t0, budget),
+            SeqOrderDecision::NoOpIdle
+        ));
+
+        // Missing P-frame seq=1 completes NACK reassembly 12ms later -> drains [1, 2] in order!
+        match tracker.push(
+            dummy_h264_frame(1, false, true),
+            false,
+            t0 + Duration::from_millis(12),
+            budget,
+        ) {
+            SeqOrderDecision::Ready(frames) => {
+                assert_eq!(frames.iter().map(|f| f.seq).collect::<Vec<_>>(), vec![1, 2]);
+            }
+            other => panic!("expected Ready([1, 2]), got {other:?}"),
+        }
+
+        // Duplicate late retransmit of seq=1 is dropped silently.
+        assert!(matches!(
+            tracker.push(
+                dummy_h264_frame(1, false, true),
+                false,
+                t0 + Duration::from_millis(15),
+                budget
+            ),
+            SeqOrderDecision::NoOpIdle
+        ));
+
+        // v0.2.7+ static 0-byte keepalive repeats last emitted seq=2 without advancing or gaping.
+        assert!(matches!(
+            tracker.push(
+                dummy_h264_frame(2, false, false),
+                false,
+                t0 + Duration::from_millis(20),
+                budget
+            ),
+            SeqOrderDecision::NoOpIdle
+        ));
+        assert!(tracker.host_static_seq_fixed);
+
+        // Suppose final motion frame seq=3 was lost, and static keepalives arrive with seq=3:
+        // first keepalive starts gap timer; after `budget`, tracker triggers IDR keyframe recovery!
+        let t_loss = t0 + Duration::from_millis(30);
+        assert!(matches!(
+            tracker.push(dummy_h264_frame(3, false, false), false, t_loss, budget),
+            SeqOrderDecision::NoOpIdle
+        ));
+        match tracker.push(
+            dummy_h264_frame(3, false, false),
+            false,
+            t_loss + Duration::from_millis(45),
+            budget,
+        ) {
+            SeqOrderDecision::NeedKeyframeGap {
+                expected_seq,
+                got_seq,
+            } => {
+                assert_eq!(expected_seq, 3);
+                assert_eq!(got_seq, 3);
+            }
+            other => panic!("expected NeedKeyframeGap, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn video_seq_tracker_supports_legacy_incrementing_static_keepalives() {
+        let mut tracker = VideoSeqTracker::default();
+        let t0 = Instant::now();
+        let budget = Duration::from_millis(40);
+
+        let _ = tracker.push(dummy_h264_frame(0, true, true), false, t0, budget);
+        // Legacy v0.2.5/v0.2.6 host increments seq on 0-byte static keepalives (1, 2) then P-frame 3.
+        assert!(matches!(
+            tracker.push(
+                dummy_h264_frame(1, false, false),
+                false,
+                t0 + Duration::from_millis(16),
+                budget
+            ),
+            SeqOrderDecision::NoOpIdle
+        ));
+        assert!(matches!(
+            tracker.push(
+                dummy_h264_frame(2, false, false),
+                false,
+                t0 + Duration::from_millis(32),
+                budget
+            ),
+            SeqOrderDecision::NoOpIdle
+        ));
+        match tracker.push(
+            dummy_h264_frame(3, false, true),
+            false,
+            t0 + Duration::from_millis(48),
+            budget,
+        ) {
+            SeqOrderDecision::Ready(frames) => {
+                assert_eq!(frames.len(), 1);
+                assert_eq!(frames[0].seq, 3);
+            }
+            other => panic!("expected Ready([3]) after legacy keepalives, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extract_rdp_dirty_pixels_uploads_subrects_only_for_partial_updates() {
+        let w = 8u32;
+        let h = 8u32;
+        let mut fb = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                fb[off] = x as u8;
+                fb[off + 1] = y as u8;
+                fb[off + 2] = 0xAA;
+                fb[off + 3] = 0xFF;
+            }
+        }
+        let small_rect = [omnidesk_rdp::RdpDirtyRect {
+            x: 2,
+            y: 3,
+            width: 2,
+            height: 2,
+        }];
+
+        // Frame 0 always uploads full framebuffer to seed GPU texture.
+        let (p0, _, b0) = extract_rdp_dirty_pixels(&fb, w, h, 0, &small_rect);
+        assert!(matches!(p0, NativeFramePixels::FullRgba(_)));
+        assert_eq!(b0, fb.len());
+
+        // Subsequent small update (<50% area) uploads only the 2x2 sub-rectangle (16 bytes).
+        let (p1, cnt1, b1) = extract_rdp_dirty_pixels(&fb, w, h, 1, &small_rect);
+        assert_eq!(cnt1, 1);
+        assert_eq!(b1, 16);
+        match p1 {
+            NativeFramePixels::DirtyTiles(tiles) => {
+                assert_eq!(tiles.len(), 1);
+                assert_eq!(
+                    (tiles[0].0, tiles[0].1, tiles[0].2, tiles[0].3),
+                    (2, 3, 2, 2)
+                );
+                assert_eq!(&tiles[0].4[0..4], &[2, 3, 0xAA, 0xFF]);
+                assert_eq!(&tiles[0].4[12..16], &[3, 4, 0xAA, 0xFF]);
+            }
+            _ => panic!("expected DirtyTiles for small RDP update"),
+        }
     }
 }
