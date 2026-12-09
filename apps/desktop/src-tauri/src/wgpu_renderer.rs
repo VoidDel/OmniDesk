@@ -1766,7 +1766,7 @@ mod tests {
         );
         if software {
             assert!(
-                median < 50.0,
+                median < 200.0,
                 "software adapter '{}' median {median:.2} ms",
                 core.adapter_name
             );

@@ -30,11 +30,13 @@ zvidlib-hevc-decoder.workspace = true
 zvidlib-hevc-encoder.workspace = true
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
-rav1d = { workspace = true, features = ["asm", "asm_arm64_dotprod", "asm_arm64_i8mm"] }
+# Note: rav1d 1.1.0 excluded `src/arm/asm-offsets.h` from its crates.io tarball, so aarch64 uses
+# rav1d's pure-Rust multi-core tile decoder while enabling NEON assembly for rav1e.
 rav1e = { workspace = true, features = ["asm"] }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
-rav1d = { workspace = true, features = ["asm"] }
+# Note: `rav1d/asm` is enabled via `--features x86-asm` on desktop/service binary builds so
+# `libomnidesk_ffi.so` (`cdylib`) links cleanly without non-PIC NASM `R_X86_64_PC32` relocations.
 rav1e = { workspace = true, features = ["asm"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -20,7 +20,7 @@ jobs:
       matrix:
         include:
           - platform: ubuntu-22.04
-            args: ""
+            args: "--features x86-asm"
           - platform: windows-latest
             args: "--features x86-asm"
           - platform: macos-15
