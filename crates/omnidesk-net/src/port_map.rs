@@ -125,12 +125,13 @@ pub fn discover_gateway_candidates() -> Vec<Ipv4Addr> {
         if let Ok(route_table) = std::fs::read_to_string("/proc/net/route") {
             for line in route_table.lines().skip(1) {
                 let cols: Vec<&str> = line.split_whitespace().collect();
-                if cols.len() >= 3 && cols[1] == "00000000" {
-                    if let Ok(raw) = u32::from_str_radix(cols[2], 16) {
-                        // `/proc/net/route` stores IPv4 in host-endian hex on little-endian Linux.
-                        let b = raw.to_le_bytes();
-                        push(Ipv4Addr::new(b[0], b[1], b[2], b[3]));
-                    }
+                if cols.len() >= 3
+                    && cols[1] == "00000000"
+                    && let Ok(raw) = u32::from_str_radix(cols[2], 16)
+                {
+                    // `/proc/net/route` stores IPv4 in host-endian hex on little-endian Linux.
+                    let b = raw.to_le_bytes();
+                    push(Ipv4Addr::new(b[0], b[1], b[2], b[3]));
                 }
             }
         }

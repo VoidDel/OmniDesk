@@ -8,6 +8,10 @@ license.workspace = true
 authors.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+x86-asm = ["omnidesk-media/x86-asm"]
+
 [[bin]]
 name = "omnidesk-service"
 path = "src/main.rs"

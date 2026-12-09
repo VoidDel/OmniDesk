@@ -2948,13 +2948,16 @@ async fn poll_session_frame_native(
                             }
                         };
                         (NativeFramePixels::Decoded(decoded), 1usize, bitstream.len())
-                    } else {
+                    } else if codec == CodecFormat::TileLz4 || !tiles.is_empty() {
                         live.awaiting_keyframe = false;
                         let dt = tiles.len();
                         let wb: usize = tiles.iter().map(|t| t.lz4_rgba.len()).sum();
                         let dec_tiles = TileDeltaDecoder::decode_dirty_tiles(&tiles)
                             .map_err(|e| e.to_string())?;
                         (NativeFramePixels::DirtyTiles(dec_tiles), dt, wb)
+                    } else {
+                        // 0-byte unchanged keepalive frame: preserve `live.awaiting_keyframe`!
+                        (NativeFramePixels::DirtyTiles(Vec::new()), 0, 0)
                     };
 
                     let frame_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -3171,13 +3174,11 @@ fn spawn_wgpu_render_pump(
             if !state.sessions.lock().contains_key(&session_id) {
                 break;
             }
-            let cycle_start = Instant::now();
             match poll_session_frame_native(&state, &session_id).await {
                 Ok(frame) => {
                     if controller.stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    let target_fps = frame.telemetry.target_fps.max(15);
                     let w = frame.telemetry.width;
                     let h = frame.telemetry.height;
                     let drew = {
@@ -3194,10 +3195,10 @@ fn spawn_wgpu_render_pump(
                                 true
                             }
                             NativeFramePixels::DirtyTiles(tiles) => {
-                                if !tiles.is_empty() || !presenter.core.has_frame() {
+                                if !tiles.is_empty() {
                                     presenter.core.upload_dirty_tiles(w, h, tiles);
                                     presenter.present();
-                                    !tiles.is_empty()
+                                    true
                                 } else {
                                     false
                                 }
@@ -3223,16 +3224,13 @@ fn spawn_wgpu_render_pump(
                         },
                     );
 
-                    let budget_ms = if drew {
-                        (1000 / u64::from(target_fps)).clamp(6, 66)
+                    // Do not double-sleep `budget_ms` on top of network credit pacing + DXGI swapchain:
+                    // immediately replenish `RequestFrame` credits when motion frames arrive, and pause
+                    // briefly (2 ms) only on 0-byte static desktop keepalives.
+                    if drew {
+                        tokio::task::yield_now().await;
                     } else {
-                        16
-                    };
-                    let elapsed_ms = cycle_start.elapsed().as_millis() as u64;
-                    if budget_ms > elapsed_ms {
-                        tokio::time::sleep(Duration::from_millis(budget_ms - elapsed_ms)).await;
-                    } else if !drew {
-                        tokio::time::sleep(Duration::from_millis(4)).await;
+                        tokio::time::sleep(Duration::from_millis(2)).await;
                     }
                 }
                 Err(_) => {

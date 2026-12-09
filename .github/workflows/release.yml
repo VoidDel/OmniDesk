@@ -22,17 +22,19 @@ jobs:
           - platform: ubuntu-22.04
             args: ""
           - platform: windows-latest
-            args: ""
+            args: "--features x86-asm"
           - platform: macos-15
             args: "--target aarch64-apple-darwin"
           - platform: macos-15
-            args: "--target x86_64-apple-darwin"
+            args: "--target x86_64-apple-darwin --features x86-asm"
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.platform == 'macos-15' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      - uses: ilammy/setup-nasm@v1
+        if: matrix.platform != 'ubuntu-22.04'
       - uses: Swatinem/rust-cache@v2
       - name: Install Linux Tauri dependencies
         if: matrix.platform == 'ubuntu-22.04'

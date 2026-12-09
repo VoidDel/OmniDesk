@@ -75,6 +75,7 @@ windows = { version = "0.61", features = [
 # `tauri build` is supposed to turn this on. Workspace inheritance blocks that rewrite,
 # so a plain `cargo build --release` leaves the window pointed at http://localhost:1440.
 custom-protocol = ["tauri/custom-protocol"]
+x86-asm = ["omnidesk-media/x86-asm"]
 
 [dev-dependencies]
 tempfile.workspace = true

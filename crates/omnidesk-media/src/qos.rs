@@ -34,6 +34,7 @@ pub struct VideoQosController {
     consecutive_congested: u32,
     idle_ms: u64,
     refreshed_since_idle: bool,
+    degraded_since_refresh: bool,
     max_bitrate_kbps: u32,
     preset: VideoQualityPreset,
 }
@@ -51,6 +52,7 @@ impl VideoQosController {
             consecutive_congested: 0,
             idle_ms: 0,
             refreshed_since_idle: true,
+            degraded_since_refresh: false,
             max_bitrate_kbps: 100_000,
             preset: VideoQualityPreset::Balanced,
         }
@@ -163,12 +165,14 @@ impl VideoQosController {
 
         if queuing_delay > 120.0 {
             self.consecutive_congested += 1;
+            self.degraded_since_refresh = true;
             self.ratio = (self.ratio * 0.65).max(0.15);
             if self.consecutive_congested >= 2 {
                 self.current_fps = (self.current_fps * 2 / 3).max(10);
             }
         } else if queuing_delay > 45.0 {
             self.consecutive_congested += 1;
+            self.degraded_since_refresh = true;
             self.ratio = (self.ratio * 0.88).max(0.20);
         } else {
             self.consecutive_congested = 0;
@@ -187,9 +191,13 @@ impl VideoQosController {
             self.idle_ms = self.idle_ms.saturating_add(elapsed_ms);
         }
 
-        let needs_quality_refresh = !self.refreshed_since_idle && self.idle_ms >= 250;
+        // Only request an expensive full-screen IDR/KEY_FRAME refresh after genuine congestion
+        // degradation — never after every ordinary 250ms mouse pause on clean streams!
+        let needs_quality_refresh =
+            self.degraded_since_refresh && !self.refreshed_since_idle && self.idle_ms >= 250;
         if needs_quality_refresh {
             self.refreshed_since_idle = true;
+            self.degraded_since_refresh = false;
         }
 
         let target_bitrate_kbps = ((f64::from(self.base_bitrate_kbps()) * self.ratio) as u32)

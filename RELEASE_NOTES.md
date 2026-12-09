@@ -1,5 +1,24 @@
 # OmniDesk Release Notes
 
+## v0.2.6
+
+深度重构 AV1 软硬件编解码与 `wgpu` 低延迟呈现管线的性能跃升版本：引入多核 `rav1d`（`dav1d` 纯 Rust 移植 + AVX2/AVX-512/NEON 汇编加速）实现 1080p 软件解码 **80 倍提速**，修复 Windows 异步硬件 AV1 MFT 每帧误冲刷参考帧池问题，打通 D3D11VA `NV12 -> wgpu` 零拆分直通，并消除静止关键帧风暴与渲染泵双重休眠。
+
+### ⚡ AV1 全链路软硬编解码与 `wgpu` 呈现性能跃升
+- **多核 `rav1d` 软件 AV1 解码器 + 全平台汇编加速（1080p 解码提速 ~80 倍）**：
+  - 替换单线程标量 `RGBA8` 输出的 `zvidlib-av1-decoder` 为多核 Tile 并行 `rav1d`（VideoLAN `dav1d` 纯 Rust 移植，`BSD-2-Clause`，`max_frame_delay = 1` 零帧缓冲），直接输出平面 `I420` 交由 `wgpu` 着色器上屏（纹理上传带宽缩减 **2.67 倍**）；
+  - 在 ARM64（Apple Silicon / Linux ARM64 NEON）、Linux x64 及全平台 Release 构建（`x86-asm` NASM AVX2/AVX-512）启用 `rav1d` + `rav1e` 汇编算子，1080p 软件 AV1 解码耗时从 `103 ~ 152 ms` 骤降至 **`1.7 ~ 1.8 ms`**（**550+ FPS**）。
+- **修复 Windows 异步硬件 AV1 MFT 每帧误 `DRAIN` 与极速低延迟调优**：
+  - 修复异步硬件 MFT 在 `METransformNeedInput` 早于 `METransformHaveOutput` 到达时误发 `MFT_MESSAGE_COMMAND_DRAIN` + `START_OF_STREAM` 导致每帧清空 AV1 参考帧池（DPB）的严重瓶颈，完整保留 GOP 帧间预测（1080p 稳态 P 帧收敛至百字节级）；
+  - 补齐 `CODECAPI_AVEncCommonQualityVsSpeed = 0`（NVENC P1 / AMF Speed / QSV TU7 极速预设）、`LowDelayVBR` 及 `15–144 FPS` 动态真实帧率同步，并将首帧建链自检替换为 `< 1 µs` OBU 结构校验；实测 4K（`3840×2160`）实时 DXGI 零拷贝 + 硬件 AV1 首帧冷启动仅 **`79 ms`**（比 H.264 快 6 倍），稳态采集+硬编 **`5.5 ~ 6.0 ms`**（**166+ FPS**）。
+- **Windows D3D11VA `NV12 -> wgpu` 零拆分直通**：
+  - 新增 `MftHardwareDecoder::decode_nv12`，直接从 D3D11VA `DXGI_FORMAT_NV12` 表面按行连续 `memcpy` 提取 `Nv12Frame` 直传 `wgpu`（`R8Unorm` + `Rg8Unorm`），彻底消除每帧 CPU 逐字节 `NV12 -> I420` UV 拆分与 3 次预清零内存分配（1080p 硬解 **`2.3 ~ 2.5 ms`**，4K 硬解 **`6.0 ~ 7.1 ms`**）。
+- **纯软 `rav1e` 桌面低延迟调优**：
+  - 显式切换 `Tune::Psnr`（避免默认 `Tune::Psychovisual` 强制关闭变换域失真估计并在每块执行标量 CDEF 像素域失真计算），关闭 `Segmentation` 与 `enable_inter_tx_split`，放宽动态码率免重建滞回阈值，1080p 纯 CPU 稳态编码降至 **`21.9 ~ 24.4 ms`**（**41–45 FPS**，快于纯软 OpenH264 / VP9 2.4 倍以上），并将无硬编主机纯软 AV1 上限收敛至 `1920×1200`。
+- **消除 `VideoQoS` 250ms 关键帧风暴与 `wgpu` 渲染泵双重休眠**：
+  - `VideoQoS` 仅在发生过真实拥塞降码率后才请求静止画质刷新关键帧，消除正常操作停顿 250ms 触发的周期性 IDR 尖峰与流水线退化；
+  - `wgpu` 优先启用 `PresentMode::Mailbox` 低延迟无撕裂翻转，移除客户端渲染泵在网络信用窗口之外叠加的 `15.6 ms` 额外休眠。
+
 ## v0.2.5
 
 修复 Windows `wgpu (Dx12)` DirectComposition 远程桌面黑屏问题，并全面焕新全平台极简品牌图标与 Windows 高分屏多级 DPI 图标清晰度。

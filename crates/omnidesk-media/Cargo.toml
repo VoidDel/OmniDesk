@@ -8,6 +8,10 @@ license.workspace = true
 authors.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+x86-asm = ["rav1e/asm", "rav1d/asm"]
+
 [dependencies]
 omnidesk-proto.workspace = true
 bytes.workspace = true
@@ -15,15 +19,23 @@ cpal.workspace = true
 lz4_flex.workspace = true
 mousiki.workspace = true
 openh264.workspace = true
+rav1d.workspace = true
 rav1e.workspace = true
 rusty_vp9.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-zvidlib-av1-decoder.workspace = true
 zvidlib-core.workspace = true
 zvidlib-hevc-decoder.workspace = true
 zvidlib-hevc-encoder.workspace = true
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+rav1d = { workspace = true, features = ["asm", "asm_arm64_dotprod", "asm_arm64_i8mm"] }
+rav1e = { workspace = true, features = ["asm"] }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+rav1d = { workspace = true, features = ["asm"] }
+rav1e = { workspace = true, features = ["asm"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

@@ -899,6 +899,61 @@ pub fn nv12_to_i420(
     })
 }
 
+/// Extracts and crops a semi-planar `NV12` surface (`Y` followed by interleaved `UV` at `stride * src_h`)
+/// into a tightly packed `Nv12Frame` (`stride == width`, even dimensions) using sequential row `memcpy`
+/// without any CPU UV deinterleaving or pre-zeroing overhead.
+pub fn pack_nv12_surface(
+    nv12: &[u8],
+    stride: usize,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<Nv12Frame, String> {
+    let y_bytes = stride.saturating_mul(src_h as usize);
+    let uv_rows = (src_h as usize) / 2;
+    let needed = y_bytes.saturating_add(stride.saturating_mul(uv_rows));
+    if nv12.len() < needed {
+        return Err(format!(
+            "NV12 surface buffer too short ({} < {})",
+            nv12.len(),
+            needed
+        ));
+    }
+
+    let ew = (dst_w.min(src_w).max(2)).div_ceil(2) * 2;
+    let eh = (dst_h.min(src_h).max(2)).div_ceil(2) * 2;
+    let w = ew as usize;
+    let h = eh as usize;
+    if stride < w {
+        return Err(format!("NV12 stride ({stride}) smaller than width ({w})"));
+    }
+    let ch = h / 2;
+    let total = w * h + w * ch;
+    let mut data = Vec::with_capacity(total);
+
+    if stride == w && (src_h as usize) == h {
+        data.extend_from_slice(&nv12[..total]);
+    } else {
+        for r in 0..h {
+            let s = r * stride;
+            data.extend_from_slice(&nv12[s..s + w]);
+        }
+        let uv_base = y_bytes;
+        for r in 0..ch {
+            let s = uv_base + r * stride;
+            data.extend_from_slice(&nv12[s..s + w]);
+        }
+    }
+
+    Ok(Nv12Frame {
+        width: ew,
+        height: eh,
+        data,
+        stride: w,
+    })
+}
+
 /// Converts planar I420 (BT.601 studio swing) into tightly packed RGBA8.
 #[allow(clippy::too_many_arguments)]
 pub fn i420_to_rgba(
