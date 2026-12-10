@@ -678,6 +678,14 @@ pub enum SessionMessage {
         detail: String,
         displays: Vec<DisplayInfoWire>,
     },
+    /// Puts files the controller just uploaded to the host's paste staging folder (relative paths
+    /// in it, see `omnidesk_fs::PASTE_STAGING_TARGET`) on the host clipboard; with `paste`, also
+    /// presses Ctrl+V (Cmd+V on macOS) so they land in the focused folder. Sent only after the
+    /// host accepted a staged upload, which hosts that predate this variant refuse.
+    ClipboardFiles {
+        relative_paths: Vec<String>,
+        paste: bool,
+    },
 }
 
 /// Short-lived VIP relay admission ticket claims issued by the Control Plane (`doc/03 §4.2`).

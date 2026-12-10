@@ -153,6 +153,38 @@ pub enum DaemonIpcRequest {
         session_id: String,
         text: String,
     },
+    /// Lists the OmniDesk machines found on the LAN; `probe` asks them all to answer now.
+    ListLanPeers {
+        #[serde(default)]
+        probe: bool,
+    },
+}
+
+/// A machine found by LAN discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonLanPeer {
+    pub device_id: String,
+    pub hostname: String,
+    pub platform: String,
+    /// The peer's LAN-direct listener, `ip:port`.
+    pub addr: String,
+    pub mac_address: Option<String>,
+    pub last_seen_ms: u64,
+}
+
+/// Health of LAN discovery on the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonLanStatus {
+    pub discovery_port: u16,
+    /// False when another program holds the discovery port.
+    pub discovery_port_ok: bool,
+    pub ipv6: bool,
+    pub direct_port: u16,
+    /// False when the LAN-direct listener runs on a fallback port.
+    pub direct_port_ok: bool,
+    pub error: Option<String>,
 }
 
 fn default_true_ipc() -> bool {
@@ -169,12 +201,26 @@ pub struct DaemonIpcEnvelope {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DaemonIpcResponse {
-    Status { snapshot: DaemonStatusSnapshot },
-    AccessCode { code: String },
-    PolicyUpdated { snapshot: DaemonStatusSnapshot },
-    Disconnected { count: usize },
+    Status {
+        snapshot: DaemonStatusSnapshot,
+    },
+    AccessCode {
+        code: String,
+    },
+    PolicyUpdated {
+        snapshot: DaemonStatusSnapshot,
+    },
+    Disconnected {
+        count: usize,
+    },
     ChatSent,
-    Error { message: String },
+    LanPeers {
+        peers: Vec<DaemonLanPeer>,
+        discovery: Option<DaemonLanStatus>,
+    },
+    Error {
+        message: String,
+    },
 }
 
 /// Resolves the per-user local IPC authentication token file path.

@@ -14,8 +14,9 @@ pub use collaboration::{
     WhiteboardStroke, read_recording,
 };
 pub use lan_discovery::{
-    LanBeacon, LanDiscoveryNode, LanError, LanPeerRecord, build_wol_magic_packet,
-    parse_mac_address, send_wol_magic_packet,
+    LAN_DISCOVERY_PORT, LAN_DISCOVERY_V6_GROUP, LAN_PEER_TTL_MS, LanBeacon, LanDiscovery,
+    LanDiscoveryStatus, LanError, LanIdentity, LanInterface, LanPeerRecord, build_wol_magic_packet,
+    lan_interfaces, parse_mac_address, send_wol_magic_packet,
 };
 pub use session_loopback::{EncryptedSessionPipeline, SessionTelemetry};
 pub use vault::{AddressBookVault, VaultEntry, VaultProtocol};

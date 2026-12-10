@@ -96,6 +96,100 @@ const PRECOMPRESSED_EXTENSIONS: &[&str] = &[
     "whl", "deb", "rpm",
 ];
 
+/// Marks a manifest `relative_path` that names the receiver's destination folder:
+/// `"\0odtarget\0{absolute dir}\0{relative path}"`. The NUL bytes make receivers that predate it
+/// reject the transfer outright instead of writing it to the wrong place.
+const TARGETED_PATH_PREFIX: &str = "\0odtarget\0";
+
+/// Builds a manifest `relative_path` that asks the receiver to write `rel` under `dir`, an
+/// absolute folder on the receiving machine.
+pub fn encode_targeted_path(dir: &str, rel: &str) -> String {
+    format!("{TARGETED_PATH_PREFIX}{dir}\0{rel}")
+}
+
+/// Splits a manifest `relative_path` made by [`encode_targeted_path`] into the destination folder
+/// and the relative path under it. `None` for an ordinary relative path.
+pub fn decode_targeted_path(path: &str) -> Option<(&str, &str)> {
+    path.strip_prefix(TARGETED_PATH_PREFIX)?.split_once('\0')
+}
+
+/// Target "folder" of a targeted path that means the receiver's paste staging folder: files
+/// dropped or pasted into a remote session go there first, then onto the host clipboard.
+pub const PASTE_STAGING_TARGET: &str = "?paste";
+/// Name of the paste staging folder under the receiver's default root.
+const PASTE_STAGING_DIR: &str = ".paste";
+
+/// The paste staging folder under a receiver's default root.
+pub fn paste_staging_dir(default_root: &Path) -> PathBuf {
+    default_root.join(PASTE_STAGING_DIR)
+}
+
+/// Deletes paste staging batches older than `max_age`: once pasted, the host keeps its own copy,
+/// and the clipboard rarely holds files that long. Returns how many batches were removed.
+pub fn prune_paste_staging(default_root: &Path, max_age: Duration) -> usize {
+    let Ok(entries) = fs::read_dir(paste_staging_dir(default_root)) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > max_age);
+        if old && fs::remove_dir_all(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Where an incoming file goes: `default_root` joined with the sanitized relative path, or, for a
+/// targeted path, the named absolute folder (or the paste staging folder) joined with it.
+pub fn resolve_incoming_path(default_root: &Path, relative_path: &str) -> Result<PathBuf, FsError> {
+    match decode_targeted_path(relative_path) {
+        Some((PASTE_STAGING_TARGET, rel)) => {
+            Ok(paste_staging_dir(default_root).join(sanitize_relative_path(rel)?))
+        }
+        Some((dir, rel)) => {
+            let root = Path::new(dir);
+            if dir.is_empty() || !root.is_absolute() {
+                return Err(FsError::UnsafePath(dir.to_owned()));
+            }
+            Ok(root.join(sanitize_relative_path(rel)?))
+        }
+        None => Ok(default_root.join(sanitize_relative_path(relative_path)?)),
+    }
+}
+
+/// The display name of an incoming file: the last segment of its relative path.
+pub fn incoming_file_name(relative_path: &str) -> String {
+    let rel = decode_targeted_path(relative_path).map_or(relative_path, |(_, rel)| rel);
+    rel.rsplit(['/', '\\']).next().unwrap_or(rel).to_owned()
+}
+
+/// `path` if nothing is there yet, else the first free `name (n).ext` beside it, the way file
+/// managers keep both copies.
+pub fn unique_destination(path: &Path) -> PathBuf {
+    if !path.exists() {
+        return path.to_path_buf();
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ext = path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    (1..10_000)
+        .map(|n| parent.join(format!("{stem} ({n}){ext}")))
+        .find(|p| !p.exists())
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
 /// Sanitizes an incoming relative transfer path, rejecting `..`, root prefixes, or drive prefixes.
 pub fn sanitize_relative_path(rel: &str) -> Result<PathBuf, FsError> {
     if rel.is_empty() || rel.contains('\0') {
@@ -367,9 +461,10 @@ pub struct ResumableReceiver {
 }
 
 impl ResumableReceiver {
+    /// Opens (or resumes) the `.omnipart` for `manifest`. The file lands under `dest_root`, or
+    /// under the folder a targeted path names (see [`encode_targeted_path`]).
     pub fn open(dest_root: &Path, manifest: FileTransferManifest) -> Result<Self, FsError> {
-        let rel = sanitize_relative_path(&manifest.relative_path)?;
-        let final_path = dest_root.join(&rel);
+        let final_path = resolve_incoming_path(dest_root, &manifest.relative_path)?;
         if let Some(parent) = final_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -494,6 +589,8 @@ impl ResumableReceiver {
         if actual_hex != self.manifest.file_blake3_hex {
             return Err(FsError::FileDigestMismatch);
         }
+        // Never replace a file that is already there: keep both, like a file manager.
+        self.final_path = unique_destination(&self.final_path);
         fs::rename(&self.part_path, &self.final_path)?;
         let _ = fs::remove_file(&self.digest_path);
         if let Ok(secs) = u64::try_from(self.manifest.mtime_unix)
@@ -569,8 +666,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn targeted_paths_resolve_under_the_named_folder() {
+        let root = std::env::temp_dir().join(format!("odfs-target-{}", std::process::id()));
+        let target = root.join("Desktop");
+        let enc = encode_targeted_path(&target.to_string_lossy(), "sub/report.txt");
+        assert_eq!(
+            decode_targeted_path(&enc),
+            Some((target.to_str().unwrap(), "sub/report.txt"))
+        );
+        assert_eq!(
+            resolve_incoming_path(Path::new("unused"), &enc).unwrap(),
+            target.join("sub").join("report.txt")
+        );
+        assert_eq!(incoming_file_name(&enc), "report.txt");
+        assert_eq!(
+            resolve_incoming_path(
+                &root,
+                &encode_targeted_path(PASTE_STAGING_TARGET, "b1/x.png")
+            )
+            .unwrap(),
+            paste_staging_dir(&root).join("b1").join("x.png")
+        );
+        // Plain relative paths still go to the default root.
+        assert_eq!(
+            resolve_incoming_path(Path::new("recv"), "a/b.txt").unwrap(),
+            Path::new("recv").join("a").join("b.txt")
+        );
+        // The relative part is still sanitized, and the folder must be absolute.
+        assert!(resolve_incoming_path(&root, &encode_targeted_path("C:\\x", "../e")).is_err());
+        assert!(resolve_incoming_path(&root, &encode_targeted_path("rel/dir", "a")).is_err());
+
+        // Finished files never replace one that is already there.
+        fs::create_dir_all(&target).unwrap();
+        let existing = target.join("a.txt");
+        fs::write(&existing, b"old").unwrap();
+        assert_eq!(unique_destination(&existing), target.join("a (1).txt"));
+        let data = b"new contents".to_vec();
+        let (mut manifest, chunks) = build_chunks_for_bytes("t1", "a.txt", &data, 0, 1024).unwrap();
+        manifest.relative_path = encode_targeted_path(&target.to_string_lossy(), "a.txt");
+        let mut rx = ResumableReceiver::open(Path::new("unused"), manifest).unwrap();
+        for c in &chunks {
+            rx.write_chunk(c).unwrap();
+        }
+        let done = rx.finalize().unwrap();
+        assert_eq!(done, target.join("a (1).txt"));
+        assert_eq!(fs::read(&done).unwrap(), data);
+        assert_eq!(fs::read(&existing).unwrap(), b"old");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn path_sanitizer_blocks_traversal_and_drive_injection() {
         assert!(sanitize_relative_path("../etc/passwd").is_err());
+        // A targeted path is not a plain relative path.
+        assert!(sanitize_relative_path(&encode_targeted_path("C:\\x", "a.txt")).is_err());
         assert!(sanitize_relative_path("/abs/path").is_err());
         assert!(sanitize_relative_path("C:\\Windows\\System32").is_err());
         assert_eq!(

@@ -4962,6 +4962,8 @@ dependencies = [
  "chrono",
  "dashmap",
  "directories",
+ "if-addrs",
+ "libc",
  "omnidesk-crypto",
  "omnidesk-fs",
  "omnidesk-input",
@@ -4981,6 +4983,7 @@ dependencies = [
  "toml 0.8.2",
  "tracing",
  "uuid",
+ "windows 0.61.3",
 ]
 
 [[package]]
@@ -5015,6 +5018,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "directories",
+ "ed25519-dalek 2.2.0",
  "image",
  "omnidesk-core",
  "omnidesk-crypto",

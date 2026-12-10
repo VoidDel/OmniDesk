@@ -1,5 +1,5 @@
 import { formatBytes, formatDeviceId } from '@omnidesk/ui-shared';
-import { LogicalSize } from '@tauri-apps/api/dpi';
+import { LogicalSize, PhysicalPosition } from '@tauri-apps/api/dpi';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import type { TFunction } from 'i18next';
 import { type ComponentProps, useCallback, useEffect, useRef, useState } from 'react';
@@ -10,8 +10,6 @@ import { api, type ControlledMonitorSnapshot, type SessionLinkInfo } from '../..
 
 type IconName = ComponentProps<typeof Icon>['name'];
 
-/** Window width of the card; keep in step with `CONTROLLED_CARD_W` in lib.rs. */
-const CARD_WINDOW_W = 360;
 /** Finished transfers stay on the card this long after they are first seen finished. */
 const FINISHED_TRANSFER_MS = 8000;
 
@@ -39,6 +37,8 @@ function linkTag(link: SessionLinkInfo | null | undefined, t: TFunction) {
  */
 export function ControlledBannerView() {
   const { t } = useTranslation();
+  /** `mini` collapses the card to a small pill so it does not cover the screen. */
+  const [mode, setMode] = useState<'full' | 'mini'>('full');
   const [snap, setSnap] = useState<ControlledMonitorSnapshot | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [chatOpen, setChatOpen] = useState(false);
@@ -54,6 +54,18 @@ export function ControlledBannerView() {
   const staleRef = useRef<Set<string> | null>(null);
   /** transferId -> last (bytes, time) sample, for the transfer speed. */
   const rateRef = useRef(new Map<string, { bytes: number; at: number; bps: number }>());
+  /** Running transfers already announced, so only a new one brings the card back. */
+  const announcedXfersRef = useRef(new Set<string>());
+
+  /** Shows the full card again (new message or transfer, or the user asked for it). */
+  const reveal = useCallback(() => {
+    setMode('full');
+    const win = getCurrentWindow();
+    void win
+      .isVisible()
+      .then((visible) => (visible ? undefined : win.show()))
+      .catch(() => {});
+  }, []);
 
   const refresh = useCallback(() => {
     void api
@@ -93,23 +105,61 @@ export function ControlledBannerView() {
     };
   }, [refresh]);
 
-  // The window is as tall as the card: grow it as transfers and chat appear.
+  // The window is exactly the size of the card (or the pill), so nothing around it covers the
+  // screen. Width changes keep the right edge in place: the card is docked top-right.
   useEffect(() => {
     const el = rootRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
+    const win = getCurrentWindow();
+    let lastW = 0;
     let lastH = 0;
     const ro = new ResizeObserver(() => {
-      const h = Math.ceil(el.getBoundingClientRect().height);
-      if (h > 0 && h !== lastH) {
-        lastH = h;
-        void getCurrentWindow()
-          .setSize(new LogicalSize(CARD_WINDOW_W, h))
-          .catch(() => {});
-      }
+      const rect = el.getBoundingClientRect();
+      const w = Math.ceil(rect.width);
+      const h = Math.ceil(rect.height);
+      if (w <= 0 || h <= 0 || (w === lastW && h === lastH)) return;
+      const widthChanged = lastW !== 0 && w !== lastW;
+      lastW = w;
+      lastH = h;
+      void (async () => {
+        try {
+          if (widthChanged) {
+            const [pos, size, scale] = await Promise.all([
+              win.outerPosition(),
+              win.outerSize(),
+              win.scaleFactor(),
+            ]);
+            const right = pos.x + size.width;
+            await win.setSize(new LogicalSize(w, h));
+            await win.setPosition(new PhysicalPosition(Math.round(right - w * scale), pos.y));
+          } else {
+            await win.setSize(new LogicalSize(w, h));
+          }
+        } catch {
+          /* window gone */
+        }
+      })();
     });
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
+
+  // The status watcher asks for attention when the card is hidden and something new arrives.
+  useEffect(() => {
+    let off: (() => void) | null = null;
+    let disposed = false;
+    void import('@tauri-apps/api/event')
+      .then(({ listen }) => listen('cc-attention', () => reveal()))
+      .then((fn) => {
+        if (disposed) fn();
+        else off = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      off?.();
+    };
+  }, [reveal]);
 
   const controllers = (snap?.controllers ?? []).filter((c) => c.incoming);
   const first = controllers[0];
@@ -126,10 +176,23 @@ export function ControlledBannerView() {
   const incomingCount = chats.filter((m) => m.incoming).length;
   const unread = chatOpen ? 0 : Math.max(0, incomingCount - seenChatCount);
 
-  // A new message from the controller opens the chat, so it is not missed.
+  // A new message from the controller opens the chat (and the card), so it is not missed.
   useEffect(() => {
-    if (incomingCount > seenChatCount && !chatOpen) setChatOpen(true);
-  }, [incomingCount, seenChatCount, chatOpen]);
+    if (incomingCount > seenChatCount && !chatOpen) {
+      setChatOpen(true);
+      reveal();
+    }
+  }, [incomingCount, seenChatCount, chatOpen, reveal]);
+  // So does a transfer that just started.
+  const runningIds = transfers.filter((tr) => tr.status === 'in_progress').map((tr) => tr.transferId);
+  const runningKey = runningIds.join('|');
+  useEffect(() => {
+    const fresh = runningIds.filter((id) => !announcedXfersRef.current.has(id));
+    if (fresh.length === 0) return;
+    for (const id of fresh) announcedXfersRef.current.add(id);
+    reveal();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [runningKey, reveal]);
   useEffect(() => {
     if (chatOpen) setSeenChatCount(incomingCount);
   }, [chatOpen, incomingCount]);
@@ -161,6 +224,49 @@ export function ControlledBannerView() {
     { icon: 'folderOpen', label: t('banner.permFiles'), on: !!snap?.allowFileTransfer },
   ];
 
+  if (mode === 'mini') {
+    const running = transfers.filter((tr) => tr.status === 'in_progress');
+    const runTotal = running.reduce((acc, tr) => acc + tr.bytesTotal, 0);
+    const runDone = running.reduce((acc, tr) => acc + tr.bytesTransferred, 0);
+    const runPct = runTotal > 0 ? Math.floor((runDone / runTotal) * 100) : 0;
+    return (
+      <div className="cc-root mini" ref={rootRef}>
+        <div className="cc-pill" data-tauri-drag-region>
+          <span className="cc-live" aria-hidden="true" />
+          <span className="cc-pill-text" data-tauri-drag-region>
+            {first ? t('banner.controlledShort') : t('banner.idle')}
+            {first && <span className="num">{formatClock(first.connectedAtMs, now)}</span>}
+          </span>
+          {running.length > 0 && (
+            <span className="cc-pill-xfer num" title={t('banner.transfersRunning', { count: running.length })}>
+              <Icon name="download" />
+              {runPct}%
+            </span>
+          )}
+          {unread > 0 && <b className="cc-badge">{unread}</b>}
+          <button
+            type="button"
+            className="cc-icon"
+            title={t('banner.expand')}
+            aria-label={t('banner.expand')}
+            onClick={() => setMode('full')}
+          >
+            <Icon name="maximize" />
+          </button>
+          <button
+            type="button"
+            className="cc-icon"
+            title={t('banner.hide')}
+            aria-label={t('banner.hide')}
+            onClick={() => void getCurrentWindow().hide().catch(() => {})}
+          >
+            <Icon name="x" />
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="cc-root" ref={rootRef}>
       <div className="cc-card">
@@ -185,6 +291,26 @@ export function ControlledBannerView() {
               {tag.label}
             </span>
           )}
+          <div className="cc-winbtns">
+            <button
+              type="button"
+              className="cc-icon"
+              title={t('banner.minimize')}
+              aria-label={t('banner.minimize')}
+              onClick={() => setMode('mini')}
+            >
+              <Icon name="minus" />
+            </button>
+            <button
+              type="button"
+              className="cc-icon"
+              title={t('banner.hide')}
+              aria-label={t('banner.hide')}
+              onClick={() => void getCurrentWindow().hide().catch(() => {})}
+            >
+              <Icon name="x" />
+            </button>
+          </div>
         </div>
 
         {first && (

@@ -233,10 +233,17 @@ fn build_client_config(expected_fingerprint: Option<[u8; 32]>) -> Result<ClientC
     Ok(client_cfg)
 }
 
+/// How often each end sends a QUIC keep-alive PING.
+pub const QUIC_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+/// A peer not heard from for this long is treated as disconnected.
+pub const QUIC_PEER_TIMEOUT: Duration = Duration::from_secs(10);
+
 fn build_transport_config() -> Arc<TransportConfig> {
     let mut transport = TransportConfig::default();
-    transport.keep_alive_interval(Some(Duration::from_secs(5)));
-    transport.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
+    // Heartbeat: both ends PING every 2 s even while the screen is idle, and a peer silent for
+    // 10 s is gone. The effective idle timeout is the smaller of the two peers' values.
+    transport.keep_alive_interval(Some(QUIC_HEARTBEAT_INTERVAL));
+    transport.max_idle_timeout(Some(QUIC_PEER_TIMEOUT.try_into().unwrap()));
     transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
     transport.datagram_send_buffer_size(4 * 1024 * 1024);
     transport.max_concurrent_bidi_streams(64u32.into());
@@ -973,10 +980,17 @@ fn spawn_control_stream_reader(
                     .await;
                 return;
             }
-            let decoded = decode_frame::<SessionMessage>(&payload)
-                .map(|(msg, _)| msg)
-                .map_err(|e| e.to_string());
-            if tx.send(decoded).await.is_err() {
+            // A message this build does not know (a newer peer) is skipped, not fatal: the
+            // length prefix keeps the stream in sync, and ending the session over it would
+            // disconnect mixed-version pairs.
+            let decoded = match decode_frame::<SessionMessage>(&payload) {
+                Ok((msg, _)) => msg,
+                Err(e) => {
+                    tracing::debug!(error = %e, len, "Skipping an undecodable control message");
+                    continue;
+                }
+            };
+            if tx.send(Ok(decoded)).await.is_err() {
                 return;
             }
         }

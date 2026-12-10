@@ -2,31 +2,34 @@
 //! and the omnidesk-desktop GUI (with automatic UDP-to-WebSocket /ws/session fallback and
 //! 30s RegisterPeer keepalive).
 
+#[cfg(not(unix))]
+use omnidesk_core::{LanDiscovery, LanIdentity};
 use omnidesk_crypto::generate_one_time_code;
 use omnidesk_fs::{
     FILE_PREPARING_HEARTBEAT, FILE_PREPARING_MARKER, FileTransferManifest, PacerMode,
     PacerTelemetryInput, QUIC_STREAM_CHUNK_SIZE, ResumableReceiver, ScavengerPacer,
     StreamingFileSender, TransferChunkWire, default_remote_browse_path, get_system_clipboard_text,
-    list_directory_or_drives, set_system_clipboard_text,
+    incoming_file_name, list_directory_or_drives, paste_staging_dir, resolve_incoming_path,
+    sanitize_relative_path, set_system_clipboard_files, set_system_clipboard_text,
 };
 use omnidesk_input::{InputSink, RecordedInputSink};
 use omnidesk_media::{
     CursorShapeCache, FrameSource, SyntheticFrameSource, SystemAudioCapture, TileDeltaEncoder,
     UnifiedVideoEncoder,
 };
-#[cfg(not(unix))]
 use omnidesk_net::DEFAULT_WINDOWS_IPC_ADDR;
 use omnidesk_net::{
     BulkBurstPacer, BulkUdpLane, ConsoleNetClient, DaemonChatMessage, DaemonControllerInfo,
-    DaemonIpcEnvelope, DaemonIpcRequest, DaemonIpcResponse, DaemonPendingConsent,
-    DaemonStatusSnapshot, DaemonTransferInfo, EncryptedUdpPeerSession, HostAuthPolicy,
-    NodeScheduler, P2pTransportPath, QUIC_STREAM_TAG_FILE, QuicPeerSession,
+    DaemonIpcEnvelope, DaemonIpcRequest, DaemonIpcResponse, DaemonLanPeer, DaemonLanStatus,
+    DaemonPendingConsent, DaemonStatusSnapshot, DaemonTransferInfo, EncryptedUdpPeerSession,
+    HostAuthPolicy, NodeScheduler, P2pTransportPath, QUIC_STREAM_TAG_FILE, QuicPeerSession,
     authenticate_host_session, load_or_generate_access_code, load_or_generate_device_identity,
     load_or_generate_ipc_token, local_ip_facing_peer, read_quic_stream_msg, resolve_peer_bulk_addr,
     verify_ipc_token, write_quic_stream_msg,
 };
 #[cfg(unix)]
 use omnidesk_net::{DEFAULT_UNIX_IPC_SOCKET, FALLBACK_UNIX_IPC_SOCKET};
+use omnidesk_net::{LAN_DIRECT_PORT, LanDirectListener};
 use omnidesk_privacy::PrivacyManager;
 use omnidesk_proto::{
     ChromaSubsampling, CodecFormat, DisplayInfoWire, RemoteDirEntryWire, SessionMessage,
@@ -45,7 +48,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// End a remote session when the controller has sent nothing for this long (controllers send a
 /// keepalive every 5s even when their window is minimized), so a vanished controller no longer
 /// leaves the host unregistered from all signal nodes (`PEER_OFFLINE`) indefinitely.
-const HOST_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// A controller silent this long is gone (its keep-alive arrives every 2 s).
+const HOST_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 #[cfg(not(unix))]
 use tokio::net::TcpListener;
@@ -880,6 +884,8 @@ struct HostRuntimeState {
     /// Wakes the Console heartbeat immediately when a session starts or ends,
     /// so presence does not stay `in_session` for a full 30s tick.
     presence_bump: Arc<tokio::sync::Notify>,
+    /// LAN discovery (beacons + peer list), shared with the GUI over IPC.
+    lan: Option<LanDiscovery>,
 }
 
 impl HostRuntimeState {
@@ -1108,6 +1114,40 @@ impl HostRuntimeState {
                 let _ = self.disconnect_tx.send(next_gen);
                 DaemonIpcResponse::Disconnected { count }
             }
+            DaemonIpcRequest::ListLanPeers { probe } => {
+                let Some(lan) = &self.lan else {
+                    return DaemonIpcResponse::LanPeers {
+                        peers: Vec::new(),
+                        discovery: None,
+                    };
+                };
+                if probe {
+                    lan.probe_now();
+                }
+                let st = lan.status();
+                DaemonIpcResponse::LanPeers {
+                    peers: lan
+                        .peers()
+                        .into_iter()
+                        .map(|p| DaemonLanPeer {
+                            device_id: p.device_id,
+                            hostname: p.hostname,
+                            platform: p.platform,
+                            addr: p.addr.to_string(),
+                            mac_address: p.mac_address,
+                            last_seen_ms: p.last_seen_ms,
+                        })
+                        .collect(),
+                    discovery: Some(DaemonLanStatus {
+                        discovery_port: st.discovery_port,
+                        discovery_port_ok: st.discovery_port_ok,
+                        ipv6: st.ipv6,
+                        direct_port: st.direct_port,
+                        direct_port_ok: st.direct_port_ok,
+                        error: st.error,
+                    }),
+                }
+            }
             DaemonIpcRequest::SendChat { session_id, text } => {
                 let text = text.trim();
                 if text.is_empty() {
@@ -1257,11 +1297,149 @@ impl Drop for AbortTasksOnDrop {
     }
 }
 
+/// An authenticated-to-be session plus, for signalled sessions, the node that brought it in and
+/// the host's server-observed address. LAN-direct sessions carry neither.
 type IncomingSession = (
     EncryptedUdpPeerSession,
-    omnidesk_net::DiscoveredSignalNode,
-    std::net::SocketAddr,
+    Option<omnidesk_net::DiscoveredSignalNode>,
+    Option<std::net::SocketAddr>,
 );
+
+fn signalled(
+    res: Result<
+        (
+            EncryptedUdpPeerSession,
+            omnidesk_net::DiscoveredSignalNode,
+            std::net::SocketAddr,
+        ),
+        String,
+    >,
+) -> Result<IncomingSession, String> {
+    res.map(|(session, node, addr)| (session, Some(node), Some(addr)))
+}
+
+/// Tells a second controller that this host is busy, then closes its session.
+fn reject_busy_session(mut extra: EncryptedUdpPeerSession) {
+    tokio::spawn(async move {
+        for _ in 0..2 {
+            let _ = extra
+                .send_message(&SessionMessage::AuthResult {
+                    accepted: false,
+                    reason: Some(
+                        "CONTROL_DISABLED:对方正在被其他设备远程控制，请稍后再试".to_owned(),
+                    ),
+                    displays: vec![],
+                    negotiated_codec: CodecFormat::TileLz4,
+                    new_trusted_device_token: None,
+                })
+                .await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        let _ = extra.send_message(&SessionMessage::SessionClose).await;
+    });
+}
+
+/// What woke the host's accept loop. Short-lived, so the large `Session` variant stays unboxed.
+#[allow(clippy::large_enum_variant)]
+enum HostEvent {
+    Session(Result<IncomingSession, String>),
+    Resolved(Box<ResolvedConsoleContext>),
+    ResolverPanicked(String),
+    NetmapChanged,
+    Reload,
+    Idle,
+}
+
+/// Awaits a task held in an `Option`, clearing it once done; pending forever when there is none.
+async fn join_opt<T>(
+    slot: &mut Option<tokio::task::JoinHandle<T>>,
+) -> Result<T, tokio::task::JoinError> {
+    match slot.as_mut() {
+        Some(handle) => {
+            let out = handle.await;
+            *slot = None;
+            out
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// Resolves the Console netmap and signal nodes, retrying every 5 s until it succeeds.
+fn spawn_console_resolver(
+    cfg: HostDaemonConfig,
+    host_label: String,
+) -> tokio::task::JoinHandle<ResolvedConsoleContext> {
+    tokio::spawn(async move {
+        loop {
+            match resolve_console_node(&cfg, &host_label).await {
+                Ok(ctx) => return ctx,
+                Err(err) => {
+                    tracing::warn!(
+                        console = %cfg.console_url,
+                        error = %err,
+                        "Failed to resolve Console SignedNetMap for host; LAN connections still work; retrying in 5s"
+                    );
+                    eprintln!("OMNIDESK_HOST_REGISTER_FAILED stage=netmap error={err}");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            }
+        }
+    })
+}
+
+/// Account group hash known without the Console (config, or the one saved by `--pair`), so
+/// same-account LAN connections work offline too.
+fn offline_group_hash(cfg: &HostDaemonConfig) -> Option<[u8; 32]> {
+    cfg.group_hash.or_else(|| {
+        let hex_str = std::fs::read_to_string(cfg.data_dir.join("account_group_hash.txt")).ok()?;
+        let raw = hex::decode(hex_str.trim()).ok()?;
+        <[u8; 32]>::try_from(raw.as_slice()).ok()
+    })
+}
+
+/// Starts the LAN-direct listener and LAN discovery. Returns the discovery handle, the channel
+/// that delivers LAN sessions, and the tasks to abort on shutdown.
+async fn start_lan_services(
+    sk: &ed25519_dalek::SigningKey,
+    device_id: &str,
+) -> (
+    Option<LanDiscovery>,
+    mpsc::Receiver<EncryptedUdpPeerSession>,
+    Vec<tokio::task::JoinHandle<()>>,
+) {
+    let (lan_tx, lan_rx) = mpsc::channel(4);
+    let mut tasks = Vec::new();
+    // After an in-app restart (account change) the previous listener may need a moment to let
+    // go of the port; retry briefly before settling for a fallback port.
+    let mut bound = LanDirectListener::bind_port(LAN_DIRECT_PORT);
+    for _ in 0..5 {
+        if bound.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        bound = LanDirectListener::bind_port(LAN_DIRECT_PORT);
+    }
+    let (direct_port, direct_ok) = match bound.or_else(|_| LanDirectListener::bind()) {
+        Ok(listener) => {
+            let port = listener.port();
+            let ok = listener.is_default_port();
+            tasks.push(tokio::spawn(listener.run(
+                sk.clone(),
+                device_id.to_owned(),
+                lan_tx,
+            )));
+            (port, ok)
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "LAN direct listener unavailable; LAN peers will connect through the server");
+            (LAN_DIRECT_PORT, false)
+        }
+    };
+    let (discovery, task) =
+        LanDiscovery::spawn(LanIdentity::local(device_id), direct_port, direct_ok);
+    tasks.push(task);
+    (Some(discovery), lan_rx, tasks)
+}
 
 /// Keeps this host registered on the signal nodes while a session is already running.
 /// RustDesk leaves the rendezvous registration up for the life of the service; a new
@@ -1278,17 +1456,19 @@ fn spawn_signal_listen(
     observed_public_addr: Arc<RwLock<Option<String>>>,
 ) -> tokio::task::JoinHandle<Result<IncomingSession, String>> {
     tokio::spawn(async move {
-        omnidesk_net::accept_incoming_p2p_session_multi_node_with_options(
-            &nodes,
-            &sk,
-            &device_id,
-            group_hash,
-            enable_peer_relay,
-            net_options,
-            nat_kind_shared,
-            observed_public_addr,
+        signalled(
+            omnidesk_net::accept_incoming_p2p_session_multi_node_with_options(
+                &nodes,
+                &sk,
+                &device_id,
+                group_hash,
+                enable_peer_relay,
+                net_options,
+                nat_kind_shared,
+                observed_public_addr,
+            )
+            .await,
         )
-        .await
     })
 }
 
@@ -1998,6 +2178,8 @@ pub async fn run_host_daemon_with_reload(
         }
     };
     let ipc_token = load_or_generate_ipc_token()?;
+    // LAN first: discovery and LAN-direct connections work before (and without) the server.
+    let (lan_discovery, mut lan_rx, lan_tasks) = start_lan_services(&sk, &device_id).await;
     let initial_policy = HostRuntimePolicy::load_or_default(&cfg.data_dir, cfg);
     let (disconnect_tx, mut disconnect_rx) = watch::channel(0u64);
     let persisted_perm_pw = std::fs::read_to_string(cfg.data_dir.join("unattended_password"))
@@ -2028,9 +2210,10 @@ pub async fn run_host_daemon_with_reload(
         pty_manager: PersistentPtyManager::new(),
         disconnect_tx,
         presence_bump: Arc::new(tokio::sync::Notify::new()),
+        lan: lan_discovery,
     });
     // Start local daemon IPC immediately so GUI controls work even before network comes online.
-    let mut bg_tasks = AbortTasksOnDrop(Vec::new());
+    let mut bg_tasks = AbortTasksOnDrop(lan_tasks);
     bg_tasks
         .0
         .push(spawn_daemon_ipc_server(Arc::clone(&runtime)));
@@ -2060,104 +2243,32 @@ pub async fn run_host_daemon_with_reload(
     }
 
     let host_label = format!("omnidesk-host-{device_id}");
-    let resolved = loop {
-        tokio::select! {
-            changed = reload_rx.changed() => {
-                if changed.is_ok() {
-                    tracing::info!(device_id = %device_id, "Embedded host reloading due to account session change");
-                    return Ok(());
-                }
-            }
-            res = resolve_console_node(cfg, &host_label) => {
-                match res {
-                    Ok(r) => break r,
-                    Err(err) => {
-                        tracing::warn!(
-                            device_id = %device_id,
-                            console = %cfg.console_url,
-                            error = %err,
-                            "Failed to resolve Console SignedNetMap for host; retrying in 5s"
-                        );
-                        eprintln!(
-                            "OMNIDESK_HOST_REGISTER_FAILED device_id={device_id} stage=netmap error={err}"
-                        );
-                        tokio::select! {
-                            changed = reload_rx.changed() => {
-                                if changed.is_ok() {
-                                    tracing::info!(device_id = %device_id, "Embedded host reloading due to account session change");
-                                    return Ok(());
-                                }
-                            }
-                            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                        }
-                    }
-                }
-            }
-        }
-    };
-    let node = resolved.node;
-    let mut healthy_host_nodes = resolved.healthy_host_nodes;
-    let group_hash = resolved.group_hash;
-    *runtime.signal_server.write() = node.addr.to_string();
-
+    // The Console/signal server is resolved in the background: LAN-direct sessions are served
+    // from the start, even when the server is unreachable (offline LAN, server down).
+    let mut resolve_task: Option<tokio::task::JoinHandle<ResolvedConsoleContext>> =
+        Some(spawn_console_resolver(cfg.clone(), host_label));
+    let mut healthy_host_nodes: Vec<omnidesk_net::DiscoveredSignalNode> = Vec::new();
+    let mut group_hash = offline_group_hash(cfg);
+    let mut root_vk: Option<ed25519_dalek::VerifyingKey> = None;
     let live_netmap: Arc<RwLock<Option<omnidesk_proto::SignedNetMap>>> =
         Arc::new(RwLock::new(None));
     let netmap_notify = Arc::new(tokio::sync::Notify::new());
     let mut host_scheduler = NodeScheduler::default();
     let nat_kind_shared = Arc::new(RwLock::new("unknown".to_owned()));
-    let shared_console_token = cfg
-        .shared_access_token
-        .clone()
-        .or_else(|| {
-            resolved
-                .auth_session
-                .as_ref()
-                .map(|a| Arc::new(RwLock::new(a.access_token.clone())))
-        })
-        .or_else(|| {
-            cfg.access_token
-                .as_ref()
-                .map(|t| Arc::new(RwLock::new(t.clone())))
-        });
-    if let Some(tok_arc) = &shared_console_token {
-        let refresh_tok = resolved
-            .auth_session
+    let mut shared_console_token = cfg.shared_access_token.clone().or_else(|| {
+        cfg.access_token
             .as_ref()
-            .and_then(|a| a.refresh_token.clone());
-        bg_tasks.0.push(spawn_console_ws_agent(
-            cfg.console_url.clone(),
-            Arc::clone(tok_arc),
-            device_id.clone(),
-            cfg.data_dir.clone(),
-            resolved.root_vk,
-            Arc::clone(&live_netmap),
-            Arc::clone(&netmap_notify),
-        ));
-        bg_tasks.0.push(spawn_console_device_agent(
-            cfg.console_url.clone(),
-            Arc::clone(tok_arc),
-            refresh_tok,
-            Arc::clone(&runtime),
-            hex::encode(_vk.as_bytes()),
-            node.node_id.clone(),
-            Arc::clone(&nat_kind_shared),
-        ));
-    }
+            .map(|t| Arc::new(RwLock::new(t.clone())))
+    });
     let privacy = PrivacyManager::with_system_adapter();
     let recv_dir = cfg.data_dir.join("received-files");
-    let registered_node_ids: Vec<String> = healthy_host_nodes
-        .iter()
-        .map(|n| n.node_id.clone())
-        .collect();
-
-    tracing::info!(
-        device_id = %device_id,
-        console = %cfg.console_url,
-        primary_signal_node = %node.node_id,
-        multi_homed_nodes = ?registered_node_ids,
-        auth_mode = %password_source,
-        "Resolved signal topology from Console SignedNetMap (multi-node host registration & authenticated IPC active)"
-    );
+    {
+        // Files pasted into this host's sessions are staged here; drop day-old batches.
+        let recv_dir = recv_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            omnidesk_fs::prune_paste_staging(&recv_dir, Duration::from_secs(24 * 3600))
+        });
+    }
 
     let mut failed_auth: HashMap<String, (u32, Instant)> = HashMap::new();
     let mut carried_listen: Option<tokio::task::JoinHandle<Result<IncomingSession, String>>> = None;
@@ -2175,63 +2286,62 @@ pub async fn run_host_daemon_with_reload(
                 },
             )
         };
-        let accept_res = if let Some(ready) = queued_session.take() {
-            ready
-        } else if let Some(mut handle) = carried_listen.take() {
-            tokio::select! {
-                changed = reload_rx.changed() => {
-                    handle.abort();
-                    if changed.is_ok() {
-                        tracing::info!(device_id = %device_id, "Embedded host reloading due to account session change");
-                        return Ok(());
-                    }
-                    continue;
-                }
-                _ = netmap_notify.notified() => {
-                    handle.abort();
-                    let next_map = live_netmap.write().take();
-                    if let Some(updated_nm) = next_map
-                        && let Ok((primary, backup, probes)) = ConsoleNetClient::probe_and_select_nodes(
-                            &updated_nm,
-                            resolved.root_vk.as_ref(),
-                            None,
-                            &mut host_scheduler,
-                        )
-                        .await
-                    {
-                        healthy_host_nodes = ConsoleNetClient::healthy_host_nodes(
-                            &updated_nm,
-                            &primary,
-                            backup.as_ref(),
-                            &probes,
-                            4,
-                        );
-                        *runtime.signal_server.write() = primary.addr.to_string();
-                        tracing::info!(
-                            revision = updated_nm.payload.revision,
-                            nodes = ?healthy_host_nodes.iter().map(|n| &n.node_id).collect::<Vec<_>>(),
-                            "Hot-reloaded host signal nodes from L1 SignedNetMap push"
-                        );
-                    }
-                    continue;
-                }
-                joined = &mut handle => joined.unwrap_or_else(|err| Err(format!("host listener task panicked: {err}"))),
-            }
+        let event = if let Some(ready) = queued_session.take() {
+            HostEvent::Session(ready)
         } else {
-            tokio::select! {
-            changed = reload_rx.changed() => {
-                if changed.is_ok() {
-                    tracing::info!(device_id = %device_id, "Embedded host reloading due to account session change");
-                    return Ok(());
+            let mut carried = carried_listen.take();
+            let have_carried = carried.is_some();
+            let can_signal = !have_carried && !healthy_host_nodes.is_empty();
+            let event = tokio::select! {
+                changed = reload_rx.changed() => {
+                    if changed.is_ok() { HostEvent::Reload } else { HostEvent::Idle }
                 }
+                _ = netmap_notify.notified() => HostEvent::NetmapChanged,
+                done = join_opt(&mut resolve_task) => match done {
+                    Ok(ctx) => HostEvent::Resolved(Box::new(ctx)),
+                    Err(err) => HostEvent::ResolverPanicked(err.to_string()),
+                },
+                Some(lan) = lan_rx.recv() => HostEvent::Session(Ok((lan, None, None))),
+                joined = join_opt(&mut carried) => HostEvent::Session(
+                    joined.unwrap_or_else(|err| Err(format!("host listener task panicked: {err}"))),
+                ),
+                res = omnidesk_net::accept_incoming_p2p_session_multi_node_with_options(
+                    &healthy_host_nodes,
+                    &sk,
+                    &device_id,
+                    group_hash,
+                    enable_peer_relay,
+                    net_options.clone(),
+                    Arc::clone(&nat_kind_shared),
+                    Arc::clone(&runtime.observed_public_addr),
+                ), if can_signal => HostEvent::Session(signalled(res)),
+            };
+            match (&event, carried) {
+                (HostEvent::Reload | HostEvent::NetmapChanged, Some(handle)) => handle.abort(),
+                (_, still_running) => carried_listen = still_running,
+            }
+            event
+        };
+        let accept_res = match event {
+            HostEvent::Idle => continue,
+            HostEvent::Reload => {
+                tracing::info!(device_id = %device_id, "Embedded host reloading due to account session change");
+                return Ok(());
+            }
+            HostEvent::ResolverPanicked(err) => {
+                tracing::warn!(error = %err, "Console resolver task failed; restarting it");
+                resolve_task = Some(spawn_console_resolver(
+                    cfg.clone(),
+                    format!("omnidesk-host-{device_id}"),
+                ));
                 continue;
             }
-            _ = netmap_notify.notified() => {
+            HostEvent::NetmapChanged => {
                 let next_map = live_netmap.write().take();
                 if let Some(updated_nm) = next_map
                     && let Ok((primary, backup, probes)) = ConsoleNetClient::probe_and_select_nodes(
                         &updated_nm,
-                        resolved.root_vk.as_ref(),
+                        root_vk.as_ref(),
                         None,
                         &mut host_scheduler,
                     )
@@ -2253,21 +2363,71 @@ pub async fn run_host_daemon_with_reload(
                 }
                 continue;
             }
-            res = omnidesk_net::accept_incoming_p2p_session_multi_node_with_options(
-                &healthy_host_nodes,
-                &sk,
-                &device_id,
-                group_hash,
-                enable_peer_relay,
-                net_options.clone(),
-                Arc::clone(&nat_kind_shared),
-                Arc::clone(&runtime.observed_public_addr),
-            ) => res,
+            HostEvent::Resolved(resolved) => {
+                let resolved = *resolved;
+                let node = resolved.node;
+                healthy_host_nodes = resolved.healthy_host_nodes;
+                if resolved.group_hash.is_some() {
+                    group_hash = resolved.group_hash;
+                }
+                root_vk = resolved.root_vk;
+                *runtime.signal_server.write() = node.addr.to_string();
+                if cfg.shared_access_token.is_none()
+                    && let Some(auth) = resolved.auth_session.as_ref()
+                {
+                    shared_console_token = Some(Arc::new(RwLock::new(auth.access_token.clone())));
+                }
+                if let Some(tok_arc) = &shared_console_token {
+                    let refresh_tok = resolved
+                        .auth_session
+                        .as_ref()
+                        .and_then(|a| a.refresh_token.clone());
+                    bg_tasks.0.push(spawn_console_ws_agent(
+                        cfg.console_url.clone(),
+                        Arc::clone(tok_arc),
+                        device_id.clone(),
+                        cfg.data_dir.clone(),
+                        root_vk,
+                        Arc::clone(&live_netmap),
+                        Arc::clone(&netmap_notify),
+                    ));
+                    bg_tasks.0.push(spawn_console_device_agent(
+                        cfg.console_url.clone(),
+                        Arc::clone(tok_arc),
+                        refresh_tok,
+                        Arc::clone(&runtime),
+                        hex::encode(_vk.as_bytes()),
+                        node.node_id.clone(),
+                        Arc::clone(&nat_kind_shared),
+                    ));
+                }
+                tracing::info!(
+                    device_id = %device_id,
+                    console = %cfg.console_url,
+                    primary_signal_node = %node.node_id,
+                    multi_homed_nodes = ?healthy_host_nodes.iter().map(|n| &n.node_id).collect::<Vec<_>>(),
+                    auth_mode = %password_source,
+                    "Resolved signal topology from Console SignedNetMap (multi-node host registration & authenticated IPC active)"
+                );
+                continue;
             }
+            HostEvent::Session(res) => res,
         };
         match accept_res {
             Ok((mut session, active_node, obs_addr)) => {
-                *runtime.signal_server.write() = active_node.addr.to_string();
+                if let Some(node) = &active_node {
+                    *runtime.signal_server.write() = node.addr.to_string();
+                }
+                // LAN-direct sessions have no server-observed address; the local address facing
+                // the controller is what the controller can reach.
+                let obs_addr = obs_addr
+                    .or_else(|| match session.path {
+                        P2pTransportPath::DirectUdp(peer) => {
+                            local_ip_facing_peer(peer).map(|ip| SocketAddr::new(ip, 0))
+                        }
+                        P2pTransportPath::BlindRelay { .. } => None,
+                    })
+                    .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
                 // Enforce per-peer failed authentication cooldown (5 failures -> 60s block)
                 if let Some((fails, last_at)) = failed_auth.get(&session.peer_device_id) {
                     if *fails >= 5 && last_at.elapsed() < Duration::from_secs(60) {
@@ -2566,7 +2726,8 @@ pub async fn run_host_daemon_with_reload(
                         Arc::clone(&listen_pub),
                     )
                 };
-                let mut next_listen = Some(spawn_listen());
+                // Without signal nodes (Console unreachable) only LAN sessions can arrive.
+                let mut next_listen = (!listen_nodes.is_empty()).then(&spawn_listen);
                 let mut replaced: Option<Result<IncomingSession, String>> = None;
 
                 loop {
@@ -2582,6 +2743,14 @@ pub async fn run_host_daemon_with_reload(
                             break;
                         }
                         _ = watchdog_tick.tick() => {
+                            if let Some(reason) = session.closed_reason() {
+                                tracing::info!(
+                                    session_id = %session.session_id,
+                                    reason = %reason,
+                                    "Controller connection closed; ending session"
+                                );
+                                break;
+                            }
                             if last_peer_rx.elapsed() >= HOST_SESSION_IDLE_TIMEOUT {
                                 tracing::info!(
                                     session_id = %session.session_id,
@@ -2649,6 +2818,25 @@ pub async fn run_host_daemon_with_reload(
                         }
                         Ok(bulk_msg) = recv_bulk_lane_opt(bulk_lane.as_deref()) => Ok(bulk_msg),
                         res = session.recv_message(Duration::from_secs(60)) => res,
+                        Some(next) = lan_rx.recv() => {
+                            if next.peer_device_id != session.peer_device_id {
+                                tracing::info!(
+                                    session_id = %session.session_id,
+                                    active_peer = %session.peer_device_id,
+                                    new_peer = %next.peer_device_id,
+                                    "Rejecting a second LAN controller while a session is active"
+                                );
+                                reject_busy_session(next);
+                                continue;
+                            }
+                            tracing::info!(
+                                session_id = %session.session_id,
+                                "Same controller reconnected over the LAN; replacing the active session"
+                            );
+                            let _ = session.send_message(&SessionMessage::SessionClose).await;
+                            replaced = Some(Ok((next, None, None)));
+                            break;
+                        }
                         joined = std::future::poll_fn(|cx| match next_listen.as_mut() {
                             Some(handle) => std::pin::Pin::new(handle).poll(cx),
                             None => std::task::Poll::Pending,
@@ -2665,25 +2853,7 @@ pub async fn run_host_daemon_with_reload(
                                         new_peer = %next.0.peer_device_id,
                                         "Rejecting a second controller while a session is active"
                                     );
-                                    let (mut extra, _, _) = next;
-                                    tokio::spawn(async move {
-                                        for _ in 0..2 {
-                                            let _ = extra
-                                                .send_message(&SessionMessage::AuthResult {
-                                                    accepted: false,
-                                                    reason: Some(
-                                                        "CONTROL_DISABLED:对方正在被其他设备远程控制，请稍后再试"
-                                                            .to_owned(),
-                                                    ),
-                                                    displays: vec![],
-                                                    negotiated_codec: CodecFormat::TileLz4,
-                                                    new_trusted_device_token: None,
-                                                })
-                                                .await;
-                                            tokio::time::sleep(Duration::from_millis(150)).await;
-                                        }
-                                        let _ = extra.send_message(&SessionMessage::SessionClose).await;
-                                    });
+                                    reject_busy_session(next.0);
                                     next_listen = Some(spawn_listen());
                                     continue;
                                 }
@@ -3210,6 +3380,50 @@ pub async fn run_host_daemon_with_reload(
                                 }
                             }
                         }
+                        Ok(SessionMessage::ClipboardFiles {
+                            relative_paths,
+                            paste,
+                        }) => {
+                            let policy = runtime.policy.read().clone();
+                            if !policy.allow_file_transfer {
+                                continue;
+                            }
+                            // Only files in this host's paste staging folder: the controller
+                            // uploaded them there just before.
+                            let staging = paste_staging_dir(&recv_dir);
+                            let files: Vec<PathBuf> = relative_paths
+                                .iter()
+                                .filter_map(|rel| sanitize_relative_path(rel).ok())
+                                .map(|rel| staging.join(rel))
+                                .filter(|p| p.exists())
+                                .collect();
+                            if files.is_empty() {
+                                continue;
+                            }
+                            if let Err(err) = set_system_clipboard_files(&files) {
+                                tracing::warn!(error = %err, "Setting clipboard files failed");
+                                continue;
+                            }
+                            tracing::info!(
+                                count = files.len(),
+                                paste,
+                                "Remote files placed on clipboard"
+                            );
+                            if paste && policy.allow_remote_input {
+                                for (scancode, pressed) in paste_shortcut_keys() {
+                                    let ev = SessionMessage::KeyEvent {
+                                        scancode,
+                                        keysym: None,
+                                        text: None,
+                                        pressed,
+                                    };
+                                    if let Err(e) = input_sink.dispatch(&ev) {
+                                        tracing::warn!(error = %e, "Paste shortcut dispatch failed");
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         Ok(SessionMessage::PrivacyModeToggle { enable }) => {
                             // Anti-silent control compliance guard (doc/07 §3.2.1):
                             // temporary one-time verification code sessions cannot black out host screen.
@@ -3300,12 +3514,15 @@ pub async fn run_host_daemon_with_reload(
                                             session_id: session_id_str.clone(),
                                             peer_device_id: session.peer_device_id.clone(),
                                             direction: "upload".to_owned(),
-                                            file_name: relative_path.clone(),
+                                            file_name: incoming_file_name(&relative_path),
                                             source_path: "remote".to_owned(),
-                                            target_path: recv_dir
-                                                .join(&relative_path)
-                                                .display()
-                                                .to_string(),
+                                            target_path: resolve_incoming_path(
+                                                &recv_dir,
+                                                &relative_path,
+                                            )
+                                            .unwrap_or_else(|_| recv_dir.clone())
+                                            .display()
+                                            .to_string(),
                                             bytes_total: total_bytes,
                                             bytes_transferred: 0,
                                             status: "in_progress".to_owned(),
@@ -3487,6 +3704,9 @@ pub async fn run_host_daemon_with_reload(
                                     t.status = if ok { "completed" } else { "failed" }.to_owned();
                                     if ok {
                                         t.bytes_transferred = t.bytes_total;
+                                        if let Some(path) = &msg {
+                                            t.target_path.clone_from(path);
+                                        }
                                     }
                                 }
                                 send_file_plane_message(
@@ -3859,6 +4079,16 @@ async fn stream_host_download(
     .await;
 }
 
+/// Set-1 scancodes for the paste shortcut: Ctrl+V, or Cmd+V on macOS.
+fn paste_shortcut_keys() -> [(u32, bool); 4] {
+    #[cfg(target_os = "macos")]
+    const MODIFIER: u32 = 0xE05B;
+    #[cfg(not(target_os = "macos"))]
+    const MODIFIER: u32 = 0x1D;
+    const V: u32 = 0x2F;
+    [(MODIFIER, true), (V, true), (V, false), (MODIFIER, false)]
+}
+
 /// Accepts dedicated QUIC Bulk-Plane bidirectional streams (`b"FILE"`) for concurrent, lock-free
 /// file uploads and downloads that run completely in parallel with RT-Plane video, audio, and
 /// input datagrams.
@@ -3930,12 +4160,15 @@ fn spawn_quic_bulk_file_acceptor(
                                             session_id: sid.clone(),
                                             peer_device_id: peer.clone(),
                                             direction: "upload".to_owned(),
-                                            file_name: relative_path.clone(),
+                                            file_name: incoming_file_name(&relative_path),
                                             source_path: "remote".to_owned(),
-                                            target_path: dir
-                                                .join(&relative_path)
-                                                .display()
-                                                .to_string(),
+                                            target_path: resolve_incoming_path(
+                                                &dir,
+                                                &relative_path,
+                                            )
+                                            .unwrap_or_else(|_| dir.clone())
+                                            .display()
+                                            .to_string(),
                                             bytes_total: total_bytes,
                                             bytes_transferred: 0,
                                             status: "in_progress".to_owned(),
@@ -4028,6 +4261,9 @@ fn spawn_quic_bulk_file_acceptor(
                                     t.status = if ok { "completed" } else { "failed" }.to_owned();
                                     if ok {
                                         t.bytes_transferred = t.bytes_total;
+                                        if let Some(path) = &msg {
+                                            t.target_path.clone_from(path);
+                                        }
                                     }
                                 }
                                 let _ = write_quic_stream_msg(
@@ -4255,6 +4491,7 @@ mod file_transfer_tests {
             pty_manager: PersistentPtyManager::new(),
             disconnect_tx,
             presence_bump: Arc::new(tokio::sync::Notify::new()),
+            lan: None,
         })
     }
 
@@ -4497,5 +4734,76 @@ mod file_transfer_tests {
         });
         assert!(matches!(empty, DaemonIpcResponse::Error { .. }));
         assert_eq!(runtime.snapshot().chats.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod lan_smoke {
+    use super::*;
+
+    /// End to end on the real host runtime with the Console unreachable: the LAN listener and
+    /// discovery come up, a controller connects over the LAN and authenticates with the access
+    /// code, and the GUI-facing IPC lists the discovery state. Ignored by default because it
+    /// binds the fixed LAN and IPC ports.
+    #[tokio::test]
+    #[ignore = "binds UDP 36587/36588 and the local IPC port"]
+    async fn offline_host_accepts_lan_controller() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = HostDaemonConfig {
+            console_url: "http://127.0.0.1:9".to_owned(),
+            username: None,
+            password: None,
+            access_token: None,
+            shared_access_token: None,
+            group_hash: None,
+            access_password: Some("246810".to_owned()),
+            allow_control: true,
+            allow_same_account_direct: true,
+            auto_lock_on_disconnect: false,
+            data_dir: dir.path().to_path_buf(),
+        };
+        let (_, _, host_id) = load_or_generate_device_identity(&cfg.data_dir).unwrap();
+        let (_tx, rx) = watch::channel(0u64);
+        let daemon = tokio::spawn({
+            let cfg = cfg.clone();
+            async move { run_host_daemon_with_reload(&cfg, rx).await }
+        });
+        tokio::time::sleep(Duration::from_millis(800)).await;
+
+        let (client_sk, _) = omnidesk_crypto::generate_identity_keypair();
+        let mut p2p = omnidesk_net::connect_lan_direct(
+            SocketAddr::from(([127, 0, 0, 1], LAN_DIRECT_PORT)),
+            &client_sk,
+            &host_id,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("LAN connect to an offline host");
+        let displays = omnidesk_net::authenticate_client_session(&mut p2p, Some("246810"), None)
+            .await
+            .expect("access code accepted over the LAN");
+        assert!(!displays.is_empty());
+        assert!(p2p.is_lan_path());
+
+        let resp = send_daemon_ipc(DaemonIpcRequest::ListLanPeers { probe: true }).await;
+        match resp {
+            DaemonIpcResponse::LanPeers {
+                discovery: Some(st),
+                ..
+            } => {
+                assert_eq!(st.direct_port, LAN_DIRECT_PORT);
+                assert!(st.direct_port_ok);
+                assert!(st.discovery_port_ok, "{st:?}");
+            }
+            other => panic!("unexpected IPC answer {other:?}"),
+        }
+        let _ = p2p.send_message(&SessionMessage::SessionClose).await;
+        daemon.abort();
+    }
+
+    async fn send_daemon_ipc(req: DaemonIpcRequest) -> DaemonIpcResponse {
+        omnidesk_net::send_daemon_ipc_request(&req)
+            .await
+            .expect("daemon IPC")
     }
 }

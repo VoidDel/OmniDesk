@@ -134,6 +134,12 @@ export function ControlledMonitorView({ standalone = false }: { standalone?: boo
             />
           </label>
           {hasActiveConnections && (
+            <button type="button" className="btn" onClick={() => void api.showControlledCard()}>
+              <Icon name="eye" />
+              <span>{t('banner.showCard')}</span>
+            </button>
+          )}
+          {hasActiveConnections && (
             <button
               type="button"
               className="btn danger"

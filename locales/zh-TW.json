@@ -437,6 +437,15 @@
       "keyframe": "重新整理畫面",
       "privacy": "隱私螢幕",
       "privacyDesc": "讓受控端的實體螢幕變黑，避免旁人看到操作"
+    },
+    "files": {
+      "dropHint": "放開即可複製到遠端電腦的此處",
+      "sending": "正在向遠端電腦傳送 {{count}} 個檔案…",
+      "pasted": "已在遠端電腦貼上 {{count}} 個檔案",
+      "onClipboard": "{{count}} 個檔案已放入遠端剪貼簿，可在遠端電腦上貼上",
+      "failed": "檔案傳送失敗：{{reason}}",
+      "cancelled": "已取消檔案複製",
+      "oldHost": "遠端電腦需要更新 OmniDesk 才能接收拖放或貼上的檔案。"
     }
   },
   "terminal": {
@@ -518,7 +527,12 @@
       "pulling": "正在下載 {{name}}",
       "pulled": "已下載 {{name}}",
       "failed": "傳輸失敗：{{reason}}",
-      "cancelled": "已取消 {{name}}"
+      "cancelled": "已取消 {{name}}",
+      "oldHost": "遠端電腦上的 OmniDesk 版本較舊，不支援傳輸到指定資料夾。請先在遠端電腦上更新後再試。",
+      "folderSftp": "SFTP 暫不支援傳送資料夾：{{name}}",
+      "batchSent": "已傳送 {{count}} 個檔案",
+      "batchPulled": "已下載 {{count}} 個檔案",
+      "clipboardNoFiles": "剪貼簿中沒有檔案：請先在檔案總管中複製檔案"
     },
     "sftpChannel": "russh-sftp 加密子系統",
     "udpChannel": "Bulk-UDP 雙平面通道",
@@ -542,7 +556,9 @@
       "completed": "已完成",
       "failed": "失敗",
       "cancelled": "已取消"
-    }
+    },
+    "dragCount": "{{count}} 項",
+    "dragHint": "按兩下檔案即可傳送到另一側。可在左右窗格之間拖曳檔案或資料夾，也可從檔案總管拖曳到遠端窗格；在遠端窗格按 Ctrl+V 可貼上已複製的檔案。檔案會儲存到目前開啟的資料夾或拖放到的資料夾。"
   },
   "network": {
     "tabs": {
@@ -785,7 +801,14 @@
     "scanning": "掃描中…",
     "favorited": "已將「{{name}}」加入裝置收藏列",
     "unfavorited": "已取消收藏「{{name}}」",
-    "connectVia": "{{proto}} 連線 {{name}}"
+    "connectVia": "{{proto}} 連線 {{name}}",
+    "portBusy": "UDP 連接埠 {{port}} 被其他程式佔用，本機收不到其他裝置的廣播。重新掃描仍能找到會回應的裝置；連接埠釋放後清單會自動恢復。",
+    "directPortBusy": "UDP 連接埠 {{port}} 已被佔用，本機改用連接埠 {{actual}} 接受區域網路連線，其他 OmniDesk 裝置會自動使用新連接埠。",
+    "unavailable": "區域網路探索未執行。它隨 OmniDesk 背景主機一起啟動；如果使用獨立的 OmniDesk 服務，請將其更新到最新版本。",
+    "offlineTitle": "休眠或離線",
+    "lastSeen": "最後上線 {{when}}",
+    "forget": "移除",
+    "forgetName": "移除 {{name}}"
   },
   "banner": {
     "controlledBy": "正在被 {{id}} 遠端控制{{more}}",
@@ -810,7 +833,13 @@
     "allowClipboard": "允許雙向剪貼簿同步",
     "allowFiles": "允許遠端檔案傳輸",
     "deny": "拒絕",
-    "accept": "允許接入"
+    "accept": "允許接入",
+    "minimize": "最小化",
+    "hide": "隱藏（有新訊息或檔案時自動彈出）",
+    "expand": "展開",
+    "controlledShort": "正在被控制",
+    "transfersRunning": "{{count}} 個傳輸進行中",
+    "showCard": "顯示連線卡片"
   },
   "monitor": {
     "elapsed": {

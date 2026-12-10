@@ -114,9 +114,28 @@ export interface LanPeerRecord {
   deviceId: string;
   hostname: string;
   platform: string;
+  /** The peer's LAN-direct listener, `ip:port` or `[ipv6%scope]:port`. */
   addr: string;
   macAddress: string | null;
   lastSeenMs: number;
+}
+
+export interface LanDiscoveryStatus {
+  discoveryPort: number;
+  /** False when another program holds the discovery port (UDP 36587). */
+  discoveryPortOk: boolean;
+  ipv6: boolean;
+  directPort: number;
+  /** False when LAN connections are accepted on a fallback port. */
+  directPortOk: boolean;
+  error: string | null;
+}
+
+export interface LanPeersSnapshot {
+  peers: LanPeerRecord[];
+  /** Null while the host runtime is starting or unreachable. */
+  discovery: LanDiscoveryStatus | null;
+  error: string | null;
 }
 
 export interface AuditEvent {
@@ -226,6 +245,8 @@ export interface TransferMonitorEntry {
 
 /** Pseudo-path that lists drive roots (Windows) or `/` instead of a directory. */
 export const DRIVES_PATH = '::drives';
+/** `remoteDir` of an upload that goes to the host's paste staging folder (see `sendSessionClipboardFiles`). */
+export const PASTE_STAGING_TARGET = '?paste';
 /** Error string a transfer command rejects with when the user cancelled it. */
 export const TRANSFER_CANCELLED = 'TRANSFER_CANCELLED';
 
@@ -569,6 +590,12 @@ export const api = {
     return invoke<void>('send_controlled_chat', { sessionId, text });
   },
 
+  /** Brings back the controlled-side connection card after it was hidden. */
+  async showControlledCard(): Promise<void> {
+    if (!isTauri()) return;
+    await invoke('show_controlled_card');
+  },
+
   async disconnectAllControlledPeers(): Promise<number> {
     if (!isTauri()) return 0;
     return invoke<number>('disconnect_all_controlled_peers');
@@ -587,6 +614,25 @@ export const api = {
   async requestSessionKeyframe(sessionId: string): Promise<void> {
     if (!isTauri()) return;
     return invoke<void>('request_session_keyframe', { sessionId });
+  },
+
+  /** Files copied in the local file manager; empty when the clipboard holds something else. */
+  async readLocalClipboardFiles(): Promise<string[]> {
+    if (!isTauri()) return [];
+    return invoke<string[]>('read_local_clipboard_files');
+  },
+
+  /**
+   * Puts files uploaded to the host's paste staging folder (paths relative to it) on the host
+   * clipboard; with `paste`, also pastes them where the remote focus is.
+   */
+  async sendSessionClipboardFiles(
+    sessionId: string,
+    relativePaths: string[],
+    paste: boolean,
+  ): Promise<void> {
+    if (!isTauri()) return;
+    return invoke<void>('send_session_clipboard_files', { sessionId, relativePaths, paste });
   },
 
   async sendSessionClipboard(sessionId: string, text: string): Promise<void> {
@@ -776,9 +822,10 @@ export const api = {
     return invoke<boolean>('detect_tun_proxy').catch(() => false);
   },
 
-  async listLanPeers(): Promise<LanPeerRecord[]> {
-    if (!isTauri()) return [];
-    return invoke<LanPeerRecord[]>('list_lan_peers');
+  /** `probe` asks every machine on the LAN to answer right away (rescan). */
+  async listLanPeers(probe = false): Promise<LanPeersSnapshot> {
+    if (!isTauri()) return { peers: [], discovery: null, error: null };
+    return invoke<LanPeersSnapshot>('list_lan_peers', { probe });
   },
 
   async sendWakeOnLan(macAddress: string, broadcastAddr: string): Promise<number> {
@@ -955,12 +1002,15 @@ export const api = {
     localPath: string,
     remoteDir?: string,
     transferId?: string,
+    /** Sub-folder under `remoteDir` the file sits in, when a whole folder is being sent. */
+    relativeDir?: string,
   ): Promise<string> {
     return invoke<string>('send_file_to_remote', {
       sessionId,
       localPath,
       remoteDir: remoteDir ?? null,
       transferId: transferId ?? null,
+      relativeDir: relativeDir ?? null,
     });
   },
 
@@ -982,6 +1032,17 @@ export const api = {
   async cancelFileTransfer(transferId: string): Promise<boolean> {
     if (!isTauri()) return false;
     return invoke<boolean>('cancel_file_transfer', { transferId });
+  },
+
+  /** Fires when a session's peer is gone (closed, or 10 s without a heartbeat). */
+  async onSessionClosed(
+    handler: (ev: { sessionId: string; reason: string }) => void,
+  ): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    const { listen } = await import('@tauri-apps/api/event');
+    return listen<{ sessionId: string; reason: string }>('session-closed', (ev) =>
+      handler(ev.payload),
+    );
   },
 
   /** Subscribes to throttled `transfer-progress` events; returns the unsubscribe function. */

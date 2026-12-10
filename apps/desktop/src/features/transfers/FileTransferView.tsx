@@ -16,6 +16,16 @@ import {
   type TransferMonitorEntry,
 } from '../../lib/api';
 import { useApp } from '../../store/app';
+import {
+  describeLocalPaths,
+  isOldHostError,
+  joinPath,
+  listLocal,
+  listRemote,
+  newTransferId,
+  runPool,
+  walkFolder,
+} from './transferOps';
 
 type UiPacerChoice = 'auto' | 'cap20' | 'unlimited';
 
@@ -41,10 +51,21 @@ function parentDirOf(currentPath: string): string | null {
   return parent;
 }
 
-function newTransferId(): string {
-  return typeof crypto !== 'undefined' && 'randomUUID' in crypto
-    ? crypto.randomUUID()
-    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+type Side = 'local' | 'remote';
+
+/** Where a dragged item would land: a pane, and a folder row in it when over one. */
+interface DropTarget {
+  side: Side;
+  dir: string | null;
+}
+
+/** The pane (and folder row) under a point; panes and folder rows carry `data-xfer-*`. */
+function dropTargetAt(x: number, y: number): DropTarget | null {
+  const el = document.elementFromPoint(x, y);
+  const pane = el?.closest<HTMLElement>('[data-xfer-pane]');
+  if (!pane) return null;
+  const row = el?.closest<HTMLElement>('[data-xfer-dir]');
+  return { side: pane.dataset.xferPane as Side, dir: row?.dataset.xferDir ?? null };
 }
 
 function formatEta(seconds: number): string {
@@ -174,6 +195,25 @@ export function FileTransferView({
   const [remoteLoading, setRemoteLoading] = useState(false);
   const [choice, setChoice] = useState<UiPacerChoice>('auto');
   const [snapshot, setSnapshot] = useState<PacerSnapshot | null>(null);
+  /** Selected rows: one pane at a time, Ctrl toggles and Shift extends like a file manager. */
+  const [selection, setSelection] = useState<{ side: Side; paths: Set<string> }>({
+    side: 'local',
+    paths: new Set(),
+  });
+  const anchorRef = useRef<{ side: Side; index: number } | null>(null);
+  /** A row drag in progress (pointer based: the webview's HTML drag and drop is off on Windows). */
+  const dragRef = useRef<{
+    side: Side;
+    items: DirectoryEntryInfo[];
+    x: number;
+    y: number;
+    active: boolean;
+  } | null>(null);
+  const [dragGhost, setDragGhost] = useState<{ x: number; y: number; label: string } | null>(
+    null,
+  );
+  const [dropTarget, setDropTarget] = useState<DropTarget | null>(null);
+  const dropTargetRef = useRef<DropTarget | null>(null);
 
   const loadLocal = useCallback(
     async (targetPath?: string) => {
@@ -227,6 +267,14 @@ export function FileTransferView({
   useEffect(() => {
     void loadLocal();
   }, [loadLocal]);
+
+  // A new listing drops the selection made in the old one.
+  useEffect(() => {
+    setSelection((cur) => (cur.side === 'local' ? { side: 'local', paths: new Set() } : cur));
+  }, [entries]);
+  useEffect(() => {
+    setSelection((cur) => (cur.side === 'remote' ? { side: 'remote', paths: new Set() } : cur));
+  }, [remoteEntries]);
 
   useEffect(() => {
     void loadRemote();
@@ -329,8 +377,9 @@ export function FileTransferView({
     item: DirectoryEntryInfo,
     start: (transferId: string) => Promise<string>,
     after: () => Promise<void>,
-  ) => {
-    if (!activeSession) return;
+    quiet = false,
+  ): Promise<boolean> => {
+    if (!activeSession) return false;
     const transferId = newTransferId();
     ownIdsRef.current.add(transferId);
     setTransfers((list) => [
@@ -346,48 +395,280 @@ export function FileTransferView({
     try {
       await start(transferId);
       patchTransfer(transferId, { status: 'completed', rateBps: 0 });
-      notify(
-        t(direction === 'upload' ? 'transfers.toast.sent' : 'transfers.toast.pulled', {
-          name: item.name,
-        }),
-        'success',
-      );
+      if (!quiet) {
+        notify(
+          t(direction === 'upload' ? 'transfers.toast.sent' : 'transfers.toast.pulled', {
+            name: item.name,
+          }),
+          'success',
+        );
+      }
       await after();
+      return true;
     } catch (err) {
       const reason = String(err);
       if (reason.includes(TRANSFER_CANCELLED)) {
         patchTransfer(transferId, { status: 'cancelled', rateBps: 0 });
-        notify(t('transfers.toast.cancelled', { name: item.name }), 'info');
+        if (!quiet) notify(t('transfers.toast.cancelled', { name: item.name }), 'info');
       } else {
         patchTransfer(transferId, { status: 'failed', rateBps: 0 });
-        notify(t('transfers.toast.failed', { reason }), 'error');
+        notify(
+          isOldHostError(reason)
+            ? t('transfers.toast.oldHost')
+            : t('transfers.toast.failed', { reason }),
+          'error',
+        );
       }
+      return false;
     }
   };
 
-  const sendFile = (item: DirectoryEntryInfo) => {
-    if (!activeSession) return;
+  /** A pane's open folder as a transfer destination; none at the drive list. */
+  const destDir = (path: string) => (path && path !== DRIVES_PATH ? path : undefined);
+
+  /**
+   * Sends local files and folders to `dir` on the remote side (its open folder by default).
+   * Folders are sent file by file, rebuilding their tree under `dir`.
+   */
+  const uploadItems = async (items: DirectoryEntryInfo[], dir = destDir(remotePath)) => {
+    if (!activeSession || items.length === 0) return;
     const sessionId = activeSession.sessionId;
-    const dir = remotePath && remotePath !== DRIVES_PATH ? remotePath : undefined;
-    void runTransfer(
-      'upload',
-      item,
-      (id) => api.sendFileToRemote(sessionId, item.path, dir, id),
-      () => loadRemote(remotePath || undefined),
+    const jobs: { file: DirectoryEntryInfo; relDir?: string }[] = [];
+    for (const item of items) {
+      if (!item.isDir) {
+        jobs.push({ file: item });
+      } else if (isSftpMode) {
+        notify(t('transfers.toast.folderSftp', { name: item.name }), 'info');
+      } else {
+        try {
+          const files = await walkFolder(listLocal, item);
+          jobs.push(...files.map((f) => ({ file: f, relDir: f.relDir })));
+        } catch (err) {
+          notify(t('transfers.toast.failed', { reason: String(err) }), 'error');
+        }
+      }
+    }
+    if (jobs.length === 0) return;
+    const quiet = jobs.length > 1;
+    let ok = 0;
+    await runPool(jobs, 3, async ({ file, relDir }) => {
+      const done = await runTransfer(
+        'upload',
+        file,
+        (id) => api.sendFileToRemote(sessionId, file.path, dir, id, relDir),
+        async () => {},
+        quiet,
+      );
+      if (done) ok += 1;
+    });
+    if (quiet && ok > 0) notify(t('transfers.toast.batchSent', { count: ok }), 'success');
+    await loadRemote(remotePath || undefined);
+  };
+
+  /** Pulls remote files and folders into `dir` locally (the local pane's open folder by default). */
+  const downloadItems = async (items: DirectoryEntryInfo[], dir = destDir(localPath)) => {
+    if (!activeSession || items.length === 0) return;
+    const sessionId = activeSession.sessionId;
+    const jobs: { file: DirectoryEntryInfo; dest?: string }[] = [];
+    for (const item of items) {
+      if (!item.isDir) {
+        jobs.push({ file: item, dest: dir });
+        continue;
+      }
+      try {
+        const files = await walkFolder(listRemote(sessionId), item);
+        jobs.push(...files.map((f) => ({ file: f, dest: dir && joinPath(dir, f.relDir) })));
+      } catch (err) {
+        notify(t('transfers.toast.failed', { reason: String(err) }), 'error');
+      }
+    }
+    if (jobs.length === 0) return;
+    const quiet = jobs.length > 1;
+    let ok = 0;
+    await runPool(jobs, 3, async ({ file, dest }) => {
+      const done = await runTransfer(
+        'download',
+        file,
+        (id) => api.pullFileFromRemote(sessionId, file.path, dest, id),
+        async () => {},
+        quiet,
+      );
+      if (done) ok += 1;
+    });
+    if (quiet && ok > 0) notify(t('transfers.toast.batchPulled', { count: ok }), 'success');
+    await loadLocal(localPath || undefined);
+  };
+
+  const sendFile = (item: DirectoryEntryInfo) => void uploadItems([item]);
+  const pullFile = (item: DirectoryEntryInfo) => void downloadItems([item]);
+
+  const selectRow = (side: Side, index: number, e: React.MouseEvent) => {
+    const list = side === 'local' ? entries : remoteEntries;
+    const item = list[index];
+    if (!item) return;
+    const anchor = anchorRef.current;
+    if (e.shiftKey && anchor?.side === side) {
+      const [lo, hi] = anchor.index < index ? [anchor.index, index] : [index, anchor.index];
+      setSelection({ side, paths: new Set(list.slice(lo, hi + 1).map((x) => x.path)) });
+      return;
+    }
+    anchorRef.current = { side, index };
+    if (e.ctrlKey || e.metaKey) {
+      setSelection((cur) => {
+        const paths = new Set(cur.side === side ? cur.paths : []);
+        if (paths.has(item.path)) paths.delete(item.path);
+        else paths.add(item.path);
+        return { side, paths };
+      });
+      return;
+    }
+    setSelection({ side, paths: new Set([item.path]) });
+  };
+
+  /** Double-click: a folder opens, a file goes to the folder open on the other side. */
+  const openOrSend = (side: Side, item: DirectoryEntryInfo) => {
+    if (side === 'local') {
+      if (item.isDir) void loadLocal(item.path);
+      else if (activeSession && !busyPaths.has(item.path)) sendFile(item);
+    } else if (item.isDir) {
+      void loadRemote(item.path);
+    } else if (!busyPaths.has(item.path)) {
+      pullFile(item);
+    }
+  };
+
+  // Latest handlers for the window-level listeners below, which are attached once.
+  const dropRef = useRef<(from: Side, items: DirectoryEntryInfo[], dir: string | null) => void>(
+    () => {},
+  );
+  dropRef.current = (from, items, dir) => {
+    if (from === 'local') void uploadItems(items, dir ?? destDir(remotePath));
+    else void downloadItems(items, dir ?? destDir(localPath));
+  };
+  const externalDropRef = useRef<(paths: string[], dir: string | null) => void>(() => {});
+  externalDropRef.current = (paths, dir) => {
+    if (!activeSession || paths.length === 0) return;
+    void describeLocalPaths(paths).then((items) =>
+      uploadItems(items, dir ?? destDir(remotePath)),
     );
   };
 
-  const pullFile = (item: DirectoryEntryInfo) => {
+  const beginRowDrag = (side: Side, item: DirectoryEntryInfo, e: React.PointerEvent) => {
+    if (e.button !== 0 || (e.target as HTMLElement).closest('button')) return;
     if (!activeSession) return;
-    const sessionId = activeSession.sessionId;
-    const dir = localPath && localPath !== DRIVES_PATH ? localPath : undefined;
-    void runTransfer(
-      'download',
-      item,
-      (id) => api.pullFileFromRemote(sessionId, item.path, dir, id),
-      () => loadLocal(localPath || undefined),
-    );
+    const list = side === 'local' ? entries : remoteEntries;
+    const items =
+      selection.side === side && selection.paths.has(item.path)
+        ? list.filter((x) => selection.paths.has(x.path))
+        : [item];
+    dragRef.current = { side, items, x: e.clientX, y: e.clientY, active: false };
   };
+
+  const setDrop = (target: DropTarget | null) => {
+    const cur = dropTargetRef.current;
+    if (cur?.side === target?.side && cur?.dir === target?.dir) return;
+    dropTargetRef.current = target;
+    setDropTarget(target);
+  };
+
+  // Row drags between the two panes.
+  useEffect(() => {
+    const onMove = (e: PointerEvent) => {
+      const drag = dragRef.current;
+      if (!drag) return;
+      if (!drag.active) {
+        if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 6) return;
+        drag.active = true;
+        document.body.classList.add('xfer-dragging');
+      }
+      setDragGhost({
+        x: e.clientX,
+        y: e.clientY,
+        label:
+          drag.items.length === 1
+            ? drag.items[0].name
+            : t('transfers.dragCount', { count: drag.items.length }),
+      });
+      const hit = dropTargetAt(e.clientX, e.clientY);
+      setDrop(hit && hit.side !== drag.side ? hit : null);
+    };
+    const onUp = () => {
+      const drag = dragRef.current;
+      dragRef.current = null;
+      if (!drag?.active) return;
+      document.body.classList.remove('xfer-dragging');
+      setDragGhost(null);
+      const target = dropTargetRef.current;
+      setDrop(null);
+      if (target) dropRef.current(drag.side, drag.items, target.dir);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      document.body.classList.remove('xfer-dragging');
+    };
+  }, [t]);
+
+  // Files dragged in from Explorer / Finder: dropped on the remote pane, they are uploaded there.
+  useEffect(() => {
+    let off: (() => void) | null = null;
+    let disposed = false;
+    void import('@tauri-apps/api/webview')
+      .then(({ getCurrentWebview }) =>
+        getCurrentWebview().onDragDropEvent((ev) => {
+          const p = ev.payload;
+          if (p.type === 'leave') {
+            setDrop(null);
+            return;
+          }
+          const scale = window.devicePixelRatio || 1;
+          const hit = dropTargetAt(p.position.x / scale, p.position.y / scale);
+          const target = hit?.side === 'remote' ? hit : null;
+          if (p.type === 'drop') {
+            setDrop(null);
+            if (target) externalDropRef.current(p.paths, target.dir);
+          } else {
+            setDrop(target);
+          }
+        }),
+      )
+      .then((fn) => {
+        if (disposed) fn();
+        else off = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      off?.();
+    };
+  }, []);
+
+  /** Ctrl+V on the remote pane uploads files copied in Explorer / Finder into its open folder. */
+  const onRemotePaneKey = (e: React.KeyboardEvent) => {
+    if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'v' || !activeSession) return;
+    e.preventDefault();
+    void api
+      .readLocalClipboardFiles()
+      .then((paths) => {
+        if (paths.length === 0) notify(t('transfers.toast.clipboardNoFiles'), 'info');
+        else externalDropRef.current(paths, null);
+      })
+      .catch((err) => notify(t('transfers.toast.failed', { reason: String(err) }), 'error'));
+  };
+
+  const rowClass = (side: Side, item: DirectoryEntryInfo) => {
+    let cls = 'trow';
+    if (item.isDir && dropTarget?.side === side && dropTarget.dir === item.path) cls += ' drop';
+    return cls;
+  };
+  const isSelected = (side: Side, item: DirectoryEntryInfo) =>
+    selection.side === side && selection.paths.has(item.path);
+  const paneClass = (side: Side) =>
+    dropTarget?.side === side && dropTarget.dir === null ? 'xfer-scroll drop' : 'xfer-scroll';
 
   const cancelTransfer = (transferId: string) => {
     void api.cancelFileTransfer(transferId).catch(() => {});
@@ -530,16 +811,20 @@ export function FileTransferView({
             <span className="num">{t('transfers.col.size')}</span>
             <span />
           </div>
-          <div ref={localScrollRef} className="xfer-scroll">
+          <div ref={localScrollRef} className={paneClass('local')} data-xfer-pane="local">
             <div className="rows" style={{ height: localVirtualizer.getTotalSize() }}>
               {localVirtualizer.getVirtualItems().map((vRow) => {
                 const item = entries[vRow.index];
                 return (
                   <div
                     key={item.path}
-                    className="trow"
+                    className={rowClass('local', item)}
+                    aria-selected={isSelected('local', item)}
+                    data-xfer-dir={item.isDir ? item.path : undefined}
                     style={{ transform: `translateY(${vRow.start}px)`, height: vRow.size }}
-                    onDoubleClick={item.isDir ? () => void loadLocal(item.path) : undefined}
+                    onClick={(e) => selectRow('local', vRow.index, e)}
+                    onDoubleClick={() => openOrSend('local', item)}
+                    onPointerDown={(e) => beginRowDrag('local', item, e)}
                   >
                     <span className="nm">
                       <FileIcon name={item.name} isDir={item.isDir} />
@@ -731,15 +1016,25 @@ export function FileTransferView({
                 <span className="num">{t('transfers.col.size')}</span>
                 <span />
               </div>
-              <div ref={remoteScrollRef} className="xfer-scroll">
+              <div
+                ref={remoteScrollRef}
+                className={paneClass('remote')}
+                data-xfer-pane="remote"
+                tabIndex={0}
+                onKeyDown={onRemotePaneKey}
+              >
                 <div className="rows" style={{ height: remoteVirtualizer.getTotalSize() }}>
                   {remoteVirtualizer.getVirtualItems().map((vRow) => {
                     const item = remoteEntries[vRow.index];
                     return (
                       <div
                         key={`remote-${item.path}`}
-                        className="trow"
-                        onDoubleClick={item.isDir ? () => void loadRemote(item.path) : undefined}
+                        className={rowClass('remote', item)}
+                        aria-selected={isSelected('remote', item)}
+                        data-xfer-dir={item.isDir ? item.path : undefined}
+                        onClick={(e) => selectRow('remote', vRow.index, e)}
+                        onDoubleClick={() => openOrSend('remote', item)}
+                        onPointerDown={(e) => beginRowDrag('remote', item, e)}
                         style={{
                           transform: `translateY(${vRow.start}px)`,
                           height: vRow.size,
@@ -782,6 +1077,17 @@ export function FileTransferView({
           )}
         </Panel>
       </div>
+      {activeSession && <p className="xfer-hint">{t('transfers.dragHint')}</p>}
+      {dragGhost && (
+        <div
+          className="xfer-ghost"
+          style={{ transform: `translate(${dragGhost.x + 12}px, ${dragGhost.y + 10}px)` }}
+          aria-hidden="true"
+        >
+          <Icon name="copy" />
+          <span className="ellipsis">{dragGhost.label}</span>
+        </div>
+      )}
 
       {transfers.length > 0 && (
         <Panel

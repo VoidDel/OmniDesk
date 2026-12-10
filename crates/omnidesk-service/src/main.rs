@@ -139,6 +139,41 @@ impl Cli {
     }
 }
 
+/// Name of the inbound Windows Firewall rule for the service's LAN traffic.
+#[cfg(target_os = "windows")]
+const LAN_FIREWALL_RULE: &str = "OmniDesk Service LAN";
+
+/// Adds (or removes) the inbound UDP rule that lets LAN discovery beacons and LAN-direct
+/// connections reach the service, limited to the local subnet. Needs an elevated shell, which
+/// `--install-service` already requires.
+#[cfg(target_os = "windows")]
+fn set_lan_firewall_rule(exe: &str, add: bool) {
+    use std::os::windows::process::CommandExt as _;
+    // netsh wants `key="value with spaces"`; `raw_arg` keeps those quotes as written.
+    let name = format!("name=\"{LAN_FIREWALL_RULE}\"");
+    let _ = std::process::Command::new("netsh")
+        .args(["advfirewall", "firewall", "delete", "rule"])
+        .raw_arg(&name)
+        .output();
+    if !add {
+        return;
+    }
+    let status = std::process::Command::new("netsh")
+        .args(["advfirewall", "firewall", "add", "rule"])
+        .raw_arg(&name)
+        .args([
+            "dir=in",
+            "action=allow",
+            "protocol=UDP",
+            "remoteip=localsubnet",
+            "profile=any",
+        ])
+        .raw_arg(format!("program=\"{exe}\""))
+        .arg("enable=yes")
+        .status();
+    println!("Windows Firewall LAN rule result: {status:?}");
+}
+
 async fn run_pair(cli: &Cli) -> Result<(), String> {
     let (_sk, vk, device_id) = load_or_generate_device_identity(&cli.data_dir)?;
     let pubkey_hex = hex::encode(vk.as_bytes());
@@ -433,6 +468,7 @@ async fn main() {
                 ])
                 .status();
             println!("Windows SCM install result: {status:?}");
+            set_lan_firewall_rule(&exe, true);
         }
         #[cfg(target_os = "linux")]
         {
@@ -469,6 +505,7 @@ async fn main() {
                 .args(["delete", "OmniDeskService"])
                 .status();
             println!("Windows SCM uninstall result: {status:?}");
+            set_lan_firewall_rule("", false);
         }
         #[cfg(target_os = "linux")]
         {

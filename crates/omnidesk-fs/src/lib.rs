@@ -5,7 +5,7 @@ pub mod transfer;
 
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 pub use pacer::{
@@ -14,9 +14,11 @@ pub use pacer::{
 };
 pub use transfer::{
     ClipboardFileDescriptor, DEFAULT_CHUNK_SIZE, FILE_PREPARING_HEARTBEAT, FILE_PREPARING_MARKER,
-    FileTransferManifest, FsError, LazyClipboardRegistry, QUIC_STREAM_CHUNK_SIZE,
-    ResumableReceiver, StreamingFileSender, TransferChunkWire, blake3_file_hex,
-    build_chunks_for_bytes, sanitize_relative_path, should_compress_extension,
+    FileTransferManifest, FsError, LazyClipboardRegistry, PASTE_STAGING_TARGET,
+    QUIC_STREAM_CHUNK_SIZE, ResumableReceiver, StreamingFileSender, TransferChunkWire,
+    blake3_file_hex, build_chunks_for_bytes, decode_targeted_path, encode_targeted_path,
+    incoming_file_name, paste_staging_dir, prune_paste_staging, resolve_incoming_path,
+    sanitize_relative_path, should_compress_extension, unique_destination,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,6 +133,19 @@ pub fn default_target_queue_ms() -> f64 {
 pub fn set_system_clipboard_text(text: &str) -> Result<(), String> {
     let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
     cb.set_text(text.to_owned()).map_err(|e| e.to_string())
+}
+
+/// Puts a list of files on the OS clipboard, as a file manager's Copy does, so Paste copies them.
+pub fn set_system_clipboard_files(paths: &[PathBuf]) -> Result<(), String> {
+    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    cb.set().file_list(paths).map_err(|e| e.to_string())
+}
+
+/// Files on the OS clipboard (copied in a file manager); empty when it holds something else.
+pub fn get_system_clipboard_files() -> Vec<PathBuf> {
+    arboard::Clipboard::new()
+        .and_then(|mut cb| cb.get().file_list())
+        .unwrap_or_default()
 }
 
 /// Reads UTF-8 text from the host OS clipboard (Windows/macOS/Linux) via `arboard`.

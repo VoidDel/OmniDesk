@@ -19,6 +19,21 @@
 .pg-bar .spacer { flex: 1; }
 .pg-bar .searchbox { width: min(100%, 300px); }
 
+/* Discovery: port conflicts and runtime problems, shown above the device list. */
+.disc-note {
+  display: flex; align-items: flex-start; gap: 10px;
+  padding: 10px 14px; border-radius: var(--radius-md);
+  background: var(--warning-subtle); color: var(--warning-text, var(--warning));
+  font-size: 12.5px; line-height: 1.55;
+}
+.disc-note > svg { flex: none; margin-top: 2px; }
+.disc-note p { margin: 0; }
+.disc-note p + p { margin-top: 4px; }
+.disc-group {
+  padding: 12px 12px 4px; font-size: .75rem; font-weight: 600;
+  color: var(--fg-secondary); letter-spacing: .02em;
+}
+
 .cols { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); align-items: start; }
 .cols.main-side { grid-template-columns: minmax(0, 3fr) minmax(300px, 2fr); }
 @media (max-width: 1080px) { .cols.main-side { grid-template-columns: minmax(0, 1fr); } }
@@ -418,6 +433,30 @@ button.card:focus-visible { outline-offset: 2px; }
   user-select: none;
   image-rendering: pixelated;
 }
+/* Files dragged from Explorer over the remote screen, and their upload + paste progress. */
+.file-drop-hint {
+  position: absolute; inset: 8px; z-index: 6; pointer-events: none;
+  display: flex; align-items: center; justify-content: center; gap: 8px;
+  border: 2px dashed var(--accent); border-radius: 12px;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: #fff; font-weight: 600; text-shadow: 0 1px 3px rgb(0 0 0 / .6);
+}
+.file-drop-hint .ic { width: 20px; height: 20px; }
+.paste-job {
+  position: absolute; left: 12px; bottom: 12px; z-index: 7; width: min(340px, calc(100% - 24px));
+  display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; gap: 10px; align-items: center;
+  padding: 10px 10px 10px 12px; border-radius: 10px; cursor: default;
+  background: var(--bg-elevated, var(--bg-surface)); color: var(--fg-primary);
+  border: 1px solid var(--border-default); box-shadow: 0 6px 18px rgb(15 23 42 / .28);
+  font-size: .85rem;
+}
+.paste-job > .ic { width: 18px; height: 18px; color: var(--accent); }
+.paste-job.done > .ic { color: var(--ok, var(--accent)); }
+.paste-job.failed > .ic { color: var(--danger); }
+.paste-job-main { display: grid; gap: 6px; min-width: 0; }
+.paste-job-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.paste-job.failed .paste-job-title { white-space: normal; }
+.paste-job-meta { font-size: .76rem; color: var(--fg-muted); }
 .remote-viewport-status {
   position: absolute;
   inset: 0;
@@ -505,6 +544,20 @@ button.card:focus-visible { outline-offset: 2px; }
 .xfer-scroll { flex: 1; min-height: 240px; overflow: auto; position: relative; }
 .xfer .trow .act { display: flex; justify-content: flex-end; }
 .xfer .trow .act .btn { height: 26px; padding: 0 8px; font-size: .8rem; }
+.xfer .trow { user-select: none; cursor: default; }
+.xfer-scroll:focus-visible { outline: 2px solid var(--border-focus, var(--accent)); outline-offset: -2px; }
+/* Drop targets while dragging rows across or files in from Explorer. */
+.xfer-scroll.drop { box-shadow: inset 0 0 0 2px var(--accent); background: color-mix(in srgb, var(--accent-subtle) 40%, transparent); border-radius: 8px; }
+.xfer .trow.drop { box-shadow: inset 0 0 0 2px var(--accent); background: var(--accent-subtle); }
+body.xfer-dragging, body.xfer-dragging * { cursor: copy !important; }
+.xfer-ghost {
+  position: fixed; left: 0; top: 0; z-index: 1000; pointer-events: none;
+  display: inline-flex; align-items: center; gap: 6px; max-width: 260px;
+  padding: 4px 10px; border-radius: 8px; font-size: .82rem;
+  background: var(--accent); color: #fff; box-shadow: 0 4px 12px rgb(15 23 42 / .25);
+}
+.xfer-ghost .ic { width: 14px; height: 14px; flex: none; }
+.xfer-hint { margin: -4px 2px 0; font-size: .8rem; color: var(--fg-muted); }
 /* Transfer queue: one row per send/pull with live progress. */
 .xfer-queue { display: grid; max-height: 260px; overflow: auto; padding: 4px 8px 8px; }
 .xq-row { display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 8px 10px; border-radius: 8px; }
@@ -812,16 +865,41 @@ html.cc-window, html.cc-window body, html.cc-window #root {
   background: transparent !important;
   overflow: hidden;
 }
-.cc-root { width: 100%; max-width: 360px; padding: 8px 12px 16px; box-sizing: border-box; }
+/* The window is exactly the card: no margin and no drop shadow, which a transparent window
+ * clips into a grey box around the card. */
+.cc-root { width: 360px; box-sizing: border-box; }
+.cc-root.mini { width: max-content; }
 .cc-card {
   background: var(--bg-elevated, var(--bg-surface));
-  border: 1px solid var(--border-default);
-  border-radius: 14px;
-  box-shadow: 0 12px 28px rgb(15 23 42 / .22), 0 2px 6px rgb(15 23 42 / .12);
+  border: 1px solid var(--border-strong, var(--border-default));
+  border-radius: 12px;
   overflow: hidden;
   font-size: 12.5px;
   color: var(--fg-primary);
 }
+.cc-winbtns { display: flex; gap: 2px; margin-left: 2px; margin-right: -6px; }
+.cc-icon {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 24px; height: 24px; border: 0; border-radius: 6px; padding: 0;
+  background: transparent; color: var(--fg-secondary); cursor: pointer;
+}
+.cc-icon .ic { width: 14px; height: 14px; }
+.cc-icon:hover { background: var(--bg-subtle); color: var(--fg-primary); }
+.cc-icon:focus-visible { outline: 2px solid var(--border-focus, var(--accent)); outline-offset: -2px; }
+.cc-pill {
+  display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 6px 0 12px;
+  background: var(--bg-elevated, var(--bg-surface));
+  border: 1px solid var(--border-strong, var(--border-default));
+  border-radius: 999px; font-size: 12.5px; color: var(--fg-primary);
+  white-space: nowrap; user-select: none; box-sizing: border-box;
+}
+.cc-pill-text { display: inline-flex; gap: 6px; font-weight: 600; }
+.cc-pill-text .num { font-weight: 400; color: var(--fg-secondary); font-variant-numeric: tabular-nums; }
+.cc-pill-xfer {
+  display: inline-flex; align-items: center; gap: 3px; font-size: 11.5px;
+  color: var(--accent-text, var(--accent));
+}
+.cc-pill-xfer .ic { width: 12px; height: 12px; }
 .cc-head { display: flex; align-items: center; gap: 10px; padding: 12px 14px 10px; cursor: default; user-select: none; }
 .cc-live {
   width: 9px; height: 9px; border-radius: 50%; flex: none;

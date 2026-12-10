@@ -437,6 +437,15 @@
       "keyframe": "Refresh picture",
       "privacy": "Privacy screen",
       "privacyDesc": "Blank the host's physical screen so people nearby can't watch"
+    },
+    "files": {
+      "dropHint": "Drop to copy here on the remote computer",
+      "sending": "Sending {{count}} file(s) to the remote computer…",
+      "pasted": "Pasted {{count}} file(s) on the remote computer",
+      "onClipboard": "{{count}} file(s) are on the remote clipboard: paste them there",
+      "failed": "Couldn’t send the files: {{reason}}",
+      "cancelled": "File copy cancelled",
+      "oldHost": "The remote computer needs a newer OmniDesk to receive dropped or pasted files."
     }
   },
   "terminal": {
@@ -518,7 +527,12 @@
       "pulling": "Downloading {{name}}",
       "pulled": "Downloaded {{name}}",
       "failed": "Transfer failed: {{reason}}",
-      "cancelled": "Cancelled {{name}}"
+      "cancelled": "Cancelled {{name}}",
+      "oldHost": "The remote computer runs an older OmniDesk that can’t receive into a chosen folder. Update it there, then try again.",
+      "folderSftp": "Folders can’t be sent over SFTP yet: {{name}}",
+      "batchSent": "Sent {{count}} files",
+      "batchPulled": "Downloaded {{count}} files",
+      "clipboardNoFiles": "No files on the clipboard: copy files in Explorer first"
     },
     "sftpChannel": "russh-sftp encrypted subsystem",
     "udpChannel": "Bulk-UDP dual-plane channel",
@@ -542,7 +556,9 @@
       "completed": "Completed",
       "failed": "Failed",
       "cancelled": "Cancelled"
-    }
+    },
+    "dragCount": "{{count}} items",
+    "dragHint": "Double-click a file to send it to the other side. Drag files or folders between the panes, or from Explorer onto the remote pane; Ctrl+V on the remote pane pastes files you copied. Files go into the open folder or the folder you drop them on."
   },
   "network": {
     "tabs": {
@@ -785,7 +801,14 @@
     "scanning": "Scanning…",
     "favorited": "Added “{{name}}” to favorites",
     "unfavorited": "Removed “{{name}}” from favorites",
-    "connectVia": "{{proto}} to {{name}}"
+    "connectVia": "{{proto}} to {{name}}",
+    "portBusy": "Another program is using UDP port {{port}}, so this computer can’t hear other devices’ broadcasts. Rescan still finds devices that answer, and the list fills in again once the port is free.",
+    "directPortBusy": "UDP port {{port}} is taken, so this computer accepts LAN connections on port {{actual}} instead. Other OmniDesk devices pick up the new port automatically.",
+    "unavailable": "LAN discovery isn’t running. It starts with OmniDesk’s background host; if you use the standalone OmniDesk service, update it to the latest version.",
+    "offlineTitle": "Asleep or offline",
+    "lastSeen": "last seen {{when}}",
+    "forget": "Forget",
+    "forgetName": "Forget {{name}}"
   },
   "banner": {
     "controlledBy": "Being controlled by {{id}}{{more}}",
@@ -810,7 +833,13 @@
     "allowClipboard": "Allow two-way clipboard sync",
     "allowFiles": "Allow remote file transfer",
     "deny": "Decline",
-    "accept": "Allow"
+    "accept": "Allow",
+    "minimize": "Minimize",
+    "hide": "Hide (reopens on new messages or files)",
+    "expand": "Expand",
+    "controlledShort": "Being controlled",
+    "transfersRunning": "{{count}} transfer(s) running",
+    "showCard": "Show connection card"
   },
   "monitor": {
     "elapsed": {

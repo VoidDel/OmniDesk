@@ -15,8 +15,8 @@ use omnidesk_proto::ConnectionMode;
 
 pub use daemon_ipc::{
     DEFAULT_UNIX_IPC_SOCKET, DEFAULT_WINDOWS_IPC_ADDR, DaemonChatMessage, DaemonControllerInfo,
-    DaemonIpcEnvelope, DaemonIpcRequest, DaemonIpcResponse, DaemonPendingConsent,
-    DaemonStatusSnapshot, DaemonTransferInfo, FALLBACK_UNIX_IPC_SOCKET,
+    DaemonIpcEnvelope, DaemonIpcRequest, DaemonIpcResponse, DaemonLanPeer, DaemonLanStatus,
+    DaemonPendingConsent, DaemonStatusSnapshot, DaemonTransferInfo, FALLBACK_UNIX_IPC_SOCKET,
     candidate_unix_socket_paths, default_ipc_token_path, load_or_generate_ipc_token,
     read_ipc_token, send_daemon_ipc_request, verify_ipc_token,
 };
@@ -31,12 +31,12 @@ pub use netmap::{
 pub use p2p_session::{
     AUTO_RACE_BUDGET, CLIENT_USER_AGENT, ConsoleAuthSession, ConsoleNetClient, DEFAULT_CONSOLE_URL,
     DIRECT_E2EE_MAGIC, DirectUpgradeConfig, DiscoveredSignalNode, EncryptedUdpPeerSession,
-    HostAuthPolicy, LocalWsUdpBridge, P2pNetworkOptions, P2pTransportPath, SessionLinkSummary,
-    accept_incoming_p2p_session, accept_incoming_p2p_session_multi_node,
-    accept_incoming_p2p_session_multi_node_with_options,
+    HostAuthPolicy, LAN_DIRECT_PORT, LanDirectListener, LocalWsUdpBridge, P2pNetworkOptions,
+    P2pTransportPath, SessionLinkSummary, accept_incoming_p2p_session,
+    accept_incoming_p2p_session_multi_node, accept_incoming_p2p_session_multi_node_with_options,
     accept_incoming_p2p_session_with_keepalive, accept_incoming_p2p_session_with_relay,
     authenticate_client_session, authenticate_host_session, bind_tuned_udp_socket,
-    connect_to_remote_host, connect_to_remote_host_across_nodes,
+    connect_lan_direct, connect_to_remote_host, connect_to_remote_host_across_nodes,
     connect_to_remote_host_across_nodes_with_options, connect_to_remote_host_via_tcp_ws,
     connect_to_remote_host_with_mode, connect_to_remote_host_with_options, is_lan_peer,
     is_routed_via_tun_proxy, load_or_generate_access_code, load_or_generate_device_identity,
@@ -67,7 +67,8 @@ pub use punch::{
     target_addr_for_socket, try_into_std_udp_socket,
 };
 pub use quic_transport::{
-    OMNIDESK_QUIC_ALPN, OmniQuicDirectHit, OmniQuicSocket, QUIC_DIRECT_MAGIC, QUIC_STREAM_TAG_FILE,
+    OMNIDESK_QUIC_ALPN, OmniQuicDirectHit, OmniQuicSocket, QUIC_DIRECT_MAGIC,
+    QUIC_HEARTBEAT_INTERVAL, QUIC_PEER_TIMEOUT, QUIC_STREAM_TAG_FILE,
     QuicDualPlaneEndpoint, QuicDualPlaneRuntime, QuicEphemeralCert, QuicPeerSession,
     is_rt_datagram_message, read_quic_stream_msg, write_quic_stream_msg,
 };

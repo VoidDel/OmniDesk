@@ -45,6 +45,7 @@ tauri-plugin-window-state.workspace = true
 base64.workspace = true
 chrono.workspace = true
 directories.workspace = true
+ed25519-dalek.workspace = true
 image.workspace = true
 parking_lot.workspace = true
 serde.workspace = true

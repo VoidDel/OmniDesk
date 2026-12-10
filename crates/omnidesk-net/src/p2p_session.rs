@@ -29,6 +29,9 @@ use tokio::net::UdpSocket;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use uuid::Uuid;
 
+mod lan_direct;
+pub use lan_direct::{LAN_DIRECT_PORT, LanDirectListener, connect_lan_direct};
+
 use crate::netmap::NetMapStore;
 use crate::peer_relay::{BlindPeerRelayNode, punch_reverse_candidates};
 use crate::port_map::{PortMapLeaseGuard, map_udp_port_with_renewal, try_map_udp_port};
@@ -2132,6 +2135,14 @@ impl EncryptedUdpPeerSession {
     /// transfers or zero-lock RT datagram dispatch.
     pub fn quic_peer(&self) -> Option<QuicPeerSession> {
         self.quic.as_ref().map(|q| q.peer.clone())
+    }
+
+    /// Why the peer connection is gone (closed by the peer, heartbeat timeout), or `None` while it
+    /// is alive. Only QUIC sessions can tell; others report `None`.
+    pub fn closed_reason(&self) -> Option<String> {
+        self.quic
+            .as_ref()
+            .and_then(|q| q.peer.close_reason_detail())
     }
 
     /// Opens an independent flow-controlled QUIC bidirectional stream (Bulk-Plane) if QUIC is active.
@@ -4803,7 +4814,7 @@ async fn accept_incoming_p2p_session_with_options(
     };
 
     let punch_start = Instant::now();
-    let mut path = match requested_mode {
+    let path = match requested_mode {
         ConnectionMode::PeerRelay | ConnectionMode::ForceRelay => {
             wait_for_host_relay(&socket, server_addr, session_id).await?
         }
@@ -4837,6 +4848,69 @@ async fn accept_incoming_p2p_session_with_options(
         }
     };
 
+    host_complete_handshake(HostHandshakeArgs {
+        socket,
+        path,
+        server_addr,
+        session_id,
+        peer_device_id,
+        requested_mode,
+        controller_profile,
+        host_sk,
+        host_device_id,
+        host_cert,
+        ws_bridge,
+        port_map_guard,
+        options,
+        my_nat_mapping,
+        punch_start,
+    })
+    .await
+}
+
+/// Inputs for [`host_complete_handshake`]: the chosen path plus everything the host needs to
+/// sign its hello and build the session.
+struct HostHandshakeArgs<'a> {
+    socket: Arc<UdpSocket>,
+    path: P2pTransportPath,
+    server_addr: SocketAddr,
+    session_id: Uuid,
+    peer_device_id: String,
+    requested_mode: ConnectionMode,
+    controller_profile: NatProfile,
+    host_sk: &'a SigningKey,
+    host_device_id: &'a str,
+    host_cert: HostCertificateWire,
+    ws_bridge: Option<Arc<LocalWsUdpBridge>>,
+    port_map_guard: Option<PortMapLeaseGuard>,
+    options: P2pNetworkOptions,
+    my_nat_mapping: NatMappingKind,
+    punch_start: Instant,
+}
+
+/// Host side of the E2EE handshake once a transport path exists: sends `SignedHello`, waits for
+/// `ClientKeyExchange`, brings up QUIC and returns the session. Shared by signalled sessions and
+/// LAN-direct sessions.
+async fn host_complete_handshake(
+    args: HostHandshakeArgs<'_>,
+) -> Result<EncryptedUdpPeerSession, String> {
+    let HostHandshakeArgs {
+        socket,
+        mut path,
+        server_addr,
+        session_id,
+        peer_device_id,
+        requested_mode,
+        controller_profile,
+        host_sk,
+        host_device_id,
+        host_cert,
+        ws_bridge,
+        port_map_guard,
+        options,
+        my_nat_mapping,
+        punch_start,
+    } = args;
     // Host initiates E2EE SignedHello embedding an ephemeral QUIC TLS 1.3 BLAKE3 certificate
     // fingerprint (`dtls_fingerprint = Some(fp)`) signed by the host Ed25519 key.
     let quic_cert = QuicEphemeralCert::generate()?;

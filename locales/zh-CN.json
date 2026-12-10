@@ -437,6 +437,15 @@
       "keyframe": "刷新画面",
       "privacy": "隐私屏",
       "privacyDesc": "让被控端的物理屏幕黑屏，防止旁人看到操作"
+    },
+    "files": {
+      "dropHint": "松开即可复制到远程电脑的此处",
+      "sending": "正在向远程电脑发送 {{count}} 个文件…",
+      "pasted": "已在远程电脑粘贴 {{count}} 个文件",
+      "onClipboard": "{{count}} 个文件已放入远程剪贴板，可在远程电脑上粘贴",
+      "failed": "文件发送失败：{{reason}}",
+      "cancelled": "已取消文件复制",
+      "oldHost": "远程电脑需要更新 OmniDesk 才能接收拖放或粘贴的文件。"
     }
   },
   "terminal": {
@@ -518,7 +527,12 @@
       "pulling": "正在下载 {{name}}",
       "pulled": "已下载 {{name}}",
       "failed": "传输失败：{{reason}}",
-      "cancelled": "已取消 {{name}}"
+      "cancelled": "已取消 {{name}}",
+      "oldHost": "远程电脑上的 OmniDesk 版本较旧，不支持传输到指定文件夹。请先在远程电脑上更新后再试。",
+      "folderSftp": "SFTP 暂不支持发送文件夹：{{name}}",
+      "batchSent": "已发送 {{count}} 个文件",
+      "batchPulled": "已下载 {{count}} 个文件",
+      "clipboardNoFiles": "剪贴板中没有文件：请先在资源管理器中复制文件"
     },
     "sftpChannel": "russh-sftp 加密子系统",
     "udpChannel": "Bulk-UDP 双平面通道",
@@ -542,7 +556,9 @@
       "completed": "已完成",
       "failed": "失败",
       "cancelled": "已取消"
-    }
+    },
+    "dragCount": "{{count}} 项",
+    "dragHint": "双击文件即可发送到另一侧。可在左右窗格之间拖拽文件或文件夹，也可从资源管理器拖到远程窗格；在远程窗格按 Ctrl+V 可粘贴已复制的文件。文件会保存到当前打开的文件夹或拖放到的文件夹。"
   },
   "network": {
     "tabs": {
@@ -785,7 +801,14 @@
     "scanning": "扫描中…",
     "favorited": "已将「{{name}}」加入设备收藏栏",
     "unfavorited": "已取消收藏「{{name}}」",
-    "connectVia": "{{proto}} 连接 {{name}}"
+    "connectVia": "{{proto}} 连接 {{name}}",
+    "portBusy": "UDP 端口 {{port}} 被其他程序占用，本机收不到其他设备的广播。刷新扫描仍能找到会应答的设备；端口释放后列表会自动恢复。",
+    "directPortBusy": "UDP 端口 {{port}} 已被占用，本机改用端口 {{actual}} 接受局域网连接，其他 OmniDesk 设备会自动使用新端口。",
+    "unavailable": "局域网发现未运行。它随 OmniDesk 后台主机一起启动；如果使用独立的 OmniDesk 服务，请将其更新到最新版本。",
+    "offlineTitle": "休眠或离线",
+    "lastSeen": "最后在线 {{when}}",
+    "forget": "移除",
+    "forgetName": "移除 {{name}}"
   },
   "banner": {
     "controlledBy": "正在被 {{id}} 远程控制{{more}}",
@@ -810,7 +833,13 @@
     "allowClipboard": "允许双向剪贴板同步",
     "allowFiles": "允许远程文件传输",
     "deny": "拒绝",
-    "accept": "允许接入"
+    "accept": "允许接入",
+    "minimize": "最小化",
+    "hide": "隐藏（有新消息或文件时自动弹出）",
+    "expand": "展开",
+    "controlledShort": "正在被控制",
+    "transfersRunning": "{{count}} 个传输进行中",
+    "showCard": "显示连接卡片"
   },
   "monitor": {
     "elapsed": {

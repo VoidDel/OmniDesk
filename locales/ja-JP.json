@@ -437,6 +437,15 @@
       "keyframe": "画面を更新",
       "privacy": "プライバシー画面",
       "privacyDesc": "被操作側の物理画面を暗転し、周囲から見えないようにします"
+    },
+    "files": {
+      "dropHint": "ドロップするとリモートのこの場所にコピーします",
+      "sending": "リモートに {{count}} 個のファイルを送信中…",
+      "pasted": "リモートに {{count}} 個のファイルを貼り付けました",
+      "onClipboard": "{{count}} 個のファイルをリモートのクリップボードに置きました。リモート側で貼り付けてください",
+      "failed": "ファイルを送信できませんでした：{{reason}}",
+      "cancelled": "ファイルのコピーをキャンセルしました",
+      "oldHost": "ドロップや貼り付けたファイルを受け取るには、リモートの OmniDesk を更新する必要があります。"
     }
   },
   "terminal": {
@@ -518,7 +527,12 @@
       "pulling": "{{name}} をダウンロードしています",
       "pulled": "{{name}} をダウンロードしました",
       "failed": "転送に失敗しました：{{reason}}",
-      "cancelled": "{{name}} をキャンセルしました"
+      "cancelled": "{{name}} をキャンセルしました",
+      "oldHost": "リモートの OmniDesk が古いため、指定フォルダーへの転送に対応していません。リモート側で更新してから再試行してください。",
+      "folderSftp": "SFTP ではフォルダーをまだ送信できません：{{name}}",
+      "batchSent": "{{count}} 個のファイルを送信しました",
+      "batchPulled": "{{count}} 個のファイルをダウンロードしました",
+      "clipboardNoFiles": "クリップボードにファイルがありません。先にエクスプローラーでファイルをコピーしてください"
     },
     "sftpChannel": "russh-sftp 暗号化サブシステム",
     "udpChannel": "Bulk-UDP デュアルプレーン",
@@ -542,7 +556,9 @@
       "completed": "完了",
       "failed": "失敗",
       "cancelled": "キャンセル済み"
-    }
+    },
+    "dragCount": "{{count}} 項目",
+    "dragHint": "ファイルをダブルクリックすると反対側へ送信します。ペイン間でファイルやフォルダーをドラッグするか、エクスプローラーからリモートペインへドラッグできます。リモートペインで Ctrl+V を押すとコピーしたファイルを貼り付けます。ファイルは開いているフォルダー、またはドロップ先のフォルダーに保存されます。"
   },
   "network": {
     "tabs": {
@@ -785,7 +801,14 @@
     "scanning": "スキャン中…",
     "favorited": "「{{name}}」をお気に入りに追加しました",
     "unfavorited": "「{{name}}」をお気に入りから削除しました",
-    "connectVia": "{{proto}} で {{name}} に接続"
+    "connectVia": "{{proto}} で {{name}} に接続",
+    "portBusy": "UDP ポート {{port}} が他のプログラムに使用されているため、他のデバイスのブロードキャストを受信できません。再スキャンすると応答したデバイスは表示され、ポートが空くと一覧は自動的に戻ります。",
+    "directPortBusy": "UDP ポート {{port}} が使用中のため、このコンピューターはポート {{actual}} で LAN 接続を受け付けます。他の OmniDesk デバイスは新しいポートを自動的に使用します。",
+    "unavailable": "LAN 検出が動作していません。OmniDesk のバックグラウンドホストと一緒に起動します。単体の OmniDesk サービスを使っている場合は最新版に更新してください。",
+    "offlineTitle": "スリープ中またはオフライン",
+    "lastSeen": "最終確認 {{when}}",
+    "forget": "削除",
+    "forgetName": "{{name}} を削除"
   },
   "banner": {
     "controlledBy": "{{id}} から操作されています{{more}}",
@@ -810,7 +833,13 @@
     "allowClipboard": "クリップボードの双方向同期を許可",
     "allowFiles": "リモートファイル転送を許可",
     "deny": "拒否",
-    "accept": "許可"
+    "accept": "許可",
+    "minimize": "最小化",
+    "hide": "非表示（新しいメッセージやファイルで再表示）",
+    "expand": "展開",
+    "controlledShort": "操作されています",
+    "transfersRunning": "{{count}} 件の転送が進行中",
+    "showCard": "接続カードを表示"
   },
   "monitor": {
     "elapsed": {

@@ -1,12 +1,14 @@
-import { formatDeviceId } from '@omnidesk/ui-shared';
+import { formatBytes, formatDeviceId } from '@omnidesk/ui-shared';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { Icon } from '../../components/Icon';
 import { Panel } from '../../components/layout';
+import { ProgressBar } from '../../components/ui';
 import {
   api,
+  TRANSFER_CANCELLED,
   type ChatMessage,
   type ChromaSubsampling,
   type CodecFormat,
@@ -21,6 +23,7 @@ import {
   type WindowsSessionInfo,
 } from '../../lib/api';
 import { useApp } from '../../store/app';
+import { describeLocalPaths, isOldHostError, stageFilesForPaste } from '../transfers/transferOps';
 import {
   HudIconButton,
   HudMenu,
@@ -33,6 +36,17 @@ import {
 } from './SessionToolbar';
 import { WebGlTileRenderer } from './WebGlCanvasRenderer';
 import { WheelAxis } from './wheel';
+
+/** Files dropped or pasted into the session, on their way to the remote clipboard. */
+interface PasteJob {
+  files: number;
+  bytesTotal: number;
+  bytesDone: number;
+  phase: 'preparing' | 'sending' | 'done' | 'failed';
+  /** `true`: pasted where the remote focus is; `false`: only put on the remote clipboard. */
+  paste: boolean;
+  message?: string;
+}
 
 const DOM_CODE_TO_SCANCODE: Record<string, number> = {
   Escape: 0x01,
@@ -234,6 +248,24 @@ export function SessionView({
   const [hasFrame, setHasFrame] = useState(false);
   const [frameError, setFrameError] = useState<string | null>(null);
   const [sessionEnded, setSessionEnded] = useState<string | null>(null);
+  // The heartbeat watcher reports a vanished peer even while this window's pump is throttled.
+  useEffect(() => {
+    let off: (() => void) | null = null;
+    let disposed = false;
+    void api
+      .onSessionClosed((ev) => {
+        if (ev.sessionId === sessionId) setSessionEnded(ev.reason || t('session.ended'));
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else off = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      off?.();
+    };
+  }, [sessionId, t]);
 
   useEffect(() => {
     const syncDpr = () => setDpr(window.devicePixelRatio || 1);
@@ -289,6 +321,180 @@ export function SessionView({
       setHudNotice((cur) => (cur === msg ? null : cur));
     }, ms);
   };
+
+  // ---- Local files into the remote session (drop from Explorer, Ctrl+V, clipboard sync) ----
+  const [pasteJob, setPasteJob] = useState<PasteJob | null>(null);
+  const [fileDragOver, setFileDragOver] = useState(false);
+  /** transferId -> bytes, for the running paste job's progress. */
+  const pasteProgressRef = useRef(new Map<string, { total: number; done: number }>());
+  const pasteBusyRef = useRef(false);
+  const pasteHideTimerRef = useRef<number | null>(null);
+  /** Pending Ctrl+V check: resolves `true` when the key was turned into a file paste. */
+  const pasteKeyRef = useRef<Promise<boolean> | null>(null);
+
+  /** Remote pixel coordinates of a point in the window, or null outside the remote screen. */
+  const remotePointAt = (clientX: number, clientY: number) => {
+    const el = viewportRef.current;
+    if (!el) return null;
+    const rect = el.getBoundingClientRect();
+    if (
+      clientX < rect.left ||
+      clientX > rect.right ||
+      clientY < rect.top ||
+      clientY > rect.bottom
+    ) {
+      return null;
+    }
+    const { w, h } = remoteDimRef.current;
+    return {
+      x: Math.round(((clientX - rect.left) / Math.max(1, rect.width)) * w),
+      y: Math.round(((clientY - rect.top) / Math.max(1, rect.height)) * h),
+    };
+  };
+
+  /**
+   * Uploads local files to the remote paste staging folder, then puts them on the remote
+   * clipboard. With `paste`, also pastes them: after a click at `at` (a drop) or where the
+   * remote focus already is (Ctrl+V).
+   */
+  const sendLocalFiles = async (
+    paths: string[],
+    opts: { paste: boolean; at?: { x: number; y: number } },
+  ) => {
+    if (viewOnly || paths.length === 0 || pasteBusyRef.current) return;
+    pasteBusyRef.current = true;
+    if (pasteHideTimerRef.current !== null) window.clearTimeout(pasteHideTimerRef.current);
+    const progress = pasteProgressRef.current;
+    progress.clear();
+    setPasteJob({
+      files: paths.length,
+      bytesTotal: 0,
+      bytesDone: 0,
+      phase: 'preparing',
+      paste: opts.paste,
+    });
+    try {
+      const items = await describeLocalPaths(paths);
+      const tops = await stageFilesForPaste(sessionId, items, (staged) => {
+        for (const f of staged) progress.set(f.transferId, { total: f.file.sizeBytes, done: 0 });
+        setPasteJob({
+          files: staged.length,
+          bytesTotal: staged.reduce((acc, f) => acc + f.file.sizeBytes, 0),
+          bytesDone: 0,
+          phase: 'sending',
+          paste: opts.paste,
+        });
+      });
+      if (opts.paste && opts.at) {
+        // Focus what is under the drop point, so the paste lands in that window or folder.
+        const left = mapDomButton(0);
+        await api.sendSessionPointer(sessionId, opts.at.x, opts.at.y);
+        if (left) {
+          await api.sendSessionButton(sessionId, left, true);
+          await api.sendSessionButton(sessionId, left, false);
+        }
+        await new Promise((r) => window.setTimeout(r, 150));
+      }
+      await api.sendSessionClipboardFiles(sessionId, tops, opts.paste);
+      setPasteJob((job) => job && { ...job, bytesDone: job.bytesTotal, phase: 'done' });
+    } catch (err) {
+      const reason = String(err);
+      setPasteJob((job) => ({
+        files: job?.files ?? paths.length,
+        bytesTotal: job?.bytesTotal ?? 0,
+        bytesDone: job?.bytesDone ?? 0,
+        paste: opts.paste,
+        phase: 'failed',
+        message: isOldHostError(reason)
+          ? t('session.files.oldHost')
+          : reason.includes(TRANSFER_CANCELLED)
+            ? t('session.files.cancelled')
+            : t('session.files.failed', { reason }),
+      }));
+    } finally {
+      pasteBusyRef.current = false;
+      pasteHideTimerRef.current = window.setTimeout(() => {
+        pasteHideTimerRef.current = null;
+        setPasteJob((job) => (job && (job.phase === 'done' || job.phase === 'failed') ? null : job));
+      }, 5000);
+    }
+  };
+  const sendLocalFilesRef = useRef(sendLocalFiles);
+  sendLocalFilesRef.current = sendLocalFiles;
+
+  const cancelPasteJob = () => {
+    for (const id of pasteProgressRef.current.keys()) {
+      void api.cancelFileTransfer(id).catch(() => {});
+    }
+  };
+
+  // Byte progress of the paste job's uploads.
+  useEffect(() => {
+    let off: (() => void) | null = null;
+    let disposed = false;
+    void api
+      .onTransferProgress((entry) => {
+        const progress = pasteProgressRef.current;
+        const cur = progress.get(entry.transferId);
+        if (!cur) return;
+        progress.set(entry.transferId, {
+          total: entry.bytesTotal || cur.total,
+          done: entry.status === 'completed' ? entry.bytesTotal || cur.total : entry.bytesTransferred,
+        });
+        let total = 0;
+        let done = 0;
+        for (const v of progress.values()) {
+          total += v.total;
+          done += v.done;
+        }
+        setPasteJob((job) =>
+          job && job.phase === 'sending' ? { ...job, bytesTotal: total, bytesDone: done } : job,
+        );
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else off = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      off?.();
+    };
+  }, []);
+
+  // Files dragged in from Explorer / Finder and dropped on the remote screen are copied there.
+  useEffect(() => {
+    let off: (() => void) | null = null;
+    let disposed = false;
+    void import('@tauri-apps/api/webview')
+      .then(({ getCurrentWebview }) =>
+        getCurrentWebview().onDragDropEvent((ev) => {
+          const p = ev.payload;
+          if (p.type === 'leave') {
+            setFileDragOver(false);
+            return;
+          }
+          const scale = window.devicePixelRatio || 1;
+          const at = remotePointAt(p.position.x / scale, p.position.y / scale);
+          if (p.type === 'drop') {
+            setFileDragOver(false);
+            if (at) void sendLocalFilesRef.current(p.paths, { paste: true, at });
+          } else {
+            setFileDragOver(at !== null);
+          }
+        }),
+      )
+      .then((fn) => {
+        if (disposed) fn();
+        else off = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      off?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const menuProps = (id: HudMenuId) => ({
     open: openMenu === id,
@@ -812,6 +1018,11 @@ export function SessionView({
 
   const syncClipboard = async () => {
     try {
+      const files = await api.readLocalClipboardFiles().catch(() => [] as string[]);
+      if (files.length > 0) {
+        await sendLocalFiles(files, { paste: false });
+        return;
+      }
       const text = await navigator.clipboard.readText();
       if (!text) {
         flashNotice(t('session.notice.clipboardEmpty'));
@@ -870,6 +1081,33 @@ export function SessionView({
     e.stopPropagation();
     const scancode = DOM_CODE_TO_SCANCODE[e.code] ?? 0;
     const keysym = e.keyCode > 0 ? e.keyCode : null;
+    // Ctrl+V with files copied locally pastes those files on the remote side; with anything else
+    // it is an ordinary key press. The V key events wait for that check so they stay in order.
+    if (e.code === 'KeyV' && (e.ctrlKey || e.metaKey) && !e.altKey) {
+      if (pressed) {
+        if (e.repeat) return;
+        pasteKeyRef.current = api
+          .readLocalClipboardFiles()
+          .catch(() => [] as string[])
+          .then((paths) => {
+            if (paths.length > 0) {
+              void sendLocalFilesRef.current(paths, { paste: true });
+              return true;
+            }
+            void api.sendSessionKey(sessionId, { scancode, keysym, text: null, pressed: true });
+            return false;
+          });
+      } else {
+        const pending = pasteKeyRef.current ?? Promise.resolve(false);
+        pasteKeyRef.current = null;
+        void pending.then((swallowed) => {
+          if (!swallowed) {
+            void api.sendSessionKey(sessionId, { scancode, keysym, text: null, pressed: false });
+          }
+        });
+      }
+      return;
+    }
     const text = pressed && e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey ? e.key : null;
     void api.sendSessionKey(sessionId, { scancode, keysym, text, pressed });
   };
@@ -1578,6 +1816,78 @@ export function SessionView({
               if (!viewOnly) forwardKey(e, false);
             }}
           >
+            {fileDragOver && (
+              <div className="file-drop-hint" aria-hidden="true">
+                <Icon name="copy" />
+                <span>{t('session.files.dropHint')}</span>
+              </div>
+            )}
+            {pasteJob && (
+              <div
+                className={`paste-job ${pasteJob.phase}`}
+                role="status"
+                aria-live="polite"
+                onPointerDown={(e) => e.stopPropagation()}
+                onPointerUp={(e) => e.stopPropagation()}
+              >
+                <Icon
+                  name={
+                    pasteJob.phase === 'failed'
+                      ? 'alert'
+                      : pasteJob.phase === 'done'
+                        ? 'checkCircle'
+                        : 'upload'
+                  }
+                />
+                <div className="paste-job-main">
+                  <span className="paste-job-title">
+                    {pasteJob.phase === 'failed'
+                      ? pasteJob.message
+                      : pasteJob.phase === 'done'
+                        ? t(pasteJob.paste ? 'session.files.pasted' : 'session.files.onClipboard', {
+                            count: pasteJob.files,
+                          })
+                        : t('session.files.sending', { count: pasteJob.files })}
+                  </span>
+                  {(pasteJob.phase === 'preparing' || pasteJob.phase === 'sending') && (
+                    <>
+                      <ProgressBar
+                        value={
+                          pasteJob.bytesTotal > 0 ? pasteJob.bytesDone / pasteJob.bytesTotal : 0
+                        }
+                        indeterminate={pasteJob.phase === 'preparing'}
+                      />
+                      <span className="paste-job-meta num">
+                        {formatBytes(pasteJob.bytesDone)} / {formatBytes(pasteJob.bytesTotal)}
+                        {pasteJob.bytesTotal > 0 &&
+                          ` · ${Math.floor((pasteJob.bytesDone / pasteJob.bytesTotal) * 100)}%`}
+                      </span>
+                    </>
+                  )}
+                </div>
+                {pasteJob.phase === 'sending' || pasteJob.phase === 'preparing' ? (
+                  <button
+                    type="button"
+                    className="iconbtn sm"
+                    title={t('transfers.queue.cancel')}
+                    aria-label={t('transfers.queue.cancel')}
+                    onClick={cancelPasteJob}
+                  >
+                    <Icon name="stop" />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="iconbtn sm"
+                    title={t('common.close')}
+                    aria-label={t('common.close')}
+                    onClick={() => setPasteJob(null)}
+                  >
+                    <Icon name="x" />
+                  </button>
+                )}
+              </div>
+            )}
             <img
               ref={cursorImgRef}
               className="local-cursor"
