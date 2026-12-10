@@ -417,6 +417,10 @@ button.card:focus-visible { outline-offset: 2px; }
   cursor: default;
   outline: none;
   overflow: hidden;
+  /* Clicks here belong to the remote screen. WebKit (macOS) only knows the prefixed property;
+   * without it a double-click selected the cursor image and tinted it blue. */
+  -webkit-user-select: none;
+  user-select: none;
 }
 .remote-viewport.is-wgpu {
   background: transparent !important;
@@ -430,6 +434,7 @@ button.card:focus-visible { outline-offset: 2px; }
   z-index: 6;
   display: none;
   pointer-events: none;
+  -webkit-user-select: none;
   user-select: none;
   image-rendering: pixelated;
 }
