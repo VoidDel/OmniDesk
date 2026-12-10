@@ -236,6 +236,9 @@ fn build_client_config(expected_fingerprint: Option<[u8; 32]>) -> Result<ClientC
 /// How often each end sends a QUIC keep-alive PING.
 pub const QUIC_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 /// A peer not heard from for this long is treated as disconnected.
+/// QUIC close reason a host sends when its user ended the session (not a network failure).
+pub const CLOSE_REASON_HOST_DISCONNECTED: &str = "HOST_DISCONNECTED";
+
 pub const QUIC_PEER_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn build_transport_config() -> Arc<TransportConfig> {

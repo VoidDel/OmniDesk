@@ -155,6 +155,17 @@ function sameRemoteCursor(prev: RemoteCursorSnapshot | null, next: RemoteCursorS
   );
 }
 
+// Best first, as the backend ranks them; the session narrows this to codecs with hardware on
+// both sides (TileLZ4 always stays).
+const ALL_CODECS: CodecFormat[] = ['h265', 'av1', 'h264', 'vp9', 'tilelz4'];
+const CODEC_LABELS: Record<CodecFormat, string> = {
+  h265: 'H.265 / HEVC',
+  av1: 'AV1',
+  h264: 'H.264 / AVC',
+  vp9: 'VP9',
+  tilelz4: 'TileLZ4',
+};
+
 const LINK_LABEL_KEY: Record<SessionLinkInfo['kind'], string> = {
   lan: 'linkLan',
   direct: 'linkDirect',
@@ -213,6 +224,7 @@ export function SessionView({
   const [osSessionOk, setOsSessionOk] = useState(true);
   const [chosenOs, setChosenOs] = useState<string | null>(null);
   const [codec, setCodec] = useState<CodecFormat>('h264');
+  const [codecOptions, setCodecOptions] = useState<CodecFormat[]>(ALL_CODECS);
   const [chroma, setChroma] = useState<ChromaSubsampling>('yuv420');
   const [audioMuted, setAudioMuted] = useState(false);
   const [kbMode, setKbMode] = useState<KeyboardMode>('auto');
@@ -315,7 +327,33 @@ export function SessionView({
     };
   }, [sessionId]);
 
-  const flashNotice = (msg: string, ms = 2200) => {
+  // Codecs with hardware on both sides (plus TileLZ4), and the one in use. Polled because the
+  // host reports its encoders after connecting and the session may fall back on its own.
+  useEffect(() => {
+    let active = true;
+    const refresh = () => {
+      void api
+        .getSessionCodecOptions(sessionId)
+        .then((next) => {
+          if (!active || !next) return;
+          setCodecOptions((prev) =>
+            prev.length === next.options.length && prev.every((c, i) => c === next.options[i])
+              ? prev
+              : next.options,
+          );
+          if (next.current) setCodec(next.current);
+        })
+        .catch(() => {});
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 2000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [sessionId]);
+
+  const flashNotice =(msg: string, ms = 2200) => {
     setHudNotice(msg);
     window.setTimeout(() => {
       setHudNotice((cur) => (cur === msg ? null : cur));
@@ -1417,22 +1455,18 @@ export function SessionView({
                 </div>
               )}
             </MenuSection>
-            <MenuSection title={t('session.codec')}>
-              <MenuRadio<CodecFormat>
-                value={codec}
-                onChange={(v) => {
-                  applyMedia(v, chroma, kbMode);
-                  flashNotice(t('session.notice.codecSet', { codec: v.toUpperCase() }));
-                }}
-                options={[
-                  ['h265', 'H.265 / HEVC'],
-                  ['av1', 'AV1'],
-                  ['h264', 'H.264 / AVC'],
-                  ['vp9', 'VP9'],
-                  ['tilelz4', 'TileLZ4'],
-                ]}
-              />
-            </MenuSection>
+            {codecOptions.length > 0 && (
+              <MenuSection title={t('session.codec')}>
+                <MenuRadio<CodecFormat>
+                  value={codec}
+                  onChange={(v) => {
+                    applyMedia(v, chroma, kbMode);
+                    flashNotice(t('session.notice.codecSet', { codec: v.toUpperCase() }));
+                  }}
+                  options={codecOptions.map((c): [CodecFormat, string] => [c, CODEC_LABELS[c]])}
+                />
+              </MenuSection>
+            )}
             <MenuSection title={t('session.tb.chroma')}>
               <MenuRadio<ChromaSubsampling>
                 value={chroma}

@@ -68,10 +68,10 @@ pub use punch::{
     target_addr_for_socket, try_into_std_udp_socket,
 };
 pub use quic_transport::{
-    OMNIDESK_QUIC_ALPN, OmniQuicDirectHit, OmniQuicSocket, QUIC_DIRECT_MAGIC,
-    QUIC_HEARTBEAT_INTERVAL, QUIC_PEER_TIMEOUT, QUIC_STREAM_TAG_FILE, QuicDualPlaneEndpoint,
-    QuicDualPlaneRuntime, QuicEphemeralCert, QuicPeerSession, is_rt_datagram_message,
-    read_quic_stream_msg, write_quic_stream_msg,
+    CLOSE_REASON_HOST_DISCONNECTED, OMNIDESK_QUIC_ALPN, OmniQuicDirectHit, OmniQuicSocket,
+    QUIC_DIRECT_MAGIC, QUIC_HEARTBEAT_INTERVAL, QUIC_PEER_TIMEOUT, QUIC_STREAM_TAG_FILE,
+    QuicDualPlaneEndpoint, QuicDualPlaneRuntime, QuicEphemeralCert, QuicPeerSession,
+    is_rt_datagram_message, read_quic_stream_msg, write_quic_stream_msg,
 };
 pub use scheduler::{
     ClientProbeSample, NodeScheduler, NodeSelection, SchedulerRole, estimate_packet_pair_mbps,

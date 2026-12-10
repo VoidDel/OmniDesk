@@ -376,8 +376,15 @@ pub struct LiveP2pGuiSession {
     pub stale_codec_frames: u32,
     /// Whether at least one frame of `requested_codec` decoded successfully since it was requested.
     pub requested_codec_confirmed: bool,
+    /// Codecs the host encodes in hardware (`HostVideoCaps`); `None` until an older host is
+    /// known not to say.
+    pub host_hw_encoders: Option<Vec<CodecFormat>>,
+    /// Whether the user picked the codec in the session menu (else the best one is chosen).
+    pub codec_user_chosen: bool,
     /// Set once either side sent `SessionClose` (or the host stopped responding).
     pub remote_closed: bool,
+    /// Why the session ended, shown to the user (see [`describe_peer_close`]).
+    pub end_reason: Option<String>,
     /// Last time any message arrived from the host (liveness detection).
     pub last_rx_at: Instant,
     pub chroma: ChromaSubsampling,
@@ -405,6 +412,73 @@ pub struct LiveP2pGuiSession {
 }
 
 impl LiveP2pGuiSession {
+    /// Records why the session ended and returns the `SESSION_CLOSED:` error for the UI.
+    pub fn mark_closed(&mut self, reason: String) -> String {
+        self.remote_closed = true;
+        let err = format!("SESSION_CLOSED:{reason}");
+        self.end_reason = Some(reason);
+        err
+    }
+
+    /// The `SESSION_CLOSED:` error for a session already known to be over.
+    pub fn closed_error(&self) -> String {
+        format!(
+            "SESSION_CLOSED:{}",
+            self.end_reason.as_deref().unwrap_or(PEER_ENDED_SESSION)
+        )
+    }
+
+    /// The `SESSION_CLOSED:` error if the host is gone: it ended the session, the connection
+    /// closed, or nothing arrived for [`omnidesk_net::QUIC_PEER_TIMEOUT`]. `None` while alive.
+    pub fn peer_gone(&mut self) -> Option<String> {
+        if self.remote_closed {
+            return Some(self.closed_error());
+        }
+        let reason = if let Some(reason) = self.session.closed_reason() {
+            describe_peer_close(&reason)
+        } else if self.last_rx_at.elapsed() >= omnidesk_net::QUIC_PEER_TIMEOUT {
+            NETWORK_LOST_HEARTBEAT.to_owned()
+        } else {
+            return None;
+        };
+        Some(self.mark_closed(reason))
+    }
+
+    /// Codecs this session may use: video codecs that the host encodes and this machine
+    /// decodes in hardware, best first, then `TileLz4`, which needs no GPU.
+    pub fn codec_options(&self) -> Vec<CodecFormat> {
+        let local = omnidesk_media::hardware_decoders(
+            &omnidesk_media::probe_hardware_acceleration_cached(),
+        );
+        omnidesk_media::session_codec_options(self.host_hw_encoders.as_deref(), &local)
+    }
+
+    pub fn codec_allowed(&self, codec: CodecFormat) -> bool {
+        codec == CodecFormat::TileLz4 || self.codec_options().contains(&codec)
+    }
+
+    /// Asks the host for `codec` and drops the decoder state of the previous one.
+    pub async fn switch_video_codec(&mut self, codec: CodecFormat, target_bitrate_kbps: u32) {
+        self.negotiated_codec = codec;
+        self.requested_codec = codec;
+        self.requested_codec_confirmed = false;
+        self.stale_codec_frames = 0;
+        self.video_decoder.reset();
+        self.seq_tracker.reset_stream_state();
+        self.seq_tracker.mark_remote_epoch_reset();
+        self.force_keyframe = true;
+        self.awaiting_keyframe = true;
+        self.keyframe_requested_at = None;
+        let _ = self
+            .session
+            .send_message(&SessionMessage::SetVideoCodec {
+                codec,
+                chroma: self.chroma,
+                target_bitrate_kbps,
+            })
+            .await;
+    }
+
     /// Forces remote hosts (including older v0.2.0 Windows MFT encoders that only emit H.264
     /// SPS/PPS on encoder creation) to recreate their H.264 encoder and emit inline SPS+PPS+IDR.
     pub async fn force_remote_h264_header_reset(&mut self, target_bitrate_kbps: u32) {
@@ -501,16 +575,15 @@ impl LiveP2pGuiSession {
                 // Checked first: a QUIC heartbeat timeout also reads "timed out", and treating it
                 // as a quiet moment kept a dead session polling forever.
                 Err(_) if let Some(reason) = self.session.closed_reason() => {
-                    self.remote_closed = true;
-                    return Err(format!("SESSION_CLOSED:{}", describe_peer_close(&reason)));
+                    return Err(self.mark_closed(describe_peer_close(&reason)));
                 }
                 Err(err) if err.contains("timed out") => continue,
                 Err(err) => return Err(err),
             };
             self.last_rx_at = Instant::now();
             if matches!(msg, SessionMessage::SessionClose) {
-                self.remote_closed = true;
-                return Err("SESSION_CLOSED:对方已断开连接".to_owned());
+                // Hosts send it only when they end the session themselves.
+                return Err(self.mark_closed(HOST_ENDED_SESSION.to_owned()));
             }
             let matched = pred(&msg);
 
@@ -648,6 +721,25 @@ impl LiveP2pGuiSession {
                 }
                 SessionMessage::WindowsSessions { sessions } => {
                     self.windows_sessions = sessions.clone();
+                }
+                SessionMessage::HostVideoCaps { hardware_encoders } => {
+                    self.host_hw_encoders = Some(hardware_encoders.clone());
+                    let options = self.codec_options();
+                    let target =
+                        if self.codec_user_chosen && options.contains(&self.requested_codec) {
+                            self.requested_codec
+                        } else {
+                            options[0]
+                        };
+                    tracing::info!(
+                        session_id,
+                        host = ?hardware_encoders,
+                        ?options,
+                        ?target,
+                        "Host video capabilities"
+                    );
+                    let kbps = self.last_target_bitrate_kbps;
+                    self.switch_video_codec(target, kbps).await;
                 }
                 SessionMessage::WindowsSessionStatus {
                     session_id,
@@ -2104,7 +2196,10 @@ async fn establish_remote_session_internal(
                 requested_codec: CodecFormat::H264,
                 stale_codec_frames: 0,
                 requested_codec_confirmed: true,
+                host_hw_encoders: None,
+                codec_user_chosen: false,
                 remote_closed: false,
+                end_reason: None,
                 last_rx_at: Instant::now(),
                 chroma: ChromaSubsampling::Yuv420,
                 keyboard_mode: KeyboardMode::Auto,
@@ -2226,6 +2321,20 @@ async fn try_lan_session(
 /// Set once at start-up so background tasks can notify windows.
 static APP_HANDLE: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
 
+/// Tells session windows that `session_id` is over and why.
+fn emit_session_closed(session_id: &str, reason: String) {
+    if let Some(app) = APP_HANDLE.get() {
+        use tauri::Emitter as _;
+        let _ = app.emit(
+            "session-closed",
+            SessionClosedEvent {
+                session_id: session_id.to_owned(),
+                reason,
+            },
+        );
+    }
+}
+
 /// Payload of the `session-closed` event.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2235,13 +2344,23 @@ struct SessionClosedEvent {
 }
 
 /// User-facing text for a QUIC close reason.
+/// Shown when the host ended the session (its user disconnected).
+const HOST_ENDED_SESSION: &str = "被控端已主动断开连接";
+/// Shown when the host closed the connection without saying why (e.g. its service stopped).
+const PEER_ENDED_SESSION: &str = "被控端已结束会话";
+/// Shown when the host stopped answering: the network between the two is gone.
+const NETWORK_LOST_HEARTBEAT: &str = "网络已断开（10 秒没有收到被控端的心跳）";
+
+/// Turns a closed connection's reason into the message the user sees.
 fn describe_peer_close(reason: &str) -> String {
-    if reason.contains("timed out") {
-        "与对方的连接已中断（10 秒没有收到心跳）".to_owned()
-    } else if reason.starts_with("application_closed") || reason.contains("closed") {
-        "对方已断开连接".to_owned()
+    if reason.contains(omnidesk_net::CLOSE_REASON_HOST_DISCONNECTED) {
+        HOST_ENDED_SESSION.to_owned()
+    } else if reason.contains("timed out") {
+        NETWORK_LOST_HEARTBEAT.to_owned()
+    } else if reason.starts_with("application_closed") {
+        PEER_ENDED_SESSION.to_owned()
     } else {
-        format!("连接已断开：{reason}")
+        format!("网络已断开：{reason}")
     }
 }
 
@@ -2266,17 +2385,8 @@ fn spawn_p2p_keepalive(state: Arc<AppState>, session_id: String) {
                 break;
             }
             if let Some(reason) = live.session.closed_reason() {
-                live.remote_closed = true;
-                if let Some(app) = APP_HANDLE.get() {
-                    use tauri::Emitter as _;
-                    let _ = app.emit(
-                        "session-closed",
-                        SessionClosedEvent {
-                            session_id: session_id.clone(),
-                            reason: describe_peer_close(&reason),
-                        },
-                    );
-                }
+                live.mark_closed(describe_peer_close(&reason));
+                emit_session_closed(&session_id, live.end_reason.clone().unwrap_or_default());
                 break;
             }
             let _ = live
@@ -3203,6 +3313,27 @@ async fn poll_session_frame_native(
     state: &Arc<AppState>,
     session_id: &str,
 ) -> Result<NativeFrameResult, String> {
+    match poll_session_frame_native_inner(state, session_id).await {
+        // Any failure (a send to a closed connection included) may mean the host is gone:
+        // report that instead of a transient error the UI would retry forever on a frozen frame.
+        Err(err) if !err.starts_with("SESSION_CLOSED:") => {
+            let handle = state.sessions.lock().get(session_id).cloned();
+            if let Some(handle) = handle
+                && let ActiveRemoteSession::P2p(live) = &mut *handle.lock().await
+                && let Some(closed) = live.peer_gone()
+            {
+                return Err(closed);
+            }
+            Err(err)
+        }
+        other => other,
+    }
+}
+
+async fn poll_session_frame_native_inner(
+    state: &Arc<AppState>,
+    session_id: &str,
+) -> Result<NativeFrameResult, String> {
     let now_ms = now_epoch_ms();
     let tag = session_numeric_tag(session_id);
     let _ = state.privacy.heartbeat(tag, now_ms);
@@ -3333,7 +3464,7 @@ async fn poll_session_frame_native(
         }
         ActiveRemoteSession::P2p(live) => {
             if live.remote_closed {
-                return Err("SESSION_CLOSED:对方已断开连接".to_owned());
+                return Err(live.closed_error());
             }
             // The host acks this probe on the same loop that encodes. Measuring while a
             // frame is in flight folds 4K encode time into "ping" and then into the pipeline
@@ -3474,7 +3605,11 @@ async fn poll_session_frame_native(
                     }
                     live.consecutive_frame_timeouts = 0;
                     let is_bitstream = !bitstream.is_empty() && codec != CodecFormat::TileLz4;
-                    if is_bitstream && codec != live.requested_codec && keyframe {
+                    if is_bitstream
+                        && codec != live.requested_codec
+                        && keyframe
+                        && live.codec_allowed(codec)
+                    {
                         // A keyframe in another codec means the host substituted the codec (e.g. it
                         // has no GPU HEVC encoder and switched itself to H.264): adopt it.
                         tracing::warn!(
@@ -3513,6 +3648,18 @@ async fn poll_session_frame_native(
                         }
                         // Host persistently ignores the switch (e.g. it cannot encode that codec):
                         // accept what it sends instead of hanging forever.
+                        if !live.codec_allowed(codec) {
+                            // This machine has no hardware decoder for it: use the tile codec.
+                            tracing::warn!(
+                                session_id,
+                                requested = ?live.requested_codec,
+                                received = ?codec,
+                                "Host ignored codec switch with a codec this machine cannot decode in hardware; switching to TileLz4"
+                            );
+                            let kbps = live.last_target_bitrate_kbps;
+                            live.switch_video_codec(CodecFormat::TileLz4, kbps).await;
+                            return Err("正在切换到 TileLz4 编码...".to_owned());
+                        }
                         tracing::warn!(
                             session_id,
                             requested = ?live.requested_codec,
@@ -3670,7 +3817,8 @@ async fn poll_session_frame_native(
                                                 None
                                             } else {
                                                 let mut target = f.codec;
-                                                while target == f.codec
+                                                while (target == f.codec
+                                                    || !live.codec_allowed(target))
                                                     && live.codec_fallback_stage < 3
                                                 {
                                                     live.codec_fallback_stage += 1;
@@ -3861,18 +4009,8 @@ async fn poll_session_frame_native(
                     })
                 }
                 _ => {
-                    if live.remote_closed {
-                        return Err("SESSION_CLOSED:对方已断开连接".to_owned());
-                    }
-                    if let Some(reason) = live.session.closed_reason() {
-                        live.remote_closed = true;
-                        return Err(format!("SESSION_CLOSED:{}", describe_peer_close(&reason)));
-                    }
-                    if live.last_rx_at.elapsed() >= omnidesk_net::QUIC_PEER_TIMEOUT {
-                        live.remote_closed = true;
-                        return Err(
-                            "SESSION_CLOSED:与对方的连接已中断（10 秒没有收到心跳）".to_owned()
-                        );
+                    if let Some(closed) = live.peer_gone() {
+                        return Err(closed);
                     }
                     live.inflight_frame_requests = 0;
                     live.request_sent_at.clear();
@@ -3893,28 +4031,27 @@ async fn poll_session_frame_native(
                         && live.consecutive_frame_timeouts >= 2
                     {
                         // The host never delivered the requested codec (older hosts fall back to
-                        // 1-18s/frame software HEVC when the GPU lacks an encoder): revert to H.264.
+                        // 1-18s/frame software HEVC when the GPU lacks an encoder): revert to
+                        // H.264 where both sides have it in hardware, else the next codec.
+                        let failed = live.requested_codec;
+                        let options = live.codec_options();
+                        let fallback = if options.contains(&CodecFormat::H264) {
+                            CodecFormat::H264
+                        } else {
+                            options
+                                .into_iter()
+                                .find(|c| *c != failed)
+                                .unwrap_or(CodecFormat::TileLz4)
+                        };
                         tracing::warn!(
                             session_id,
-                            requested = ?live.requested_codec,
-                            "Requested codec never arrived; reverting remote stream to H.264"
+                            requested = ?failed,
+                            ?fallback,
+                            "Requested codec never arrived; reverting remote stream"
                         );
-                        let failed = live.requested_codec;
-                        live.requested_codec = CodecFormat::H264;
-                        live.requested_codec_confirmed = false;
-                        live.awaiting_keyframe = true;
-                        live.video_decoder.reset();
-                        live.seq_tracker.reset_stream_state();
-                        let _ = live
-                            .session
-                            .send_message(&SessionMessage::SetVideoCodec {
-                                codec: CodecFormat::H264,
-                                chroma: live.chroma,
-                                target_bitrate_kbps: next_bitrate,
-                            })
-                            .await;
+                        live.switch_video_codec(fallback, next_bitrate).await;
                         return Err(format!(
-                            "对方设备无法实时输出 {failed:?} 编码（可能缺少硬件编码器），已自动切回 H.264"
+                            "对方设备无法实时输出 {failed:?} 编码（可能缺少硬件编码器），已自动切换到 {fallback:?}"
                         ));
                     }
                     // Only recreate the remote hardware encoder when we never received SPS/PPS or
@@ -4049,7 +4186,11 @@ fn spawn_wgpu_render_pump(
                         tokio::time::sleep(Duration::from_millis(2)).await;
                     }
                 }
-                Err(_) => {
+                Err(err) => {
+                    if let Some(reason) = err.strip_prefix("SESSION_CLOSED:") {
+                        emit_session_closed(&session_id, reason.to_owned());
+                        break;
+                    }
                     tokio::time::sleep(Duration::from_millis(120)).await;
                 }
             }
@@ -4428,6 +4569,13 @@ async fn configure_session_media(
                 .session_kb_modes
                 .lock()
                 .insert(session_id.clone(), keyboard_mode);
+            // Only codecs with hardware on both sides are offered; anything else is stale UI.
+            let codec = if live.codec_allowed(codec) {
+                codec
+            } else {
+                live.codec_options()[0]
+            };
+            live.codec_user_chosen = true;
             live.negotiated_codec = codec;
             live.requested_codec = codec;
             live.requested_codec_confirmed = false;
@@ -4457,6 +4605,45 @@ async fn configure_session_media(
 #[tauri::command]
 fn get_hardware_accel_report() -> omnidesk_media::HardwareAccelReport {
     omnidesk_media::probe_hardware_acceleration_cached()
+}
+
+#[derive(Serialize)]
+struct SessionCodecOptions {
+    /// Codecs to offer, best first.
+    options: Vec<CodecFormat>,
+    /// Codec the session asked the host for.
+    current: Option<CodecFormat>,
+}
+
+#[tauri::command]
+async fn get_session_codec_options(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+) -> Result<SessionCodecOptions, String> {
+    let handle = state
+        .sessions
+        .lock()
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "session not found".to_owned())?;
+    let guard = handle.lock().await;
+    Ok(match &*guard {
+        ActiveRemoteSession::Loopback(pipe) => SessionCodecOptions {
+            options: omnidesk_media::session_codec_options(
+                None,
+                &omnidesk_media::HW_CODEC_PREFERENCE,
+            ),
+            current: Some(pipe.negotiated_codec),
+        },
+        ActiveRemoteSession::P2p(live) => SessionCodecOptions {
+            options: live.codec_options(),
+            current: Some(live.requested_codec),
+        },
+        ActiveRemoteSession::Rdp(_) => SessionCodecOptions {
+            options: Vec::new(),
+            current: None,
+        },
+    })
 }
 
 #[tauri::command]
@@ -8042,6 +8229,7 @@ pub fn run() {
             poll_session_frame_binary,
             configure_session_media,
             get_hardware_accel_report,
+            get_session_codec_options,
             set_session_quality,
             set_session_audio_muted,
             select_session_display,
@@ -8084,6 +8272,21 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_close_reasons_tell_host_disconnect_from_network_loss() {
+        let host = format!(
+            "application_closed:{}",
+            omnidesk_net::CLOSE_REASON_HOST_DISCONNECTED
+        );
+        assert_eq!(describe_peer_close(&host), HOST_ENDED_SESSION);
+        assert_eq!(describe_peer_close("timed out"), NETWORK_LOST_HEARTBEAT);
+        assert_eq!(
+            describe_peer_close("application_closed:session_closed"),
+            PEER_ENDED_SESSION
+        );
+        assert!(describe_peer_close("connection reset").starts_with("网络已断开"));
+    }
 
     #[test]
     fn bitrate_push_sends_large_changes_quickly_and_small_ones_slowly() {

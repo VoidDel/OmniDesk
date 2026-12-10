@@ -34,8 +34,9 @@ pub use codec::{
     negotiate_codec,
 };
 pub use hw_probe::{
-    HardwareAccelReport, probe_hardware_acceleration, probe_hardware_acceleration_cached,
-    report_to_preferred_codec,
+    HW_CODEC_PREFERENCE, HardwareAccelReport, hardware_decoders, hardware_encoders,
+    probe_hardware_acceleration, probe_hardware_acceleration_cached, report_to_preferred_codec,
+    session_codec_options,
 };
 #[cfg(target_os = "macos")]
 pub use mac_capture::{MacOsFrameSource, enumerate_macos_displays};

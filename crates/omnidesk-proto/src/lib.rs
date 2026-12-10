@@ -686,6 +686,12 @@ pub enum SessionMessage {
         relative_paths: Vec<String>,
         paste: bool,
     },
+    /// Video codecs the host encodes in hardware, sent when its video stream starts. A viewer
+    /// offers only codecs it also decodes in hardware (plus `TileLz4`); the host answers a
+    /// request for any other codec with its own best hardware codec, or `TileLz4`.
+    HostVideoCaps {
+        hardware_encoders: Vec<CodecFormat>,
+    },
 }
 
 /// Short-lived VIP relay admission ticket claims issued by the Control Plane (`doc/03 §4.2`).

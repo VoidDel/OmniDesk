@@ -758,6 +758,14 @@ export const api = {
     return invoke<void>('configure_session_media', { sessionId, codec, chroma, keyboardMode });
   },
 
+  /** Codecs a session may use (hardware on both sides, plus TileLZ4) and the one in use. */
+  async getSessionCodecOptions(
+    sessionId: string,
+  ): Promise<{ options: CodecFormat[]; current: CodecFormat | null } | null> {
+    if (!isTauri()) return null;
+    return invoke('get_session_codec_options', { sessionId });
+  },
+
   async getHardwareAccelReport(): Promise<HardwareAccelReport | null> {
     if (!isTauri()) return null;
     return invoke<HardwareAccelReport>('get_hardware_accel_report');

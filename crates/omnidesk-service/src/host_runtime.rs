@@ -1529,6 +1529,7 @@ fn spawn_host_video_worker(
             let mut enc_h = init_h;
             let hw_report = omnidesk_media::probe_hardware_acceleration_cached();
             let mut active_codec = omnidesk_media::report_to_preferred_codec(&hw_report);
+            let hw_encoders = omnidesk_media::hardware_encoders(&hw_report);
             let mut active_chroma = ChromaSubsampling::Yuv420;
             let mut encoder = TileDeltaEncoder::new(enc_w, enc_h);
             let mut video_encoder = UnifiedVideoEncoder::new(active_codec, initial_bitrate_kbps);
@@ -1580,6 +1581,21 @@ fn spawn_host_video_worker(
                         chroma,
                         target_bitrate_kbps,
                     } => {
+                        // Video codecs run on the GPU only: a software encoder cannot keep up
+                        // with a live desktop. Answer with the best hardware codec instead; the
+                        // viewer adopts the codec of the next keyframe.
+                        let codec = if codec == CodecFormat::TileLz4 || hw_encoders.contains(&codec) {
+                            codec
+                        } else {
+                            let substitute =
+                                hw_encoders.first().copied().unwrap_or(CodecFormat::TileLz4);
+                            tracing::info!(
+                                requested = ?codec,
+                                using = ?substitute,
+                                "No hardware encoder for the requested codec"
+                            );
+                            substitute
+                        };
                         if settling_boost_active {
                             video_encoder.set_settling_boost(false);
                             settling_boost_active = false;
@@ -1716,6 +1732,9 @@ fn spawn_host_video_worker(
                     HostVideoCmd::RequestFrame { keyframe } => {
                         if !sessions_announced {
                             sessions_announced = true;
+                            let _ = out_tx.send(SessionMessage::HostVideoCaps {
+                                hardware_encoders: hw_encoders.clone(),
+                            });
                             let (sessions, detail) = omnidesk_media::windows_session_report();
                             let _ = out_tx.send(SessionMessage::WindowsSessions { sessions });
                             if capture_down && !detail.is_empty() {
@@ -2734,11 +2753,23 @@ pub async fn run_host_daemon_with_reload(
                     let msg_res = tokio::select! {
                         _ = disconnect_rx.changed() => {
                             tracing::info!(session_id = %session.session_id, "Session terminated via local GUI/IPC");
-                            // Send several copies: a single UDP datagram may be lost, leaving the
-                            // controller stuck polling a session that no longer exists.
-                            for _ in 0..3 {
-                                let _ = session.send_message(&SessionMessage::SessionClose).await;
-                                tokio::time::sleep(Duration::from_millis(30)).await;
+                            // Tell the controller this side ended it: `SessionClose`, then (QUIC)
+                            // close the connection with that reason at once instead of after the
+                            // teardown below, so the controller never waits on a silent session.
+                            if session.is_quic() {
+                                session
+                                    .send_final_and_close(
+                                        &SessionMessage::SessionClose,
+                                        omnidesk_net::CLOSE_REASON_HOST_DISCONNECTED,
+                                    )
+                                    .await;
+                            } else {
+                                // Several copies: a single UDP datagram may be lost.
+                                for _ in 0..3 {
+                                    let _ =
+                                        session.send_message(&SessionMessage::SessionClose).await;
+                                    tokio::time::sleep(Duration::from_millis(30)).await;
+                                }
                             }
                             break;
                         }

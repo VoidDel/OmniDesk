@@ -113,13 +113,63 @@ pub fn probe_hardware_acceleration_cached() -> HardwareAccelReport {
 
 /// Maps hardware acceleration availability to the preferred default wire video codec.
 pub fn report_to_preferred_codec(report: &HardwareAccelReport) -> omnidesk_proto::CodecFormat {
-    if report.hw_encode_av1 && report.hw_decode_av1 {
-        omnidesk_proto::CodecFormat::Av1
-    } else if report.hw_encode_h265 {
-        omnidesk_proto::CodecFormat::H265
-    } else {
-        omnidesk_proto::CodecFormat::H264
-    }
+    hardware_encoders(report)
+        .first()
+        .copied()
+        .unwrap_or(omnidesk_proto::CodecFormat::TileLz4)
+}
+
+/// Video codecs in order of preference. Each is used only where the host encodes it and the
+/// viewer decodes it in hardware: software video codecs cannot keep up with a live desktop
+/// (software AV1 also lags four frames). `TileLz4` is the fallback that needs no GPU at all.
+pub const HW_CODEC_PREFERENCE: [omnidesk_proto::CodecFormat; 4] = [
+    omnidesk_proto::CodecFormat::H265,
+    omnidesk_proto::CodecFormat::Av1,
+    omnidesk_proto::CodecFormat::H264,
+    omnidesk_proto::CodecFormat::Vp9,
+];
+
+/// Codecs this machine encodes in hardware, in [`HW_CODEC_PREFERENCE`] order.
+pub fn hardware_encoders(report: &HardwareAccelReport) -> Vec<omnidesk_proto::CodecFormat> {
+    use omnidesk_proto::CodecFormat as C;
+    HW_CODEC_PREFERENCE
+        .into_iter()
+        .filter(|c| match c {
+            C::H265 => report.hw_encode_h265,
+            C::Av1 => report.hw_encode_av1,
+            C::H264 => report.hw_encode_h264,
+            C::Vp9 => report.hw_encode_vp9,
+            C::TileLz4 => false,
+        })
+        .collect()
+}
+
+/// Codecs this machine decodes in hardware, in [`HW_CODEC_PREFERENCE`] order.
+pub fn hardware_decoders(report: &HardwareAccelReport) -> Vec<omnidesk_proto::CodecFormat> {
+    use omnidesk_proto::CodecFormat as C;
+    HW_CODEC_PREFERENCE
+        .into_iter()
+        .filter(|c| match c {
+            C::H265 => report.hw_decode_h265,
+            C::Av1 => report.hw_decode_av1,
+            C::H264 => report.hw_decode_h264,
+            C::Vp9 => report.hw_decode_vp9,
+            C::TileLz4 => false,
+        })
+        .collect()
+}
+
+/// Codecs a session may use: those the host encodes (`None` when an older host did not say,
+/// then any) and this viewer decodes in hardware, in preference order, then `TileLz4`.
+pub fn session_codec_options(
+    host_encoders: Option<&[omnidesk_proto::CodecFormat]>,
+    local_decoders: &[omnidesk_proto::CodecFormat],
+) -> Vec<omnidesk_proto::CodecFormat> {
+    HW_CODEC_PREFERENCE
+        .into_iter()
+        .filter(|c| local_decoders.contains(c) && host_encoders.is_none_or(|h| h.contains(c)))
+        .chain(std::iter::once(omnidesk_proto::CodecFormat::TileLz4))
+        .collect()
 }
 
 #[cfg(test)]
@@ -131,11 +181,34 @@ mod tests {
         let report = probe_hardware_acceleration_cached();
         assert!(!report.backend.is_empty());
         let preferred = report_to_preferred_codec(&report);
-        assert!(matches!(
+        let encoders = hardware_encoders(&report);
+        assert_eq!(
             preferred,
-            omnidesk_proto::CodecFormat::H264
-                | omnidesk_proto::CodecFormat::H265
-                | omnidesk_proto::CodecFormat::Av1
-        ));
+            encoders
+                .first()
+                .copied()
+                .unwrap_or(omnidesk_proto::CodecFormat::TileLz4)
+        );
+    }
+
+    #[test]
+    fn session_codecs_need_hardware_on_both_sides() {
+        use omnidesk_proto::CodecFormat as C;
+        let local = [C::H264, C::Av1];
+        assert_eq!(
+            session_codec_options(Some(&[C::H265, C::H264]), &local),
+            vec![C::H264, C::TileLz4]
+        );
+        // An older host that did not report: whatever this viewer decodes in hardware.
+        assert_eq!(
+            session_codec_options(None, &local),
+            vec![C::Av1, C::H264, C::TileLz4]
+        );
+        // No hardware anywhere: only the tile codec.
+        assert_eq!(session_codec_options(Some(&[]), &local), vec![C::TileLz4]);
+        assert_eq!(
+            session_codec_options(Some(&[C::H264]), &[]),
+            vec![C::TileLz4]
+        );
     }
 }
