@@ -2361,16 +2361,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "filetime"
-version = "0.2.30"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
-dependencies = [
- "cfg-if",
- "libc",
-]
-
-[[package]]
 name = "find-msvc-tools"
 version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4962,7 +4952,9 @@ dependencies = [
  "chrono",
  "dashmap",
  "directories",
+ "ed25519-dalek 2.2.0",
  "if-addrs",
+ "image",
  "libc",
  "omnidesk-crypto",
  "omnidesk-fs",
@@ -4980,7 +4972,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "toml 0.8.2",
  "tracing",
  "uuid",
  "windows 0.61.3",
@@ -4992,7 +4983,6 @@ version = "0.3.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "argon2",
- "base64 0.22.1",
  "bincode",
  "blake3",
  "chacha20poly1305",
@@ -5036,7 +5026,6 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
- "sys-locale",
  "tauri",
  "tauri-build",
  "tauri-plugin-autostart",
@@ -5049,7 +5038,6 @@ dependencies = [
  "tauri-plugin-window-state",
  "tempfile",
  "tokio",
- "toml 0.8.2",
  "tracing",
  "uuid",
  "wgpu",
@@ -5080,18 +5068,11 @@ version = "0.3.0"
 dependencies = [
  "arboard",
  "blake3",
- "bytes",
- "filetime",
  "lz4_flex",
- "omnidesk-proto",
- "parking_lot",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
- "tokio",
- "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -5103,7 +5084,6 @@ dependencies = [
  "parking_lot",
  "serde",
  "thiserror 2.0.21",
- "tracing",
  "windows 0.61.3",
  "x11rb",
 ]
@@ -5171,11 +5151,9 @@ name = "omnidesk-privacy"
 version = "0.3.0"
 dependencies = [
  "libc",
- "omnidesk-proto",
  "parking_lot",
  "serde",
  "thiserror 2.0.21",
- "tokio",
  "tracing",
  "windows 0.61.3",
  "x11rb",
@@ -5188,7 +5166,6 @@ dependencies = [
  "bincode",
  "bytes",
  "serde",
- "serde_json",
  "thiserror 2.0.21",
  "uuid",
 ]
@@ -7825,15 +7802,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "sys-locale"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8eab9a99a024a169fe8a903cf9d4a3b3601109bcc13bd9e3c6fff259138626c4"
-dependencies = [
- "libc",
 ]
 
 [[package]]

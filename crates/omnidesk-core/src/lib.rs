@@ -2,6 +2,7 @@
 
 pub mod audit;
 pub mod collaboration;
+pub mod controller;
 pub mod lan_discovery;
 pub mod session_loopback;
 pub mod vault;

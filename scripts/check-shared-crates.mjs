@@ -1,13 +1,13 @@
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 const root = resolve(import.meta.dirname, '..', '..');
-const repos = ['OmniDesk', 'OmniDesk-Server', 'OmniDesk-Console'];
-const files = [
-  'crates/omnidesk-proto/src/lib.rs',
-  'crates/omnidesk-crypto/src/lib.rs',
-];
+
+// The server and console build these crates from this repository, pinned to one commit.
+const crates = ['omnidesk-proto', 'omnidesk-crypto'];
+const crateUsers = ['OmniDesk-Server', 'OmniDesk-Console'];
 
 const uiRepos = ['OmniDesk', 'OmniDesk-Console'];
 const uiSharedSrcDir = resolve(root, 'OmniDesk', 'packages/ui-shared/src');
@@ -48,7 +48,27 @@ function verifySync(relFiles, targetRepos) {
   }
 }
 
-verifySync(files, repos);
+for (const repo of crateUsers) {
+  const manifest = resolve(root, repo, 'Cargo.toml');
+  if (!existsSync(manifest)) {
+    console.log(`[skip] ${repo} (sibling repo not present)`);
+    continue;
+  }
+  const text = readFileSync(manifest, 'utf8');
+  const revs = crates.map((c) => text.match(new RegExp(`^${c} = .*\\brev = "([0-9a-f]+)"`, 'm'))?.[1]);
+  if (!revs[0] || revs.some((r) => r !== revs[0])) {
+    failed = true;
+    console.error(`[BAD PIN] ${repo}: ${crates.join(' and ')} must use the same git rev`);
+    continue;
+  }
+  const diff = spawnSync(
+    'git',
+    ['diff', '--quiet', revs[0], 'HEAD', '--', ...crates.map((c) => `crates/${c}`)],
+    { cwd: resolve(root, 'OmniDesk') },
+  );
+  // Not an error: a change lands here first and is picked up there next.
+  console.log(`${diff.status === 0 ? '[OK]' : '[behind]'} ${repo} pins ${revs[0].slice(0, 12)}`);
+}
 verifySync(uiSharedFiles, uiRepos);
 
 if (failed) {

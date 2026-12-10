@@ -9,11 +9,9 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
-omnidesk-proto.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
 tracing.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

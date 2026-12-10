@@ -4,7 +4,7 @@ Cross-platform remote desktop client: low-latency peer-to-peer desktop control, 
 
 Part of the Omni desktop family with [OmniZip](https://github.com/VoidDel/OmniZip) and [Omni Download](https://github.com/VoidDel/OmniDownloadeManager). Signaling, STUN, and the signed `NetMap` live in [**OmniDesk-Server**](https://github.com/VoidDel/OmniDesk-Server). The account console is a separate tree; see [doc/09](doc/09-web-console-plan.md). Design notes are in Chinese under [doc/](doc/README.md).
 
-The session wire is **bincode**, not Protobuf: `OD` magic, version byte, big-endian length, then the payload (`WIRE_MAGIC` / `WIRE_VERSION` in `omnidesk-proto`). `omnidesk-proto` and `omnidesk-crypto` are copied into the server and console trees and checked by `scripts/check-shared-crates.mjs`.
+The session wire is **bincode**, not Protobuf: `OD` magic, version byte, big-endian length, then the payload (`WIRE_MAGIC` / `WIRE_VERSION` in `omnidesk-proto`). This repository is the only home of `omnidesk-proto` and `omnidesk-crypto`; the server and console pin them by git revision, so push a change here first and then move their `rev`.
 
 ## Status
 
@@ -56,7 +56,7 @@ omnidesk/
 │  ├─ omnidesk-fs/      # Chunked transfer and clipboard files
 │  ├─ omnidesk-ssh/     # SSH/SFTP and host PTY
 │  ├─ omnidesk-rdp/     # RDP bridge and port forwards
-│  ├─ omnidesk-core/    # Session orchestration, address book, LAN, WoL
+│  ├─ omnidesk-core/    # Controller engine (no UI), address book, LAN, WoL
 │  ├─ omnidesk-service/ # Host runtime, Windows system service and session agent
 │  └─ omnidesk-ffi/     # C ABI sketches for a future mobile shell
 ├─ themes/builtin/      # 12 themes synced from omni-ui
