@@ -1099,8 +1099,10 @@ impl UnifiedVideoEncoder {
         force_keyframe: bool,
     ) -> Result<EncodedVideoPacket, String> {
         // A re-enabled hardware encoder starts a fresh stream, so it must open with a keyframe.
-        let force_keyframe =
-            self.hw_gate.refresh(&mut self.hw_disabled, std::time::Instant::now()) || force_keyframe;
+        let force_keyframe = self
+            .hw_gate
+            .refresh(&mut self.hw_disabled, std::time::Instant::now())
+            || force_keyframe;
         if width == 0 || height == 0 {
             return Err("video frame dimensions must be nonzero".to_owned());
         }
@@ -1149,8 +1151,10 @@ impl UnifiedVideoEncoder {
         force_keyframe: bool,
     ) -> Result<EncodedVideoPacket, String> {
         // A re-enabled hardware encoder starts a fresh stream, so it must open with a keyframe.
-        let force_keyframe =
-            self.hw_gate.refresh(&mut self.hw_disabled, std::time::Instant::now()) || force_keyframe;
+        let force_keyframe = self
+            .hw_gate
+            .refresh(&mut self.hw_disabled, std::time::Instant::now())
+            || force_keyframe;
         if width == 0 || height == 0 {
             return Err("video frame dimensions must be nonzero".to_owned());
         }
@@ -1198,7 +1202,11 @@ impl UnifiedVideoEncoder {
                                 tracing::debug!(
                                     "VideoToolbox H.264 BGRX encoder unavailable, falling back to OpenH264: {e}"
                                 );
-                                self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                                self.hw_gate.fail(
+                                    &mut self.hw_disabled,
+                                    self.hw_verified,
+                                    std::time::Instant::now(),
+                                );
                                 self.inner = None;
                                 false
                             }
@@ -1222,7 +1230,11 @@ impl UnifiedVideoEncoder {
                                 tracing::debug!(
                                     "VideoToolbox H.264 BGRX encode failed, falling back to OpenH264: {e}"
                                 );
-                                self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                                self.hw_gate.fail(
+                                    &mut self.hw_disabled,
+                                    self.hw_verified,
+                                    std::time::Instant::now(),
+                                );
                                 self.inner = None;
                             }
                         }
@@ -1256,8 +1268,10 @@ impl UnifiedVideoEncoder {
                 "unsupported D3D11 zero-copy dimensions {width}x{height}"
             ));
         }
-        let force_keyframe =
-            self.hw_gate.refresh(&mut self.hw_disabled, std::time::Instant::now()) || force_keyframe;
+        let force_keyframe = self
+            .hw_gate
+            .refresh(&mut self.hw_disabled, std::time::Instant::now())
+            || force_keyframe;
         if !self.can_attempt_d3d11_zero_copy(ChromaSubsampling::Yuv420) {
             return Err("hardware D3D11 zero-copy disabled on encoder".to_owned());
         }
@@ -1329,7 +1343,11 @@ impl UnifiedVideoEncoder {
                 _ => !bitstream.is_empty(),
             };
             if !stream_valid {
-                self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                self.hw_gate.fail(
+                    &mut self.hw_disabled,
+                    self.hw_verified,
+                    std::time::Instant::now(),
+                );
                 self.d3d11_zero_copy_disabled = true;
                 self.inner = None;
                 return Err(format!(
@@ -1420,7 +1438,11 @@ impl UnifiedVideoEncoder {
                                 "MFT tri-luma OD44 encoder init unavailable ({e}); trying dual-1x OD42 / software"
                             );
                             if tri_ch <= 4096 {
-                                self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                                self.hw_gate.fail(
+                                    &mut self.hw_disabled,
+                                    self.hw_verified,
+                                    std::time::Instant::now(),
+                                );
                             }
                             self.inner = None;
                             false
@@ -1456,7 +1478,11 @@ impl UnifiedVideoEncoder {
                         }
                         _ => {
                             if tri_ch <= 4096 {
-                                self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                                self.hw_gate.fail(
+                                    &mut self.hw_disabled,
+                                    self.hw_verified,
+                                    std::time::Instant::now(),
+                                );
                             }
                             self.inner = None;
                         }
@@ -1498,7 +1524,11 @@ impl UnifiedVideoEncoder {
                         }
                         Err(_) => {
                             if tri_ch <= 4096 {
-                                self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                                self.hw_gate.fail(
+                                    &mut self.hw_disabled,
+                                    self.hw_verified,
+                                    std::time::Instant::now(),
+                                );
                             }
                             self.inner = None;
                             false
@@ -1997,7 +2027,11 @@ impl UnifiedVideoEncoder {
                         tracing::debug!(
                             "MFT H.265 hardware encoder unavailable, falling back to software HEVC: {e}"
                         );
-                        self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                        self.hw_gate.fail(
+                            &mut self.hw_disabled,
+                            self.hw_verified,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                         false
                     }
@@ -2037,12 +2071,20 @@ impl UnifiedVideoEncoder {
                         tracing::debug!(
                             "MFT H.265 hardware stream incompatible with universal decoder; falling back"
                         );
-                        self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                        self.hw_gate.fail(
+                            &mut self.hw_disabled,
+                            self.hw_verified,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                     }
                     Err(e) => {
                         tracing::debug!("MFT H.265 hardware encode fallback to software HEVC: {e}");
-                        self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                        self.hw_gate.fail(
+                            &mut self.hw_disabled,
+                            self.hw_verified,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                     }
                 }
@@ -2079,7 +2121,11 @@ impl UnifiedVideoEncoder {
                         tracing::debug!(
                             "VideoToolbox H.265 encoder unavailable, falling back to software HEVC: {e}"
                         );
-                        self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                        self.hw_gate.fail(
+                            &mut self.hw_disabled,
+                            self.hw_verified,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                         false
                     }
@@ -2110,7 +2156,11 @@ impl UnifiedVideoEncoder {
                         tracing::debug!(
                             "VideoToolbox H.265 encode failed, falling back to software HEVC: {e}"
                         );
-                        self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                        self.hw_gate.fail(
+                            &mut self.hw_disabled,
+                            self.hw_verified,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                     }
                 }
@@ -2190,7 +2240,11 @@ impl UnifiedVideoEncoder {
                         tracing::debug!(
                             "MFT H.265 hardware encoder unavailable, falling back to software HEVC: {e}"
                         );
-                        self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                        self.hw_gate.fail(
+                            &mut self.hw_disabled,
+                            self.hw_verified,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                         false
                     }
@@ -2227,12 +2281,20 @@ impl UnifiedVideoEncoder {
                                 bitstream,
                             });
                         }
-                        self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                        self.hw_gate.fail(
+                            &mut self.hw_disabled,
+                            self.hw_verified,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                     }
                     Err(e) => {
                         tracing::debug!("MFT H.265 BGRX encode fallback to software HEVC: {e}");
-                        self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                        self.hw_gate.fail(
+                            &mut self.hw_disabled,
+                            self.hw_verified,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                     }
                 }
@@ -2269,7 +2331,11 @@ impl UnifiedVideoEncoder {
                         tracing::debug!(
                             "VideoToolbox H.265 BGRX encoder unavailable, falling back to software HEVC: {e}"
                         );
-                        self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                        self.hw_gate.fail(
+                            &mut self.hw_disabled,
+                            self.hw_verified,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                         false
                     }
@@ -2293,7 +2359,11 @@ impl UnifiedVideoEncoder {
                         tracing::debug!(
                             "VideoToolbox H.265 BGRX encode failed, falling back to software HEVC: {e}"
                         );
-                        self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                        self.hw_gate.fail(
+                            &mut self.hw_disabled,
+                            self.hw_verified,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                     }
                 }
@@ -2346,7 +2416,11 @@ impl UnifiedVideoEncoder {
                         tracing::debug!(
                             "MFT H.264 hardware encoder unavailable, falling back to OpenH264: {e}"
                         );
-                        self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                        self.hw_gate.fail(
+                            &mut self.hw_disabled,
+                            self.hw_verified,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                         false
                     }
@@ -2377,7 +2451,11 @@ impl UnifiedVideoEncoder {
                     }
                     Err(e) => {
                         tracing::info!("MFT H.264 hardware encode fallback to OpenH264: {e}");
-                        self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                        self.hw_gate.fail(
+                            &mut self.hw_disabled,
+                            self.hw_verified,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                     }
                 }
@@ -2414,7 +2492,11 @@ impl UnifiedVideoEncoder {
                         tracing::debug!(
                             "VideoToolbox H.264 encoder unavailable, falling back to OpenH264: {e}"
                         );
-                        self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                        self.hw_gate.fail(
+                            &mut self.hw_disabled,
+                            self.hw_verified,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                         false
                     }
@@ -2445,7 +2527,11 @@ impl UnifiedVideoEncoder {
                         tracing::debug!(
                             "VideoToolbox H.264 encode failed, falling back to OpenH264: {e}"
                         );
-                        self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                        self.hw_gate.fail(
+                            &mut self.hw_disabled,
+                            self.hw_verified,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                     }
                 }
@@ -2492,7 +2578,11 @@ impl UnifiedVideoEncoder {
                         tracing::debug!(
                             "MFT H.264 hardware encoder unavailable, falling back to OpenH264: {e}"
                         );
-                        self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                        self.hw_gate.fail(
+                            &mut self.hw_disabled,
+                            self.hw_verified,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                         false
                     }
@@ -2522,7 +2612,11 @@ impl UnifiedVideoEncoder {
                     }
                     Err(e) => {
                         tracing::info!("MFT H.264 BGRX hardware encode fallback to OpenH264: {e}");
-                        self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                        self.hw_gate.fail(
+                            &mut self.hw_disabled,
+                            self.hw_verified,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                     }
                 }
@@ -2559,7 +2653,11 @@ impl UnifiedVideoEncoder {
                         tracing::debug!(
                             "VideoToolbox H.264 BGRX encoder unavailable, falling back to OpenH264: {e}"
                         );
-                        self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                        self.hw_gate.fail(
+                            &mut self.hw_disabled,
+                            self.hw_verified,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                         false
                     }
@@ -2583,7 +2681,11 @@ impl UnifiedVideoEncoder {
                         tracing::debug!(
                             "VideoToolbox H.264 BGRX encode failed, falling back to OpenH264: {e}"
                         );
-                        self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                        self.hw_gate.fail(
+                            &mut self.hw_disabled,
+                            self.hw_verified,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                     }
                 }
@@ -2714,7 +2816,11 @@ impl UnifiedVideoEncoder {
                         tracing::debug!(
                             "MFT AV1 hardware encoder unavailable, falling back to rav1e: {e}"
                         );
-                        self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                        self.hw_gate.fail(
+                            &mut self.hw_disabled,
+                            self.hw_verified,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                         false
                     }
@@ -2741,12 +2847,20 @@ impl UnifiedVideoEncoder {
                                 bitstream,
                             });
                         }
-                        self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                        self.hw_gate.fail(
+                            &mut self.hw_disabled,
+                            self.hw_verified,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                     }
                     Err(e) => {
                         tracing::debug!("MFT AV1 hardware encode fallback to rav1e: {e}");
-                        self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                        self.hw_gate.fail(
+                            &mut self.hw_disabled,
+                            self.hw_verified,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                     }
                 }
@@ -2793,7 +2907,11 @@ impl UnifiedVideoEncoder {
                         tracing::debug!(
                             "MFT AV1 hardware encoder unavailable, falling back to rav1e: {e}"
                         );
-                        self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                        self.hw_gate.fail(
+                            &mut self.hw_disabled,
+                            self.hw_verified,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                         false
                     }
@@ -2824,12 +2942,20 @@ impl UnifiedVideoEncoder {
                                 bitstream,
                             });
                         }
-                        self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                        self.hw_gate.fail(
+                            &mut self.hw_disabled,
+                            self.hw_verified,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                     }
                     Err(e) => {
                         tracing::debug!("MFT AV1 BGRX hardware encode fallback to rav1e: {e}");
-                        self.hw_gate.fail(&mut self.hw_disabled, self.hw_verified, std::time::Instant::now());
+                        self.hw_gate.fail(
+                            &mut self.hw_disabled,
+                            self.hw_verified,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                     }
                 }
@@ -4005,7 +4131,11 @@ impl UnifiedVideoDecoder {
                     match crate::win_mft::MftHardwareDecoder::try_new(CodecFormat::H264, cw, ch) {
                         Ok(hw) => self.inner = Some(ActiveDecoder::MftHw(hw)),
                         Err(_) => {
-                            self.hw_gates[0].fail(&mut self.hw_h264_disabled, false, std::time::Instant::now());
+                            self.hw_gates[0].fail(
+                                &mut self.hw_h264_disabled,
+                                false,
+                                std::time::Instant::now(),
+                            );
                             self.inner = None;
                             return None;
                         }
@@ -4046,7 +4176,11 @@ impl UnifiedVideoDecoder {
                         Ok(hw) => self.inner = Some(ActiveDecoder::MftHw(hw)),
                         Err(_) => {
                             if ch <= 4096 {
-                                self.hw_gates[1].fail(&mut self.hw_h265_disabled, false, std::time::Instant::now());
+                                self.hw_gates[1].fail(
+                                    &mut self.hw_h265_disabled,
+                                    false,
+                                    std::time::Instant::now(),
+                                );
                             }
                             self.inner = None;
                             return None;
@@ -4089,7 +4223,11 @@ impl UnifiedVideoDecoder {
                         Ok(hw) => self.inner = Some(ActiveDecoder::MftHw(hw)),
                         Err(_) => {
                             if ch <= 4096 {
-                                self.hw_gates[2].fail(&mut self.hw_av1_disabled, false, std::time::Instant::now());
+                                self.hw_gates[2].fail(
+                                    &mut self.hw_av1_disabled,
+                                    false,
+                                    std::time::Instant::now(),
+                                );
                             }
                             self.inner = None;
                             return None;
@@ -4135,7 +4273,10 @@ impl UnifiedVideoDecoder {
             };
         }
         let out = self.decode_native_inner(codec, width, height, keyframe, bitstream);
-        if out.is_ok() && self.is_hardware_active() && let Some(i) = gate {
+        if out.is_ok()
+            && self.is_hardware_active()
+            && let Some(i) = gate
+        {
             self.hw_gates[i].note_ok();
         }
         out
@@ -4351,7 +4492,11 @@ impl UnifiedVideoDecoder {
                             tracing::debug!(
                                 "MFT H.265 hardware decoder unavailable, falling back to zvidlib: {e}"
                             );
-                            self.hw_gates[1].fail(&mut self.hw_h265_disabled, false, std::time::Instant::now());
+                            self.hw_gates[1].fail(
+                                &mut self.hw_h265_disabled,
+                                false,
+                                std::time::Instant::now(),
+                            );
                             self.inner = None;
                             false
                         }
@@ -4373,7 +4518,11 @@ impl UnifiedVideoDecoder {
                             tracing::debug!(
                                 "MFT H.265 hardware decode fallback to software zvidlib: {e}"
                             );
-                            self.hw_gates[1].fail(&mut self.hw_h265_disabled, false, std::time::Instant::now());
+                            self.hw_gates[1].fail(
+                                &mut self.hw_h265_disabled,
+                                false,
+                                std::time::Instant::now(),
+                            );
                             self.inner = None;
                         }
                     }
@@ -4409,7 +4558,11 @@ impl UnifiedVideoDecoder {
                             tracing::debug!(
                                 "VideoToolbox H.265 decoder unavailable, falling back to zvidlib: {e}"
                             );
-                            self.hw_gates[1].fail(&mut self.hw_h265_disabled, false, std::time::Instant::now());
+                            self.hw_gates[1].fail(
+                                &mut self.hw_h265_disabled,
+                                false,
+                                std::time::Instant::now(),
+                            );
                             self.inner = None;
                             false
                         }
@@ -4431,7 +4584,11 @@ impl UnifiedVideoDecoder {
                             tracing::debug!(
                                 "VideoToolbox H.265 decode failed, falling back to zvidlib: {e}"
                             );
-                            self.hw_gates[1].fail(&mut self.hw_h265_disabled, false, std::time::Instant::now());
+                            self.hw_gates[1].fail(
+                                &mut self.hw_h265_disabled,
+                                false,
+                                std::time::Instant::now(),
+                            );
                             self.inner = None;
                         }
                     }
@@ -4601,7 +4758,11 @@ impl UnifiedVideoDecoder {
                         tracing::debug!(
                             "MFT H.264 hardware decoder unavailable, falling back to OpenH264: {e}"
                         );
-                        self.hw_gates[0].fail(&mut self.hw_h264_disabled, false, std::time::Instant::now());
+                        self.hw_gates[0].fail(
+                            &mut self.hw_h264_disabled,
+                            false,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                         false
                     }
@@ -4621,7 +4782,11 @@ impl UnifiedVideoDecoder {
                     }
                     Err(e) => {
                         tracing::debug!("MFT H.264 hardware decode fallback to OpenH264: {e}");
-                        self.hw_gates[0].fail(&mut self.hw_h264_disabled, false, std::time::Instant::now());
+                        self.hw_gates[0].fail(
+                            &mut self.hw_h264_disabled,
+                            false,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                     }
                 }
@@ -4644,7 +4809,11 @@ impl UnifiedVideoDecoder {
                         tracing::debug!(
                             "VideoToolbox H.264 decoder unavailable, falling back to OpenH264: {e}"
                         );
-                        self.hw_gates[0].fail(&mut self.hw_h264_disabled, false, std::time::Instant::now());
+                        self.hw_gates[0].fail(
+                            &mut self.hw_h264_disabled,
+                            false,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                         false
                     }
@@ -4666,7 +4835,11 @@ impl UnifiedVideoDecoder {
                         tracing::debug!(
                             "VideoToolbox H.264 decode failed, falling back to OpenH264: {e}"
                         );
-                        self.hw_gates[0].fail(&mut self.hw_h264_disabled, false, std::time::Instant::now());
+                        self.hw_gates[0].fail(
+                            &mut self.hw_h264_disabled,
+                            false,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                     }
                 }
@@ -4704,7 +4877,11 @@ impl UnifiedVideoDecoder {
                             });
                         }
                     } else {
-                        self.hw_gates[0].fail(&mut self.hw_h264_disabled, false, std::time::Instant::now());
+                        self.hw_gates[0].fail(
+                            &mut self.hw_h264_disabled,
+                            false,
+                            std::time::Instant::now(),
+                        );
                     }
                 }
                 return Err(format!("openh264 decode: {sw_err}"));
@@ -4778,7 +4955,11 @@ impl UnifiedVideoDecoder {
                         tracing::debug!(
                             "MFT AV1 hardware decoder unavailable, falling back to rav1d: {e}"
                         );
-                        self.hw_gates[2].fail(&mut self.hw_av1_disabled, false, std::time::Instant::now());
+                        self.hw_gates[2].fail(
+                            &mut self.hw_av1_disabled,
+                            false,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                         false
                     }
@@ -4798,7 +4979,11 @@ impl UnifiedVideoDecoder {
                     }
                     Err(e) => {
                         tracing::debug!("MFT AV1 hardware decode fallback to software rav1d: {e}");
-                        self.hw_gates[2].fail(&mut self.hw_av1_disabled, false, std::time::Instant::now());
+                        self.hw_gates[2].fail(
+                            &mut self.hw_av1_disabled,
+                            false,
+                            std::time::Instant::now(),
+                        );
                         self.inner = None;
                     }
                 }
