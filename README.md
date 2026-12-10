@@ -28,11 +28,11 @@ cargo test --release -p omnidesk-core --lib m1_1080p60_udp_session_roundtrip -- 
 
 ## Features
 
-- **Desktop and browser clients.** Windows, macOS, and Linux (X11 and Wayland) via Tauri. `apps/web` talks to a host with WebRTC ICE and falls back to a WSS blind relay, and decodes with WebCodecs.
+- **Desktop and browser clients.** Windows, macOS, and Linux (X11 and Wayland) via Tauri. `apps/web` reaches a host through the server's WebSocket blind relay and decodes with WebCodecs. Direct browser connections (WebRTC) are not implemented.
 - **Signed `NetMap`.** Ed25519 topology so signaling nodes can be added or drained without shipping a new client. `NodeScheduler` ranks nodes by RTT, jitter, loss, bandwidth, and load.
 - **UDP punch and blind relay.** LAN, IPv6, UPnP/PCP, RFC 5780 cone punch, linear port prediction, and a birthday-paradox spray for random symmetric NAT. `PeerRelay` splices datagrams by a blinded `session_tag`. The relay sees ciphertext: X25519 + ChaCha20-Poly1305, with the host identity pinned by Ed25519.
 - **Privacy desktop.** Screen blackout and local input lock on Windows, macOS, and Linux, with a disconnect watchdog and a local emergency exit.
-- **Capture, codecs, and `VideoQoS`.** DXGI (GDI fallback), ScreenCaptureKit, and X11/Wayland/PipeWire capture. H.264, H.265, AV1, and VP9, plus 4:4:4 text chroma. Windows uses a Media Foundation hardware encoder unless `OMNIDESK_WIN_MFT_HW=0`. Queuing delay drives frame rate and bitrate.
+- **Capture, codecs, and `VideoQoS`.** DXGI (GDI fallback) on Windows, CoreGraphics on macOS, and X11 on Linux. Wayland capture needs `grim`, so it works on wlroots compositors but not on GNOME or KDE. H.264, H.265, AV1, and VP9, plus 4:4:4 text chroma. Windows uses a Media Foundation hardware encoder unless `OMNIDESK_WIN_MFT_HW=0`. Queuing delay drives frame rate and bitrate.
 - **RDP, SSH, and file transfer.** Direct or P2P-tunneled `ironrdp` and `russh` sessions, a host PTY, and chunked file transfer that yields when the desktop is busy (`ScavengerPacer`) and can move bulk bytes on a separate UDP plane.
 - **omni-ui shell.** Twelve built-in themes, Windows 11 Mica, macOS vibrancy, and catalogs for zh-CN, zh-TW, en-US, and ja-JP.
 
@@ -42,7 +42,7 @@ cargo test --release -p omnidesk-core --lib m1_1080p60_udp_session_roundtrip -- 
 omnidesk/
 ├─ apps/
 │  ├─ desktop/          # Tauri 2 + React 19
-│  └─ web/              # Browser client (WebRTC / WSS + WebCodecs)
+│  └─ web/              # Browser client (WebSocket relay + WebCodecs)
 ├─ packages/
 │  └─ ui-shared/        # Shared React session, terminal, files, and wire codec
 ├─ crates/
