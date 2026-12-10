@@ -1156,4 +1156,8 @@ export const api = {
     }
     await invoke<void>('open_external_url', { url });
   },
+
+  async openLogsDir(): Promise<void> {
+    if (isTauri()) await invoke<void>('open_logs_dir');
+  },
 };

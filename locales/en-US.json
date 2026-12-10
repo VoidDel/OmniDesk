@@ -730,6 +730,8 @@
       "deviceId": "Device ID",
       "platform": "System",
       "license": "License",
+      "logs": "Log files",
+      "openLogs": "Open folder",
       "family": "Part of the Omni family together with OmniZip and Omni Download.",
       "platforms": {
         "win": "Windows",

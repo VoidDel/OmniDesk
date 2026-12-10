@@ -730,6 +730,8 @@
       "deviceId": "デバイス ID",
       "platform": "システム",
       "license": "ライセンス",
+      "logs": "ログファイル",
+      "openLogs": "フォルダーを開く",
       "family": "OmniZip、Omni Download と同じ Omni ファミリーの一員です。",
       "platforms": {
         "win": "Windows",

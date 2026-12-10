@@ -18,14 +18,15 @@ use omnidesk_media::{
 };
 #[cfg(not(unix))]
 use omnidesk_net::DEFAULT_WINDOWS_IPC_ADDR;
+use omnidesk_net::secret_store::{read_secret, write_secret};
 use omnidesk_net::{
     BulkBurstPacer, BulkUdpLane, ConsoleNetClient, DaemonChatMessage, DaemonControllerInfo,
     DaemonIpcEnvelope, DaemonIpcRequest, DaemonIpcResponse, DaemonLanPeer, DaemonLanStatus,
     DaemonPendingConsent, DaemonStatusSnapshot, DaemonTransferInfo, EncryptedUdpPeerSession,
-    HostAuthPolicy, NodeScheduler, P2pTransportPath, QUIC_STREAM_TAG_FILE, QuicPeerSession,
-    authenticate_host_session, load_or_generate_access_code, load_or_generate_device_identity,
-    load_or_generate_ipc_token, local_ip_facing_peer, read_quic_stream_msg, resolve_peer_bulk_addr,
-    verify_ipc_token, write_quic_stream_msg,
+    FixedPassword, HostAuthPolicy, NodeScheduler, P2pTransportPath, QUIC_STREAM_TAG_FILE,
+    QuicPeerSession, authenticate_host_session, load_or_generate_access_code,
+    load_or_generate_device_identity, load_or_generate_ipc_token, local_ip_facing_peer,
+    read_quic_stream_msg, resolve_peer_bulk_addr, verify_ipc_token, write_quic_stream_msg,
 };
 #[cfg(unix)]
 use omnidesk_net::{DEFAULT_UNIX_IPC_SOCKET, FALLBACK_UNIX_IPC_SOCKET};
@@ -43,6 +44,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// End a remote session when the controller has sent nothing for this long (controllers send a
@@ -70,6 +72,59 @@ pub struct HostDaemonConfig {
     pub allow_same_account_direct: bool,
     pub auto_lock_on_disconnect: bool,
     pub data_dir: PathBuf,
+}
+
+/// What this host presents to the Console. Normally a token signed with the device key, so the
+/// host works without the owner's login. The owner's login is used when the Console does not
+/// accept device tokens (an older version, or a device not registered yet).
+pub struct ConsoleCredential {
+    device_key: ed25519_dalek::SigningKey,
+    user_token: Option<Arc<RwLock<String>>>,
+    device_token_rejected: AtomicBool,
+}
+
+impl ConsoleCredential {
+    fn new(
+        device_key: ed25519_dalek::SigningKey,
+        user_token: Option<Arc<RwLock<String>>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            device_key,
+            user_token,
+            device_token_rejected: AtomicBool::new(false),
+        })
+    }
+
+    fn user_token(&self) -> Option<String> {
+        self.user_token
+            .as_ref()
+            .map(|t| t.read().clone())
+            .filter(|t| !t.trim().is_empty())
+    }
+
+    fn device_token(&self) -> String {
+        omnidesk_crypto::sign_device_token(&self.device_key, now_unix())
+    }
+
+    fn bearer(&self) -> String {
+        if self.device_token_rejected.load(Ordering::Relaxed)
+            && let Some(user) = self.user_token()
+        {
+            return user;
+        }
+        self.device_token()
+    }
+
+    /// Records a refused call. Returns `true` when retrying with the other credential may help.
+    fn note_unauthorized(&self) -> bool {
+        self.user_token().is_some() && !self.device_token_rejected.swap(true, Ordering::Relaxed)
+    }
+}
+
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
 }
 
 pub struct ResolvedConsoleContext {
@@ -119,10 +174,16 @@ pub async fn resolve_console_node(
 
     let account_token = auth_session
         .as_ref()
-        .map(|a| a.access_token.as_str())
-        .or(cfg.access_token.as_deref());
+        .map(|a| a.access_token.clone())
+        .or_else(|| cfg.access_token.clone())
+        .or_else(|| {
+            // Paired without a login: the device key is enough.
+            group_hash?;
+            let (sk, _, _) = load_or_generate_device_identity(&cfg.data_dir).ok()?;
+            Some(omnidesk_crypto::sign_device_token(&sk, now_unix()))
+        });
 
-    let netmap = if let Some(tok) = account_token {
+    let netmap = if let Some(tok) = account_token.as_deref() {
         match client.fetch_account_netmap(tok).await {
             Ok(nm) => nm,
             Err(err) => {
@@ -171,7 +232,7 @@ pub async fn resolve_console_node(
 /// `account_netmap_updated` signed topology pushes without restarts.
 fn spawn_console_ws_agent(
     console_url: String,
-    access_token: Arc<RwLock<String>>,
+    credential: Arc<ConsoleCredential>,
     local_device_id: String,
     data_dir: PathBuf,
     root_vk: Option<ed25519_dalek::VerifyingKey>,
@@ -190,7 +251,7 @@ fn spawn_console_ws_agent(
         };
 
         loop {
-            let current_tok = access_token.read().clone();
+            let current_tok = credential.bearer();
             let ws_url = format!("{ws_base}/api/v1/console/ws?token={current_tok}");
             if let Ok((mut ws_stream, _)) = tokio_tungstenite::connect_async(&ws_url).await {
                 tracing::info!(device_id = %local_device_id, "Connected host Console WS agent (Proxy WoL + L1 NetMap)");
@@ -283,11 +344,12 @@ fn spawn_console_ws_agent(
 }
 
 /// Registers this host in Console Fleet, sends 30s hardware/presence heartbeats, applies
-/// `sameAccountOnly` policy directives, and rotates the Console access token every 10 minutes.
+/// `sameAccountOnly` policy directives, and, while the Console still needs the owner's login,
+/// rotates its access token every 10 minutes.
 #[allow(clippy::too_many_arguments)]
 fn spawn_console_device_agent(
     console_url: String,
-    access_token: Arc<RwLock<String>>,
+    credential: Arc<ConsoleCredential>,
     initial_refresh_token: Option<String>,
     runtime: Arc<HostRuntimeState>,
     identity_pubkey_hex: String,
@@ -326,10 +388,13 @@ fn spawn_console_device_agent(
             "clientVersion": env!("CARGO_PKG_VERSION"),
             "lanIp": lan_ip,
             "lanSubnetHint": lan_subnet_hint,
+            "deviceProof": credential.device_token(),
         });
-        let tok0 = access_token.read().clone();
-        if let Err(e) = client.register_device(&tok0, &reg_payload).await {
-            tracing::debug!(error = %e, "Console device register skipped or already registered");
+        // Only the owner can bind a device. Without a login it was bound by pairing before.
+        if let Some(owner) = credential.user_token()
+            && let Err(e) = client.register_device(&owner, &reg_payload).await
+        {
+            tracing::warn!(error = %e, "Console device registration failed");
         }
 
         let mut last_refresh = Instant::now();
@@ -341,10 +406,11 @@ fn spawn_console_device_agent(
                 _ = presence_bump.notified() => {}
             }
             if let Some(rt) = refresh_tok.clone()
+                && let Some(user_token) = &credential.user_token
                 && last_refresh.elapsed() >= Duration::from_secs(10 * 60)
                 && let Ok(refreshed) = client.refresh_session(&rt).await
             {
-                *access_token.write() = refreshed.access_token;
+                *user_token.write() = refreshed.access_token;
                 if let Some(next_rt) = refreshed.refresh_token {
                     refresh_tok = Some(next_rt);
                 }
@@ -374,8 +440,18 @@ fn spawn_console_device_agent(
                 "unattendedActive": true,
                 "peerRelayAssist": runtime.policy.read().peer_relay_assist,
             });
-            let tok = access_token.read().clone();
-            match client.send_device_heartbeat(&tok, &hb).await {
+            let mut sent = client
+                .send_device_heartbeat(&credential.bearer(), &hb)
+                .await;
+            if sent.as_ref().is_err_and(|e| e.contains("HTTP 401"))
+                && credential.note_unauthorized()
+            {
+                tracing::info!("Console does not accept device tokens; using the account login");
+                sent = client
+                    .send_device_heartbeat(&credential.bearer(), &hb)
+                    .await;
+            }
+            match sent {
                 Ok(Some(same_acct_only)) => {
                     // Console's `sameAccountOnly` is the Zero-Trust Lock ("reject other accounts"),
                     // orthogonal to the host's local `allow_same_account_direct` ("skip code for same account").
@@ -388,25 +464,6 @@ fn spawn_console_device_agent(
             }
         }
     })
-}
-
-fn note_capture_failure(err: &str) {
-    let Ok(dir) = std::env::var("LOCALAPPDATA") else {
-        return;
-    };
-    let path = PathBuf::from(dir).join("OmniDesk").join("capture.log");
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        use std::io::Write;
-        let line: String = err.chars().take(500).collect();
-        let _ = writeln!(file, "{line}");
-    }
 }
 
 fn open_host_capture_and_input() -> (Box<dyn FrameSource>, Box<dyn InputSink>, u32, u32, bool) {
@@ -867,7 +924,7 @@ struct HostRuntimeState {
     observed_public_addr: Arc<RwLock<Option<String>>>,
     access_code: RwLock<String>,
     code_rotated_at: RwLock<Instant>,
-    permanent_password: RwLock<Option<String>>,
+    permanent_password: RwLock<Option<FixedPassword>>,
     totp_secret: RwLock<Option<Vec<u8>>>,
     policy: RwLock<HostRuntimePolicy>,
     controllers: RwLock<Vec<DaemonControllerInfo>>,
@@ -905,11 +962,7 @@ impl HostRuntimeState {
             transfers: self.transfers.read().clone(),
             uptime_secs: self.started_at.elapsed().as_secs(),
             pending_consent: self.pending_consent.read().clone(),
-            has_permanent_password: self
-                .permanent_password
-                .read()
-                .as_deref()
-                .is_some_and(|s| !s.is_empty()),
+            has_permanent_password: self.permanent_password.read().is_some(),
             require_2fa: policy.require_2fa && self.totp_secret.read().is_some(),
             chats: self.chats.read().clone(),
         }
@@ -1049,25 +1102,25 @@ impl HostRuntimeState {
                 }
             }
             DaemonIpcRequest::SetPermanentPassword { password } => {
-                let cleaned = password
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
-                let path = self.data_dir.join("unattended_password");
-                let _ = std::fs::create_dir_all(&self.data_dir);
-                if let Some(pw) = &cleaned {
-                    let _ = std::fs::write(&path, format!("{pw}\n"));
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ =
-                            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                let stored = password
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| FixedPassword::new(&s))
+                    .transpose()
+                    .and_then(|fixed| {
+                        FixedPassword::save(&self.data_dir, fixed.as_ref())?;
+                        Ok(fixed)
+                    });
+                match stored {
+                    Ok(fixed) => {
+                        *self.permanent_password.write() = fixed;
+                        DaemonIpcResponse::PolicyUpdated {
+                            snapshot: self.snapshot(),
+                        }
                     }
-                } else {
-                    let _ = std::fs::remove_file(&path);
-                }
-                *self.permanent_password.write() = cleaned;
-                DaemonIpcResponse::PolicyUpdated {
-                    snapshot: self.snapshot(),
+                    Err(message) => {
+                        tracing::error!(error = %message, "Could not store the fixed password");
+                        DaemonIpcResponse::Error { message }
+                    }
                 }
             }
             DaemonIpcRequest::ConfigureTotp {
@@ -1077,8 +1130,12 @@ impl HostRuntimeState {
                 let path = self.data_dir.join("totp_secret.b32");
                 if let Some(b32) = secret_b32.filter(|s| !s.trim().is_empty()) {
                     if let Some(raw) = decode_base32_rfc4648(&b32) {
-                        let _ = std::fs::create_dir_all(&self.data_dir);
-                        let _ = std::fs::write(&path, format!("{}\n", b32.trim()));
+                        if let Err(e) = write_secret(&path, b32.trim().as_bytes()) {
+                            tracing::error!(error = %e, "Could not store the TOTP secret");
+                            return DaemonIpcResponse::Error {
+                                message: e.to_string(),
+                            };
+                        }
                         *self.totp_secret.write() = Some(raw);
                     }
                 } else if !enabled {
@@ -2109,7 +2166,6 @@ fn spawn_host_video_worker(
                                         capture_down = true;
                                         if last_capture_notice.elapsed() >= Duration::from_secs(3) {
                                             last_capture_notice = Instant::now();
-                                            note_capture_failure(&e);
                                             let (sessions, detail) =
                                                 omnidesk_media::windows_session_report();
                                             let _ = out_tx
@@ -2223,13 +2279,16 @@ pub async fn run_host_daemon_with_reload(
     let (lan_discovery, mut lan_rx, lan_tasks) = start_lan_services(&sk, &device_id).await;
     let initial_policy = HostRuntimePolicy::load_or_default(&cfg.data_dir, cfg);
     let (disconnect_tx, mut disconnect_rx) = watch::channel(0u64);
-    let persisted_perm_pw = std::fs::read_to_string(cfg.data_dir.join("unattended_password"))
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let persisted_totp = std::fs::read_to_string(cfg.data_dir.join("totp_secret.b32"))
-        .ok()
-        .and_then(|s| decode_base32_rfc4648(&s));
+    let persisted_perm_pw = FixedPassword::load(&cfg.data_dir).unwrap_or_else(|e| {
+        tracing::error!(error = %e, "Stored fixed password cannot be read; it has to be set again");
+        None
+    });
+    let persisted_totp = read_secret(&cfg.data_dir.join("totp_secret.b32"))
+        .unwrap_or_else(|e| {
+            tracing::error!(error = %e, "Stored TOTP secret cannot be read; it has to be set again");
+            None
+        })
+        .and_then(|raw| decode_base32_rfc4648(&String::from_utf8_lossy(&raw)));
     let runtime = Arc::new(HostRuntimeState {
         device_id: device_id.clone(),
         data_dir: cfg.data_dir.clone(),
@@ -2301,6 +2360,7 @@ pub async fn run_host_daemon_with_reload(
             .as_ref()
             .map(|t| Arc::new(RwLock::new(t.clone())))
     });
+    let mut console_credential: Option<Arc<ConsoleCredential>> = None;
     let privacy = PrivacyManager::with_system_adapter();
     let recv_dir = cfg.data_dir.join("received-files");
     {
@@ -2418,14 +2478,17 @@ pub async fn run_host_daemon_with_reload(
                 {
                     shared_console_token = Some(Arc::new(RwLock::new(auth.access_token.clone())));
                 }
-                if let Some(tok_arc) = &shared_console_token {
+                if shared_console_token.is_some() || group_hash.is_some() {
+                    let credential =
+                        ConsoleCredential::new(sk.clone(), shared_console_token.clone());
+                    console_credential = Some(Arc::clone(&credential));
                     let refresh_tok = resolved
                         .auth_session
                         .as_ref()
                         .and_then(|a| a.refresh_token.clone());
                     bg_tasks.0.push(spawn_console_ws_agent(
                         cfg.console_url.clone(),
-                        Arc::clone(tok_arc),
+                        Arc::clone(&credential),
                         device_id.clone(),
                         cfg.data_dir.clone(),
                         root_vk,
@@ -2434,7 +2497,7 @@ pub async fn run_host_daemon_with_reload(
                     ));
                     bg_tasks.0.push(spawn_console_device_agent(
                         cfg.console_url.clone(),
-                        Arc::clone(tok_arc),
+                        credential,
                         refresh_tok,
                         Arc::clone(&runtime),
                         hex::encode(_vk.as_bytes()),
@@ -2526,7 +2589,7 @@ pub async fn run_host_daemon_with_reload(
                 let effective_perm = if live_policy.access_code_mode == "temp_only" {
                     None
                 } else {
-                    live_perm.as_deref()
+                    live_perm.as_ref()
                 };
                 let auth_policy = HostAuthPolicy {
                     allow_incoming_control: live_policy.allow_incoming_control,
@@ -2643,10 +2706,10 @@ pub async fn run_host_daemon_with_reload(
                 let mut last_host_clipboard: Option<String> = get_system_clipboard_text().ok();
                 let mut last_clipboard_poll = Instant::now();
 
-                if let Some(tok_arc) = &shared_console_token
+                if let Some(credential) = &console_credential
                     && let Ok(c) = ConsoleNetClient::new(&cfg.console_url)
                 {
-                    let tok = tok_arc.read().clone();
+                    let tok = credential.bearer();
                     let peer_id = session.peer_device_id.clone();
                     let transport_str = match (&session.path, session.is_quic()) {
                         (P2pTransportPath::DirectUdp(_), true) => "quic_direct_udp",
@@ -3966,10 +4029,10 @@ pub async fn run_host_daemon_with_reload(
                 } else if let Some(handle) = next_listen.take() {
                     carried_listen = Some(handle);
                 }
-                if let Some(tok_arc) = &shared_console_token
+                if let Some(credential) = &console_credential
                     && let Ok(c) = ConsoleNetClient::new(&cfg.console_url)
                 {
-                    let tok = tok_arc.read().clone();
+                    let tok = credential.bearer();
                     let peer_id = session.peer_device_id.clone();
                     let transport_str = match (&session.path, session.is_quic()) {
                         (P2pTransportPath::DirectUdp(_), true) => "quic_direct_udp",

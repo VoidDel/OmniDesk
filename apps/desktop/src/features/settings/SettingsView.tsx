@@ -380,6 +380,11 @@ function About() {
         <SettingRow title={t('settings.about.license')}>
           <span>MIT</span>
         </SettingRow>
+        <SettingRow title={t('settings.about.logs')}>
+          <button type="button" className="btn" onClick={() => void api.openLogsDir()}>
+            {t('settings.about.openLogs')}
+          </button>
+        </SettingRow>
       </div>
       <p className="hint">{t('settings.about.family')}</p>
     </>

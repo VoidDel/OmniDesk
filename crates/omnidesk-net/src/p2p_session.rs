@@ -193,9 +193,19 @@ pub fn load_or_generate_device_identity(
 ) -> Result<(SigningKey, VerifyingKey, String), String> {
     fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
     let key_path = data_dir.join("device_ed25519");
-    if key_path.exists() {
-        let raw = fs::read_to_string(&key_path).map_err(|e| e.to_string())?;
-        let bytes = hex_decode(&raw)?;
+    let stored = match crate::secret_store::read_secret(&key_path) {
+        Ok(stored) => stored,
+        Err(crate::secret_store::SecretError::Unreadable(err)) => {
+            // The profile was copied from another PC or account: this key can never be used here.
+            let aside = data_dir.join("device_ed25519.unreadable");
+            fs::rename(&key_path, &aside).map_err(|e| e.to_string())?;
+            tracing::error!(error = %err, kept_as = %aside.display(), "Device key belongs to another account; this device gets a new ID");
+            None
+        }
+        Err(err) => return Err(err.to_string()),
+    };
+    if let Some(raw) = stored {
+        let bytes = hex_decode(&String::from_utf8_lossy(&raw))?;
         let seed: [u8; 32] = bytes
             .try_into()
             .map_err(|_| "expected 32-byte Ed25519 seed".to_owned())?;
@@ -205,12 +215,8 @@ pub fn load_or_generate_device_identity(
         return Ok((sk, vk, id));
     }
     let (sk, vk) = generate_identity_keypair();
-    fs::write(&key_path, format!("{}\n", hex_encode(&sk.to_bytes()))).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
-    }
+    crate::secret_store::write_secret(&key_path, hex_encode(&sk.to_bytes()).as_bytes())
+        .map_err(|e| e.to_string())?;
     let id = derive_device_id(vk.as_bytes());
     Ok((sk, vk, id))
 }
@@ -234,6 +240,74 @@ pub fn load_or_generate_access_code(data_dir: &Path) -> Result<String, String> {
         let _ = fs::set_permissions(&code_path, fs::Permissions::from_mode(0o600));
     }
     Ok(code)
+}
+
+/// A fixed access password as stored on the host: the Argon2id verifier and its salt, never the
+/// password. The host sends this salt in `AuthChallenge`, so the controller derives the same
+/// verifier and the wire format stays as it was.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FixedPassword {
+    salt: [u8; 16],
+    verifier: [u8; 32],
+}
+
+impl std::fmt::Debug for FixedPassword {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FixedPassword(..)")
+    }
+}
+
+impl FixedPassword {
+    const FILE: &'static str = "fixed_password";
+    /// Written by versions up to 0.3.0, with the password in the clear.
+    const LEGACY_FILE: &'static str = "unattended_password";
+
+    pub fn new(password: &str) -> Result<Self, String> {
+        let password = password.trim();
+        if password.is_empty() {
+            return Err("empty password".to_owned());
+        }
+        let mut salt = [0u8; 16];
+        OsRng.fill_bytes(&mut salt);
+        let verifier = derive_password_verifier(password, &salt).map_err(|e| e.to_string())?;
+        Ok(Self { salt, verifier })
+    }
+
+    /// Loads the stored password, converting a clear-text file from an older version.
+    pub fn load(data_dir: &Path) -> Result<Option<Self>, String> {
+        let legacy = data_dir.join(Self::LEGACY_FILE);
+        if let Some(raw) = crate::secret_store::read_secret(&data_dir.join(Self::FILE))
+            .map_err(|e| e.to_string())?
+        {
+            let _ = crate::secret_store::remove_secret(&legacy);
+            return serde_json::from_slice(&raw)
+                .map(Some)
+                .map_err(|e| e.to_string());
+        }
+        match fs::read_to_string(&legacy) {
+            Ok(text) if !text.trim().is_empty() => {
+                let fixed = Self::new(&text)?;
+                Self::save(data_dir, Some(&fixed))?;
+                tracing::info!("Replaced the clear-text fixed password file with a verifier");
+                Ok(Some(fixed))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Stores (`Some`) or clears (`None`) the fixed password.
+    pub fn save(data_dir: &Path, fixed: Option<&Self>) -> Result<(), String> {
+        let path = data_dir.join(Self::FILE);
+        match fixed {
+            Some(fixed) => {
+                let raw = serde_json::to_vec(fixed).map_err(|e| e.to_string())?;
+                crate::secret_store::write_secret(&path, &raw)
+            }
+            None => crate::secret_store::remove_secret(&path),
+        }
+        .and_then(|()| crate::secret_store::remove_secret(&data_dir.join(Self::LEGACY_FILE)))
+        .map_err(|e| e.to_string())
+    }
 }
 
 fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
@@ -1226,6 +1300,7 @@ impl ConsoleNetClient {
         hostname: &str,
         platform: &str,
         arch: &str,
+        device_proof: &str,
     ) -> Result<String, String> {
         let resp = self
             .http
@@ -1237,6 +1312,7 @@ impl ConsoleNetClient {
                 "platform": platform,
                 "arch": arch,
                 "clientVersion": env!("CARGO_PKG_VERSION"),
+                "deviceProof": device_proof,
             }))
             .send()
             .await
@@ -1250,10 +1326,10 @@ impl ConsoleNetClient {
             .json()
             .await
             .map_err(|e| format!("invalid pair response: {e}"))?;
-        val.get("pairCode")
+        val.get("code")
             .and_then(|v| v.as_str())
             .map(ToOwned::to_owned)
-            .ok_or_else(|| "missing pairCode in pair response".to_owned())
+            .ok_or_else(|| "missing code in pair response".to_owned())
     }
 
     pub async fn poll_device_pair(&self, pair_code: &str) -> Result<Option<String>, String> {
@@ -1273,7 +1349,7 @@ impl ConsoleNetClient {
             .json()
             .await
             .map_err(|e| format!("invalid pair poll json: {e}"))?;
-        if val.get("status").and_then(|v| v.as_str()) == Some("approved") {
+        if val.get("approved").and_then(|v| v.as_bool()) == Some(true) {
             return Ok(val
                 .get("groupHashHex")
                 .and_then(|v| v.as_str())
@@ -5549,7 +5625,7 @@ pub struct HostAuthPolicy<'a> {
     /// Allowed temporary verification codes.
     pub expected_codes: &'a [&'a str],
     /// Independent permanent unattended password (allows privacy curtain & unattended login).
-    pub permanent_password: Option<&'a str>,
+    pub permanent_password: Option<&'a FixedPassword>,
     /// Whether incoming non-same-account sessions must also pass RFC 6238 TOTP 2FA verification.
     pub require_2fa: bool,
     /// Raw TOTP shared secret bytes when `require_2fa` is enabled.
@@ -5587,7 +5663,10 @@ pub async fn authenticate_host_session(
 
     let mut salt = [0u8; 16];
     let mut challenge = [0u8; 32];
-    OsRng.fill_bytes(&mut salt);
+    match policy.permanent_password {
+        Some(fixed) => salt = fixed.salt,
+        None => OsRng.fill_bytes(&mut salt),
+    }
     OsRng.fill_bytes(&mut challenge);
 
     let enforce_2fa = policy.require_2fa && policy.totp_secret.is_some();
@@ -5715,13 +5794,9 @@ pub async fn authenticate_host_session(
 
     // 3. Verify Argon2id + BLAKE3 password proof (permanent unattended password vs temporary code)
     let mut matched_method: Option<&'static str> = None;
-    if let Some(perm) = policy
-        .permanent_password
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && let Ok(verifier) = derive_password_verifier(perm, &salt)
-    {
-        let expected_proof = compute_auth_proof(&verifier, &challenge, &session.transcript_hash);
+    if let Some(fixed) = policy.permanent_password {
+        let expected_proof =
+            compute_auth_proof(&fixed.verifier, &challenge, &session.transcript_hash);
         if constant_time_eq_32(&proof, &expected_proof) {
             matched_method = Some("permanent_password");
         }
@@ -6211,6 +6286,34 @@ mod auth_tests {
             );
         }
 
+        // The stored verifier accepts the fixed password, and a temporary code still works
+        // next to it with the same salt. Anything else is refused.
+        let fixed = FixedPassword::new(" Long-Pass 1 ").expect("fixed password");
+        for (given, expected) in [
+            ("Long-Pass 1", Some("permanent_password")),
+            ("abc123", Some("access_code")),
+            ("long-pass 1", None),
+        ] {
+            let (mut host, mut client) = make_loopback_peer_pair().await;
+            let fixed = fixed.clone();
+            let host_task = tokio::spawn(async move {
+                let policy = HostAuthPolicy {
+                    allow_incoming_control: true,
+                    allow_same_account_direct: true,
+                    same_account_only: false,
+                    host_group_hash: Some(gh),
+                    expected_codes: &["abc123"],
+                    permanent_password: Some(&fixed),
+                    require_2fa: false,
+                    totp_secret: None,
+                };
+                authenticate_host_session(&mut host, &policy, vec![]).await
+            });
+            let client_res = authenticate_client_session(&mut client, Some(given), None).await;
+            assert_eq!(client_res.is_ok(), expected.is_some(), "{given}");
+            assert_eq!(host_task.await.expect("join").ok(), expected, "{given}");
+        }
+
         // Case 2: Console Zero-Trust Lock ON (same_account_only = true, allow_same_account_direct = true)
         // Other-account peer MUST be rejected even with valid temporary code!
         {
@@ -6265,6 +6368,22 @@ mod auth_tests {
             );
             assert!(host_task.await.expect("join").is_err());
         }
+    }
+
+    #[test]
+    fn clear_text_fixed_password_file_is_replaced_by_a_verifier() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let legacy = dir.path().join("unattended_password");
+        fs::write(&legacy, "Hunter2 Hunter2\n").expect("legacy file");
+        let first = FixedPassword::load(dir.path()).expect("load").expect("set");
+        assert!(!legacy.exists());
+        for entry in fs::read_dir(dir.path()).expect("dir") {
+            let raw = fs::read(entry.expect("entry").path()).expect("read");
+            assert!(!raw.windows(7).any(|w| w == b"Hunter2"));
+        }
+        assert!(FixedPassword::load(dir.path()).expect("load") == Some(first));
+        FixedPassword::save(dir.path(), None).expect("clear");
+        assert!(FixedPassword::load(dir.path()).expect("load").is_none());
     }
 
     #[test]

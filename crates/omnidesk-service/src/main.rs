@@ -8,7 +8,7 @@ use omnidesk_net::{
 };
 use omnidesk_proto::{ConnectionMode, SessionMessage};
 use omnidesk_service::host_runtime::{
-    HostDaemonConfig, bridge_tcp_over_session, resolve_console_node, run_host_daemon,
+    HostDaemonConfig, bridge_tcp_over_session, now_unix, resolve_console_node, run_host_daemon,
 };
 use omnidesk_service::{
     ServiceSupervisor, generate_macos_launch_agent, generate_macos_launch_daemon,
@@ -175,7 +175,7 @@ fn set_lan_firewall_rule(exe: &str, add: bool) {
 }
 
 async fn run_pair(cli: &Cli) -> Result<(), String> {
-    let (_sk, vk, device_id) = load_or_generate_device_identity(&cli.data_dir)?;
+    let (sk, vk, device_id) = load_or_generate_device_identity(&cli.data_dir)?;
     let pubkey_hex = hex::encode(vk.as_bytes());
     let hostname = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
@@ -188,6 +188,7 @@ async fn run_pair(cli: &Cli) -> Result<(), String> {
             &hostname,
             std::env::consts::OS,
             std::env::consts::ARCH,
+            &omnidesk_crypto::sign_device_token(&sk, now_unix()),
         )
         .await?;
     println!("============================================================");

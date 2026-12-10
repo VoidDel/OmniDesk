@@ -10,6 +10,7 @@ pub mod port_map;
 pub mod punch;
 pub mod quic_transport;
 pub mod scheduler;
+pub mod secret_store;
 pub mod timer_resolution;
 
 use omnidesk_proto::ConnectionMode;
@@ -32,8 +33,8 @@ pub use netmap::{
 pub use p2p_session::{
     AUTO_RACE_BUDGET, CLIENT_USER_AGENT, ConsoleAuthSession, ConsoleNetClient, DEFAULT_CONSOLE_URL,
     DIRECT_E2EE_MAGIC, DirectUpgradeConfig, DiscoveredSignalNode, EncryptedUdpPeerSession,
-    HostAuthPolicy, LAN_DIRECT_PORT, LanDirectListener, LocalWsUdpBridge, P2pNetworkOptions,
-    P2pTransportPath, SessionLinkSummary, accept_incoming_p2p_session,
+    FixedPassword, HostAuthPolicy, LAN_DIRECT_PORT, LanDirectListener, LocalWsUdpBridge,
+    P2pNetworkOptions, P2pTransportPath, SessionLinkSummary, accept_incoming_p2p_session,
     accept_incoming_p2p_session_multi_node, accept_incoming_p2p_session_multi_node_with_options,
     accept_incoming_p2p_session_with_keepalive, accept_incoming_p2p_session_with_relay,
     authenticate_client_session, authenticate_host_session, bind_tuned_udp_socket,

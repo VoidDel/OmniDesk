@@ -119,6 +119,75 @@ pub fn verify_register_pop(
     Ok(vk)
 }
 
+const DEVICE_TOKEN_PREFIX: &str = "odv1";
+
+fn device_token_transcript(device_id: &str, pubkey: &[u8; 32], issued_at_unix: i64) -> Vec<u8> {
+    let mut msg = b"OMNIDESK_DEVICE_TOKEN_V1:".to_vec();
+    msg.extend_from_slice(device_id.as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(pubkey);
+    msg.extend_from_slice(&issued_at_unix.to_be_bytes());
+    msg
+}
+
+/// Issues the short-lived bearer token a device uses on the Console in place of its owner's
+/// login. It proves possession of the device key and is accepted for `MAX_POP_SKEW_SECS`.
+pub fn sign_device_token(identity_sk: &SigningKey, issued_at_unix: i64) -> String {
+    let pubkey = identity_sk.verifying_key().to_bytes();
+    let device_id = derive_device_id(&pubkey);
+    let sig = identity_sk.sign(&device_token_transcript(
+        &device_id,
+        &pubkey,
+        issued_at_unix,
+    ));
+    format!(
+        "{DEVICE_TOKEN_PREFIX}.{device_id}.{issued_at_unix}.{}",
+        hex::encode(sig.to_bytes())
+    )
+}
+
+/// The device ID a token claims, or `None` if it is not a device token. Not verified.
+pub fn device_token_subject(token: &str) -> Option<&str> {
+    token
+        .strip_prefix(DEVICE_TOKEN_PREFIX)?
+        .strip_prefix('.')?
+        .split('.')
+        .next()
+}
+
+/// Verifies a device token against the public key registered for that device.
+pub fn verify_device_token(
+    token: &str,
+    pubkey: &[u8; 32],
+    now_unix: i64,
+) -> Result<(), CryptoError> {
+    let mut parts = token.split('.');
+    let (Some(DEVICE_TOKEN_PREFIX), Some(device_id), Some(issued), Some(sig), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return Err(CryptoError::BadSignature);
+    };
+    if derive_device_id(pubkey) != device_id {
+        return Err(CryptoError::DeviceIdMismatch);
+    }
+    let issued_at_unix: i64 = issued.parse().map_err(|_| CryptoError::BadSignature)?;
+    if now_unix.saturating_sub(issued_at_unix).saturating_abs() > MAX_POP_SKEW_SECS {
+        return Err(CryptoError::BadSignature);
+    }
+    let vk = VerifyingKey::from_bytes(pubkey).map_err(|_| CryptoError::BadSignature)?;
+    let sig = hex::decode(sig).map_err(|_| CryptoError::BadSignature)?;
+    let sig = Signature::from_slice(&sig).map_err(|_| CryptoError::BadSignature)?;
+    vk.verify(
+        &device_token_transcript(device_id, pubkey, issued_at_unix),
+        &sig,
+    )
+    .map_err(|_| CryptoError::BadSignature)
+}
+
 fn connect_intent_transcript(
     session_id: Uuid,
     from_device_id: &str,
@@ -851,6 +920,26 @@ pub fn verify_relay_ticket(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_token_is_bound_to_key_device_and_time() {
+        let (sk, vk) = generate_identity_keypair();
+        let (_, other) = generate_identity_keypair();
+        let now = 1_800_000_000;
+        let token = sign_device_token(&sk, now);
+        let pk = vk.to_bytes();
+        assert_eq!(
+            device_token_subject(&token),
+            Some(derive_device_id(&pk).as_str())
+        );
+        assert!(verify_device_token(&token, &pk, now + 60).is_ok());
+        assert!(verify_device_token(&token, &pk, now + MAX_POP_SKEW_SECS + 1).is_err());
+        assert!(verify_device_token(&token, &pk, now - MAX_POP_SKEW_SECS - 1).is_err());
+        assert!(verify_device_token(&token, &other.to_bytes(), now).is_err());
+        let moved = token.replace(&now.to_string(), &(now + 100).to_string());
+        assert!(verify_device_token(&moved, &pk, now + 100).is_err());
+        assert!(device_token_subject("eyJhbGciOi.abc").is_none());
+    }
 
     #[test]
     fn full_mutually_authenticated_e2ee_handshake_aead_and_replay_protection() {

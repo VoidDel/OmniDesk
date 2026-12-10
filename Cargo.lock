@@ -5051,8 +5051,6 @@ dependencies = [
  "tokio",
  "toml 0.8.2",
  "tracing",
- "tracing-appender",
- "tracing-subscriber",
  "uuid",
  "wgpu",
  "windows 0.61.3",
@@ -5235,6 +5233,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tracing",
+ "tracing-appender",
  "tracing-subscriber",
 ]
 

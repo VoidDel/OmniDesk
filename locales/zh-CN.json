@@ -730,6 +730,8 @@
       "deviceId": "设备 ID",
       "platform": "操作系统",
       "license": "许可证",
+      "logs": "日志文件",
+      "openLogs": "打开文件夹",
       "family": "Omni 系列成员，与 OmniZip、Omni Download 共享同一设计语言。",
       "platforms": {
         "win": "Windows",

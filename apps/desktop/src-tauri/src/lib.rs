@@ -1019,6 +1019,10 @@ fn desktop_data_dir() -> std::path::PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("omnidesk-desktop"))
 }
 
+fn logs_dir() -> std::path::PathBuf {
+    desktop_data_dir().join("logs")
+}
+
 fn local_storage_passphrase(data_dir: &Path) -> String {
     if let Ok((sk, _, _)) = load_or_generate_device_identity(data_dir) {
         let mut s = String::with_capacity(64);
@@ -1603,8 +1607,7 @@ fn save_account_session(
 }
 
 fn settings_file_path() -> Option<std::path::PathBuf> {
-    directories::ProjectDirs::from("com", "omnidesk", "OmniDesk")
-        .map(|d| d.data_local_dir().join("settings.json"))
+    Some(desktop_data_dir().join("settings.json"))
 }
 
 #[tauri::command]
@@ -1824,9 +1827,7 @@ async fn establish_remote_session_internal(
         .filter(|u| !u.trim().is_empty())
         .unwrap_or_else(|| state.settings.read().network.console_url.clone());
 
-    let data_dir = directories::ProjectDirs::from("com", "omnidesk", "OmniDesk")
-        .map(|d| d.data_local_dir().to_path_buf())
-        .unwrap_or_else(|| std::env::temp_dir().join("omnidesk-desktop"));
+    let data_dir = desktop_data_dir();
     let (sk, _, _) = load_or_generate_device_identity(&data_dir)?;
 
     // LAN first: a target found by LAN discovery is reached straight over the LAN, with no
@@ -7855,6 +7856,16 @@ fn extract_auth_callback_params(request_line: &str) -> Option<(String, String)> 
 }
 
 #[tauri::command]
+async fn open_logs_dir(app: AppHandle) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt as _;
+    let dir = logs_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    app.opener()
+        .open_path(dir.to_string_lossy(), None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt as _;
     let clean = url.trim();
@@ -8140,6 +8151,7 @@ fn setup_tray_icon(app: &AppHandle) -> tauri::Result<()> {
 }
 
 pub fn run() {
+    omnidesk_service::logging::init(&logs_dir(), "omnidesk");
     omnidesk_net::enable_high_resolution_timer();
     // Probing the GPU runs trial encodes; have the answer ready before the first session.
     std::thread::spawn(omnidesk_media::probe_hardware_acceleration_cached);
@@ -8239,6 +8251,7 @@ pub fn run() {
             save_account_session,
             begin_browser_auth,
             open_external_url,
+            open_logs_dir,
             open_remote_session,
             open_session_window,
             set_window_fullscreen,
