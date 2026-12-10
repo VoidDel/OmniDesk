@@ -14,9 +14,10 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-    D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
-    ID3D11Texture2D,
+    D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0, D3D11_DECODER_PROFILE_H264_VLD_NOFGT,
+    D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D, ID3D11VideoDevice,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::{
@@ -30,7 +31,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateDXGIDeviceManager,
     MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
     MFMediaType_Video, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_DECODER,
-    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
+    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
     MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN,
     MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
@@ -74,62 +75,90 @@ pub struct WindowsMftCapabilities {
     pub vp9_hw_decoder: bool,
 }
 
-fn has_hw_mft(category: GUID, subtype: GUID, is_encoder: bool) -> bool {
+/// Lists the Media Foundation transforms for `subtype` that match `flags`, preferred first.
+unsafe fn enum_mfts(
+    category: GUID,
+    subtype: GUID,
+    is_encoder: bool,
+    flags: MFT_ENUM_FLAG,
+) -> Result<Vec<IMFActivate>, String> {
     let type_info = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
         guidSubtype: subtype,
     };
-    let enc_flags = MFT_ENUM_FLAG_HARDWARE
-        | MFT_ENUM_FLAG_SYNCMFT
-        | MFT_ENUM_FLAG_ASYNCMFT
-        | MFT_ENUM_FLAG_SORTANDFILTER;
-    let dec_flags = MFT_ENUM_FLAG_HARDWARE
-        | MFT_ENUM_FLAG_SYNCMFT
-        | MFT_ENUM_FLAG_ASYNCMFT
-        | MFT_ENUM_FLAG_SORTANDFILTER;
+    let (input, output) = if is_encoder {
+        (None, Some(&raw const type_info))
+    } else {
+        (Some(&raw const type_info), None)
+    };
     let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
     let mut count: u32 = 0;
-
-    let res = unsafe {
-        if is_encoder {
-            MFTEnumEx(
-                category,
-                enc_flags,
-                None,
-                Some(&type_info),
-                &mut activates,
-                &mut count,
-            )
-        } else {
-            MFTEnumEx(
-                category,
-                dec_flags,
-                Some(&type_info),
-                None,
-                &mut activates,
-                &mut count,
-            )
-        }
-    };
-
-    if res.is_err() {
-        return false;
+    unsafe {
+        MFTEnumEx(
+            category,
+            flags | MFT_ENUM_FLAG_SORTANDFILTER,
+            input,
+            output,
+            &mut activates,
+            &mut count,
+        )
     }
-
-    if !activates.is_null() {
-        unsafe {
-            let slice = std::slice::from_raw_parts_mut(activates, count as usize);
-            for slot in slice {
-                let _ = slot.take();
-            }
-            CoTaskMemFree(Some(activates.cast()));
-        }
+    .map_err(|e| format!("MFTEnumEx failed: {e}"))?;
+    if activates.is_null() {
+        return Ok(Vec::new());
     }
-
-    count > 0
+    // SAFETY: on success `activates` points to `count` entries owned by the caller; each is
+    // taken exactly once before the array itself is freed.
+    unsafe {
+        let found = std::slice::from_raw_parts_mut(activates, count as usize)
+            .iter_mut()
+            .filter_map(Option::take)
+            .collect();
+        CoTaskMemFree(Some(activates.cast()));
+        Ok(found)
+    }
 }
 
-/// Probes available Windows Media Foundation hardware encoders and decoders.
+/// Frames a trial encode may take before the encoder counts as not working: some drivers answer
+/// the first frame or two with "no output yet".
+const TRIAL_FRAMES: usize = 5;
+
+/// Whether the GPU really encodes `codec`: a registered encoder may be a software one, or a
+/// hardware one whose driver refuses to run, so this encodes a frame on hardware to find out.
+fn hardware_encoder_works(codec: CodecFormat) -> bool {
+    const W: u32 = 1280;
+    const H: u32 = 720;
+    let enc = match MftHardwareEncoder::try_new_internal(codec, W, H, 1_000, 30, None, true) {
+        Ok(enc) => enc,
+        Err(e) => {
+            tracing::debug!(?codec, error = %e, "No hardware encoder");
+            return false;
+        }
+    };
+    let gray = vec![128u8; (W * H * 4) as usize];
+    let mut last_err = String::new();
+    for _ in 0..TRIAL_FRAMES {
+        match enc.encode_bgrx(&gray, W, H, true) {
+            Ok((bitstream, _)) if !bitstream.is_empty() => return true,
+            Ok(_) => "empty output".clone_into(&mut last_err),
+            Err(e) => last_err = e,
+        }
+    }
+    tracing::warn!(?codec, error = %last_err, "Hardware encoder is present but its trial encode failed");
+    false
+}
+
+/// Whether the GPU driver decodes `profile` into the NV12 surfaces the decoder path uses.
+fn gpu_decodes(device: &ID3D11Device, profile: &GUID) -> bool {
+    let Ok(video) = device.cast::<ID3D11VideoDevice>() else {
+        return false;
+    };
+    // SAFETY: a plain capability query on a live device.
+    unsafe { video.CheckVideoDecoderFormat(profile, DXGI_FORMAT_NV12) }.is_ok_and(|ok| ok.as_bool())
+}
+
+/// Probes which codecs the GPU encodes and decodes. Software transforms, which Windows registers
+/// next to the hardware ones, do not count. VP9 has no hardware path in this crate.
 /// Never fails — returns all-false on headless/Server Core environments without MF.
 pub fn probe_windows_mft_codecs() -> WindowsMftCapabilities {
     let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
@@ -137,16 +166,24 @@ pub fn probe_windows_mft_codecs() -> WindowsMftCapabilities {
 
     let mf_ok = unsafe { MFStartup(MF_VERSION, 0) }.is_ok();
     let caps = if mf_ok {
-        let c = WindowsMftCapabilities {
-            h265_hw_encoder: has_hw_mft(MFT_CATEGORY_VIDEO_ENCODER, MFVideoFormat_HEVC, true),
-            h265_hw_decoder: has_hw_mft(MFT_CATEGORY_VIDEO_DECODER, MFVideoFormat_HEVC, false),
-            h264_hw_encoder: has_hw_mft(MFT_CATEGORY_VIDEO_ENCODER, MFVideoFormat_H264, true),
-            h264_hw_decoder: has_hw_mft(MFT_CATEGORY_VIDEO_DECODER, MFVideoFormat_H264, false),
-            av1_hw_encoder: has_hw_mft(MFT_CATEGORY_VIDEO_ENCODER, MFVideoFormat_AV1, true),
-            av1_hw_decoder: has_hw_mft(MFT_CATEGORY_VIDEO_DECODER, MFVideoFormat_AV1, false),
-            vp9_hw_encoder: has_hw_mft(MFT_CATEGORY_VIDEO_ENCODER, MFVideoFormat_VP90, true),
-            vp9_hw_decoder: has_hw_mft(MFT_CATEGORY_VIDEO_DECODER, MFVideoFormat_VP90, false),
+        let device = unsafe { create_decoder_d3d11_manager() }.map(|(device, _, _)| device);
+        let decodes = |subtype: GUID, profile: &GUID| {
+            let any = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT;
+            device.as_ref().is_some_and(|d| gpu_decodes(d, profile))
+                && unsafe { enum_mfts(MFT_CATEGORY_VIDEO_DECODER, subtype, false, any) }
+                    .is_ok_and(|found| !found.is_empty())
         };
+        let c = WindowsMftCapabilities {
+            h265_hw_encoder: hardware_encoder_works(CodecFormat::H265),
+            h265_hw_decoder: decodes(MFVideoFormat_HEVC, &D3D11_DECODER_PROFILE_HEVC_VLD_MAIN),
+            h264_hw_encoder: hardware_encoder_works(CodecFormat::H264),
+            h264_hw_decoder: decodes(MFVideoFormat_H264, &D3D11_DECODER_PROFILE_H264_VLD_NOFGT),
+            av1_hw_encoder: hardware_encoder_works(CodecFormat::Av1),
+            av1_hw_decoder: decodes(MFVideoFormat_AV1, &D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0),
+            vp9_hw_encoder: false,
+            vp9_hw_decoder: false,
+        };
+        drop(device);
         let _ = unsafe { MFShutdown() };
         c
     } else {
@@ -180,6 +217,8 @@ struct ActivatedMft {
     activate: IMFActivate,
     mft: IMFTransform,
     event_gen: Option<IMFMediaEventGenerator>,
+    /// Runs on the GPU rather than being a software transform.
+    hardware: bool,
 }
 
 impl ActivatedMft {
@@ -632,38 +671,25 @@ unsafe fn activate_and_configure_hw_encoder(
     fps: u32,
     dxgi_mgr: Option<&IMFDXGIDeviceManager>,
     adapter_luid: Option<i64>,
+    hardware_only: bool,
 ) -> Result<ActivatedMft, String> {
     let eff_fps = fps.clamp(15, 144);
-    let type_info = MFT_REGISTER_TYPE_INFO {
-        guidMajorType: MFMediaType_Video,
-        guidSubtype: subtype,
-    };
-    let enc_flags = MFT_ENUM_FLAG_HARDWARE
-        | MFT_ENUM_FLAG_SYNCMFT
-        | MFT_ENUM_FLAG_ASYNCMFT
-        | MFT_ENUM_FLAG_SORTANDFILTER;
-    let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
-    let mut count: u32 = 0;
-
-    if let Err(e) = unsafe {
-        MFTEnumEx(
-            MFT_CATEGORY_VIDEO_ENCODER,
-            enc_flags,
-            None,
-            Some(&type_info),
-            &mut activates,
-            &mut count,
-        )
-    } {
-        return Err(format!("MFTEnumEx encoder failed: {e}"));
+    // Hardware first; a software transform only where the caller accepts one.
+    let list = |flags| unsafe { enum_mfts(MFT_CATEGORY_VIDEO_ENCODER, subtype, true, flags) };
+    let mut candidates: Vec<(IMFActivate, bool)> = list(MFT_ENUM_FLAG_HARDWARE)?
+        .into_iter()
+        .map(|act| (act, true))
+        .collect();
+    if !hardware_only {
+        let software = list(MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT)?;
+        candidates.extend(software.into_iter().map(|act| (act, false)));
     }
-    if count == 0 || activates.is_null() {
-        return Err("no matching hardware encoder MFT found".to_owned());
+    if candidates.is_empty() {
+        return Err("no matching encoder MFT found".to_owned());
     }
 
-    let slice = unsafe { std::slice::from_raw_parts_mut(activates, count as usize) };
     let mut chosen: Option<ActivatedMft> = None;
-    let mut last_err = "failed to configure any hardware encoder MFT".to_owned();
+    let mut last_err = "failed to configure any encoder MFT".to_owned();
 
     let profiles: &[Option<u32>] = match codec {
         // Prefer H.264 High (100) + CABAC -> Main (77) -> Baseline (66) for cleaner P-frame text.
@@ -675,10 +701,7 @@ unsafe fn activate_and_configure_hw_encoder(
         _ => &[None],
     };
 
-    for slot in slice.iter_mut() {
-        let Some(act) = slot.take() else {
-            continue;
-        };
+    for (act, hardware) in candidates {
         if chosen.is_some() {
             drop(act);
             continue;
@@ -847,10 +870,10 @@ unsafe fn activate_and_configure_hw_encoder(
             activate: act,
             mft,
             event_gen,
+            hardware,
         });
     }
 
-    unsafe { CoTaskMemFree(Some(activates.cast())) };
     chosen.ok_or(last_err)
 }
 
@@ -1114,6 +1137,7 @@ unsafe fn submit_mft_encoder_input(
                     current_fps,
                     dxgi_mgr,
                     adapter_luid,
+                    active.hardware,
                 )?
             });
             unsafe { prev.shutdown() };
@@ -1162,6 +1186,7 @@ pub struct MftHardwareEncoder {
     pub bitrate_kbps: u32,
     pub fps: u32,
     d3d11_device_key: usize,
+    hardware: bool,
     nv12_pool: Mutex<Vec<u8>>,
     tx: mpsc::SyncSender<MftEncCmd>,
     join: Option<std::thread::JoinHandle<()>>,
@@ -1184,7 +1209,7 @@ impl MftHardwareEncoder {
         bitrate_kbps: u32,
         fps: u32,
     ) -> Result<Self, String> {
-        Self::try_new_internal(codec, coded_w, coded_h, bitrate_kbps, fps, None)
+        Self::try_new_internal(codec, coded_w, coded_h, bitrate_kbps, fps, None, false)
     }
 
     pub fn try_new_with_d3d11(
@@ -1222,6 +1247,7 @@ impl MftHardwareEncoder {
             bitrate_kbps,
             fps,
             Some((SendD3D11Device(d3d_device), adapter_luid)),
+            false,
         )
     }
 
@@ -1233,6 +1259,11 @@ impl MftHardwareEncoder {
         self.d3d11_device_key != 0
     }
 
+    /// Whether a GPU encoder runs, rather than the software transform Windows ships for H.264.
+    pub fn is_hardware(&self) -> bool {
+        self.hardware
+    }
+
     fn try_new_internal(
         codec: CodecFormat,
         coded_w: u32,
@@ -1240,6 +1271,7 @@ impl MftHardwareEncoder {
         bitrate_kbps: u32,
         fps: u32,
         d3d_binding: Option<(SendD3D11Device, Option<i64>)>,
+        hardware_only: bool,
     ) -> Result<Self, String> {
         let init_fps = fps.clamp(15, 144);
         if coded_w < MIN_HW_MFT_DIM || coded_h < MIN_HW_MFT_DIM {
@@ -1253,7 +1285,7 @@ impl MftHardwareEncoder {
             .as_ref()
             .map_or(0, |(dev, _)| dev.0.as_raw() as usize);
         let (tx, rx) = mpsc::sync_channel::<MftEncCmd>(2);
-        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<bool, String>>(1);
 
         let join = std::thread::Builder::new()
             .name("omnidesk-mft-hw-enc".to_owned())
@@ -1318,12 +1350,13 @@ impl MftHardwareEncoder {
                         init_fps,
                         dxgi_mgr_ref,
                         adapter_luid,
+                        hardware_only,
                     )
                 };
 
                 let mut active = match setup {
                     Ok(a) => {
-                        let _ = init_tx.send(Ok(()));
+                        let _ = init_tx.send(Ok(a.hardware));
                         a
                     }
                     Err(err) => {
@@ -1459,13 +1492,14 @@ impl MftHardwareEncoder {
             .map_err(|e| format!("spawn MFT encoder thread: {e}"))?;
 
         match init_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
+            Ok(Ok(hardware)) => Ok(Self {
                 codec,
                 coded_w,
                 coded_h,
                 bitrate_kbps,
                 fps: init_fps,
                 d3d11_device_key,
+                hardware,
                 nv12_pool: Mutex::new(Vec::new()),
                 tx,
                 join: Some(join),
@@ -1841,6 +1875,7 @@ unsafe fn activate_and_configure_hw_decoder(
             activate: act,
             mft,
             event_gen,
+            hardware: dxgi_mgr.is_some() && d3d11_aware,
         });
     }
 

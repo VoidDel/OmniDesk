@@ -156,7 +156,7 @@ function sameRemoteCursor(prev: RemoteCursorSnapshot | null, next: RemoteCursorS
 }
 
 // Best first, as the backend ranks them; the session narrows this to codecs with hardware on
-// both sides (TileLZ4 always stays).
+// both sides (H.264 and TileLZ4 always stay).
 const ALL_CODECS: CodecFormat[] = ['h265', 'av1', 'h264', 'vp9', 'tilelz4'];
 const CODEC_LABELS: Record<CodecFormat, string> = {
   h265: 'H.265 / HEVC',
@@ -225,6 +225,7 @@ export function SessionView({
   const [chosenOs, setChosenOs] = useState<string | null>(null);
   const [codec, setCodec] = useState<CodecFormat>('h264');
   const [codecOptions, setCodecOptions] = useState<CodecFormat[]>(ALL_CODECS);
+  const [h264Software, setH264Software] = useState(false);
   const [chroma, setChroma] = useState<ChromaSubsampling>('yuv420');
   const [audioMuted, setAudioMuted] = useState(false);
   const [kbMode, setKbMode] = useState<KeyboardMode>('auto');
@@ -327,7 +328,7 @@ export function SessionView({
     };
   }, [sessionId]);
 
-  // Codecs with hardware on both sides (plus TileLZ4), and the one in use. Polled because the
+  // Codecs with hardware on both sides (plus H.264 and TileLZ4), and the one in use. Polled because the
   // host reports its encoders after connecting and the session may fall back on its own.
   useEffect(() => {
     let active = true;
@@ -342,6 +343,7 @@ export function SessionView({
               : next.options,
           );
           if (next.current) setCodec(next.current);
+          setH264Software(next.h264_software);
         })
         .catch(() => {});
     };
@@ -1463,7 +1465,12 @@ export function SessionView({
                     applyMedia(v, chroma, kbMode);
                     flashNotice(t('session.notice.codecSet', { codec: v.toUpperCase() }));
                   }}
-                  options={codecOptions.map((c): [CodecFormat, string] => [c, CODEC_LABELS[c]])}
+                  options={codecOptions.map((c): [CodecFormat, string] => [
+                    c,
+                    c === 'h264' && h264Software
+                      ? t('session.codecSoftware', { codec: CODEC_LABELS[c] })
+                      : CODEC_LABELS[c],
+                  ])}
                 />
               </MenuSection>
             )}

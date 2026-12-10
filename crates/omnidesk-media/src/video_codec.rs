@@ -217,10 +217,6 @@ impl DecodedVideoOutput {
 
 /// Reports real local codec support (all 4 bitstream codecs + TileLz4 are compiled in).
 pub fn probe_local_codec_support() -> PeerCodecSupport {
-    #[cfg(target_os = "windows")]
-    {
-        let _hw = crate::win_mft::probe_windows_mft_codecs();
-    }
     PeerCodecSupport {
         h265: true,
         av1: true,
@@ -933,7 +929,7 @@ impl UnifiedVideoEncoder {
     pub fn is_hardware_active(&self) -> bool {
         #[cfg(target_os = "windows")]
         {
-            matches!(self.inner, Some(ActiveEncoder::MftHw(_)))
+            matches!(&self.inner, Some(ActiveEncoder::MftHw(hw)) if hw.is_hardware())
         }
         #[cfg(target_os = "macos")]
         {

@@ -291,6 +291,7 @@
     "displayItem": "顯示器 {{index}}（{{w}}×{{h}}）",
     "codec": "視訊編碼",
     "codecLossless": "無損（區域網路）",
+    "codecSoftware": "{{codec}}（軟體編碼）",
     "quality": "畫質",
     "chroma420": "流暢優先",
     "chroma444": "文字清晰",

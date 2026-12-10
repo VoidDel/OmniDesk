@@ -361,7 +361,7 @@ pub struct LiveP2pGuiSession {
     pub consecutive_decode_errors: u32,
     /// After a decode failure, discard stale in-flight inter frames until a fresh keyframe arrives.
     pub awaiting_keyframe: bool,
-    /// Codec recovery ladder stage: 0 = H.264 header reset, 1 = H.265, 2 = VP9, 3 = TileLz4 (terminal).
+    /// Codec recovery ladder stage: 0 = H.264 header reset, 1 = H.265, 2 = H.264, 3 = TileLz4 (terminal).
     pub codec_fallback_stage: u8,
     /// Throttles keyframe requests so stale-frame draining never triggers a keyframe storm.
     pub keyframe_requested_at: Option<Instant>,
@@ -445,7 +445,7 @@ impl LiveP2pGuiSession {
     }
 
     /// Codecs this session may use: video codecs that the host encodes and this machine
-    /// decodes in hardware, best first, then `TileLz4`, which needs no GPU.
+    /// decodes in hardware, and H.264 in any case, best first, then `TileLz4`.
     pub fn codec_options(&self) -> Vec<CodecFormat> {
         let local = omnidesk_media::hardware_decoders(
             &omnidesk_media::probe_hardware_acceleration_cached(),
@@ -3857,7 +3857,7 @@ async fn poll_session_frame_native_inner(
                                                     live.codec_fallback_stage += 1;
                                                     target = match live.codec_fallback_stage {
                                                         1 => CodecFormat::H265,
-                                                        2 => CodecFormat::Vp9,
+                                                        2 => CodecFormat::H264,
                                                         _ => CodecFormat::TileLz4,
                                                     };
                                                 }
@@ -4635,7 +4635,7 @@ async fn configure_session_media(
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_hardware_accel_report() -> omnidesk_media::HardwareAccelReport {
     omnidesk_media::probe_hardware_acceleration_cached()
 }
@@ -4646,6 +4646,8 @@ struct SessionCodecOptions {
     options: Vec<CodecFormat>,
     /// Codec the session asked the host for.
     current: Option<CodecFormat>,
+    /// The host encodes H.264 in software.
+    h264_software: bool,
 }
 
 #[tauri::command]
@@ -4667,14 +4669,20 @@ async fn get_session_codec_options(
                 &omnidesk_media::HW_CODEC_PREFERENCE,
             ),
             current: Some(pipe.negotiated_codec),
+            h264_software: !omnidesk_media::probe_hardware_acceleration_cached().hw_encode_h264,
         },
         ActiveRemoteSession::P2p(live) => SessionCodecOptions {
             options: live.codec_options(),
             current: Some(live.requested_codec),
+            h264_software: live
+                .host_hw_encoders
+                .as_ref()
+                .is_some_and(|hw| !hw.contains(&CodecFormat::H264)),
         },
         ActiveRemoteSession::Rdp(_) => SessionCodecOptions {
             options: Vec::new(),
             current: None,
+            h264_software: false,
         },
     })
 }
@@ -8133,6 +8141,8 @@ fn setup_tray_icon(app: &AppHandle) -> tauri::Result<()> {
 
 pub fn run() {
     omnidesk_net::enable_high_resolution_timer();
+    // Probing the GPU runs trial encodes; have the answer ready before the first session.
+    std::thread::spawn(omnidesk_media::probe_hardware_acceleration_cached);
     let state = Arc::new(AppState::new());
     let initial_settings = state.settings.read().clone();
     let setup_state = Arc::clone(&state);

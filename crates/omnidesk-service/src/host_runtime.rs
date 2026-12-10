@@ -1581,14 +1581,17 @@ fn spawn_host_video_worker(
                         chroma,
                         target_bitrate_kbps,
                     } => {
-                        // Video codecs run on the GPU only: a software encoder cannot keep up
-                        // with a live desktop. Answer with the best hardware codec instead; the
-                        // viewer adopts the codec of the next keyframe.
-                        let codec = if codec == CodecFormat::TileLz4 || hw_encoders.contains(&codec) {
+                        // H.264 is the only video codec whose software encoder keeps up with a
+                        // live desktop. Answer a request for any other codec this GPU does not
+                        // encode with its best one, or H.264; the viewer adopts the codec of the
+                        // next keyframe.
+                        let codec = if matches!(codec, CodecFormat::TileLz4 | CodecFormat::H264)
+                            || hw_encoders.contains(&codec)
+                        {
                             codec
                         } else {
                             let substitute =
-                                hw_encoders.first().copied().unwrap_or(CodecFormat::TileLz4);
+                                hw_encoders.first().copied().unwrap_or(CodecFormat::H264);
                             tracing::info!(
                                 requested = ?codec,
                                 using = ?substitute,

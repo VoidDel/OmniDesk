@@ -52,7 +52,6 @@ const K_CM_BLOCK_BUFFER_ASSURE_MEMORY_NOW_FLAG: CMBlockBufferFlags = 1;
 
 const K_CM_VIDEO_CODEC_TYPE_H264: CMVideoCodecType = u32::from_be_bytes(*b"avc1");
 const K_CM_VIDEO_CODEC_TYPE_HEVC: CMVideoCodecType = u32::from_be_bytes(*b"hvc1");
-const K_CM_VIDEO_CODEC_TYPE_AV1: CMVideoCodecType = u32::from_be_bytes(*b"av01");
 const K_CV_PIXEL_FORMAT_420V: i32 = i32::from_be_bytes(*b"420v");
 
 const K_CV_PIXEL_BUFFER_LOCK_READ_ONLY: u64 = 1;
@@ -119,9 +118,6 @@ unsafe extern "C" {
         the_type: isize,
         value_ptr: *const c_void,
     ) -> CFNumberRef;
-    fn CFNumberGetValue(number: CFNumberRef, the_type: isize, value_ptr: *mut c_void) -> Boolean;
-    fn CFNumberGetTypeID() -> usize;
-    fn CFGetTypeID(cf: CFTypeRef) -> usize;
     fn CFArrayGetCount(the_array: CFArrayRef) -> isize;
     fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: isize) -> *const c_void;
 }
@@ -242,7 +238,6 @@ unsafe extern "C" {
     static kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: CFStringRef;
     static kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: CFStringRef;
     static kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: CFStringRef;
-    static kVTVideoEncoderList_CodecType: CFStringRef;
     static kVTCompressionPropertyKey_RealTime: CFStringRef;
     static kVTCompressionPropertyKey_AverageBitRate: CFStringRef;
     static kVTCompressionPropertyKey_ExpectedFrameRate: CFStringRef;
@@ -253,10 +248,6 @@ unsafe extern "C" {
     static kVTProfileLevel_HEVC_Main_AutoLevel: CFStringRef;
     static kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef;
 
-    fn VTCopyVideoEncoderList(
-        options: CFDictionaryRef,
-        list_of_video_encoders_out: *mut CFArrayRef,
-    ) -> OSStatus;
     fn VTSessionSetProperty(
         session: *mut c_void,
         property_key: CFStringRef,
@@ -394,10 +385,8 @@ fn cm_codec_type(codec: CodecFormat) -> Result<CMVideoCodecType, String> {
 pub struct VtCapabilityReport {
     pub h264_encode: bool,
     pub h265_encode: bool,
-    pub av1_encode: bool,
     pub h264_decode: bool,
     pub h265_decode: bool,
-    pub av1_decode: bool,
     pub adapter: String,
 }
 
@@ -440,53 +429,14 @@ fn has_hw_encoder_for(codec_type: CMVideoCodecType) -> bool {
     false
 }
 
-fn list_has_encoder(codec_type: CMVideoCodecType) -> bool {
-    let mut array: CFArrayRef = ptr::null();
-    // SAFETY: Writes newly retained CFArrayRef into `array`.
-    let status = unsafe { VTCopyVideoEncoderList(ptr::null(), &raw mut array) };
-    if status != 0 || array.is_null() {
-        return false;
-    }
-    // SAFETY: `array` owns +1 retain count from VTCopyVideoEncoderList.
-    let Some(guard) = (unsafe { CfRef::from_owned(array) }) else {
-        return false;
-    };
-    // SAFETY: Reading count and elements from valid CFArrayRef.
-    unsafe {
-        let num_tid = CFNumberGetTypeID();
-        let count = CFArrayGetCount(guard.as_ptr());
-        for idx in 0..count {
-            let entry = CFArrayGetValueAtIndex(guard.as_ptr(), idx);
-            if entry.is_null() {
-                continue;
-            }
-            let val = CFDictionaryGetValue(entry, kVTVideoEncoderList_CodecType);
-            if !val.is_null() && CFGetTypeID(val) == num_tid {
-                let mut raw: i32 = 0;
-                if CFNumberGetValue(val, K_CF_NUMBER_SINT32_TYPE, (&raw mut raw).cast()) != 0
-                    && raw as u32 == codec_type
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
 pub fn probe_videotoolbox_support() -> VtCapabilityReport {
     // SAFETY: `VTIsHardwareDecodeSupported` is stateless and thread-safe.
     let h264_decode = unsafe { VTIsHardwareDecodeSupported(K_CM_VIDEO_CODEC_TYPE_H264) } != 0;
     // SAFETY: `VTIsHardwareDecodeSupported` is stateless and thread-safe.
     let h265_decode = unsafe { VTIsHardwareDecodeSupported(K_CM_VIDEO_CODEC_TYPE_HEVC) } != 0;
-    // SAFETY: `VTIsHardwareDecodeSupported` is stateless and thread-safe.
-    let av1_decode = unsafe { VTIsHardwareDecodeSupported(K_CM_VIDEO_CODEC_TYPE_AV1) } != 0;
 
-    let h264_encode = has_hw_encoder_for(K_CM_VIDEO_CODEC_TYPE_H264)
-        || list_has_encoder(K_CM_VIDEO_CODEC_TYPE_H264);
-    let h265_encode = has_hw_encoder_for(K_CM_VIDEO_CODEC_TYPE_HEVC)
-        || list_has_encoder(K_CM_VIDEO_CODEC_TYPE_HEVC);
-    let av1_encode = has_hw_encoder_for(K_CM_VIDEO_CODEC_TYPE_AV1);
+    let h264_encode = has_hw_encoder_for(K_CM_VIDEO_CODEC_TYPE_H264);
+    let h265_encode = has_hw_encoder_for(K_CM_VIDEO_CODEC_TYPE_HEVC);
 
     let arch = if std::env::consts::ARCH == "aarch64" {
         "Apple Silicon Media Engine"
@@ -500,9 +450,6 @@ pub fn probe_videotoolbox_support() -> VtCapabilityReport {
     if h264_encode || h264_decode {
         caps.push("H.264");
     }
-    if av1_decode || av1_encode {
-        caps.push("AV1");
-    }
     let adapter = if caps.is_empty() {
         format!("{arch} (VideoToolbox)")
     } else {
@@ -512,10 +459,8 @@ pub fn probe_videotoolbox_support() -> VtCapabilityReport {
     VtCapabilityReport {
         h264_encode,
         h265_encode,
-        av1_encode,
         h264_decode,
         h265_decode,
-        av1_decode,
         adapter,
     }
 }

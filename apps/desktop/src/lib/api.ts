@@ -758,10 +758,17 @@ export const api = {
     return invoke<void>('configure_session_media', { sessionId, codec, chroma, keyboardMode });
   },
 
-  /** Codecs a session may use (hardware on both sides, plus TileLZ4) and the one in use. */
+  /**
+   * Codecs a session may use (hardware on both sides, plus H.264 and TileLZ4), the one in use,
+   * and whether the host encodes H.264 in software.
+   */
   async getSessionCodecOptions(
     sessionId: string,
-  ): Promise<{ options: CodecFormat[]; current: CodecFormat | null } | null> {
+  ): Promise<{
+    options: CodecFormat[];
+    current: CodecFormat | null;
+    h264_software: boolean;
+  } | null> {
     if (!isTauri()) return null;
     return invoke('get_session_codec_options', { sessionId });
   },

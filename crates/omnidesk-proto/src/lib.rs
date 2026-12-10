@@ -687,8 +687,9 @@ pub enum SessionMessage {
         paste: bool,
     },
     /// Video codecs the host encodes in hardware, sent when its video stream starts. A viewer
-    /// offers only codecs it also decodes in hardware (plus `TileLz4`); the host answers a
-    /// request for any other codec with its own best hardware codec, or `TileLz4`.
+    /// offers those it also decodes in hardware, plus H.264 and `TileLz4`, which every host
+    /// encodes even without a GPU. The host answers a request for any other codec with its own
+    /// best hardware codec, or H.264.
     HostVideoCaps {
         hardware_encoders: Vec<CodecFormat>,
     },

@@ -291,6 +291,7 @@
     "displayItem": "Display {{index}} ({{w}}×{{h}})",
     "codec": "Video codec",
     "codecLossless": "Lossless (LAN)",
+    "codecSoftware": "{{codec}} (software encoding)",
     "quality": "Image quality",
     "chroma420": "Smooth",
     "chroma444": "Sharp text",

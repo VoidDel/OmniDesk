@@ -291,6 +291,7 @@
     "displayItem": "显示器 {{index}}（{{w}}×{{h}}）",
     "codec": "视频编码",
     "codecLossless": "无损（局域网）",
+    "codecSoftware": "{{codec}}（软件编码）",
     "quality": "画质",
     "chroma420": "流畅优先",
     "chroma444": "文字清晰",
