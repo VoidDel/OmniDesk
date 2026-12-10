@@ -14,11 +14,11 @@ pub mod scheduler;
 use omnidesk_proto::ConnectionMode;
 
 pub use daemon_ipc::{
-    DEFAULT_UNIX_IPC_SOCKET, DEFAULT_WINDOWS_IPC_ADDR, DaemonControllerInfo, DaemonIpcEnvelope,
-    DaemonIpcRequest, DaemonIpcResponse, DaemonPendingConsent, DaemonStatusSnapshot,
-    DaemonTransferInfo, FALLBACK_UNIX_IPC_SOCKET, candidate_unix_socket_paths,
-    default_ipc_token_path, load_or_generate_ipc_token, read_ipc_token, send_daemon_ipc_request,
-    verify_ipc_token,
+    DEFAULT_UNIX_IPC_SOCKET, DEFAULT_WINDOWS_IPC_ADDR, DaemonChatMessage, DaemonControllerInfo,
+    DaemonIpcEnvelope, DaemonIpcRequest, DaemonIpcResponse, DaemonPendingConsent,
+    DaemonStatusSnapshot, DaemonTransferInfo, FALLBACK_UNIX_IPC_SOCKET,
+    candidate_unix_socket_paths, default_ipc_token_path, load_or_generate_ipc_token,
+    read_ipc_token, send_daemon_ipc_request, verify_ipc_token,
 };
 pub use dual_plane::{
     BULK_UDP_MAGIC, BulkBurstPacer, BulkUdpLane, BulkUdpRouteKind, DualPlaneRoutes, RtRouteKind,
@@ -31,7 +31,7 @@ pub use netmap::{
 pub use p2p_session::{
     AUTO_RACE_BUDGET, CLIENT_USER_AGENT, ConsoleAuthSession, ConsoleNetClient, DEFAULT_CONSOLE_URL,
     DIRECT_E2EE_MAGIC, DirectUpgradeConfig, DiscoveredSignalNode, EncryptedUdpPeerSession,
-    HostAuthPolicy, LocalWsUdpBridge, P2pNetworkOptions, P2pTransportPath,
+    HostAuthPolicy, LocalWsUdpBridge, P2pNetworkOptions, P2pTransportPath, SessionLinkSummary,
     accept_incoming_p2p_session, accept_incoming_p2p_session_multi_node,
     accept_incoming_p2p_session_multi_node_with_options,
     accept_incoming_p2p_session_with_keepalive, accept_incoming_p2p_session_with_relay,

@@ -28,6 +28,9 @@ pub struct DaemonControllerInfo {
     pub rtt_ms: f64,
     pub connected_at_ms: u64,
     pub privacy_active: bool,
+    /// How the controller reaches this host (LAN / direct / relay).
+    #[serde(default)]
+    pub link: Option<crate::SessionLinkSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +47,19 @@ pub struct DaemonTransferInfo {
     pub bytes_transferred: u64,
     pub status: String,
     pub started_at_ms: u64,
+}
+
+/// One chat message of a controlled session, as shown on the host.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonChatMessage {
+    pub session_id: String,
+    /// Device ID of the author: the controller's, or this host's own for local replies.
+    pub sender: String,
+    /// `true` for messages from the controller, `false` for replies typed on this host.
+    pub incoming: bool,
+    pub text: String,
+    pub sent_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +92,9 @@ pub struct DaemonStatusSnapshot {
     pub has_permanent_password: bool,
     #[serde(default)]
     pub require_2fa: bool,
+    /// Chat with the connected controllers, oldest first.
+    #[serde(default)]
+    pub chats: Vec<DaemonChatMessage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,6 +148,11 @@ pub enum DaemonIpcRequest {
         session_id: String,
     },
     DisconnectAll,
+    /// Sends a chat message from the host's user to a connected controller.
+    SendChat {
+        session_id: String,
+        text: String,
+    },
 }
 
 fn default_true_ipc() -> bool {
@@ -149,6 +173,7 @@ pub enum DaemonIpcResponse {
     AccessCode { code: String },
     PolicyUpdated { snapshot: DaemonStatusSnapshot },
     Disconnected { count: usize },
+    ChatSent,
     Error { message: String },
 }
 

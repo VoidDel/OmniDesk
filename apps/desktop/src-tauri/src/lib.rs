@@ -728,38 +728,16 @@ pub struct SessionMonitorEntry {
     /// link is the one to report.
     #[serde(skip)]
     pub link_via: Option<String>,
+    /// `true` for a controller connected to this computer, `false` for a session this
+    /// computer opened to control another one.
+    pub incoming: bool,
 }
 
-/// How a session reaches its peer.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionLinkInfo {
-    /// `lan` (direct to a LAN / overlay address), `direct` (direct over the Internet), `relay`
-    /// (through the relay server), `rdp` (direct TCP to an RDP server) or `loopback`.
-    pub kind: String,
-    /// `QUIC`, `UDP`, `TCP`, or `QUIC/TCP` (QUIC carried over the relay's WebSocket).
-    pub transport: String,
-    /// The peer's address on direct paths, the relay server's on relayed ones.
-    pub endpoint: Option<String>,
-}
+/// How a session reaches its peer; shared with the host daemon's controller list.
+pub use omnidesk_net::SessionLinkSummary as SessionLinkInfo;
 
 fn p2p_link_info(p2p: &EncryptedUdpPeerSession) -> SessionLinkInfo {
-    let (kind, endpoint) = match &p2p.path {
-        P2pTransportPath::DirectUdp(addr) if p2p.is_lan_path() => ("lan", *addr),
-        P2pTransportPath::DirectUdp(addr) => ("direct", *addr),
-        P2pTransportPath::BlindRelay { relay_addr, .. } => ("relay", *relay_addr),
-    };
-    let transport = match (p2p.is_quic(), p2p.is_ws_bridged()) {
-        (true, true) => "QUIC/TCP",
-        (false, true) => "TCP",
-        (true, false) => "QUIC",
-        (false, false) => "UDP",
-    };
-    SessionLinkInfo {
-        kind: kind.to_owned(),
-        transport: transport.to_owned(),
-        endpoint: Some(endpoint.to_string()),
-    }
+    p2p.link_summary()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -816,6 +794,8 @@ pub struct ControlledMonitorSnapshot {
     pub pending_consent: Option<omnidesk_net::DaemonPendingConsent>,
     pub has_permanent_password: bool,
     pub require_2fa: bool,
+    /// Chat with controllers connected to this computer, oldest first.
+    pub chats: Vec<omnidesk_net::DaemonChatMessage>,
 }
 
 /// Remote PTY scrollback shared by the frame pump and the terminal view.
@@ -1725,6 +1705,7 @@ async fn establish_remote_session_internal(
                     endpoint: None,
                 }),
                 link_via: None,
+                incoming: false,
             },
         );
         return Ok(session_id);
@@ -2114,6 +2095,7 @@ async fn establish_remote_session_internal(
             privacy_active: false,
             link: Some(initial_link),
             link_via: None,
+            incoming: false,
         },
     );
     state.audit.record(
@@ -2495,6 +2477,7 @@ async fn get_controlled_monitor_snapshot(
     let mut controllers: Vec<SessionMonitorEntry> = Vec::new();
     let mut transfers: Vec<TransferMonitorEntry> = Vec::new();
     let mut pending_consent = None;
+    let mut chats = Vec::new();
     let mut has_permanent_password = false;
     let mut require_2fa = settings.security.require_2fa;
 
@@ -2503,6 +2486,7 @@ async fn get_controlled_monitor_snapshot(
     {
         daemon_connected = true;
         pending_consent = snapshot.pending_consent;
+        chats = snapshot.chats;
         has_permanent_password = snapshot.has_permanent_password;
         require_2fa = snapshot.require_2fa;
         device_id = snapshot.device_id;
@@ -2524,8 +2508,9 @@ async fn get_controlled_monitor_snapshot(
                 rtt_ms: c.rtt_ms,
                 connected_at_ms: c.connected_at_ms,
                 privacy_active: c.privacy_active,
-                link: None,
+                link: c.link,
                 link_via: None,
+                incoming: true,
             });
         }
         for tr in snapshot.transfers {
@@ -2588,7 +2573,18 @@ async fn get_controlled_monitor_snapshot(
         pending_consent,
         has_permanent_password,
         require_2fa,
+        chats,
     })
+}
+
+/// Sends a chat message typed on this (controlled) computer to a connected controller.
+#[tauri::command]
+async fn send_controlled_chat(session_id: String, text: String) -> Result<(), String> {
+    match send_daemon_ipc_request(&DaemonIpcRequest::SendChat { session_id, text }).await? {
+        DaemonIpcResponse::ChatSent => Ok(()),
+        DaemonIpcResponse::Error { message } => Err(message),
+        _ => Err("unexpected daemon response".to_owned()),
+    }
 }
 
 #[tauri::command]
@@ -6238,6 +6234,7 @@ async fn launch_rdp_session(
                     }),
                 },
                 link_via: bound_tunnel_port.and(matched_p2p_sid.clone()),
+                incoming: false,
             },
         );
         state.audit.record(
@@ -6399,38 +6396,21 @@ async fn send_session_chat(
     body: String,
 ) -> Result<Vec<ChatMessage>, String> {
     let ts = now_epoch_ms();
-    let mut remote_reply: Option<ChatMessage> = None;
     let session_arc = state.sessions.lock().get(&session_id).cloned();
     if let Some(arc) = session_arc {
         let mut guard = arc.lock().await;
-        if let ActiveRemoteSession::P2p(live) = &mut *guard
-            && live
-                .session
+        if let ActiveRemoteSession::P2p(live) = &mut *guard {
+            // Replies typed on the host arrive like any other message and are recorded by the
+            // session's receive path; there is nothing to wait for here. (Waiting 450 ms for the
+            // host's old auto-"ACK" held the session lock and froze the picture.)
+            live.session
                 .send_message(&SessionMessage::ChatMessage {
                     sender: state.device_id.clone(),
                     text: body.clone(),
                     sent_at_ms: i64::try_from(ts).unwrap_or(0),
                 })
                 .await
-                .is_ok()
-            && let Ok(SessionMessage::ChatMessage {
-                sender,
-                text,
-                sent_at_ms,
-            }) = live
-                .recv_matching(
-                    &session_id,
-                    &state.session_chats,
-                    Duration::from_millis(450),
-                    |m| matches!(m, SessionMessage::ChatMessage { .. }),
-                )
-                .await
-        {
-            remote_reply = Some(ChatMessage {
-                sender_id: sender,
-                body: text,
-                timestamp_ms: u64::try_from(sent_at_ms).unwrap_or(ts).max(now_epoch_ms()),
-            });
+                .map_err(|e| e.to_string())?;
         }
     }
     let mut chats = state.session_chats.lock();
@@ -6440,9 +6420,6 @@ async fn send_session_chat(
         body,
         timestamp_ms: ts,
     });
-    if let Some(reply) = remote_reply {
-        list.push(reply);
-    }
     Ok(list.clone())
 }
 
@@ -7075,6 +7052,44 @@ fn create_main_window(app: &AppHandle, settings: &Settings) -> tauri::Result<()>
     Ok(())
 }
 
+/// Width of the controlled-side connection card; its height follows its content.
+const CONTROLLED_CARD_W: f64 = 360.0;
+const CONTROLLED_CARD_H: f64 = 150.0;
+/// Gap between the card and the screen edges, in logical pixels.
+const CONTROLLED_CARD_MARGIN: f64 = 16.0;
+
+/// Opens the always-on-top connection card shown on this computer while it is being
+/// controlled, docked to the top-right corner of the primary screen's work area.
+fn open_controlled_card(app: &AppHandle) {
+    let Ok(win) = WebviewWindowBuilder::new(
+        app,
+        "cm-banner",
+        WebviewUrl::App("index.html?windowMode=banner".into()),
+    )
+    .title("OmniDesk 远控状态")
+    .inner_size(CONTROLLED_CARD_W, CONTROLLED_CARD_H)
+    .resizable(false)
+    .always_on_top(true)
+    .decorations(false)
+    .transparent(true)
+    .shadow(false)
+    .skip_taskbar(true)
+    .visible(false)
+    .build() else {
+        return;
+    };
+    if let Ok(Some(monitor)) = win.primary_monitor() {
+        let area = monitor.work_area();
+        let scale = monitor.scale_factor();
+        let w = (CONTROLLED_CARD_W * scale).round() as i32;
+        let margin = (CONTROLLED_CARD_MARGIN * scale).round() as i32;
+        let x = area.position.x + area.size.width as i32 - w - margin;
+        let y = area.position.y + margin;
+        let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
+    }
+    let _ = win.show();
+}
+
 /// Watches the local `omnidesk-service` daemon via IPC and enforces anti-silent control
 /// compliance (`doc/07 §3.2`): automatically displays an always-on-top `.mini` consent window
 /// when manual approval is pending and an always-on-top floating status banner whenever a
@@ -7111,19 +7126,7 @@ fn spawn_controlled_guard_watcher(app: AppHandle) {
 
             if !snapshot.controllers.is_empty() {
                 if app.get_webview_window("cm-banner").is_none() {
-                    let _ = WebviewWindowBuilder::new(
-                        &app,
-                        "cm-banner",
-                        WebviewUrl::App("index.html?windowMode=banner".into()),
-                    )
-                    .title("OmniDesk 远控状态")
-                    .inner_size(390.0, 52.0)
-                    .resizable(false)
-                    .always_on_top(true)
-                    .decorations(false)
-                    .skip_taskbar(true)
-                    .visible(true)
-                    .build();
+                    open_controlled_card(&app);
                 }
             } else if let Some(win) = app.get_webview_window("cm-banner") {
                 let _ = win.close();
@@ -7718,6 +7721,7 @@ pub fn run() {
             detach_session_wgpu,
             get_session_hud_snapshot,
             get_session_link,
+            send_controlled_chat,
             capture_session_screenshot_png,
             poll_session_frame_binary,
             configure_session_media,

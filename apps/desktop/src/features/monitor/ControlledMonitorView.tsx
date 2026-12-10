@@ -71,6 +71,13 @@ export function ControlledMonitorView({ standalone = false }: { standalone?: boo
 
   const activeControllers = snap?.controllers ?? [];
   const transfers = snap?.transfers ?? [];
+  // On sessions controlling this computer the host's "upload" is the controller uploading,
+  // i.e. this computer receiving; on sessions this computer opened it means sending.
+  const incomingSessions = new Set(
+    activeControllers.filter((c) => c.incoming).map((c) => c.sessionId),
+  );
+  const isReceiving = (tr: { sessionId: string; direction: string }) =>
+    incomingSessions.has(tr.sessionId) ? tr.direction === 'upload' : tr.direction !== 'upload';
   const activeSsh = (snap?.sshSessions ?? []).filter((s) => s.active);
   const recentEvents = (snap?.recentEvents ?? []).slice(0, 10);
   const hasActiveConnections = activeControllers.length > 0 || activeSsh.length > 0;
@@ -212,12 +219,12 @@ export function ControlledMonitorView({ standalone = false }: { standalone?: boo
             {transfers.map((tr) => (
               <ListRow
                 key={tr.transferId}
-                icon={tr.direction === 'upload' ? 'upload' : 'download'}
+                icon={isReceiving(tr) ? 'download' : 'upload'}
                 tone={tr.status === 'failed' ? 'danger' : 'ok'}
                 title={tr.fileName}
                 sub={
                   <span>
-                    {tr.direction === 'upload' ? t('monitor.transfers.upload') : t('monitor.transfers.download')} ·{' '}
+                    {isReceiving(tr) ? t('monitor.transfers.download') : t('monitor.transfers.upload')} ·{' '}
                     <span className="mono">{t('common.deviceId', { id: formatDeviceId(tr.peerDeviceId) })}</span> ·{' '}
                     {tr.bytesTotal > 0 ? formatBytes(tr.bytesTotal) : t('monitor.transfers.preparing')}
                   </span>

@@ -1,91 +1,321 @@
-import { formatDeviceId } from '@omnidesk/ui-shared';
+import { formatBytes, formatDeviceId } from '@omnidesk/ui-shared';
+import { LogicalSize } from '@tauri-apps/api/dpi';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { useEffect, useState } from 'react';
+import type { TFunction } from 'i18next';
+import { type ComponentProps, useCallback, useEffect, useRef, useState } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
 
 import { Icon } from '../../components/Icon';
-import { api, type ControlledMonitorSnapshot } from '../../lib/api';
+import { api, type ControlledMonitorSnapshot, type SessionLinkInfo } from '../../lib/api';
+
+type IconName = ComponentProps<typeof Icon>['name'];
+
+/** Window width of the card; keep in step with `CONTROLLED_CARD_W` in lib.rs. */
+const CARD_WINDOW_W = 360;
+/** Finished transfers stay on the card this long after they are first seen finished. */
+const FINISHED_TRANSFER_MS = 8000;
+
+function formatClock(startedMs: number, nowMs: number): string {
+  const sec = Math.max(0, Math.floor((nowMs - startedMs) / 1000));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  const mm = String(m).padStart(2, '0');
+  const ss = String(s).padStart(2, '0');
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+function linkTag(link: SessionLinkInfo | null | undefined, t: TFunction) {
+  if (!link) return null;
+  if (link.kind === 'relay') return { label: t('session.tb.shortRelay'), relay: true };
+  if (link.kind === 'lan') return { label: t('session.tb.shortLan'), relay: false };
+  return { label: t('session.tb.shortDirect'), relay: false };
+}
 
 /**
- * Always-on-top edge anti-silent control banner (`windowMode=banner`, `doc/07 #30`)
- * ensuring the controlled host user always sees active remote sessions with a one-click Disconnect button.
+ * Always-on-top connection card shown on this computer while it is being controlled
+ * (`windowMode=banner`, `doc/07 #30`): who is connected and how, what they may do, live file
+ * transfers, chat with the controller, and a one-click Disconnect.
  */
 export function ControlledBannerView() {
   const { t } = useTranslation();
   const [snap, setSnap] = useState<ControlledMonitorSnapshot | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+  const [chatOpen, setChatOpen] = useState(false);
+  const [draft, setDraft] = useState('');
+  const [sending, setSending] = useState(false);
+  const [chatError, setChatError] = useState<string | null>(null);
+  const [seenChatCount, setSeenChatCount] = useState(0);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const chatListRef = useRef<HTMLDivElement>(null);
+  /** transferId -> when it was first seen finished, so finished rows linger briefly. */
+  const finishedAtRef = useRef(new Map<string, number>());
+  /** Transfers already finished when the card opened: old news, never shown. */
+  const staleRef = useRef<Set<string> | null>(null);
+  /** transferId -> last (bytes, time) sample, for the transfer speed. */
+  const rateRef = useRef(new Map<string, { bytes: number; at: number; bps: number }>());
 
-  useEffect(() => {
-    const refresh = () => {
-      void api.getControlledMonitorSnapshot().then(setSnap).catch(() => {});
-    };
-    refresh();
-    const t = window.setInterval(refresh, 1500);
-    return () => window.clearInterval(t);
+  const refresh = useCallback(() => {
+    void api
+      .getControlledMonitorSnapshot()
+      .then((next) => {
+        const at = Date.now();
+        if (staleRef.current === null) {
+          staleRef.current = new Set(
+            next.transfers.filter((tr) => tr.status !== 'in_progress').map((tr) => tr.transferId),
+          );
+        }
+        for (const tr of next.transfers) {
+          const prev = rateRef.current.get(tr.transferId);
+          if (prev && at > prev.at && tr.bytesTransferred >= prev.bytes) {
+            const instant = ((tr.bytesTransferred - prev.bytes) * 1000) / (at - prev.at);
+            const bps = prev.bps > 0 ? prev.bps * 0.6 + instant * 0.4 : instant;
+            rateRef.current.set(tr.transferId, { bytes: tr.bytesTransferred, at, bps });
+          } else {
+            rateRef.current.set(tr.transferId, { bytes: tr.bytesTransferred, at, bps: 0 });
+          }
+          if (tr.status !== 'in_progress' && !finishedAtRef.current.has(tr.transferId)) {
+            finishedAtRef.current.set(tr.transferId, at);
+          }
+        }
+        setSnap(next);
+      })
+      .catch(() => {});
   }, []);
 
-  const first = snap?.controllers[0];
-  const count = snap?.controllers.length ?? 0;
+  useEffect(() => {
+    refresh();
+    const poll = window.setInterval(refresh, 1000);
+    const clock = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => {
+      window.clearInterval(poll);
+      window.clearInterval(clock);
+    };
+  }, [refresh]);
+
+  // The window is as tall as the card: grow it as transfers and chat appear.
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    let lastH = 0;
+    const ro = new ResizeObserver(() => {
+      const h = Math.ceil(el.getBoundingClientRect().height);
+      if (h > 0 && h !== lastH) {
+        lastH = h;
+        void getCurrentWindow()
+          .setSize(new LogicalSize(CARD_WINDOW_W, h))
+          .catch(() => {});
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const controllers = (snap?.controllers ?? []).filter((c) => c.incoming);
+  const first = controllers[0];
+  const sessionIds = new Set(controllers.map((c) => c.sessionId));
+  const transfers = (snap?.transfers ?? []).filter((tr) => {
+    if (!sessionIds.has(tr.sessionId)) return false;
+    if (tr.status === 'in_progress') return true;
+    // Finished before this card opened: not news.
+    if (staleRef.current?.has(tr.transferId) !== false) return false;
+    const doneAt = finishedAtRef.current.get(tr.transferId);
+    return doneAt !== undefined && now - doneAt < FINISHED_TRANSFER_MS;
+  });
+  const chats = (snap?.chats ?? []).filter((m) => first && m.sessionId === first.sessionId);
+  const incomingCount = chats.filter((m) => m.incoming).length;
+  const unread = chatOpen ? 0 : Math.max(0, incomingCount - seenChatCount);
+
+  // A new message from the controller opens the chat, so it is not missed.
+  useEffect(() => {
+    if (incomingCount > seenChatCount && !chatOpen) setChatOpen(true);
+  }, [incomingCount, seenChatCount, chatOpen]);
+  useEffect(() => {
+    if (chatOpen) setSeenChatCount(incomingCount);
+  }, [chatOpen, incomingCount]);
+  useEffect(() => {
+    const el = chatListRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [chats.length, chatOpen]);
+
+  const send = async () => {
+    const text = draft.trim();
+    if (!first || !text || sending) return;
+    setSending(true);
+    setChatError(null);
+    try {
+      await api.sendControlledChat(first.sessionId, text);
+      setDraft('');
+      refresh();
+    } catch (err) {
+      setChatError(t('banner.chatFailed', { error: String(err) }));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const tag = linkTag(first?.link, t);
+  const perms: { icon: IconName; label: string; on: boolean }[] = [
+    { icon: 'keyboard', label: t('banner.permInput'), on: !!snap?.allowRemoteInput },
+    { icon: 'clipboard', label: t('banner.permClipboard'), on: !!snap?.allowClipboardSync },
+    { icon: 'folderOpen', label: t('banner.permFiles'), on: !!snap?.allowFileTransfer },
+  ];
 
   return (
-    <div
-      data-tauri-drag-region
-      style={{
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        gap: 10,
-        height: '100vh',
-        padding: '0 14px',
-        background: 'linear-gradient(90deg, #0f172a 0%, #1e293b 100%)',
-        color: '#f8fafc',
-        fontSize: 12,
-        userSelect: 'none',
-        border: '1px solid rgba(56, 189, 248, 0.45)',
-      }}
-    >
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8, overflow: 'hidden' }} data-tauri-drag-region>
-        <span
-          style={{
-            width: 8,
-            height: 8,
-            borderRadius: '50%',
-            background: 'var(--success)',
-            boxShadow: '0 0 8px var(--success)',
-            flexShrink: 0,
-          }}
-        />
-        <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-          {first
-            ? t('banner.controlledBy', {
-                id: formatDeviceId(first.peerDeviceId),
-                more: count > 1 ? ` (+${count - 1})` : '',
-              })
-            : t('banner.idle')}
-        </span>
-      </div>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-        <button
-          type="button"
-          className="btn"
-          style={{ padding: '4px 8px', fontSize: 11 }}
-          onClick={() => void api.openConnectionManagerWindow()}
-        >
-          <Icon name="shield" />
-          <span>{t('common.details')}</span>
-        </button>
-        <button
-          type="button"
-          className="btn danger"
-          style={{ padding: '4px 10px', fontSize: 11 }}
-          onClick={() => {
-            void api.disconnectAllControlledPeers().finally(() => {
-              void getCurrentWindow().close().catch(() => {});
-            });
-          }}
-        >
-          <Icon name="x" />
-          <span>{t('common.disconnect')}</span>
-        </button>
+    <div className="cc-root" ref={rootRef}>
+      <div className="cc-card">
+        <div className="cc-head" data-tauri-drag-region>
+          <span className="cc-live" aria-hidden="true" />
+          <div className="cc-head-text" data-tauri-drag-region>
+            <strong data-tauri-drag-region>
+              {first ? t('banner.controlled') : t('banner.idle')}
+            </strong>
+            {first && (
+              <span className="cc-sub" data-tauri-drag-region>
+                <span className="mono">{formatDeviceId(first.peerDeviceId)}</span>
+                <span className="num">{formatClock(first.connectedAtMs, now)}</span>
+              </span>
+            )}
+          </div>
+          {tag && (
+            <span
+              className={`cc-link${tag.relay ? ' relay' : ''}`}
+              title={first?.link ? `${tag.label} · ${first.link.transport}` : undefined}
+            >
+              {tag.label}
+            </span>
+          )}
+        </div>
+
+        {first && (
+          <div className="cc-perms">
+            {perms.map((p) => (
+              <span key={p.icon} className={`cc-perm${p.on ? '' : ' off'}`} title={p.label}>
+                <Icon name={p.icon} />
+                {p.label}
+              </span>
+            ))}
+            {first.privacyActive && (
+              <span className="cc-perm warn">
+                <Icon name="eyeOff" />
+                {t('banner.privacy')}
+              </span>
+            )}
+            {controllers.length > 1 && (
+              <span className="cc-more">{t('banner.moreSessions', { count: controllers.length - 1 })}</span>
+            )}
+          </div>
+        )}
+
+        {transfers.length > 0 && (
+          <div className="cc-section">
+            {transfers.map((tr) => {
+              const pct =
+                tr.bytesTotal > 0 ? Math.min(100, (tr.bytesTransferred / tr.bytesTotal) * 100) : 0;
+              const bps = rateRef.current.get(tr.transferId)?.bps ?? 0;
+              const receiving = tr.direction === 'upload';
+              const state =
+                tr.status === 'in_progress'
+                  ? bps > 0
+                    ? `${formatBytes(Math.round(bps))}/s`
+                    : t('monitor.transfers.preparing')
+                  : tr.status === 'completed'
+                    ? t('monitor.transfers.completed')
+                    : tr.status === 'cancelled'
+                      ? t('banner.cancelled')
+                      : t('monitor.transfers.failed');
+              const tone =
+                tr.status === 'completed' ? ' ok' : tr.status === 'in_progress' ? '' : ' bad';
+              return (
+                <div key={tr.transferId} className={`cc-xfer${tone}`}>
+                  <Icon name={receiving ? 'download' : 'upload'} />
+                  <div className="cc-xfer-main">
+                    <div className="cc-xfer-top">
+                      <span className="cc-xfer-name" title={tr.fileName}>
+                        {tr.fileName}
+                      </span>
+                      <span className="cc-xfer-state">{state}</span>
+                    </div>
+                    <div className="cc-bar">
+                      <i style={{ width: `${tr.status === 'completed' ? 100 : pct}%` }} />
+                    </div>
+                    <div className="cc-xfer-meta">
+                      {receiving ? t('banner.receiving') : t('banner.sending')} ·{' '}
+                      <span className="num">
+                        {formatBytes(tr.bytesTransferred)} / {formatBytes(tr.bytesTotal)}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {first && chatOpen && (
+          <div className="cc-section cc-chat">
+            <div className="cc-chat-list" ref={chatListRef}>
+              {chats.length === 0 ? (
+                <div className="cc-chat-empty">{t('banner.chatEmpty')}</div>
+              ) : (
+                chats.map((m, i) => (
+                  <div key={`${m.sentAtMs}-${i}`} className={`cc-msg${m.incoming ? '' : ' mine'}`}>
+                    <span>{m.text}</span>
+                    <time>{new Date(m.sentAtMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time>
+                  </div>
+                ))
+              )}
+            </div>
+            <form
+              className="cc-chat-input"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void send();
+              }}
+            >
+              <input
+                value={draft}
+                maxLength={4000}
+                placeholder={t('banner.chatPlaceholder')}
+                onChange={(e) => setDraft(e.target.value)}
+              />
+              <button type="submit" className="btn primary sm" disabled={!draft.trim() || sending}>
+                {t('banner.send')}
+              </button>
+            </form>
+            {chatError && <div className="cc-chat-error">{chatError}</div>}
+          </div>
+        )}
+
+        <div className="cc-actions">
+          {first && (
+            <button
+              type="button"
+              className={`btn sm cc-chat-btn${chatOpen ? ' on' : ''}`}
+              onClick={() => setChatOpen((v) => !v)}
+            >
+              <Icon name="chat" />
+              <span>{t('banner.chat')}</span>
+              {unread > 0 && <b className="cc-badge">{unread}</b>}
+            </button>
+          )}
+          <button type="button" className="btn sm" onClick={() => void api.openConnectionManagerWindow()}>
+            <Icon name="shield" />
+            <span>{t('common.details')}</span>
+          </button>
+          <button
+            type="button"
+            className="btn danger sm cc-disconnect"
+            onClick={() => {
+              void api.disconnectAllControlledPeers().finally(() => {
+                void getCurrentWindow().close().catch(() => {});
+              });
+            }}
+          >
+            <Icon name="power" />
+            <span>{t('common.disconnect')}</span>
+          </button>
+        </div>
       </div>
     </div>
   );

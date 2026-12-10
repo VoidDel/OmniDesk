@@ -199,6 +199,8 @@ export interface SessionMonitorEntry {
   peerDeviceId: string;
   transportPath: string;
   link?: SessionLinkInfo | null;
+  /** `true` for a controller connected to this computer. */
+  incoming?: boolean;
   width: number;
   height: number;
   rttMs: number;
@@ -244,6 +246,16 @@ export interface DaemonPendingConsent {
   requestedAtMs: number;
 }
 
+/** A chat message with a controller connected to this computer. */
+export interface ControlledChatMessage {
+  sessionId: string;
+  sender: string;
+  /** `true` when the controller wrote it, `false` for replies typed on this computer. */
+  incoming: boolean;
+  text: string;
+  sentAtMs: number;
+}
+
 export interface ControlledMonitorSnapshot {
   daemonConnected: boolean;
   deviceId: string;
@@ -260,6 +272,7 @@ export interface ControlledMonitorSnapshot {
   pendingConsent?: DaemonPendingConsent | null;
   hasPermanentPassword?: boolean;
   require2fa?: boolean;
+  chats?: ControlledChatMessage[];
 }
 
 export interface BootstrapPayload {
@@ -549,6 +562,11 @@ export const api = {
   async disconnectControlledPeer(sessionId: string): Promise<boolean> {
     if (!isTauri()) return false;
     return invoke<boolean>('disconnect_controlled_peer', { sessionId });
+  },
+
+  async sendControlledChat(sessionId: string, text: string): Promise<void> {
+    if (!isTauri()) return;
+    return invoke<void>('send_controlled_chat', { sessionId, text });
   },
 
   async disconnectAllControlledPeers(): Promise<number> {

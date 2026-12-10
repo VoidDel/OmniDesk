@@ -1639,6 +1639,19 @@ impl ConsoleNetClient {
     }
 }
 
+/// How a session reaches its peer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionLinkSummary {
+    /// `lan` (direct to a LAN / overlay address), `direct` (direct over the Internet), `relay`
+    /// (through the relay server); the desktop app adds `rdp` and `loopback`.
+    pub kind: String,
+    /// `QUIC`, `UDP`, `TCP`, or `QUIC/TCP` (QUIC carried over the relay's WebSocket).
+    pub transport: String,
+    /// The peer's address on direct paths, the relay server's on relayed ones.
+    pub endpoint: Option<String>,
+}
+
 /// Active transport path for an established E2EE UDP peer session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum P2pTransportPath {
@@ -2416,6 +2429,26 @@ impl EncryptedUdpPeerSession {
     /// Returns `true` if this session is tunneled through a local UDP <-> WebSocket `/ws/session` bridge.
     pub fn is_ws_bridged(&self) -> bool {
         self._ws_bridge.is_some()
+    }
+
+    /// How this session currently reaches its peer, for status displays on both ends.
+    pub fn link_summary(&self) -> SessionLinkSummary {
+        let (kind, endpoint) = match &self.path {
+            P2pTransportPath::DirectUdp(addr) if self.is_lan_path() => ("lan", *addr),
+            P2pTransportPath::DirectUdp(addr) => ("direct", *addr),
+            P2pTransportPath::BlindRelay { relay_addr, .. } => ("relay", *relay_addr),
+        };
+        let transport = match (self.is_quic(), self.is_ws_bridged()) {
+            (true, true) => "QUIC/TCP",
+            (false, true) => "TCP",
+            (true, false) => "QUIC",
+            (false, false) => "UDP",
+        };
+        SessionLinkSummary {
+            kind: kind.to_owned(),
+            transport: transport.to_owned(),
+            endpoint: Some(endpoint.to_string()),
+        }
     }
 
     /// Direct UDP to a LAN / loopback / overlay (Tailscale, ZeroTier) peer, where bandwidth is

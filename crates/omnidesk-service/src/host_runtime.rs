@@ -17,12 +17,13 @@ use omnidesk_media::{
 #[cfg(not(unix))]
 use omnidesk_net::DEFAULT_WINDOWS_IPC_ADDR;
 use omnidesk_net::{
-    BulkBurstPacer, BulkUdpLane, ConsoleNetClient, DaemonControllerInfo, DaemonIpcEnvelope,
-    DaemonIpcRequest, DaemonIpcResponse, DaemonPendingConsent, DaemonStatusSnapshot,
-    DaemonTransferInfo, EncryptedUdpPeerSession, HostAuthPolicy, NodeScheduler, P2pTransportPath,
-    QUIC_STREAM_TAG_FILE, QuicPeerSession, authenticate_host_session, load_or_generate_access_code,
-    load_or_generate_device_identity, load_or_generate_ipc_token, local_ip_facing_peer,
-    read_quic_stream_msg, resolve_peer_bulk_addr, verify_ipc_token, write_quic_stream_msg,
+    BulkBurstPacer, BulkUdpLane, ConsoleNetClient, DaemonChatMessage, DaemonControllerInfo,
+    DaemonIpcEnvelope, DaemonIpcRequest, DaemonIpcResponse, DaemonPendingConsent,
+    DaemonStatusSnapshot, DaemonTransferInfo, EncryptedUdpPeerSession, HostAuthPolicy,
+    NodeScheduler, P2pTransportPath, QUIC_STREAM_TAG_FILE, QuicPeerSession,
+    authenticate_host_session, load_or_generate_access_code, load_or_generate_device_identity,
+    load_or_generate_ipc_token, local_ip_facing_peer, read_quic_stream_msg, resolve_peer_bulk_addr,
+    verify_ipc_token, write_quic_stream_msg,
 };
 #[cfg(unix)]
 use omnidesk_net::{DEFAULT_UNIX_IPC_SOCKET, FALLBACK_UNIX_IPC_SOCKET};
@@ -848,6 +849,11 @@ fn decode_base32_rfc4648(input: &str) -> Option<Vec<u8>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// Chat messages kept for the host's connection card.
+const MAX_HOST_CHAT_MESSAGES: usize = 200;
+/// Longest chat message accepted, in characters.
+const MAX_HOST_CHAT_CHARS: usize = 4000;
+
 struct HostRuntimeState {
     device_id: String,
     data_dir: PathBuf,
@@ -862,6 +868,11 @@ struct HostRuntimeState {
     policy: RwLock<HostRuntimePolicy>,
     controllers: RwLock<Vec<DaemonControllerInfo>>,
     transfers: RwLock<Vec<DaemonTransferInfo>>,
+    /// Chat with connected controllers, oldest first, at most `MAX_HOST_CHAT_MESSAGES`.
+    chats: RwLock<Vec<DaemonChatMessage>>,
+    /// Outbound message queue of each live session, so IPC requests (host chat replies) can
+    /// send to the controller.
+    session_outbox: RwLock<HashMap<String, mpsc::Sender<SessionMessage>>>,
     pending_consent: RwLock<Option<DaemonPendingConsent>>,
     consent_responder: RwLock<Option<(String, tokio::sync::oneshot::Sender<ConsentDecision>)>>,
     pty_manager: PersistentPtyManager,
@@ -894,7 +905,15 @@ impl HostRuntimeState {
                 .as_deref()
                 .is_some_and(|s| !s.is_empty()),
             require_2fa: policy.require_2fa && self.totp_secret.read().is_some(),
+            chats: self.chats.read().clone(),
         }
+    }
+
+    fn record_chat(&self, msg: DaemonChatMessage) {
+        let mut chats = self.chats.write();
+        chats.push(msg);
+        let excess = chats.len().saturating_sub(MAX_HOST_CHAT_MESSAGES);
+        chats.drain(..excess);
     }
 
     fn rotate_access_code_now(&self, reason: &str) -> String {
@@ -1088,6 +1107,39 @@ impl HostRuntimeState {
                 let next_gen = self.disconnect_tx.borrow().wrapping_add(1);
                 let _ = self.disconnect_tx.send(next_gen);
                 DaemonIpcResponse::Disconnected { count }
+            }
+            DaemonIpcRequest::SendChat { session_id, text } => {
+                let text = text.trim();
+                if text.is_empty() {
+                    return DaemonIpcResponse::Error {
+                        message: "empty message".to_owned(),
+                    };
+                }
+                let text: String = text.chars().take(MAX_HOST_CHAT_CHARS).collect();
+                let Some(outbox) = self.session_outbox.read().get(&session_id).cloned() else {
+                    return DaemonIpcResponse::Error {
+                        message: "session not found".to_owned(),
+                    };
+                };
+                let sent_at_ms = now_epoch_ms();
+                let msg = SessionMessage::ChatMessage {
+                    sender: self.device_id.clone(),
+                    text: text.clone(),
+                    sent_at_ms: i64::try_from(sent_at_ms).unwrap_or(i64::MAX),
+                };
+                if outbox.try_send(msg).is_err() {
+                    return DaemonIpcResponse::Error {
+                        message: "session is busy, try again".to_owned(),
+                    };
+                }
+                self.record_chat(DaemonChatMessage {
+                    session_id,
+                    sender: self.device_id.clone(),
+                    incoming: false,
+                    text,
+                    sent_at_ms,
+                });
+                DaemonIpcResponse::ChatSent
             }
         }
     }
@@ -1969,6 +2021,8 @@ pub async fn run_host_daemon_with_reload(
         policy: RwLock::new(initial_policy),
         controllers: RwLock::new(Vec::new()),
         transfers: RwLock::new(Vec::new()),
+        chats: RwLock::new(Vec::new()),
+        session_outbox: RwLock::new(HashMap::new()),
         pending_consent: RwLock::new(None),
         consent_responder: RwLock::new(None),
         pty_manager: PersistentPtyManager::new(),
@@ -2428,6 +2482,7 @@ pub async fn run_host_daemon_with_reload(
                         .unwrap_or(session.handshake_rtt_ms as f64),
                     connected_at_ms: now_epoch_ms(),
                     privacy_active: false,
+                    link: Some(session.link_summary()),
                 });
                 runtime.presence_bump.notify_one();
                 // Clear any pending disconnect trigger before entering active session loop.
@@ -2446,6 +2501,10 @@ pub async fn run_host_daemon_with_reload(
                 let mut tunnel_writers: HashMap<u32, mpsc::UnboundedSender<Vec<u8>>> =
                     HashMap::new();
                 let (session_out_tx, mut session_out_rx) = mpsc::channel::<SessionMessage>(256);
+                runtime
+                    .session_outbox
+                    .write()
+                    .insert(session_id_str.clone(), session_out_tx.clone());
 
                 let quic_bulk_accept_task = session.quic_peer().map(|quic_peer| {
                     spawn_quic_bulk_file_acceptor(
@@ -2545,6 +2604,8 @@ pub async fn run_host_daemon_with_reload(
                                 };
                                 if c.transport_path != live_path {
                                     c.transport_path = live_path;
+                                    // A relayed session can upgrade to direct mid-session.
+                                    c.link = Some(session.link_summary());
                                 }
                                 if let Some(rtt) = session.quic_rtt_ms() {
                                     c.rtt_ms = rtt;
@@ -3087,17 +3148,18 @@ pub async fn run_host_daemon_with_reload(
                             text,
                             sent_at_ms,
                         }) => {
-                            let reply = SessionMessage::ChatMessage {
-                                sender: device_id.clone(),
-                                text: format!(
-                                    "ACK from host {device_id} (live_capture={is_real_capture}, {cap_w}x{cap_h}, from {sender}): {text}"
-                                ),
-                                sent_at_ms,
-                            };
-                            if let Err(e) = session.send_message(&reply).await {
-                                tracing::warn!(error = %e, "Failed to send ChatMessage reply");
-                                break;
-                            }
+                            // Shown on the host's connection card, where its user can reply.
+                            let text: String = text.chars().take(MAX_HOST_CHAT_CHARS).collect();
+                            runtime.record_chat(DaemonChatMessage {
+                                session_id: session_id_str.clone(),
+                                sender,
+                                incoming: true,
+                                text,
+                                sent_at_ms: u64::try_from(sent_at_ms)
+                                    .ok()
+                                    .filter(|&t| t > 0)
+                                    .unwrap_or_else(now_epoch_ms),
+                            });
                         }
                         Ok(SessionMessage::FrameTimingProbe {
                             probe_id,
@@ -3620,6 +3682,11 @@ pub async fn run_host_daemon_with_reload(
                     .controllers
                     .write()
                     .retain(|c| c.session_id != session_id_str);
+                runtime.session_outbox.write().remove(&session_id_str);
+                runtime
+                    .chats
+                    .write()
+                    .retain(|m| m.session_id != session_id_str);
                 runtime.presence_bump.notify_one();
                 if let Some(ready) = replaced.take() {
                     queued_session = Some(ready);
@@ -4181,6 +4248,8 @@ mod file_transfer_tests {
             policy: RwLock::new(policy),
             controllers: RwLock::new(Vec::new()),
             transfers: RwLock::new(Vec::new()),
+            chats: RwLock::new(Vec::new()),
+            session_outbox: RwLock::new(HashMap::new()),
             pending_consent: RwLock::new(None),
             consent_responder: RwLock::new(None),
             pty_manager: PersistentPtyManager::new(),
@@ -4389,5 +4458,44 @@ mod file_transfer_tests {
         ));
         assert_eq!(std::fs::read(recv_dir.join("notes.log")).unwrap(), data);
         acceptor.abort();
+    }
+
+    /// The host's user replies through IPC: the message goes to that session's outbound queue,
+    /// is kept for the connection card, and an unknown session is refused.
+    #[test]
+    fn host_chat_reply_reaches_the_session_and_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = test_runtime(dir.path());
+        let (tx, mut rx) = mpsc::channel::<SessionMessage>(4);
+        runtime.session_outbox.write().insert("s1".into(), tx);
+
+        let resp = runtime.handle_ipc(DaemonIpcRequest::SendChat {
+            session_id: "s1".into(),
+            text: "  hello there  ".into(),
+        });
+        assert!(matches!(resp, DaemonIpcResponse::ChatSent));
+        match rx.try_recv() {
+            Ok(SessionMessage::ChatMessage { sender, text, .. }) => {
+                assert_eq!(sender, "host-test");
+                assert_eq!(text, "hello there");
+            }
+            other => panic!("expected a chat message, got {other:?}"),
+        }
+        let chats = runtime.snapshot().chats;
+        assert_eq!(chats.len(), 1);
+        assert!(!chats[0].incoming);
+        assert_eq!(chats[0].session_id, "s1");
+
+        let missing = runtime.handle_ipc(DaemonIpcRequest::SendChat {
+            session_id: "gone".into(),
+            text: "hi".into(),
+        });
+        assert!(matches!(missing, DaemonIpcResponse::Error { .. }));
+        let empty = runtime.handle_ipc(DaemonIpcRequest::SendChat {
+            session_id: "s1".into(),
+            text: "   ".into(),
+        });
+        assert!(matches!(empty, DaemonIpcResponse::Error { .. }));
+        assert_eq!(runtime.snapshot().chats.len(), 1);
     }
 }
