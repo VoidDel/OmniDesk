@@ -1472,6 +1472,72 @@ fn spawn_signal_listen(
     })
 }
 
+/// Refines the picture after it stops changing. Frames sent during motion get few bits each, so
+/// the last one is coarse, and nothing would improve it until the next change: text stays blurred
+/// and 4:4:4 colour detail never arrives. While due, the same picture is encoded again.
+#[derive(Default)]
+struct Settle {
+    changed_at: Option<Instant>,
+    refined_at: Option<Instant>,
+    frames_left: u8,
+    /// Refinement frames in a row that carried next to nothing.
+    empty_run: u8,
+}
+
+impl Settle {
+    /// How long the picture must hold still first.
+    const DELAY: Duration = Duration::from_millis(140);
+    /// Most refinement frames after one change: a second at [`omnidesk_media::SETTLE_INTERVAL`].
+    const MAX_FRAMES: u8 = 20;
+    /// A frame smaller than this changed nothing visible.
+    const EMPTY_BYTES: usize = 1024;
+    /// Empty frames in a row that mean the picture is as good as it gets. An encoder may emit one
+    /// or two while it saves up bits.
+    const EMPTY_RUN: u8 = 4;
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// A frame with new content was sent.
+    fn on_change(&mut self, now: Instant) {
+        *self = Self {
+            changed_at: Some(now),
+            refined_at: None,
+            frames_left: Self::MAX_FRAMES,
+            empty_run: 0,
+        };
+    }
+
+    fn active(&self) -> bool {
+        self.frames_left > 0
+    }
+
+    /// Whether to encode the unchanged picture again now.
+    fn due(&self, now: Instant) -> bool {
+        let waited = |since: Option<Instant>, wait| {
+            since.is_none_or(|t| now.saturating_duration_since(t) >= wait)
+        };
+        self.active()
+            && waited(self.changed_at, Self::DELAY)
+            && waited(self.refined_at, omnidesk_media::SETTLE_INTERVAL)
+    }
+
+    /// A refinement frame of `bytes` was sent.
+    fn on_refined(&mut self, now: Instant, bytes: usize) {
+        self.refined_at = Some(now);
+        self.frames_left = self.frames_left.saturating_sub(1);
+        self.empty_run = if bytes < Self::EMPTY_BYTES {
+            self.empty_run + 1
+        } else {
+            0
+        };
+        if self.empty_run >= Self::EMPTY_RUN {
+            self.frames_left = 0;
+        }
+    }
+}
+
 enum HostVideoCmd {
     RequestFrame {
         keyframe: bool,
@@ -1551,10 +1617,7 @@ fn spawn_host_video_worker(
             // `frame_seq` just after the last placeholder frame: while it still matches, the viewer's
             // decoder holds the placeholder and the next one can be a small delta frame.
             let mut placeholder_next_seq: Option<u64> = None;
-            let mut last_motion_at: Option<Instant> = None;
-            let mut last_settle_at: Option<Instant> = None;
-            let mut settle_frames_remaining: u8 = 0;
-            let mut settling_boost_active = false;
+            let mut settle = Settle::default();
 
             while let Ok(cmd) = cmd_rx.recv() {
                 match cmd {
@@ -1599,13 +1662,8 @@ fn spawn_host_video_worker(
                             );
                             substitute
                         };
-                        if settling_boost_active {
-                            video_encoder.set_settling_boost(false);
-                            settling_boost_active = false;
-                        }
-                        settle_frames_remaining = 0;
-                        last_motion_at = None;
-                        last_settle_at = None;
+                        settle.reset();
+                        video_encoder.set_settling_boost(false);
                         active_codec = codec;
                         active_chroma = chroma;
                         if codec == CodecFormat::TileLz4 {
@@ -1624,13 +1682,8 @@ fn spawn_host_video_worker(
                         height,
                         reply,
                     } => {
-                        if settling_boost_active {
-                            video_encoder.set_settling_boost(false);
-                            settling_boost_active = false;
-                        }
-                        settle_frames_remaining = 0;
-                        last_motion_at = None;
-                        last_settle_at = None;
+                        settle.reset();
+                        video_encoder.set_settling_boost(false);
                         let res = source.set_target_resolution(width, height);
                         if let Ok((new_w, new_h)) = res {
                             resolution_modified = width > 0 && height > 0;
@@ -1643,13 +1696,8 @@ fn spawn_host_video_worker(
                         let _ = reply.send(res);
                     }
                     HostVideoCmd::SelectDisplay { display_id, reply } => {
-                        if settling_boost_active {
-                            video_encoder.set_settling_boost(false);
-                            settling_boost_active = false;
-                        }
-                        settle_frames_remaining = 0;
-                        last_motion_at = None;
-                        last_settle_at = None;
+                        settle.reset();
+                        video_encoder.set_settling_boost(false);
                         let all_displays = source.displays();
                         let picked = all_displays.into_iter().find(|d| d.id == display_id);
                         if let Some(ref d) = picked {
@@ -1663,13 +1711,8 @@ fn spawn_host_video_worker(
                         let _ = reply.send(picked);
                     }
                     HostVideoCmd::SelectWindowsSession { session_id, reply } => {
-                        if settling_boost_active {
-                            video_encoder.set_settling_boost(false);
-                            settling_boost_active = false;
-                        }
-                        settle_frames_remaining = 0;
-                        last_motion_at = None;
-                        last_settle_at = None;
+                        settle.reset();
+                        video_encoder.set_settling_boost(false);
                         if let Some(detail) = omnidesk_media::session_switch_refusal(session_id) {
                             let (sessions, _) = omnidesk_media::windows_session_report();
                             let _ = out_tx.send(SessionMessage::WindowsSessions { sessions });
@@ -1846,20 +1889,9 @@ fn spawn_host_video_worker(
                                 false,
                             ) {
                                 Ok((w, h, None)) => {
-                                    let settle_due = (settle_frames_remaining >= 2
-                                        && last_motion_at.is_some_and(|t| {
-                                            t.elapsed() >= Duration::from_millis(140)
-                                        }))
-                                        || (settle_frames_remaining == 1
-                                            && last_settle_at.is_some_and(|t| {
-                                                t.elapsed() >= Duration::from_millis(80)
-                                            }));
                                     let mut settled_pkt = None;
-                                    if settle_due {
-                                        if !settling_boost_active {
-                                            video_encoder.set_settling_boost(true);
-                                            settling_boost_active = true;
-                                        }
+                                    if settle.due(Instant::now()) {
+                                        video_encoder.set_settling_boost(true);
                                         match source.capture_and_encode_video_with_options(
                                             active_display_id,
                                             &mut video_encoder,
@@ -1868,24 +1900,16 @@ fn spawn_host_video_worker(
                                             true,
                                         ) {
                                             Ok((_, _, Some(pkt))) => {
-                                                settle_frames_remaining =
-                                                    settle_frames_remaining.saturating_sub(1);
-                                                last_settle_at = Some(Instant::now());
-                                                if settle_frames_remaining == 0
-                                                    && settling_boost_active
-                                                {
-                                                    video_encoder.set_settling_boost(false);
-                                                    settling_boost_active = false;
-                                                }
+                                                settle.on_refined(
+                                                    Instant::now(),
+                                                    pkt.bitstream.len(),
+                                                );
                                                 settled_pkt = Some(pkt);
                                             }
-                                            _ => {
-                                                settle_frames_remaining = 0;
-                                                if settling_boost_active {
-                                                    video_encoder.set_settling_boost(false);
-                                                    settling_boost_active = false;
-                                                }
-                                            }
+                                            _ => settle.reset(),
+                                        }
+                                        if !settle.active() {
+                                            video_encoder.set_settling_boost(false);
                                         }
                                     }
                                     if let Some(pkt) = settled_pkt {
@@ -1928,13 +1952,8 @@ fn spawn_host_video_worker(
                                     }
                                 }
                                 Ok((_w, _h, Some(pkt))) => {
-                                    if settling_boost_active {
-                                        video_encoder.set_settling_boost(false);
-                                        settling_boost_active = false;
-                                    }
-                                    last_motion_at = Some(Instant::now());
-                                    last_settle_at = None;
-                                    settle_frames_remaining = if pkt.keyframe { 1 } else { 2 };
+                                    settle.on_change(Instant::now());
+                                    video_encoder.set_settling_boost(false);
                                     if pkt.keyframe {
                                         force_next_keyframe = false;
                                     }
@@ -4487,6 +4506,54 @@ fn spawn_quic_bulk_file_acceptor(
             });
         }
     })
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::Settle;
+    use std::time::{Duration, Instant};
+
+    /// Refinement frames sent when the picture stays still, polling every 10 ms for `ms`.
+    fn refine(settle: &mut Settle, start: Instant, ms: u64, bytes: usize) -> u32 {
+        (0..ms / 10)
+            .map(|i| start + Duration::from_millis(i * 10))
+            .filter(|&now| {
+                let due = settle.due(now);
+                if due {
+                    settle.on_refined(now, bytes);
+                }
+                due
+            })
+            .count() as u32
+    }
+
+    #[test]
+    fn refines_a_still_picture_for_about_a_second() {
+        let start = Instant::now();
+        let mut settle = Settle::default();
+        assert_eq!(refine(&mut settle, start, 500, 9_000), 0);
+
+        settle.on_change(start);
+        assert!(!settle.due(start + Duration::from_millis(100)));
+        assert_eq!(refine(&mut settle, start, 600, 9_000), 10);
+        // Ten frames are left, then nothing until the next change.
+        let later = start + Duration::from_millis(600);
+        assert_eq!(refine(&mut settle, later, 5_000, 9_000), 10);
+        assert!(!settle.active());
+    }
+
+    #[test]
+    fn stops_once_frames_carry_nothing_and_restarts_on_change() {
+        let start = Instant::now();
+        let mut settle = Settle::default();
+        settle.on_change(start);
+        assert_eq!(refine(&mut settle, start, 5_000, 40), 4);
+
+        let later = start + Duration::from_secs(5);
+        settle.on_change(later);
+        assert!(settle.active());
+        assert!(!settle.due(later + Duration::from_millis(50)));
+    }
 }
 
 #[cfg(test)]

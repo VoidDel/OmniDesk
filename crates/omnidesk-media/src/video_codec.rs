@@ -817,6 +817,8 @@ pub struct UnifiedVideoEncoder {
     chroma: ChromaSubsampling,
     target_bitrate_kbps: u32,
     target_fps: u32,
+    /// Set while the host refines a picture that stopped moving; see [`SETTLE_INTERVAL`].
+    settling: bool,
     prefer_hardware: bool,
     hw_disabled: bool,
     /// Back-off state that lets `hw_disabled` clear after a transient hardware failure.
@@ -829,6 +831,11 @@ pub struct UnifiedVideoEncoder {
     polyphase_nv12_a: Vec<u8>,
     polyphase_nv12_b: Vec<u8>,
 }
+
+/// Time between the frames that refine a picture after it stopped moving. Nothing else is sent
+/// then, so each of them may use the bits of this whole interval rather than of one frame at the
+/// target rate, and the stream still stays within its target bitrate.
+pub const SETTLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Largest frame (in pixels) the software HEVC fallback may encode in real time (~640x360).
 const MAX_SOFTWARE_HEVC_PIXELS: u64 = 640 * 360;
@@ -878,6 +885,7 @@ impl UnifiedVideoEncoder {
             chroma: ChromaSubsampling::Yuv420,
             target_bitrate_kbps: target_bitrate_kbps.clamp(250, 100_000),
             target_fps: 60,
+            settling: false,
             prefer_hardware: default_prefer_hardware_mft_encoder(),
             hw_disabled: false,
             hw_gate: HwGate::default(),
@@ -921,9 +929,7 @@ impl UnifiedVideoEncoder {
             hw.set_framerate(clamped);
         }
         #[cfg(target_os = "macos")]
-        if let Some(ActiveEncoder::MacVt(vt)) = &mut self.inner {
-            let _ = vt.set_bitrate_and_fps(self.target_bitrate_kbps, clamped);
-        }
+        self.apply_hw_bitrate();
     }
 
     pub fn is_hardware_active(&self) -> bool {
@@ -1018,46 +1024,44 @@ impl UnifiedVideoEncoder {
                 let eff_444 = (clamped.saturating_mul(3) / 2).clamp(600, 100_000);
                 aux.reconfigure(codec, (eff_444 * 2 / 5).max(250));
             }
-            match &mut self.inner {
-                #[cfg(target_os = "windows")]
-                Some(ActiveEncoder::MftHw(hw)) => {
-                    hw.set_bitrate(clamped);
-                }
-                #[cfg(target_os = "macos")]
-                Some(ActiveEncoder::MacVt(vt)) => {
-                    let _ = vt.set_bitrate_and_fps(clamped, self.target_fps);
-                }
-                // Software encoders compare their own bitrate with the new target at the next
-                // encode and rebuild only once it has drifted far enough (`sw_bitrate_drifted`).
-                _ => {}
-            }
+            // Software encoders compare their own bitrate with the new target at the next encode
+            // and rebuild only once it has drifted far enough (`sw_bitrate_drifted`).
+            self.apply_hw_bitrate();
         }
     }
 
-    /// Temporarily boosts hardware encoder bitrate budget in-place (+50%, clamped to `[600, 100_000]` kbps)
-    /// during post-motion static settling without resetting any encoder instances.
+    /// Starts or stops refining a picture that stopped moving: hardware encoders then get the
+    /// bits of a whole [`SETTLE_INTERVAL`] per frame. Software encoders keep their bitrate, as
+    /// changing it means a new encoder and a keyframe.
     pub fn set_settling_boost(&mut self, enabled: bool) {
-        // Only the Windows and macOS hardware arms below read `eff`.
-        #[cfg_attr(
-            not(any(target_os = "windows", target_os = "macos")),
-            allow(unused_variables)
-        )]
-        let eff = if enabled {
-            (self.target_bitrate_kbps.saturating_mul(3) / 2).clamp(600, 100_000)
-        } else {
-            self.target_bitrate_kbps
-        };
-        if let Some(aux) = &mut self.aux_444_lane {
-            aux.set_settling_boost(enabled);
+        self.settling = enabled;
+        self.apply_hw_bitrate();
+    }
+
+    /// The bitrate to give a hardware encoder that should average `kbps`.
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+    fn hw_kbps(&self, kbps: u32) -> u32 {
+        if !self.settling {
+            return kbps;
         }
+        let frames = f64::from(self.target_fps) * SETTLE_INTERVAL.as_secs_f64();
+        ((f64::from(kbps) * frames.max(1.0)) as u32).min(100_000)
+    }
+
+    /// Passes the current bitrate and frame rate to a running 4:2:0 hardware encoder. The 4:4:4
+    /// paths split the bitrate over their planes and set it with every frame instead.
+    fn apply_hw_bitrate(&mut self) {
+        if self.chroma == ChromaSubsampling::Yuv444 {
+            return;
+        }
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        let kbps = self.hw_kbps(self.target_bitrate_kbps);
         match &mut self.inner {
             #[cfg(target_os = "windows")]
-            Some(ActiveEncoder::MftHw(hw)) => {
-                hw.set_bitrate(eff);
-            }
+            Some(ActiveEncoder::MftHw(hw)) => hw.set_bitrate(kbps),
             #[cfg(target_os = "macos")]
             Some(ActiveEncoder::MacVt(vt)) => {
-                let _ = vt.set_bitrate_and_fps(eff, self.target_fps);
+                let _ = vt.set_bitrate_and_fps(kbps, self.target_fps);
             }
             _ => {}
         }
@@ -1385,6 +1389,8 @@ impl UnifiedVideoEncoder {
             return Err("TileLz4 uses TileDeltaEncoder instead of UnifiedVideoEncoder".to_owned());
         }
         let eff_kbps = (self.target_bitrate_kbps.saturating_mul(3) / 2).clamp(600, 100_000);
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        let hw_kbps = self.hw_kbps(eff_kbps);
         let orig_eh = height.div_ceil(2) * 2;
         let stacked_w = width.div_ceil(2) * 2;
         let stacked_h = orig_eh.saturating_mul(3);
@@ -1433,7 +1439,7 @@ impl UnifiedVideoEncoder {
                         codec,
                         tri_cw,
                         tri_ch,
-                        eff_kbps,
+                        hw_kbps,
                         self.target_fps,
                     ) {
                         Ok(hw) => {
@@ -1460,7 +1466,7 @@ impl UnifiedVideoEncoder {
                     }
                 } else {
                     if let Some(ActiveEncoder::MftHw(hw)) = &mut self.inner {
-                        hw.set_bitrate(eff_kbps);
+                        hw.set_bitrate(hw_kbps);
                     }
                     true
                 };
@@ -1525,7 +1531,7 @@ impl UnifiedVideoEncoder {
                         codec,
                         tri_cw,
                         tri_ch,
-                        eff_kbps,
+                        hw_kbps,
                         self.target_fps,
                     ) {
                         Ok(vt) => {
@@ -1546,7 +1552,7 @@ impl UnifiedVideoEncoder {
                     }
                 } else {
                     if let Some(ActiveEncoder::MacVt(vt)) = &mut self.inner {
-                        let _ = vt.set_bitrate_and_fps(eff_kbps, self.target_fps);
+                        let _ = vt.set_bitrate_and_fps(hw_kbps, self.target_fps);
                     }
                     true
                 };
@@ -1728,6 +1734,7 @@ impl UnifiedVideoEncoder {
         force_keyframe: bool,
     ) -> Result<EncodedVideoPacket, String> {
         let codec = self.codec;
+        let eff_kbps = self.hw_kbps(eff_kbps);
         let kbps_a = (eff_kbps * 3 / 5).max(350);
         let kbps_b = (eff_kbps * 2 / 5).max(250);
 
@@ -5595,6 +5602,17 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn settling_frames_use_the_bits_of_their_interval() {
+        let mut enc = UnifiedVideoEncoder::new(CodecFormat::H264, 4_500).with_target_fps(60);
+        assert_eq!(enc.hw_kbps(4_500), 4_500);
+        enc.set_settling_boost(true);
+        // 50 ms hold three frames at 60 fps.
+        assert_eq!(enc.hw_kbps(4_500), 13_500);
+        enc.set_framerate(15);
+        assert_eq!(enc.hw_kbps(4_500), 4_500);
     }
 
     #[test]

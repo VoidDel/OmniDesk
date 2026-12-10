@@ -43,7 +43,7 @@ pub use mac_capture::{MacOsFrameSource, enumerate_macos_displays};
 pub use qos::{VideoQosController, VideoQosSnapshot, VideoQualityPreset};
 
 pub use video_codec::{
-    DecodedRgbaFrame, DecodedVideoOutput, EncodedVideoPacket, UnifiedVideoDecoder,
+    DecodedRgbaFrame, DecodedVideoOutput, EncodedVideoPacket, SETTLE_INTERVAL, UnifiedVideoDecoder,
     UnifiedVideoEncoder, probe_local_codec_support,
 };
 #[cfg(target_os = "linux")]
