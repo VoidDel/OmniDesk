@@ -169,6 +169,7 @@ export function SessionView({
   const stageRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const glRendererRef = useRef<WebGlTileRenderer | null>(null);
   const chatLogRef = useRef<HTMLDivElement>(null);
   const lastMoveSentRef = useRef<number>(0);
   const lastSentCoordsRef = useRef<{ x: number; y: number } | null>(null);
@@ -436,6 +437,7 @@ export function SessionView({
           if (canvas) {
             if (!renderer) {
               renderer = new WebGlTileRenderer(canvas);
+              glRendererRef.current = renderer;
             }
             if (frame.i420) {
               drewSomething = renderer.renderI420(frame.i420);
@@ -535,6 +537,7 @@ export function SessionView({
       delete document.documentElement.dataset.wgpuSession;
       renderer?.dispose();
       renderer = null;
+      glRendererRef.current = null;
     };
   }, [sessionId]);
 
@@ -803,10 +806,10 @@ export function SessionView({
         return;
       }
     }
-    const canvas = canvasRef.current;
-    if (!canvas) return;
+    const png = glRendererRef.current?.snapshotPng() ?? canvasRef.current?.toDataURL('image/png');
+    if (!png) return;
     const a = document.createElement('a');
-    a.href = canvas.toDataURL('image/png');
+    a.href = png;
     a.download = `omnidesk-${targetId}-${Date.now()}.png`;
     a.click();
     flashNotice(t('session.notice.shotSaved'));
@@ -1334,20 +1337,23 @@ export function SessionView({
                   cursor,
                 };
               }
+              // Unrounded CSS sizes: at 125 % / 150 % display scaling, rounding to whole CSS
+              // pixels made a 1:1 view a pixel or two off the remote size, which then had to be
+              // resampled.
               if (scaleMode === 'hidpi') {
                 const lw = fw / dpr;
                 const lh = fh / dpr;
                 const factor = Math.min(1, sw / lw, sh / lh);
                 return {
-                  width: `${Math.max(1, Math.round(lw * factor))}px`,
-                  height: `${Math.max(1, Math.round(lh * factor))}px`,
+                  width: `${Math.max(1, lw * factor)}px`,
+                  height: `${Math.max(1, lh * factor)}px`,
                   cursor,
                 };
               }
               const pct = Number(scaleMode) / 100;
               return {
-                width: `${Math.max(1, Math.round((fw * pct) / dpr))}px`,
-                height: `${Math.max(1, Math.round((fh * pct) / dpr))}px`,
+                width: `${Math.max(1, (fw * pct) / dpr)}px`,
+                height: `${Math.max(1, (fh * pct) / dpr)}px`,
                 maxWidth: 'none',
                 maxHeight: 'none',
                 cursor,

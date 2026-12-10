@@ -3,6 +3,12 @@
 //!    with BT.601 studio-swing YUV->RGB conversion in the fragment shader (zero CPU conversion).
 //! 2. Incremental RGBA dirty-tile uploads (`gl.texSubImage2D`) for `TileLz4` / RDP / Loopback.
 //! Falls back cleanly to 2D canvas if WebGL2 is unavailable.
+//!
+//! The WebGL canvas is sized to the exact device pixels it covers on screen, and the shader does
+//! the scaling: 1:1 when the remote screen fits (no resampling at all), and an area filter when it
+//! is shrunk. Leaving the canvas at the remote resolution let the browser shrink it with a plain
+//! bilinear filter, which smeared and aliased text, and resampled even "1:1" views by a pixel or
+//! two after CSS rounding at 125 % / 150 % display scaling.
 
 import type { BinarySessionI420Frame } from '../../lib/api';
 
@@ -15,31 +21,30 @@ export interface BinaryTileView {
 }
 
 const VERTEX_SHADER = `#version 300 es
-out vec2 vUv;
 void main() {
-  // Fullscreen triangle covering [-1, 1] NDC with top-left UV origin (0, 0)
+  // Fullscreen triangle covering [-1, 1] NDC; the fragment shader works from gl_FragCoord.
   vec2 pos = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
-  vUv = vec2(pos.x, 1.0 - pos.y);
   gl_Position = vec4(pos * 2.0 - 1.0, 0.0, 1.0);
 }
 `;
 
 const FRAGMENT_SHADER = `#version 300 es
-precision mediump float;
-in vec2 vUv;
+precision highp float;
 uniform int uMode;
-uniform vec2 uUvMax;
+uniform vec2 uScale;
+uniform vec2 uTexSize;
+uniform float uOutHeight;
+uniform int uTaps;
 uniform sampler2D uTexRgba;
 uniform sampler2D uTexY;
 uniform sampler2D uTexU;
 uniform sampler2D uTexV;
 out vec4 fragColor;
-void main() {
+
+vec3 sampleAt(vec2 uv) {
   if (uMode == 0) {
-    fragColor = texture(uTexRgba, vUv);
-    return;
+    return texture(uTexRgba, uv).rgb;
   }
-  vec2 uv = vUv * uUvMax;
   float yRaw = texture(uTexY, uv).r;
   float uRaw = texture(uTexU, uv).r;
   float vRaw = texture(uTexV, uv).r;
@@ -52,9 +57,57 @@ void main() {
   float r = y + 1.4020 * v;
   float g = y - 0.344136 * u - 0.714136 * v;
   float b = y + 1.7720 * u;
-  fragColor = vec4(clamp(vec3(r, g, b), 0.0, 1.0), 1.0);
+  return clamp(vec3(r, g, b), 0.0, 1.0);
+}
+
+void main() {
+  // Output pixel centre (top-left origin) mapped to source pixels. With uScale == 1 every output
+  // pixel lands on a texel centre, so the picture is copied without any resampling.
+  vec2 outPx = vec2(gl_FragCoord.x, uOutHeight - gl_FragCoord.y);
+  vec2 srcPx = outPx * uScale;
+  if (uTaps <= 1) {
+    fragColor = vec4(sampleAt(srcPx / uTexSize), 1.0);
+    return;
+  }
+  // Shrinking: average uTaps x uTaps bilinear taps spread over the output pixel's footprint, so
+  // every source pixel contributes instead of thin strokes falling between samples.
+  vec3 acc = vec3(0.0);
+  float n = float(uTaps);
+  for (int j = 0; j < 4; j++) {
+    if (j >= uTaps) break;
+    for (int i = 0; i < 4; i++) {
+      if (i >= uTaps) break;
+      vec2 off = (vec2(float(i), float(j)) + 0.5) / n - 0.5;
+      acc += sampleAt((srcPx + off * uScale) / uTexSize);
+    }
+  }
+  fragColor = vec4(acc / (n * n), 1.0);
 }
 `;
+
+/** Output sizes within this many pixels of the source are drawn 1:1 (cropping or clamping the
+ * last row/column) rather than resampled by a fraction of a pixel. */
+const EXACT_FIT_SLACK_PX = 2;
+
+/** Shader uniforms for drawing a `srcW x srcH` picture into an `outW x outH` canvas. */
+export function scalePlan(
+  srcW: number,
+  srcH: number,
+  outW: number,
+  outH: number,
+): { scaleX: number; scaleY: number; taps: number } {
+  if (
+    Math.abs(outW - srcW) <= EXACT_FIT_SLACK_PX &&
+    Math.abs(outH - srcH) <= EXACT_FIT_SLACK_PX
+  ) {
+    return { scaleX: 1, scaleY: 1, taps: 1 };
+  }
+  const scaleX = srcW / Math.max(1, outW);
+  const scaleY = srcH / Math.max(1, outH);
+  const shrink = Math.max(scaleX, scaleY);
+  const taps = shrink > 1.001 ? Math.min(4, Math.ceil(shrink - 0.001)) : 1;
+  return { scaleX, scaleY, taps };
+}
 
 function compileShader(gl: WebGL2RenderingContext, type: number, src: string): WebGLShader | null {
   const shader = gl.createShader(type);
@@ -76,6 +129,18 @@ function configureLinearClampTexture(gl: WebGL2RenderingContext, tex: WebGLTextu
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
 }
 
+/** What the last draw showed, so a resize can redraw it from the textures already on the GPU. */
+interface DrawnContent {
+  /** 0 = RGBA tile texture, 1 = planar YUV textures. */
+  mode: 0 | 1;
+  /** Visible picture size in source pixels. */
+  srcW: number;
+  srcH: number;
+  /** Allocated size of the RGBA or luma texture (may include encoder padding). */
+  texW: number;
+  texH: number;
+}
+
 export class WebGlTileRenderer {
   private gl: WebGL2RenderingContext | null = null;
   private ctx2d: CanvasRenderingContext2D | null = null;
@@ -86,17 +151,22 @@ export class WebGlTileRenderer {
   private vTex: WebGLTexture | null = null;
   private vao: WebGLVertexArrayObject | null = null;
   private uModeLoc: WebGLUniformLocation | null = null;
-  private uUvMaxLoc: WebGLUniformLocation | null = null;
+  private uScaleLoc: WebGLUniformLocation | null = null;
+  private uTexSizeLoc: WebGLUniformLocation | null = null;
+  private uOutHeightLoc: WebGLUniformLocation | null = null;
+  private uTapsLoc: WebGLUniformLocation | null = null;
   private texWidth = 0;
   private texHeight = 0;
   private yTexWidth = 0;
   private yTexHeight = 0;
   private uvTexWidth = 0;
   private uvTexHeight = 0;
-  private lastMode = -1;
-  private lastUvMaxX = -1;
-  private lastUvMaxY = -1;
   private swImageData: ImageData | null = null;
+  /** Device pixels the canvas covers on screen; 0 until the first resize observation. */
+  private outWidth = 0;
+  private outHeight = 0;
+  private drawn: DrawnContent | null = null;
+  private resizeObserver: ResizeObserver | null = null;
 
   constructor(private readonly canvas: HTMLCanvasElement) {
     const gl = canvas.getContext('webgl2', {
@@ -109,6 +179,7 @@ export class WebGlTileRenderer {
     });
     if (gl && this.initWebGl(gl)) {
       this.gl = gl;
+      this.observeDisplaySize();
     } else {
       this.ctx2d = canvas.getContext('2d', { alpha: false });
     }
@@ -164,7 +235,10 @@ export class WebGlTileRenderer {
     gl.uniform1i(gl.getUniformLocation(prog, 'uTexV'), 3);
 
     this.uModeLoc = gl.getUniformLocation(prog, 'uMode');
-    this.uUvMaxLoc = gl.getUniformLocation(prog, 'uUvMax');
+    this.uScaleLoc = gl.getUniformLocation(prog, 'uScale');
+    this.uTexSizeLoc = gl.getUniformLocation(prog, 'uTexSize');
+    this.uOutHeightLoc = gl.getUniformLocation(prog, 'uOutHeight');
+    this.uTapsLoc = gl.getUniformLocation(prog, 'uTaps');
     this.program = prog;
     this.texture = tex;
     this.yTex = yTex;
@@ -178,10 +252,44 @@ export class WebGlTileRenderer {
     return this.gl !== null;
   }
 
-  /** Resizes the HTML canvas & GL viewport without allocating the 33 MB 4K RGBA tile texture. */
-  private ensureCanvasSize(width: number, height: number): boolean {
-    const safeW = Math.max(1, width);
-    const safeH = Math.max(1, height);
+  /** Tracks the exact device pixels the canvas covers, so the backing store can match them. */
+  private observeDisplaySize(): void {
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      if (!entry) return;
+      const box = entry.devicePixelContentBoxSize?.[0];
+      const dpr = window.devicePixelRatio || 1;
+      const w = box ? box.inlineSize : Math.round(entry.contentRect.width * dpr);
+      const h = box ? box.blockSize : Math.round(entry.contentRect.height * dpr);
+      this.setOutputSize(w, h);
+    });
+    try {
+      ro.observe(this.canvas, { box: 'device-pixel-content-box' });
+    } catch {
+      ro.observe(this.canvas);
+    }
+    this.resizeObserver = ro;
+  }
+
+  /** Sets the on-screen size in device pixels and redraws the current picture at that size. */
+  setOutputSize(width: number, height: number): void {
+    const w = Math.max(0, Math.round(width));
+    const h = Math.max(0, Math.round(height));
+    if (w === this.outWidth && h === this.outHeight) return;
+    this.outWidth = w;
+    this.outHeight = h;
+    if (this.drawn && this.ensureCanvasSize(this.drawn.srcW, this.drawn.srcH)) {
+      this.draw();
+    }
+  }
+
+  /** Sizes the backing canvas: the on-screen size for WebGL (the shader scales), otherwise the
+   * source size (the 2D path writes source pixels and lets CSS scale). */
+  private ensureCanvasSize(srcW: number, srcH: number): boolean {
+    const useOut = this.gl !== null && this.outWidth > 0 && this.outHeight > 0;
+    const safeW = Math.max(1, useOut ? this.outWidth : srcW);
+    const safeH = Math.max(1, useOut ? this.outHeight : srcH);
     if (this.canvas.width === safeW && this.canvas.height === safeH) {
       return false;
     }
@@ -193,19 +301,19 @@ export class WebGlTileRenderer {
     return true;
   }
 
-  /** Ensures backing canvas and RGBA GPU texture match `(width, height)`. Returns `true` if resized. */
+  /** Ensures the backing canvas and RGBA GPU texture fit a `(width, height)` source. Returns
+   * `true` if the texture was reallocated (its contents are then undefined). */
   ensureSize(width: number, height: number): boolean {
     const safeW = Math.max(1, width);
     const safeH = Math.max(1, height);
     const canvasResized = this.ensureCanvasSize(safeW, safeH);
     const texResized = this.texWidth !== safeW || this.texHeight !== safeH;
-    if (!canvasResized && !texResized) return false;
+    if (!texResized) return this.gl === null && canvasResized;
 
     this.texWidth = safeW;
     this.texHeight = safeH;
 
     if (this.gl && this.texture) {
-      this.gl.viewport(0, 0, safeW, safeH);
       this.gl.activeTexture(this.gl.TEXTURE0);
       this.gl.bindTexture(this.gl.TEXTURE_2D, this.texture);
       this.gl.pixelStorei(this.gl.UNPACK_ALIGNMENT, 4);
@@ -220,8 +328,25 @@ export class WebGlTileRenderer {
         this.gl.UNSIGNED_BYTE,
         null,
       );
+      if (this.drawn?.mode === 0) this.drawn = null;
     }
     return true;
+  }
+
+  /** Draws the textures described by `this.drawn` into the whole canvas. */
+  private draw(): void {
+    const gl = this.gl;
+    const d = this.drawn;
+    if (!gl || !d || !this.program || !this.vao) return;
+    const plan = scalePlan(d.srcW, d.srcH, this.canvas.width, this.canvas.height);
+    gl.useProgram(this.program);
+    gl.uniform1i(this.uModeLoc, d.mode);
+    gl.uniform2f(this.uScaleLoc, plan.scaleX, plan.scaleY);
+    gl.uniform2f(this.uTexSizeLoc, d.texW, d.texH);
+    gl.uniform1f(this.uOutHeightLoc, this.canvas.height);
+    gl.uniform1i(this.uTapsLoc, plan.taps);
+    gl.bindVertexArray(this.vao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
   /** Uploads planar I420/I444 (`Y`/`U`/`V` `R8` textures) directly to GPU and converts on-shader. */
@@ -277,20 +402,14 @@ export class WebGlTileRenderer {
         gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, uvWidth, uvHeight, gl.RED, gl.UNSIGNED_BYTE, v);
       }
 
-      gl.useProgram(this.program);
-      if (this.lastMode !== 1) {
-        gl.uniform1i(this.uModeLoc, 1);
-        this.lastMode = 1;
-      }
-      const uvMaxX = displayWidth / yWidth;
-      const uvMaxY = displayHeight / yHeight;
-      if (this.lastUvMaxX !== uvMaxX || this.lastUvMaxY !== uvMaxY) {
-        gl.uniform2f(this.uUvMaxLoc, uvMaxX, uvMaxY);
-        this.lastUvMaxX = uvMaxX;
-        this.lastUvMaxY = uvMaxY;
-      }
-      gl.bindVertexArray(this.vao);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      this.drawn = {
+        mode: 1,
+        srcW: displayWidth,
+        srcH: displayHeight,
+        texW: yWidth,
+        texH: yHeight,
+      };
+      this.draw();
       return true;
     }
 
@@ -359,18 +478,14 @@ export class WebGlTileRenderer {
           tile.rgba,
         );
       }
-      gl.useProgram(this.program);
-      if (this.lastMode !== 0) {
-        gl.uniform1i(this.uModeLoc, 0);
-        this.lastMode = 0;
-      }
-      if (this.lastUvMaxX !== 1.0 || this.lastUvMaxY !== 1.0) {
-        gl.uniform2f(this.uUvMaxLoc, 1.0, 1.0);
-        this.lastUvMaxX = 1.0;
-        this.lastUvMaxY = 1.0;
-      }
-      gl.bindVertexArray(this.vao);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      this.drawn = {
+        mode: 0,
+        srcW: this.texWidth,
+        srcH: this.texHeight,
+        texW: this.texWidth,
+        texH: this.texHeight,
+      };
+      this.draw();
       return true;
     }
 
@@ -390,7 +505,30 @@ export class WebGlTileRenderer {
     return false;
   }
 
+  /** PNG of the current picture at the remote screen's own resolution (not the on-screen size). */
+  snapshotPng(): string | null {
+    const d = this.drawn;
+    if (!this.gl || !d) {
+      return this.ctx2d ? this.canvas.toDataURL('image/png') : null;
+    }
+    const keepW = this.outWidth;
+    const keepH = this.outHeight;
+    this.outWidth = 0;
+    this.outHeight = 0;
+    this.ensureCanvasSize(d.srcW, d.srcH);
+    this.draw();
+    const png = this.canvas.toDataURL('image/png');
+    this.outWidth = keepW;
+    this.outHeight = keepH;
+    this.ensureCanvasSize(d.srcW, d.srcH);
+    this.draw();
+    return png;
+  }
+
   dispose(): void {
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.drawn = null;
     if (this.gl) {
       if (this.texture) this.gl.deleteTexture(this.texture);
       if (this.yTex) this.gl.deleteTexture(this.yTex);
@@ -405,7 +543,10 @@ export class WebGlTileRenderer {
       this.vao = null;
       this.program = null;
       this.uModeLoc = null;
-      this.uUvMaxLoc = null;
+      this.uScaleLoc = null;
+      this.uTexSizeLoc = null;
+      this.uOutHeightLoc = null;
+      this.uTapsLoc = null;
       this.gl = null;
     }
     this.swImageData = null;

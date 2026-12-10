@@ -483,7 +483,9 @@ impl Av1EncoderState {
             low_latency: true,
             error_resilient: true,
             min_key_frame_interval: 1,
-            max_key_frame_interval: 240,
+            // Effectively no keyframes on a timer (rav1e caps this at i32::MAX / 3); the viewer
+            // requests one after a loss.
+            max_key_frame_interval: 600_000_000,
             reservoir_frame_delay: Some(12),
             bitrate: (bitrate_kbps.max(200) as i32).saturating_mul(1000),
             min_quantizer: 20,
@@ -749,6 +751,21 @@ impl Av1EncoderState {
 // Unified Multi-Codec Video Encoder (H.265 / H.264 / AV1 / VP9)
 // ---------------------------------------------------------------------------
 
+/// Software encoders cannot change bitrate in place: rebuilding one starts over with a keyframe,
+/// and a keyframe squeezed into one frame's budget is a visibly blurry frame. The controller nudges
+/// the target every few seconds while the screen moves, so rebuild only once the encoder's bitrate
+/// is `factor_x10 / 10` times off the target.
+fn sw_bitrate_drifted(encoder_kbps: u32, target_kbps: u32, factor_x10: u32) -> bool {
+    let hi = encoder_kbps.max(target_kbps);
+    let lo = encoder_kbps.min(target_kbps).max(1);
+    hi.saturating_mul(10) >= lo.saturating_mul(factor_x10)
+}
+
+/// Rebuild threshold for OpenH264, VP9 and software HEVC.
+const SW_REBUILD_FACTOR_X10: u32 = 15;
+/// `rav1e` rebuilds also reallocate ~50 ms of buffers, so they wait for a larger shift.
+const AV1_REBUILD_FACTOR_X10: u32 = 22;
+
 enum ActiveEncoder {
     #[cfg(target_os = "windows")]
     MftHw(crate::win_mft::MftHardwareEncoder),
@@ -988,24 +1005,9 @@ impl UnifiedVideoEncoder {
                 Some(ActiveEncoder::MacVt(vt)) => {
                     let _ = vt.set_bitrate_and_fps(clamped, self.target_fps);
                 }
-                Some(ActiveEncoder::H264 { bitrate_kbps, .. }) => {
-                    // Avoid tearing down software OpenH264 on minor QoS steps (<35%); only reinit on major shifts.
-                    if bitrate_kbps.abs_diff(clamped) * 100 >= (*bitrate_kbps).max(1) * 35 {
-                        self.inner = None;
-                    }
-                }
-                Some(ActiveEncoder::Av1(st)) => {
-                    // Rebuilding `Rav1eContext` costs ~50 ms of buffer pool allocation and forces an
-                    // expensive full-screen keyframe: only rebuild on major (>= 2.2x) QoS regime shifts.
-                    let hi = st.bitrate_kbps.max(clamped);
-                    let lo = st.bitrate_kbps.min(clamped).max(1);
-                    if hi * 5 >= lo * 11 {
-                        self.inner = None;
-                    }
-                }
-                _ => {
-                    self.inner = None;
-                }
+                // Software encoders compare their own bitrate with the new target at the next
+                // encode and rebuild only once it has drifted far enough (`sw_bitrate_drifted`).
+                _ => {}
             }
         }
     }
@@ -1540,6 +1542,7 @@ impl UnifiedVideoEncoder {
                         if st.coded_w == ew
                             && st.coded_h == eh
                             && st.chroma_sampling == ChromaSampling::Cs444
+                            && !sw_bitrate_drifted(st.bitrate_kbps, eff_kbps, AV1_REBUILD_FACTOR_X10)
                 );
                 if need_init {
                     let st = Av1EncoderState::new_with_chroma(
@@ -2099,7 +2102,13 @@ impl UnifiedVideoEncoder {
         let need_init = !matches!(
             &self.inner,
             Some(ActiveEncoder::H265(w))
-                if w.coded_w == pw && w.coded_h == ph && w.bitrate_kbps == self.target_bitrate_kbps
+                if w.coded_w == pw
+                    && w.coded_h == ph
+                    && !sw_bitrate_drifted(
+                        w.bitrate_kbps,
+                        self.target_bitrate_kbps,
+                        SW_REBUILD_FACTOR_X10,
+                    )
         );
         if need_init {
             let worker = HevcWorkerEncoder::new(pw, ph, self.target_bitrate_kbps)?;
@@ -2582,7 +2591,7 @@ impl UnifiedVideoEncoder {
                 ..
             }) if *coded_w == i420.width
                 && *coded_h == i420.height
-                && *bitrate_kbps == eff_kbps
+                && !sw_bitrate_drifted(*bitrate_kbps, eff_kbps, SW_REBUILD_FACTOR_X10)
         );
         if need_init {
             let bps = eff_kbps.saturating_mul(1000);
@@ -2599,7 +2608,9 @@ impl UnifiedVideoEncoder {
                 .background_detection(false)
                 .debug(false)
                 .skip_frames(false)
-                .intra_frame_period(IntraFramePeriod::from_num_frames(60));
+                // No keyframes on a timer: each one costs a burst of bits and a blurry frame in
+                // the middle of motion. The viewer asks for one when it loses a frame.
+                .intra_frame_period(IntraFramePeriod::from_num_frames(0));
             let encoder = OpenH264Encoder::with_api_config(OpenH264API::from_source(), cfg)
                 .map_err(|e| format!("openh264 encoder init: {e}"))?;
             self.inner = Some(ActiveEncoder::H264 {
@@ -2831,6 +2842,11 @@ impl UnifiedVideoEncoder {
                 if st.coded_w == ew
                     && st.coded_h == eh
                     && st.chroma_sampling == ChromaSampling::Cs420
+                    && !sw_bitrate_drifted(
+                        st.bitrate_kbps,
+                        self.target_bitrate_kbps,
+                        AV1_REBUILD_FACTOR_X10,
+                    )
         );
         if need_init {
             let st = Av1EncoderState::new(ew, eh, self.target_bitrate_kbps, self.target_fps)?;
@@ -2862,7 +2878,11 @@ impl UnifiedVideoEncoder {
             Some(ActiveEncoder::Av1(st))
                 if st.coded_w == i420.width
                     && st.coded_h == i420.height
-                    && st.bitrate_kbps == self.target_bitrate_kbps
+                    && !sw_bitrate_drifted(
+                        st.bitrate_kbps,
+                        self.target_bitrate_kbps,
+                        AV1_REBUILD_FACTOR_X10,
+                    )
                     && st.chroma_sampling == ChromaSampling::Cs420
         );
         if need_init {
@@ -2912,7 +2932,11 @@ impl UnifiedVideoEncoder {
             }) => {
                 *coded_w != i420.width
                     || *coded_h != i420.height
-                    || *bitrate_kbps != self.target_bitrate_kbps
+                    || sw_bitrate_drifted(
+                        *bitrate_kbps,
+                        self.target_bitrate_kbps,
+                        SW_REBUILD_FACTOR_X10,
+                    )
                     || (force_keyframe && *has_emitted)
             }
             _ => true,
@@ -2934,7 +2958,8 @@ impl UnifiedVideoEncoder {
                 dispatch_budget_ms: None,
                 two_pass: false,
                 speed: Some(6),
-                keyframe_interval: Some(60),
+                // 0 = no keyframes on a timer; the viewer requests one after a loss.
+                keyframe_interval: Some(0),
                 chain: Some(true),
                 lag_motion_thresh: None,
                 arf_qscale: None,

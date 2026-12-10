@@ -328,6 +328,10 @@ const CODECAPI_AV_LOW_LATENCY_MODE: GUID = GUID::from_u128(0x9c27891a_ed7a_40e1_
 const CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT: GUID =
     GUID::from_u128(0x8d390aac_dc5c_4200_b57f_814d04babab2);
 const CODECAPI_AV_ENC_MPV_GOP_SIZE: GUID = GUID::from_u128(0x95f31b26_95a4_41aa_9303_246a7fc6eef1);
+/// Frames between automatic keyframes: about a minute of continuous motion. Frames are only
+/// encoded while the screen changes and the viewer requests a keyframe after a loss, so a short
+/// GOP only spent bits on keyframes in the middle of motion.
+const MFT_GOP_FRAMES: u32 = 3600;
 const CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME: GUID =
     GUID::from_u128(0x398c1b98_8353_475a_9ef2_8f265d263ee4);
 const CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE: GUID =
@@ -710,7 +714,7 @@ unsafe fn activate_and_configure_hw_encoder(
             let _ = unsafe { attrs.SetUINT32(&MF_LOW_LATENCY, 1) };
             let _ = unsafe { attrs.SetUINT32(&CODECAPI_AV_LOW_LATENCY_MODE, 1) };
             let _ = unsafe { attrs.SetUINT32(&CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, 0) };
-            let _ = unsafe { attrs.SetUINT32(&CODECAPI_AV_ENC_MPV_GOP_SIZE, 240) };
+            let _ = unsafe { attrs.SetUINT32(&CODECAPI_AV_ENC_MPV_GOP_SIZE, MFT_GOP_FRAMES) };
             let _ = unsafe { attrs.SetUINT32(&CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, 60) };
         }
 
@@ -814,7 +818,7 @@ unsafe fn activate_and_configure_hw_encoder(
         unsafe {
             let _ = codec_api_set_bool(&mft, &CODECAPI_AV_LOW_LATENCY_MODE, true);
             let _ = codec_api_set_u32(&mft, &CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, 0);
-            let _ = codec_api_set_u32(&mft, &CODECAPI_AV_ENC_MPV_GOP_SIZE, 240);
+            let _ = codec_api_set_u32(&mft, &CODECAPI_AV_ENC_MPV_GOP_SIZE, MFT_GOP_FRAMES);
             // Balanced-toward-quality hardware preset (reduces blockiness with negligible latency cost)
             let _ = codec_api_set_u32(&mft, &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, 60);
             // eAVEncCommonRateControlMode_LowDelayVBR (3), falling back to CBR (1)

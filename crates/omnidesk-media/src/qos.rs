@@ -1,8 +1,23 @@
 //! Queuing-delay-driven adaptive bitrate and frame rate controller (`VideoQoS`).
 
+//!
+//! The delay samples come one per received frame, and on public paths they are request-to-frame
+//! latencies that include the host's capture and encode time. A single slow encode is therefore
+//! not congestion: the controller only acts on the median of a short time window, and only when
+//! the delay above the path's base RTT is well past what encoding alone adds.
+
 use std::collections::VecDeque;
 
-const WINDOW_SAMPLES: usize = 20;
+/// Samples kept for the base (uncongested) RTT: a few seconds at 60 fps, so the base comes from
+/// small frames and idle replies rather than from the frames being encoded right now.
+const WINDOW_SAMPLES: usize = 240;
+/// Bitrate and frame rate are adjusted at most once per this much stream time.
+const ADJUST_WINDOW_MS: u64 = 300;
+/// Median queuing delay that counts as a filling queue. Encoding a large frame on the host alone
+/// adds tens of milliseconds, which used to cut the bitrate as soon as the screen moved.
+const CONGESTED_DELAY_MS: f64 = 80.0;
+/// Median queuing delay that counts as heavy congestion.
+const SEVERE_DELAY_MS: f64 = 180.0;
 
 /// Interactive stream quality preset selecting FPS/bitrate caps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -38,6 +53,10 @@ pub struct VideoQosController {
     max_bitrate_kbps: u32,
     preset: VideoQualityPreset,
     path_profile: Option<(bool, bool)>,
+    /// Queuing delays seen since the last adjustment.
+    window_delays_ms: Vec<f64>,
+    window_elapsed_ms: u64,
+    window_had_motion: bool,
 }
 
 impl VideoQosController {
@@ -57,6 +76,9 @@ impl VideoQosController {
             max_bitrate_kbps: 100_000,
             preset: VideoQualityPreset::Balanced,
             path_profile: None,
+            window_delays_ms: Vec::with_capacity(32),
+            window_elapsed_ms: 0,
+            window_had_motion: false,
         }
     }
 
@@ -203,25 +225,11 @@ impl VideoQosController {
         let base_rtt = self.min_rtt_ms();
         let queuing_delay = (sample - base_rtt).max(0.0);
 
-        if queuing_delay > 120.0 {
-            self.consecutive_congested += 1;
-            self.degraded_since_refresh = true;
-            self.ratio = (self.ratio * 0.65).max(0.15);
-            if self.consecutive_congested >= 2 {
-                self.current_fps = (self.current_fps * 2 / 3).max(10);
-            }
-        } else if queuing_delay > 45.0 {
-            self.consecutive_congested += 1;
-            self.degraded_since_refresh = true;
-            self.ratio = (self.ratio * 0.88).max(0.20);
-        } else {
-            self.consecutive_congested = 0;
-            if had_motion {
-                self.ratio = (self.ratio * 1.08).min(8.0);
-            }
-            if queuing_delay < 15.0 {
-                self.current_fps = (self.current_fps + 5).min(self.max_fps);
-            }
+        self.window_delays_ms.push(queuing_delay);
+        self.window_elapsed_ms = self.window_elapsed_ms.saturating_add(elapsed_ms);
+        self.window_had_motion |= had_motion;
+        if self.window_elapsed_ms >= ADJUST_WINDOW_MS {
+            self.adjust_from_window();
         }
 
         if had_motion {
@@ -255,6 +263,39 @@ impl VideoQosController {
             needs_quality_refresh,
         }
     }
+
+    /// Applies one bitrate / frame rate step from the median queuing delay of the window just
+    /// closed, then starts a new window.
+    fn adjust_from_window(&mut self) {
+        let delays = &mut self.window_delays_ms;
+        delays.sort_by(f64::total_cmp);
+        let median = delays.get(delays.len() / 2).copied().unwrap_or(0.0);
+
+        if median > SEVERE_DELAY_MS {
+            self.consecutive_congested += 1;
+            self.degraded_since_refresh = true;
+            self.ratio = (self.ratio * 0.7).max(0.15);
+            if self.consecutive_congested >= 2 {
+                self.current_fps = (self.current_fps * 2 / 3).max(10);
+            }
+        } else if median > CONGESTED_DELAY_MS {
+            self.consecutive_congested += 1;
+            self.degraded_since_refresh = true;
+            self.ratio = (self.ratio * 0.9).max(0.20);
+        } else {
+            self.consecutive_congested = 0;
+            if self.window_had_motion {
+                self.ratio = (self.ratio * 1.15).min(8.0);
+            }
+            if median < 20.0 {
+                self.current_fps = (self.current_fps + 5).min(self.max_fps);
+            }
+        }
+
+        self.window_delays_ms.clear();
+        self.window_elapsed_ms = 0;
+        self.window_had_motion = false;
+    }
 }
 
 #[cfg(test)]
@@ -265,13 +306,41 @@ mod tests {
     fn backs_off_under_congestion_and_triggers_idle_quality_boost() {
         let mut qos = VideoQosController::new(1920, 1080, 60);
         let initial = qos.on_delay_sample(12.0, true, 16);
-        let congested = qos.on_delay_sample(180.0, true, 16);
+        let mut congested = initial.clone();
+        for _ in 0..20 {
+            congested = qos.on_delay_sample(260.0, true, 16);
+        }
         assert!(congested.target_bitrate_kbps < initial.target_bitrate_kbps);
         assert!(congested.queuing_delay_ms > 150.0);
 
         let _ = qos.on_delay_sample(14.0, false, 150);
         let settled = qos.on_delay_sample(14.0, false, 150);
         assert!(settled.needs_quality_refresh);
+    }
+
+    #[test]
+    fn encode_time_and_slow_frames_do_not_cut_bitrate_during_motion() {
+        let mut qos = VideoQosController::new(1920, 1080, 60).with_path_profile(false, false);
+        // Idle replies set the base RTT; moving frames then carry ~40 ms of encode time, and
+        // every fourth one is a slow 150 ms outlier.
+        for _ in 0..10 {
+            qos.on_delay_sample(20.0, false, 16);
+        }
+        let start = qos.current_bitrate_kbps();
+        let mut last = start;
+        for i in 0..120 {
+            let rtt = if i % 4 == 0 { 170.0 } else { 60.0 };
+            last = qos.on_delay_sample(rtt, true, 16).target_bitrate_kbps;
+        }
+        assert!(last > start, "bitrate fell from {start} to {last} kbps");
+    }
+
+    #[test]
+    fn single_samples_never_move_the_bitrate() {
+        let mut qos = VideoQosController::new(1920, 1080, 60);
+        let start = qos.on_delay_sample(20.0, true, 16).target_bitrate_kbps;
+        let spike = qos.on_delay_sample(400.0, true, 16).target_bitrate_kbps;
+        assert_eq!(spike, start);
     }
 
     #[test]

@@ -1986,7 +1986,9 @@ async fn establish_remote_session_internal(
     // first keyframe is ~3x smaller (fewer UDP chunks to lose) and are capped below link limits.
     let is_lan = p2p.is_lan_path();
     let is_relay = matches!(p2p.path, P2pTransportPath::BlindRelay { .. });
-    let qos = VideoQosController::new(init_w, init_h, 144).with_path_profile(is_lan, is_relay);
+    // 60 fps is the "Balanced" preset the toolbar shows by default. Allowing up to 144 spread
+    // the same bitrate over more than twice as many frames, so each moving frame was blurrier.
+    let qos = VideoQosController::new(init_w, init_h, 60).with_path_profile(is_lan, is_relay);
     let initial_bitrate_kbps = qos.current_bitrate_kbps();
     state
         .session_cmd_tx
@@ -2202,6 +2204,18 @@ async fn open_session_window(
         }
     });
     Ok(())
+}
+
+/// Whether a changed bitrate target should be sent to the host now, while frames are in flight.
+/// Small drifts wait up to 2 s; a change of a quarter or more goes out within 300 ms, so the host
+/// is not left encoding motion at a stale (often the starting) bitrate for seconds.
+fn bitrate_push_due(target_kbps: u32, sent_kbps: u32, since_last_push: Duration) -> bool {
+    let diff = target_kbps.abs_diff(sent_kbps);
+    if diff < 250 {
+        return false;
+    }
+    since_last_push >= Duration::from_secs(2)
+        || (since_last_push >= Duration::from_millis(300) && diff * 4 >= sent_kbps.max(1))
 }
 
 /// Height of the session toolbar in logical pixels; keep in step with `--hud-h` in app.css.
@@ -3119,11 +3133,11 @@ async fn poll_session_frame_native(
                     live.last_bitrate_push_at = Instant::now();
                 }
             } else if live.inflight_frame_requests > 0
-                && live.last_bitrate_push_at.elapsed() >= Duration::from_secs(2)
-                && live
-                    .last_target_bitrate_kbps
-                    .abs_diff(live.last_sent_bitrate_kbps)
-                    >= 250
+                && bitrate_push_due(
+                    live.last_target_bitrate_kbps,
+                    live.last_sent_bitrate_kbps,
+                    live.last_bitrate_push_at.elapsed(),
+                )
             {
                 // A pipelined stream is rarely idle, so the idle RTT probe above stops carrying
                 // bitrate updates. Push the new target without waiting for the ack.
@@ -7675,6 +7689,21 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bitrate_push_sends_large_changes_quickly_and_small_ones_slowly() {
+        let ms = Duration::from_millis;
+        // Tiny changes never go out.
+        assert!(!bitrate_push_due(2_600, 2_500, ms(5_000)));
+        // A 40 % rise goes out after 300 ms, not before.
+        assert!(!bitrate_push_due(3_500, 2_500, ms(100)));
+        assert!(bitrate_push_due(3_500, 2_500, ms(300)));
+        // A 10 % drift waits for the 2 s heartbeat.
+        assert!(!bitrate_push_due(5_500, 5_000, ms(1_000)));
+        assert!(bitrate_push_due(5_500, 5_000, ms(2_000)));
+        // Cuts are just as prompt as rises.
+        assert!(bitrate_push_due(1_800, 2_500, ms(300)));
+    }
 
     #[test]
     fn session_window_shrinks_large_remote_to_work_area_keeping_aspect() {
