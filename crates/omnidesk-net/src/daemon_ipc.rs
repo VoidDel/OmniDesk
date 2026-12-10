@@ -9,10 +9,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-/// Default Unix Domain Socket path for the system-wide `omnidesk-service --host` daemon.
-pub const DEFAULT_UNIX_IPC_SOCKET: &str = "/run/omnidesk/daemon.sock";
-/// Fallback Unix Domain Socket path when running unprivileged without `/run/omnidesk`.
-pub const FALLBACK_UNIX_IPC_SOCKET: &str = "/tmp/omnidesk-daemon.sock";
 /// Named pipe of the Windows session agent, created by SYSTEM. It identifies its callers, so it
 /// needs no token.
 pub const WINDOWS_AGENT_PIPE: &str = r"\\.\pipe\omnidesk-agent";
@@ -246,6 +242,22 @@ pub enum DaemonIpcRequest {
     ImportHostState {
         state: Box<HostStateBundle>,
     },
+    /// Asks whether the system lets the host see and control the desktop.
+    GetCaptureAccess,
+    /// Lets the system ask the person at this computer for what is missing.
+    RequestCaptureAccess,
+}
+
+/// What the operating system allows the host process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonCaptureAccess {
+    /// `macos`, `portal` (Wayland) or `none` when the system asks for no permission.
+    pub kind: String,
+    pub screen: bool,
+    pub control: bool,
+    /// `GSTREAMER_MISSING` or `ASKS_EVERY_TIME`.
+    pub problem: Option<String>,
 }
 
 /// A machine found by LAN discovery.
@@ -313,6 +325,9 @@ pub enum DaemonIpcResponse {
     LanPeers {
         peers: Vec<DaemonLanPeer>,
         discovery: Option<DaemonLanStatus>,
+    },
+    CaptureAccess {
+        access: DaemonCaptureAccess,
     },
     Error {
         message: String,
@@ -417,18 +432,14 @@ pub fn verify_ipc_token(provided: &str, expected: &str) -> bool {
     diff == 0
 }
 
-/// Resolves the preferred Unix socket path to connect to (`OMNIDESK_IPC_SOCKET`, then system socket, then fallback).
-pub fn candidate_unix_socket_paths() -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    if let Ok(env_path) = std::env::var("OMNIDESK_IPC_SOCKET") {
-        let trimmed = env_path.trim();
-        if !trimmed.is_empty() {
-            out.push(PathBuf::from(trimmed));
-        }
+/// The socket of this user's host, next to the token: only this user can create files there, so
+/// no other program can stand in for the host.
+#[cfg(unix)]
+pub fn unix_ipc_socket_path() -> PathBuf {
+    match std::env::var("OMNIDESK_IPC_SOCKET") {
+        Ok(explicit) if !explicit.trim().is_empty() => PathBuf::from(explicit.trim()),
+        _ => default_ipc_token_path().with_file_name("daemon.sock"),
     }
-    out.push(PathBuf::from(DEFAULT_UNIX_IPC_SOCKET));
-    out.push(PathBuf::from(FALLBACK_UNIX_IPC_SOCKET));
-    out
 }
 
 /// Sends a request and reads the answer on an open connection.
@@ -561,19 +572,12 @@ pub async fn send_daemon_ipc_request(req: &DaemonIpcRequest) -> Result<DaemonIpc
     #[cfg(unix)]
     {
         use tokio::net::UnixStream;
-        let mut last_err = "daemon socket not found".to_owned();
-        for path in candidate_unix_socket_paths() {
-            if !path.exists() {
-                continue;
-            }
-            match tokio::time::timeout(Duration::from_millis(500), UnixStream::connect(&path)).await
-            {
-                Ok(Ok(stream)) => return exchange(stream, &line).await,
-                Ok(Err(e)) => last_err = format!("connect {} failed: {e}", path.display()),
-                Err(_) => last_err = format!("connect {} timed out", path.display()),
-            }
+        let path = unix_ipc_socket_path();
+        match tokio::time::timeout(Duration::from_millis(500), UnixStream::connect(&path)).await {
+            Ok(Ok(stream)) => exchange(stream, &line).await,
+            Ok(Err(e)) => Err(format!("connect {} failed: {e}", path.display())),
+            Err(_) => Err(format!("connect {} timed out", path.display())),
         }
-        Err(last_err)
     }
 
     #[cfg(not(unix))]

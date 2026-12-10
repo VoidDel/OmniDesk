@@ -296,13 +296,22 @@ export interface ControlledMonitorSnapshot {
   chats?: ControlledChatMessage[];
 }
 
-/** The Windows system service that lets this computer be reached while nobody is logged in. */
+/** The system service that lets this computer be reached while nobody is logged in. */
 export interface HostServiceStatus {
   state: 'unsupported' | 'off' | 'stopped' | 'running';
   /** Installed by another version of the app. */
   outdated: boolean;
   /** Name of the account the service is bound to. */
   account: string | null;
+}
+
+/** What the operating system allows the host on this computer. */
+export interface CaptureAccess {
+  /** `none`: the system asks for no permission. */
+  kind: 'macos' | 'portal' | 'none';
+  screen: boolean;
+  control: boolean;
+  problem: 'GSTREAMER_MISSING' | 'ASKS_EVERY_TIME' | null;
 }
 
 export interface DeviceRegistration {
@@ -697,6 +706,25 @@ export const api = {
 
   async bindHostService(bind: boolean): Promise<DeviceRegistration | null> {
     return invoke<DeviceRegistration | null>('bind_host_service', { bind });
+  },
+
+  async hostCaptureAccess(): Promise<CaptureAccess | null> {
+    if (!isTauri()) return null;
+    return invoke<CaptureAccess | null>('host_capture_access');
+  },
+
+  /** Lets the system ask for the missing permissions. */
+  async requestHostCaptureAccess(): Promise<CaptureAccess | null> {
+    return invoke<CaptureAccess | null>('request_host_capture_access');
+  },
+
+  /** Opens the macOS list for screen recording or, with `false`, for accessibility. */
+  async openPermissionSettings(screen: boolean): Promise<void> {
+    await invoke<void>('open_permission_settings', { screen });
+  },
+
+  async restartHost(): Promise<void> {
+    await invoke<void>('restart_host');
   },
 
   async sendSessionWhiteboardStroke(params: {

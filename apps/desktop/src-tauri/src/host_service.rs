@@ -1,12 +1,14 @@
-//! The desktop app's side of the Windows system service: turning it on and off, binding it to
+//! The desktop app's side of the system service: turning it on and off, binding it to
 //! an account, and asking for administrator rights when a change needs them.
 
 use crate::AppState;
 use crate::settings::Settings;
-use omnidesk_net::{DaemonIpcRequest, DaemonIpcResponse, send_daemon_ipc_request};
+use omnidesk_net::{
+    DaemonCaptureAccess, DaemonIpcRequest, DaemonIpcResponse, send_daemon_ipc_request,
+};
 use serde::Serialize;
 use std::sync::Arc;
-use tauri::State;
+use tauri::{AppHandle, State};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -81,6 +83,51 @@ pub async fn bind_host_service(
     Ok(registration(response).filter(|_| bind))
 }
 
+/// Whether the system lets the host see and control the desktop. `None` while no host runs.
+#[tauri::command]
+pub async fn host_capture_access() -> Option<DaemonCaptureAccess> {
+    capture_access(&DaemonIpcRequest::GetCaptureAccess).await
+}
+
+/// Lets the system ask the person at this computer for what is missing.
+#[tauri::command]
+pub async fn request_host_capture_access() -> Option<DaemonCaptureAccess> {
+    capture_access(&DaemonIpcRequest::RequestCaptureAccess).await
+}
+
+async fn capture_access(req: &DaemonIpcRequest) -> Option<DaemonCaptureAccess> {
+    match send_daemon_ipc_request(req).await {
+        Ok(DaemonIpcResponse::CaptureAccess { access }) => Some(access),
+        _ => None,
+    }
+}
+
+/// Opens the list in System Settings where macOS keeps a permission.
+#[tauri::command]
+pub async fn open_permission_settings(app: AppHandle, screen: bool) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt as _;
+    let list = if screen {
+        "Privacy_ScreenCapture"
+    } else {
+        "Privacy_Accessibility"
+    };
+    let url = format!("x-apple.systempreferences:com.apple.preference.security?{list}");
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+/// Restarts the host, because macOS applies a screen recording permission only to programs
+/// started afterwards. The host inside this app takes the app along.
+#[tauri::command]
+pub async fn restart_host(app: AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if service_active() {
+        return omnidesk_service::unix_service::restart_agent();
+    }
+    app.restart()
+}
+
 fn registration(response: DaemonIpcResponse) -> Option<DeviceRegistration> {
     match response {
         DaemonIpcResponse::HostAccountSet {
@@ -152,7 +199,7 @@ pub fn policy_update(before: Option<&Settings>, now: &Settings) -> Option<Daemon
 /// Passes changed settings on to the host. Fails only when the user did not allow a protected
 /// change; a host that is not running reads the settings when it starts.
 pub async fn push_settings(before: &Settings, now: &Settings) -> Result<(), String> {
-    // The service has its own settings, shared by all Windows users. Sending only what was
+    // On Windows the service has its own settings, shared by all users. Sending only what was
     // changed here keeps this user's other settings out of it.
     let before = service_active().then_some(before);
     let Some(req) = policy_update(before, now) else {
@@ -164,24 +211,82 @@ pub async fn push_settings(before: &Settings, now: &Settings) -> Result<(), Stri
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 mod platform {
     use super::*;
+    use crate::desktop_data_dir;
+    use omnidesk_service::host_runtime::HOST_ACCOUNT_FILE;
+    use omnidesk_service::host_state::store_account;
+    use omnidesk_service::unix_service::{
+        InstallState, SERVICE_COMMAND_FAILED, SERVICE_OTHER_OWNER, install_elevated, install_state,
+        uninstall_elevated,
+    };
+    use std::time::Duration;
 
     pub(super) fn installed_state() -> &'static str {
-        "unsupported"
+        // Linux without systemd, or inside a container.
+        if cfg!(target_os = "linux") && !std::path::Path::new("/run/systemd/system").exists() {
+            return "unsupported";
+        }
+        match install_state() {
+            InstallState::NotInstalled | InstallState::OtherOwner => "off",
+            InstallState::Stopped => "stopped",
+            InstallState::Running => "running",
+        }
     }
 
+    /// Whether the service is, or is about to be, this user's host.
     pub fn service_active() -> bool {
-        false
+        install_state() == InstallState::Running
     }
 
-    pub(super) async fn enable(_: &Arc<AppState>) -> Result<Option<DeviceRegistration>, String> {
-        Err("SERVICE_UNSUPPORTED".to_owned())
+    async fn elevated(
+        command: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) -> Result<(), String> {
+        tokio::task::spawn_blocking(command)
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    /// The service uses this app's own data folder, so only the account has to be handed over.
+    pub(super) async fn enable(
+        state: &Arc<AppState>,
+    ) -> Result<Option<DeviceRegistration>, String> {
+        let dir = desktop_data_dir();
+        let before = install_state();
+        if before == InstallState::OtherOwner {
+            return Err(SERVICE_OTHER_OWNER.to_owned());
+        }
+        if before == InstallState::NotInstalled {
+            store_account(&dir, &crate::signed_in_host_account(state))?;
+        }
+        let installed = {
+            let dir = dir.clone();
+            elevated(move || install_elevated(&dir)).await
+        };
+        if let Err(e) = installed {
+            if before == InstallState::NotInstalled {
+                let _ = std::fs::remove_file(dir.join(HOST_ACCOUNT_FILE));
+            }
+            return Err(e);
+        }
+        for _ in 0..60 {
+            if let Ok(DaemonIpcResponse::Status { snapshot }) =
+                send_daemon_ipc_request(&DaemonIpcRequest::GetStatus).await
+                && snapshot.service.is_some()
+            {
+                return Ok(None);
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        tracing::error!("The service was installed, but its agent does not answer");
+        Err(SERVICE_COMMAND_FAILED.to_owned())
     }
 
     pub(super) async fn disable(_: &Arc<AppState>) -> Result<(), String> {
-        Err("SERVICE_UNSUPPORTED".to_owned())
+        elevated(uninstall_elevated).await?;
+        let _ = std::fs::remove_file(desktop_data_dir().join(HOST_ACCOUNT_FILE));
+        Ok(())
     }
 }
 
@@ -189,11 +294,7 @@ mod platform {
 mod platform {
     use super::*;
     use crate::desktop_data_dir;
-    use omnidesk_net::secret_store::read_secret;
-    use omnidesk_net::{
-        FixedPassword, HostStateBundle, WINDOWS_AGENT_PIPE, load_or_generate_device_identity,
-        send_agent_ipc_request,
-    };
+    use omnidesk_net::{FixedPassword, WINDOWS_AGENT_PIPE, send_agent_ipc_request};
     use omnidesk_service::win_service::{
         ARG_INSTALL, ARG_UNINSTALL, InstallState, install_state, run_elevated,
     };
@@ -230,7 +331,11 @@ mod platform {
         if set_up {
             return Ok(None);
         }
-        let bundle = collect_state(state)?;
+        // Everything the embedded host keeps on disk, so the service continues as the same device.
+        let bundle = omnidesk_service::host_state::collect(
+            &desktop_data_dir(),
+            crate::signed_in_host_account(state),
+        )?;
         let signed_in = bundle.account.group_hash_hex.is_some();
         let response = ask_service(&DaemonIpcRequest::ImportHostState {
             state: Box::new(bundle),
@@ -282,23 +387,6 @@ mod platform {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         Err(problem)
-    }
-
-    /// Everything the embedded host keeps on disk, so the service continues as the same device.
-    fn collect_state(state: &AppState) -> Result<HostStateBundle, String> {
-        let dir = desktop_data_dir();
-        let (key, _, _) = load_or_generate_device_identity(&dir)?;
-        let text = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
-        Ok(HostStateBundle {
-            identity_seed_hex: key.to_bytes().iter().map(|b| format!("{b:02x}")).collect(),
-            access_code: text("access_code"),
-            fixed_password: FixedPassword::load(&dir)?,
-            totp_secret_b32: read_secret(&dir.join("totp_secret.b32"))
-                .map_err(|e| e.to_string())?
-                .and_then(|raw| String::from_utf8(raw).ok()),
-            policy_json: text("host_policy.json"),
-            account: crate::signed_in_host_account(state),
-        })
     }
 }
 

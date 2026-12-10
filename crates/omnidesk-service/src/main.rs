@@ -7,12 +7,9 @@ use omnidesk_net::{
     connect_to_remote_host_across_nodes, load_or_generate_device_identity,
 };
 use omnidesk_proto::{ConnectionMode, SessionMessage};
+use omnidesk_service::ServiceSupervisor;
 use omnidesk_service::host_runtime::{
     HostDaemonConfig, bridge_tcp_over_session, now_unix, resolve_console_node, run_host_daemon,
-};
-use omnidesk_service::{
-    ServiceSupervisor, generate_macos_launch_agent, generate_macos_launch_daemon,
-    generate_systemd_unit,
 };
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -28,13 +25,10 @@ struct Cli {
     #[arg(long)]
     status: bool,
 
-    /// Print systemd unit file for Linux installation and exit.
+    /// Print a systemd unit for a computer without a desktop and exit.
+    #[cfg(target_os = "linux")]
     #[arg(long)]
     print_systemd: bool,
-
-    /// Print macOS LaunchDaemon and LaunchAgent plists and exit.
-    #[arg(long)]
-    print_launchd: bool,
 
     /// Run as an unattended P2P Host (captures real X11 desktop, injects input, serves RDP tunnel & files).
     #[arg(long)]
@@ -44,15 +38,12 @@ struct Cli {
     #[arg(long)]
     pair: bool,
 
-    /// Run as the interactive user-session agent (paired with system service / LaunchAgent).
-    #[arg(long)]
-    session_agent: bool,
-
-    /// Install OmniDesk as an OS background service (Windows SCM / systemd / launchd) and exit.
+    /// Install unattended access as a system service and exit. On Linux and macOS run it with
+    /// sudo as the user the service is for.
     #[arg(long)]
     install_service: bool,
 
-    /// Uninstall the OmniDesk OS background service and exit.
+    /// Remove the system service and exit.
     #[arg(long)]
     uninstall_service: bool,
 
@@ -385,7 +376,10 @@ async fn run_rdp_tunnel(cli: &Cli, target_device_id: &str) -> Result<(), String>
 
 fn main() {
     #[cfg(windows)]
-    if let Some(code) = omnidesk_service::win_service::run_from_args() {
+    let role = omnidesk_service::win_service::run_from_args();
+    #[cfg(unix)]
+    let role = omnidesk_service::unix_service::run_from_args();
+    if let Some(code) = role {
         std::process::exit(code);
     }
     run_cli();
@@ -398,23 +392,11 @@ async fn run_cli() {
     let cli = Cli::parse();
     let supervisor = ServiceSupervisor::new();
 
+    #[cfg(target_os = "linux")]
     if cli.print_systemd {
-        print!(
-            "{}",
-            generate_systemd_unit("/usr/local/bin/omnidesk-service")
-        );
-        return;
-    }
-
-    if cli.print_launchd {
-        println!(
-            "{}",
-            generate_macos_launch_daemon("/usr/local/bin/omnidesk-service")
-        );
-        println!(
-            "{}",
-            generate_macos_launch_agent("/usr/local/bin/omnidesk-service")
-        );
+        let program =
+            omnidesk_service::unix_service::headless_unit("/usr/local/bin/omnidesk-service");
+        print!("{program}");
         return;
     }
 
@@ -424,55 +406,10 @@ async fn run_cli() {
         return;
     }
 
-    if cli.install_service {
-        #[cfg(not(windows))]
-        let exe = std::env::current_exe()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| "omnidesk-service".to_owned());
-        #[cfg(target_os = "linux")]
-        {
-            let unit = generate_systemd_unit(&exe);
-            let _ = std::fs::write("/etc/systemd/system/omnidesk.service", unit);
-            let _ = std::process::Command::new("systemctl")
-                .args(["daemon-reload"])
-                .status();
-            let status = std::process::Command::new("systemctl")
-                .args(["enable", "--now", "omnidesk.service"])
-                .status();
-            println!("systemd install result: {status:?}");
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let plist = generate_macos_launch_daemon(&exe);
-            let path = "/Library/LaunchDaemons/io.omnidesk.service.plist";
-            let _ = std::fs::write(path, plist);
-            let status = std::process::Command::new("launchctl")
-                .args(["load", "-w", path])
-                .status();
-            println!("launchd install result: {status:?}");
-        }
-        return;
-    }
-
-    if cli.uninstall_service {
-        #[cfg(target_os = "linux")]
-        {
-            let _ = std::process::Command::new("systemctl")
-                .args(["disable", "--now", "omnidesk.service"])
-                .status();
-            let _ = std::fs::remove_file("/etc/systemd/system/omnidesk.service");
-            println!("Removed /etc/systemd/system/omnidesk.service");
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let path = "/Library/LaunchDaemons/io.omnidesk.service.plist";
-            let _ = std::process::Command::new("launchctl")
-                .args(["unload", "-w", path])
-                .status();
-            let _ = std::fs::remove_file(path);
-            println!("Removed {path}");
-        }
-        return;
+    // `run_from_args` handles both when they come first.
+    if cli.install_service || cli.uninstall_service {
+        eprintln!("--install-service and --uninstall-service take no other options");
+        std::process::exit(2);
     }
 
     if cli.pair {
@@ -483,7 +420,7 @@ async fn run_cli() {
         return;
     }
 
-    if cli.host || cli.session_agent {
+    if cli.host {
         if let Err(e) = run_host_daemon(&cli.to_host_config()).await {
             eprintln!("Host daemon failed: {e}");
             std::process::exit(1);
@@ -513,9 +450,8 @@ mod tests {
 
     #[test]
     fn cli_parses_status_and_manifest_flags() {
-        let cli = Cli::parse_from(["omnidesk-service", "--status", "--print-systemd"]);
+        let cli = Cli::parse_from(["omnidesk-service", "--status"]);
         assert!(cli.status);
-        assert!(cli.print_systemd);
         assert_eq!(cli.console_url, DEFAULT_CONSOLE_URL);
     }
 }

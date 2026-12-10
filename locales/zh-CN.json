@@ -742,11 +742,20 @@
       "enabled": "无人值守访问已开启",
       "disabled": "无人值守访问已关闭。固定密码已清除，需要时请重新设置。",
       "noPassword": "还没有固定密码。没有人在本机时看不到临时验证码，请在首页设置固定密码。",
+      "enableDesc_mac": "未登录和锁屏时也能远程控制本机，不需要打开 OmniDesk。开启时需要管理员密码。开启了文件保险箱的 Mac 重启后，要先有人在本机解锁磁盘。",
+      "enableDesc_linux": "锁屏和未登录时也能远程控制本机，不需要打开 OmniDesk。开启时需要管理员密码。使用 Wayland 时，登录界面无法远程显示，GNOME 锁屏后也没有画面；使用 X11 没有这些限制。",
+      "onDesc_mac": "您登录后、锁屏时和登录界面都可以远程控制本机。登录界面只提供画面、鼠标和键盘。",
+      "onDesc_linux": "不打开 OmniDesk 也可以远程控制本机。使用 X11 时包括锁屏和登录界面，登录界面只提供画面、鼠标和键盘；使用 Wayland 时，登录界面和 GNOME 锁屏没有画面。",
+      "disabled_mac": "无人值守访问已关闭",
+      "disabled_linux": "无人值守访问已关闭",
       "errors": {
         "cancelled": "没有获得管理员授权，设置未更改",
         "failed": "操作没有完成，详情见 C:\\ProgramData\\OmniDesk\\logs 中的日志",
         "notSignedIn": "请先登录账号",
-        "registerFailed": "服务已绑定，但没能把本机加入账号的设备列表：{{reason}}"
+        "registerFailed": "服务已绑定，但没能把本机加入账号的设备列表：{{reason}}",
+        "failed_mac": "操作没有完成，详情见“设置 › 关于”中的日志",
+        "failed_linux": "操作没有完成，详情见“设置 › 关于”中的日志",
+        "otherOwner": "本机另一位用户已经开启了无人值守访问，需要先由该用户关闭"
       }
     },
     "about": {
@@ -769,6 +778,25 @@
       "sameAccount": "同账户设备免密直连",
       "sameAccountOn": "已登录生效。同一 OmniDesk 账户下的设备可直接连接本机，无需输入验证码；关闭后同账户也需输入验证码。",
       "sameAccountOff": "需登录 OmniDesk 账号后生效。未登录时仅使用默认普通节点且连接需验证，登录后同一账户下的设备可直接免密控制。"
+    },
+    "capture": {
+      "title": "系统授权",
+      "notice": "系统还没有允许 OmniDesk 显示或控制本机，其他设备连接后看不到画面或无法操作。",
+      "open": "去授权",
+      "allow": "授权",
+      "macScreen": "屏幕录制",
+      "macScreenDesc": "没有这项授权，对方只能看到桌面壁纸。请在打开的列表中启用 OmniDesk。",
+      "macControl": "辅助功能",
+      "macControlDesc": "没有这项授权，对方无法使用鼠标和键盘。请在打开的列表中启用 OmniDesk。",
+      "restart": "授权后需要重新启动",
+      "restartDesc": "屏幕录制授权在重新启动 OmniDesk 后生效。",
+      "restartNow": "重新启动",
+      "portalScreen": "屏幕共享",
+      "portalControl": "鼠标和键盘",
+      "portalDesc": "请在弹出的窗口中选择显示器，同时允许远程控制并勾选记住选择，以后连接时就不会再询问。",
+      "asksEveryTime": "当前桌面环境不能记住授权，每次连接都要有人在本机确认，不适合无人值守。换用 X11 会话可以避免。",
+      "tools": "缺少读取屏幕所需的组件",
+      "toolsDesc": "请安装后重试：{{packages}}（其他发行版的软件包名称可能不同）"
     }
   },
   "audit": {

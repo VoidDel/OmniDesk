@@ -40,7 +40,9 @@ rav1e = { workspace = true, features = ["asm"] }
 rav1e = { workspace = true, features = ["asm"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "remote_desktop", "screencast"] }
 libc = "0.2"
+tokio.workspace = true
 x11rb.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]

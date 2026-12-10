@@ -270,6 +270,11 @@ export interface AppStore {
   dismissToast: (id: number) => void;
 }
 
+/** The name the Console uses for a platform. */
+function consolePlatform(platform: Platform): string {
+  return platform === 'win' ? 'windows' : platform === 'mac' ? 'macos' : platform;
+}
+
 export const useApp = create<AppStore>((set, get) => ({
   version: __APP_VERSION__,
   platform: 'linux',
@@ -626,7 +631,7 @@ export const useApp = create<AppStore>((set, get) => ({
               identityPubkeyHex,
               alias: hostname || `omnidesk-${cleanSelfId}`,
               hostname: hostname || `omnidesk-${cleanSelfId}`,
-              platform: platform === 'win' ? 'windows' : platform === 'mac' ? 'macos' : platform,
+              platform: consolePlatform(platform),
               clientVersion: version,
             });
             return [registered, ...list.filter((d) => d.deviceId !== registered.deviceId)];
@@ -647,14 +652,15 @@ export const useApp = create<AppStore>((set, get) => ({
   },
 
   registerHostService: async (registration) => {
-    const { consoleUrl, hostname, version, withValidAccountToken, syncAccountDevices } = get();
+    const { consoleUrl, hostname, platform, version, withValidAccountToken, syncAccountDevices } =
+      get();
     const name = hostname || `omnidesk-${registration.deviceId}`;
     await withValidAccountToken((tok) =>
       accountServerApi.registerDevice(consoleUrl, tok, {
         ...registration,
         alias: name,
         hostname: name,
-        platform: 'windows',
+        platform: consolePlatform(platform),
         clientVersion: version,
       }),
     );

@@ -1,7 +1,7 @@
 //! The agent's local control pipe. Windows tells the agent who calls, so there is no token:
 //! only the session on screen may talk to it, and protected settings need administrator rights.
 
-use super::process::current_session;
+use super::process::{TokenProcess, agent_user_token, current_session};
 use crate::host_runtime::HostRuntimeState;
 use omnidesk_net::{DaemonIpcEnvelope, DaemonIpcRequest, DaemonIpcResponse};
 use parking_lot::Mutex;
@@ -179,15 +179,24 @@ pub async fn serve(name: String, runtime: Arc<HostRuntimeState>) {
         let runtime = Arc::clone(&runtime);
         Arc::new(move |req, admin| {
             if matches!(req, DaemonIpcRequest::GetStatus) {
-                super::indicator::app_asked();
+                crate::indicator::app_asked();
             }
             runtime.handle_ipc(req, admin)
         })
     };
     tokio::join!(
         serve_with(name, PIPE_ACCESS, handler),
-        super::indicator::watch(&runtime)
+        crate::indicator::watch(&runtime, start_app)
     );
+}
+
+fn start_app() -> Result<bool, String> {
+    // At the login screen there is nobody to start it for.
+    let Ok(user) = agent_user_token() else {
+        return Ok(false);
+    };
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    TokenProcess::spawn(&user, &exe, &[super::ARG_BACKGROUND]).map(|_| true)
 }
 
 async fn serve_with(name: String, access: &str, handler: Handler) {

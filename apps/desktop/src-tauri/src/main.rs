@@ -3,7 +3,10 @@
 fn main() {
     // The system service, its session agent and the elevated helpers are this same program.
     #[cfg(windows)]
-    if let Some(code) = omnidesk_service::win_service::run_from_args() {
+    let role = omnidesk_service::win_service::run_from_args();
+    #[cfg(unix)]
+    let role = omnidesk_service::unix_service::run_from_args();
+    if let Some(code) = role {
         std::process::exit(code);
     }
     if std::env::args().any(|a| a == "--probe-hwcodec") {

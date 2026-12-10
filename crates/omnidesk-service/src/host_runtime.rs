@@ -19,6 +19,8 @@ use omnidesk_media::{
 #[cfg(not(unix))]
 use omnidesk_net::DEFAULT_WINDOWS_IPC_ADDR;
 use omnidesk_net::secret_store::{read_secret, write_secret};
+#[cfg(unix)]
+use omnidesk_net::unix_ipc_socket_path;
 use omnidesk_net::{
     BulkBurstPacer, BulkUdpLane, ConsoleNetClient, DaemonChatMessage, DaemonControllerInfo,
     DaemonIpcEnvelope, DaemonIpcRequest, DaemonIpcResponse, DaemonLanPeer, DaemonLanStatus,
@@ -29,8 +31,6 @@ use omnidesk_net::{
     load_or_generate_device_identity, load_or_generate_ipc_token, local_ip_facing_peer,
     read_quic_stream_msg, resolve_peer_bulk_addr, verify_ipc_token, write_quic_stream_msg,
 };
-#[cfg(unix)]
-use omnidesk_net::{DEFAULT_UNIX_IPC_SOCKET, FALLBACK_UNIX_IPC_SOCKET};
 use omnidesk_net::{LAN_DIRECT_PORT, LanDirectListener};
 use omnidesk_privacy::PrivacyManager;
 use omnidesk_proto::{
@@ -73,13 +73,14 @@ pub struct HostDaemonConfig {
     pub allow_same_account_direct: bool,
     pub auto_lock_on_disconnect: bool,
     pub data_dir: PathBuf,
-    /// Set when this host is the Windows session agent started by the system service.
+    /// Set when this host is the session agent of the system service.
     pub agent: Option<AgentHooks>,
 }
 
 /// What the session agent adds around the host runtime.
 #[derive(Debug, Clone)]
 pub struct AgentHooks {
+    #[cfg(windows)]
     pub pipe: String,
     pub account: Arc<RwLock<HostAccount>>,
     /// Bumped to restart the host with the state now on disk.
@@ -550,8 +551,19 @@ fn open_host_capture_and_input() -> (Box<dyn FrameSource>, Box<dyn InputSink>, u
     }
     #[cfg(target_os = "linux")]
     {
-        // Pass 0 to default to the host's native X11 resolution.
-        if let Ok(x11_src) = omnidesk_media::X11FrameSource::open(0) {
+        // On Wayland, X11 is only a compatibility layer whose root window stays black.
+        if omnidesk_media::is_wayland_session() {
+            match open_wayland_capture() {
+                Ok((source, input)) => {
+                    let (w, h) = source
+                        .displays()
+                        .first()
+                        .map_or((1920, 1080), |d| (d.width, d.height));
+                    return (source, input, w, h, true);
+                }
+                Err(e) => tracing::warn!(error = %e, "Wayland desktop capture unavailable"),
+            }
+        } else if let Ok(x11_src) = omnidesk_media::X11FrameSource::open(0) {
             let (w, h) = x11_src.output_dimensions();
             let (nw, nh) = x11_src.native_dimensions();
             tracing::info!(
@@ -573,21 +585,6 @@ fn open_host_capture_and_input() -> (Box<dyn FrameSource>, Box<dyn InputSink>, u
             };
             return (Box::new(x11_src), input, w, h, true);
         }
-        // Pure Wayland session fallback (`grim` capture + kernel `/dev/uinput` virtual HID)
-        if let Ok(wl_src) = omnidesk_media::WaylandFrameSource::open() {
-            let displays = wl_src.displays();
-            let (w, h) = displays
-                .first()
-                .map_or((1920, 1080), |d| (d.width, d.height));
-            let input: Box<dyn InputSink> = match omnidesk_input::LinuxUinputSink::open(w, h) {
-                Ok(uinput) => Box::new(uinput),
-                Err(e) => {
-                    tracing::warn!(error = %e, "Wayland /dev/uinput unavailable; using recorded fallback");
-                    Box::new(RecordedInputSink::new())
-                }
-            };
-            return (Box::new(wl_src), input, w, h, true);
-        }
     }
     tracing::warn!("No live desktop capturer; streaming the 1920x1080 \"no signal\" placeholder");
     let src = SyntheticFrameSource::new(1920, 1080);
@@ -598,6 +595,45 @@ fn open_host_capture_and_input() -> (Box<dyn FrameSource>, Box<dyn InputSink>, u
         1080,
         false,
     )
+}
+
+/// wlroots compositors let `grim` read the screen without asking; GNOME and KDE need the
+/// desktop portal.
+#[cfg(target_os = "linux")]
+#[allow(clippy::type_complexity)]
+fn open_wayland_capture() -> Result<(Box<dyn FrameSource>, Box<dyn InputSink>), String> {
+    use omnidesk_media::portal_capture::{PortalDesktop, PortalFrameSource, permission_saved};
+
+    let size = |source: &dyn FrameSource| {
+        source
+            .displays()
+            .first()
+            .map_or((1920, 1080), |d| (d.width, d.height))
+    };
+    let kernel_input = |(w, h): (u32, u32)| -> Box<dyn InputSink> {
+        match omnidesk_input::LinuxUinputSink::open(w, h) {
+            Ok(uinput) => Box::new(uinput),
+            Err(e) => {
+                tracing::warn!(error = %e, "No way to inject input on this Wayland desktop");
+                Box::new(RecordedInputSink::new())
+            }
+        }
+    };
+    if let Ok(source) = omnidesk_media::WaylandFrameSource::open() {
+        let input = kernel_input(size(&source));
+        return Ok((Box::new(source), input));
+    }
+    // Without a saved permission somebody has to answer a dialog on this computer.
+    let wait = Duration::from_secs(if permission_saved() { 8 } else { 25 });
+    let desktop = PortalDesktop::open(wait)?;
+    let source = PortalFrameSource::open(Arc::clone(&desktop))?;
+    let (w, h) = size(&source);
+    let input: Box<dyn InputSink> = if desktop.can_control() {
+        Box::new(crate::portal_input::PortalInputSink::new(desktop, w, h))
+    } else {
+        kernel_input((w, h))
+    };
+    Ok((Box::new(source), input))
 }
 
 pub async fn bridge_tcp_over_session(
@@ -825,14 +861,14 @@ fn now_epoch_ms() -> u64 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct HostRuntimePolicy {
+pub(crate) struct HostRuntimePolicy {
     allow_incoming_control: bool,
     allow_same_account_direct: bool,
     #[serde(default)]
     same_account_only: bool,
     allow_remote_input: bool,
     allow_clipboard_sync: bool,
-    allow_file_transfer: bool,
+    pub(crate) allow_file_transfer: bool,
     #[serde(default)]
     auto_lock_on_disconnect: bool,
     #[serde(default)]
@@ -844,7 +880,7 @@ struct HostRuntimePolicy {
     #[serde(default = "default_max_peer_relay_mbps")]
     max_peer_relay_mbps: u32,
     #[serde(default = "default_access_code_mode")]
-    access_code_mode: String,
+    pub(crate) access_code_mode: String,
     #[serde(default = "default_temp_code_rotation")]
     temp_code_rotation: String,
     #[serde(default = "default_true")]
@@ -955,7 +991,7 @@ impl HostRuntimePolicy {
         set(&mut self.enable_upnp, enable_upnp);
     }
 
-    fn save(&self, data_dir: &std::path::Path) {
+    pub(crate) fn save(&self, data_dir: &std::path::Path) {
         let _ = std::fs::create_dir_all(data_dir);
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(data_dir.join("host_policy.json"), json);
@@ -1054,14 +1090,15 @@ impl HostRuntimeState {
             | DaemonIpcRequest::DisconnectSession { .. }
             | DaemonIpcRequest::DisconnectAll
             | DaemonIpcRequest::SendChat { .. }
-            | DaemonIpcRequest::ListLanPeers { .. } => false,
+            | DaemonIpcRequest::ListLanPeers { .. }
+            | DaemonIpcRequest::GetCaptureAccess
+            | DaemonIpcRequest::RequestCaptureAccess => false,
         }
     }
 
     fn set_host_account(&self, account: &HostAccount) -> Result<DaemonIpcResponse, String> {
         let hooks = self.agent.as_ref().ok_or("not a service host")?.clone();
-        let raw = serde_json::to_vec(account).map_err(|e| e.to_string())?;
-        write_secret(&self.data_dir.join(HOST_ACCOUNT_FILE), &raw).map_err(|e| e.to_string())?;
+        crate::host_state::store_account(&self.data_dir, account)?;
         let (sk, vk, device_id) = load_or_generate_device_identity(&self.data_dir)?;
         tracing::info!(
             bound = account.group_hash_hex.is_some(),
@@ -1084,35 +1121,12 @@ impl HostRuntimeState {
         if self.agent.is_none() {
             return Err("not a service host".to_owned());
         }
-        let seed = hex::decode(&state.identity_seed_hex).map_err(|e| e.to_string())?;
-        if seed.len() != 32 {
-            return Err("invalid device key".to_owned());
-        }
-        let dir = &self.data_dir;
-        let write = |name: &str, bytes: &[u8]| {
-            write_secret(&dir.join(name), bytes).map_err(|e| e.to_string())
-        };
-        write("device_ed25519", hex::encode(seed).as_bytes())?;
-        FixedPassword::save(dir, state.fixed_password.as_ref())?;
-        if let Some(b32) = &state.totp_secret_b32 {
-            write("totp_secret.b32", b32.as_bytes())?;
-        }
-        if let Some(code) = &state.access_code {
-            std::fs::write(dir.join("access_code"), code).map_err(|e| e.to_string())?;
-        }
-        if let Some(policy) = state
-            .policy_json
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<HostRuntimePolicy>(raw).ok())
-        {
-            policy.save(dir);
-        }
+        crate::host_state::store(&self.data_dir, state)?;
         tracing::info!("Took over identity and settings from the desktop app");
         self.set_host_account(&state.account)
     }
 
     /// Whether there is something the person at this computer has to see.
-    #[cfg(windows)]
     pub(crate) fn needs_attention(&self) -> bool {
         !self.controllers.read().is_empty() || self.pending_consent.read().is_some()
     }
@@ -1318,6 +1332,12 @@ impl HostRuntimeState {
                 let _ = self.disconnect_tx.send(next_gen);
                 DaemonIpcResponse::Disconnected { count }
             }
+            DaemonIpcRequest::GetCaptureAccess => DaemonIpcResponse::CaptureAccess {
+                access: crate::capture_access::current(),
+            },
+            DaemonIpcRequest::RequestCaptureAccess => DaemonIpcResponse::CaptureAccess {
+                access: crate::capture_access::request(),
+            },
             DaemonIpcRequest::ListLanPeers { probe } => {
                 let Some(lan) = &self.lan else {
                     return DaemonIpcResponse::LanPeers {
@@ -1401,6 +1421,9 @@ where
         let resp = match serde_json::from_str::<DaemonIpcEnvelope>(line.trim()) {
             Ok(env) => {
                 if verify_ipc_token(&env.auth_token, &runtime.ipc_token) {
+                    if matches!(env.request, DaemonIpcRequest::GetStatus) {
+                        crate::indicator::app_asked();
+                    }
                     runtime.handle_ipc(env.request, true)
                 } else {
                     DaemonIpcResponse::Error {
@@ -1426,35 +1449,24 @@ fn spawn_daemon_ipc_server(runtime: Arc<HostRuntimeState>) -> tokio::task::JoinH
             use std::os::unix::fs::PermissionsExt;
             use tokio::net::UnixListener;
 
-            let preferred = std::env::var("OMNIDESK_IPC_SOCKET")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| DEFAULT_UNIX_IPC_SOCKET.to_owned());
-
-            let bind_socket = |path_str: &str| -> std::io::Result<(UnixListener, PathBuf)> {
-                let path = PathBuf::from(path_str);
+            let path = unix_ipc_socket_path();
+            let bind = || -> std::io::Result<UnixListener> {
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent)?;
-                    let _ =
-                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
                 }
                 let _ = std::fs::remove_file(&path);
                 let listener = UnixListener::bind(&path)?;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-                Ok((listener, path))
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+                Ok(listener)
             };
-
-            let (listener, sock_path) = match bind_socket(&preferred) {
-                Ok(v) => v,
-                Err(_) => match bind_socket(FALLBACK_UNIX_IPC_SOCKET) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "Failed to bind local daemon Unix IPC socket");
-                        return;
-                    }
-                },
+            let listener = match bind() {
+                Ok(listener) => listener,
+                Err(e) => {
+                    tracing::warn!(error = %e, "Failed to bind local daemon Unix IPC socket");
+                    return;
+                }
             };
-            tracing::info!(socket = %sock_path.display(), "Shared daemon local IPC listening");
+            tracing::info!(socket = %path.display(), "Shared daemon local IPC listening");
             loop {
                 if let Ok((stream, _)) = listener.accept().await {
                     let rt = Arc::clone(&runtime);
@@ -2408,6 +2420,8 @@ pub async fn run_host_daemon_with_reload(
     mut reload_rx: watch::Receiver<u64>,
 ) -> Result<(), String> {
     let (sk, _vk, device_id) = load_or_generate_device_identity(&cfg.data_dir)?;
+    #[cfg(target_os = "linux")]
+    omnidesk_media::portal_capture::set_token_file(cfg.data_dir.join("portal_restore_token"));
     let (access_password, password_source) = match cfg
         .access_password
         .as_deref()
@@ -2421,10 +2435,11 @@ pub async fn run_host_daemon_with_reload(
             (generated, format!("file:{code_file}"))
         }
     };
-    // The agent's pipe identifies its callers itself.
-    let ipc_token = match cfg.agent {
-        Some(_) => String::new(),
-        None => load_or_generate_ipc_token()?,
+    // The pipe of the Windows agent identifies its callers itself.
+    let ipc_token = if cfg!(windows) && cfg.agent.is_some() {
+        String::new()
+    } else {
+        load_or_generate_ipc_token()?
     };
     // LAN first: discovery and LAN-direct connections work before (and without) the server.
     let (lan_discovery, mut lan_rx, lan_tasks) = start_lan_services(&sk, &device_id).await;
@@ -2472,6 +2487,16 @@ pub async fn run_host_daemon_with_reload(
             hooks.pipe.clone(),
             Arc::clone(&runtime),
         )));
+        #[cfg(unix)]
+        {
+            bg_tasks
+                .0
+                .push(spawn_daemon_ipc_server(Arc::clone(&runtime)));
+            let runtime = Arc::clone(&runtime);
+            bg_tasks.0.push(tokio::spawn(async move {
+                crate::indicator::watch(&runtime, crate::unix_service::start_app).await;
+            }));
+        }
         let mut shutdown = hooks.shutdown.clone();
         let runtime = Arc::clone(&runtime);
         bg_tasks.0.push(tokio::spawn(async move {
@@ -5087,6 +5112,7 @@ mod file_transfer_tests {
         let (reload, mut reloaded) = watch::channel(0);
         let mut runtime = test_runtime(dir.path());
         Arc::get_mut(&mut runtime).unwrap().agent = Some(AgentHooks {
+            #[cfg(windows)]
             pipe: String::new(),
             account: Arc::default(),
             reload,

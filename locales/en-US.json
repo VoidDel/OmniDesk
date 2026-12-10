@@ -742,11 +742,20 @@
       "enabled": "Unattended access is on",
       "disabled": "Unattended access is off. The fixed code was cleared; set it again if you need it.",
       "noPassword": "There is no fixed code yet. Nobody can read the one-time code while the computer is unattended, so set a fixed code on the home page.",
+      "enableDesc_mac": "Control this Mac even before anyone logs in and while it is locked, without OmniDesk being open. Turning it on needs an administrator password. With FileVault, somebody has to unlock the disk at the Mac after a restart.",
+      "enableDesc_linux": "Control this computer even before anyone logs in and while it is locked, without OmniDesk being open. Turning it on needs an administrator password. On Wayland the login screen and a locked GNOME desktop cannot be shown; X11 has no such limits.",
+      "onDesc_mac": "This Mac can be controlled while you are logged in, while it is locked and at the login screen. The login screen offers only the picture, mouse and keyboard.",
+      "onDesc_linux": "This computer can be controlled without OmniDesk being open. On X11 that includes the lock screen and the login screen, which offers only the picture, mouse and keyboard. On Wayland the login screen and a locked GNOME desktop cannot be shown.",
+      "disabled_mac": "Unattended access is off",
+      "disabled_linux": "Unattended access is off",
       "errors": {
         "cancelled": "Administrator rights were not given. Nothing was changed.",
         "failed": "This did not complete. See the logs in C:\\ProgramData\\OmniDesk\\logs.",
         "notSignedIn": "Sign in first",
-        "registerFailed": "The service is bound, but this computer could not be added to your devices: {{reason}}"
+        "registerFailed": "The service is bound, but this computer could not be added to your devices: {{reason}}",
+        "failed_mac": "This did not complete. See the logs under Settings › About.",
+        "failed_linux": "This did not complete. See the logs under Settings › About.",
+        "otherOwner": "Another user of this computer has turned on unattended access. They have to turn it off first."
       }
     },
     "about": {
@@ -769,6 +778,25 @@
       "sameAccount": "Same-account devices connect without a code",
       "sameAccountOn": "Active. Devices on the same OmniDesk account can connect without a code. Turn off to require a code for them too.",
       "sameAccountOff": "Requires signing in to an OmniDesk account. Signed out, only default nodes are used and every connection needs a code."
+    },
+    "capture": {
+      "title": "System permissions",
+      "notice": "The system does not let OmniDesk show or control this computer yet, so other devices would see no picture or could not use it.",
+      "open": "Review",
+      "allow": "Allow",
+      "macScreen": "Screen Recording",
+      "macScreenDesc": "Without it, others see only your wallpaper. Turn on OmniDesk in the list that opens.",
+      "macControl": "Accessibility",
+      "macControlDesc": "Without it, others cannot use the mouse and keyboard. Turn on OmniDesk in the list that opens.",
+      "restart": "Restart after allowing",
+      "restartDesc": "Screen Recording takes effect once OmniDesk has been restarted.",
+      "restartNow": "Restart",
+      "portalScreen": "Screen sharing",
+      "portalControl": "Mouse and keyboard",
+      "portalDesc": "In the window that opens, choose your monitors, allow remote control and let it remember the choice. Later connections will not ask again.",
+      "asksEveryTime": "This desktop environment cannot remember the permission: somebody has to confirm every connection here, so it is not suited to unattended access. An X11 session avoids this.",
+      "tools": "Components for reading the screen are missing",
+      "toolsDesc": "Install these and try again: {{packages}} (names may differ on your distribution)"
     }
   },
   "audit": {

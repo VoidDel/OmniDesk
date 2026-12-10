@@ -2,8 +2,6 @@
 //! is not running, the agent starts the app in the background as the logged-in user. The app
 //! then shows the connection card and any request for consent.
 
-use super::ARG_BACKGROUND;
-use super::process::{TokenProcess, agent_user_token};
 use crate::host_runtime::HostRuntimeState;
 use parking_lot::Mutex;
 use std::time::{Duration, Instant};
@@ -24,8 +22,9 @@ fn elapsed_at_least(since: Option<Instant>, now: Instant, span: Duration) -> boo
     since.is_none_or(|at| now.duration_since(at) >= span)
 }
 
-/// Runs until dropped.
-pub async fn watch(runtime: &HostRuntimeState) {
+/// Runs until dropped. `start_app` starts the desktop app without its main window; `Ok(false)`
+/// means that nobody is logged in to see it.
+pub async fn watch(runtime: &HostRuntimeState, start_app: fn() -> Result<bool, String>) {
     let started = Instant::now();
     let mut last_try = None;
     loop {
@@ -39,15 +38,12 @@ pub async fn watch(runtime: &HostRuntimeState) {
         {
             continue;
         }
-        // Nobody is logged in: the login screen shows no windows of ours.
-        let Ok(user) = agent_user_token() else {
+        let started = start_app();
+        if matches!(started, Ok(false)) {
             continue;
-        };
+        }
         last_try = Some(now);
-        match std::env::current_exe()
-            .map_err(|e| e.to_string())
-            .and_then(|exe| TokenProcess::spawn(&user, &exe, &[ARG_BACKGROUND]))
-        {
+        match started {
             Ok(_) => tracing::info!("Started the desktop app to show the connection"),
             Err(e) => tracing::warn!(error = %e, "Cannot show the connection to the user"),
         }

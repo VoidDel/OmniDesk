@@ -7,11 +7,13 @@ import { api, type DeviceRegistration, type HostServiceStatus } from '../../lib/
 import { hostErrorText } from '../../lib/hostError';
 import { useApp } from '../../store/app';
 
-/** Unattended access through the Windows system service. Shows nothing on other systems. */
+/** Unattended access through the system service. Shows nothing where there is none. */
 export function HostServiceSettings() {
   const { t } = useTranslation();
   const notify = useApp((s) => s.notify);
   const accountUser = useApp((s) => s.accountUser);
+  // Windows, macOS and Linux differ in what the service can do.
+  const context = useApp((s) => s.platform);
   const registerHostService = useApp((s) => s.registerHostService);
   const [status, setStatus] = useState<HostServiceStatus | null>(null);
   const [hasFixedCode, setHasFixedCode] = useState(true);
@@ -72,7 +74,7 @@ export function HostServiceSettings() {
         desc={
           busy
             ? t('settings.service.working')
-            : t(installed ? 'settings.service.onDesc' : 'settings.service.enableDesc')
+            : t(installed ? 'settings.service.onDesc' : 'settings.service.enableDesc', { context })
         }
       >
         <Switch
@@ -82,7 +84,7 @@ export function HostServiceSettings() {
           onChange={(on) =>
             void (on
               ? install()
-              : run(() => api.disableHostService(), t('settings.service.disabled')))
+              : run(() => api.disableHostService(), t('settings.service.disabled', { context })))
           }
         />
       </SettingRow>

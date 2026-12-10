@@ -45,6 +45,22 @@
       "nsis": {
         "installerHooks": "./windows/hooks.nsh"
       }
+    },
+    "linux": {
+      "deb": {
+        "recommends": [
+          "gstreamer1.0-tools",
+          "gstreamer1.0-pipewire",
+          "gstreamer1.0-plugins-base"
+        ],
+        "postInstallScript": "./linux/after-install.sh",
+        "preRemoveScript": "./linux/before-remove.sh"
+      },
+      "rpm": {
+        "recommends": ["gstreamer1", "pipewire-gstreamer", "gstreamer1-plugins-base"],
+        "postInstallScript": "./linux/after-install.sh",
+        "preRemoveScript": "./linux/before-remove.sh"
+      }
     }
   },
   "plugins": {

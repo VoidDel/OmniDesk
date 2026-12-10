@@ -83,8 +83,12 @@ pub fn lock_local_workstation() -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         use std::process::Command;
+        // The session agent of the system service is not itself part of the session.
+        let session = std::env::var("XDG_SESSION_ID").unwrap_or_default();
+        let own_session = ["lock-session", session.as_str()];
+        let own_session = &own_session[..if session.is_empty() { 1 } else { 2 }];
         for (prog, args) in [
-            ("loginctl", &["lock-session"][..]),
+            ("loginctl", own_session),
             ("xdg-screensaver", &["lock"][..]),
             ("dm-tool", &["lock"][..]),
         ] {

@@ -8,6 +8,8 @@ pub mod mac_capture;
 #[cfg(target_os = "macos")]
 pub mod mac_vt;
 pub mod placeholder;
+#[cfg(target_os = "linux")]
+pub mod portal_capture;
 pub mod qos;
 pub mod video_codec;
 pub mod wayland_capture;
@@ -39,7 +41,9 @@ pub use hw_probe::{
     session_codec_options,
 };
 #[cfg(target_os = "macos")]
-pub use mac_capture::{MacOsFrameSource, enumerate_macos_displays};
+pub use mac_capture::{
+    MacOsFrameSource, enumerate_macos_displays, request_screen_permission, screen_permission,
+};
 pub use qos::{VideoQosController, VideoQosSnapshot, VideoQualityPreset};
 
 pub use video_codec::{

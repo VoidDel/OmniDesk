@@ -32,8 +32,12 @@ cargo test --release -p omnidesk-core --lib m1_1080p60_udp_session_roundtrip -- 
 - **Signed `NetMap`.** Ed25519 topology so signaling nodes can be added or drained without shipping a new client. `NodeScheduler` ranks nodes by RTT, jitter, loss, bandwidth, and load.
 - **UDP punch and blind relay.** LAN, IPv6, UPnP/PCP, RFC 5780 cone punch, linear port prediction, and a birthday-paradox spray for random symmetric NAT. `PeerRelay` splices datagrams by a blinded `session_tag`. The relay sees ciphertext: X25519 + ChaCha20-Poly1305, with the host identity pinned by Ed25519.
 - **Privacy desktop.** Screen blackout and local input lock on Windows, macOS, and Linux, with a disconnect watchdog and a local emergency exit.
-- **Capture, codecs, and `VideoQoS`.** DXGI (GDI fallback) on Windows, CoreGraphics on macOS, and X11 on Linux. Wayland capture needs `grim`, so it works on wlroots compositors but not on GNOME or KDE. H.264, H.265, AV1, and VP9, plus 4:4:4 text chroma. Windows uses a Media Foundation hardware encoder unless `OMNIDESK_WIN_MFT_HW=0`. Queuing delay drives frame rate and bitrate.
-- **Unattended access on Windows.** Settings → Security installs a system service that keeps the host running before anyone logs in and shows the lock screen and UAC prompts. Files and shells still run as the logged-in user, and changing who may connect needs administrator rights. macOS and Linux do not have this yet.
+- **Capture, codecs, and `VideoQoS`.** DXGI (GDI fallback) on Windows, CoreGraphics on macOS, and X11 on Linux. On Wayland, wlroots compositors are read with `grim`; GNOME and KDE go through the desktop portal, which asks once on that computer and needs the GStreamer packages `gstreamer1.0-tools`, `gstreamer1.0-pipewire`, and `gstreamer1.0-plugins-base`. H.264, H.265, AV1, and VP9, plus 4:4:4 text chroma. Windows uses a Media Foundation hardware encoder unless `OMNIDESK_WIN_MFT_HW=0`. Queuing delay drives frame rate and bitrate.
+- **Unattended access.** Settings → Security installs a system service that keeps the host running without the app.
+  - **Windows:** works before anyone logs in and shows the lock screen and UAC prompts. Files and shells still run as the logged-in user, and changing who may connect needs administrator rights.
+  - **macOS and Linux:** the service belongs to the user who turned it on and shows only that user's desktop and the login screen. The login screen offers picture, mouse, and keyboard, but no files or terminals.
+  - **Limits:** a login screen that runs on Wayland cannot be shown, and neither can a locked GNOME desktop on Wayland; X11 has no such limits. A Mac with FileVault has to be unlocked by hand after a restart.
+  - **Status:** the macOS and Linux services compile and pass their unit tests but have not been tried on real machines yet.
 - **RDP, SSH, and file transfer.** Direct or P2P-tunneled `ironrdp` and `russh` sessions, a host PTY, and chunked file transfer that yields when the desktop is busy (`ScavengerPacer`) and can move bulk bytes on a separate UDP plane.
 - **omni-ui shell.** Twelve built-in themes, Windows 11 Mica, macOS vibrancy, and catalogs for zh-CN, zh-TW, en-US, and ja-JP.
 
@@ -57,7 +61,7 @@ omnidesk/
 │  ├─ omnidesk-ssh/     # SSH/SFTP and host PTY
 │  ├─ omnidesk-rdp/     # RDP bridge and port forwards
 │  ├─ omnidesk-core/    # Controller engine (no UI), address book, LAN, WoL
-│  ├─ omnidesk-service/ # Host runtime, Windows system service and session agent
+│  ├─ omnidesk-service/ # Host runtime, system services and session agents
 │  └─ omnidesk-ffi/     # C ABI sketches for a future mobile shell
 ├─ themes/builtin/      # 12 themes synced from omni-ui
 ├─ locales/             # zh-CN, en-US, zh-TW, ja-JP

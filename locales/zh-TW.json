@@ -742,11 +742,20 @@
       "enabled": "無人值守存取已開啟",
       "disabled": "無人值守存取已關閉。固定密碼已清除，需要時請重新設定。",
       "noPassword": "還沒有固定密碼。沒有人在本機時看不到臨時驗證碼，請在首頁設定固定密碼。",
+      "enableDesc_mac": "未登入和鎖定畫面時也能遠端控制本機，不需要開啟 OmniDesk。開啟時需要管理員密碼。啟用檔案保險箱的 Mac 重新啟動後，要先有人在本機解鎖磁碟。",
+      "enableDesc_linux": "鎖定畫面和未登入時也能遠端控制本機，不需要開啟 OmniDesk。開啟時需要管理員密碼。使用 Wayland 時，登入畫面無法遠端顯示，GNOME 鎖定後也沒有畫面；使用 X11 沒有這些限制。",
+      "onDesc_mac": "您登入後、鎖定畫面時和登入畫面都可以遠端控制本機。登入畫面只提供畫面、滑鼠和鍵盤。",
+      "onDesc_linux": "不開啟 OmniDesk 也可以遠端控制本機。使用 X11 時包括鎖定畫面和登入畫面，登入畫面只提供畫面、滑鼠和鍵盤；使用 Wayland 時，登入畫面和鎖定的 GNOME 沒有畫面。",
+      "disabled_mac": "無人值守存取已關閉",
+      "disabled_linux": "無人值守存取已關閉",
       "errors": {
         "cancelled": "沒有取得管理員授權，設定未變更",
         "failed": "操作沒有完成，詳情見 C:\\ProgramData\\OmniDesk\\logs 中的記錄",
         "notSignedIn": "請先登入帳號",
-        "registerFailed": "服務已綁定，但無法把本機加入帳號的裝置清單：{{reason}}"
+        "registerFailed": "服務已綁定，但無法把本機加入帳號的裝置清單：{{reason}}",
+        "failed_mac": "操作沒有完成，詳情見「設定 › 關於」中的記錄",
+        "failed_linux": "操作沒有完成，詳情見「設定 › 關於」中的記錄",
+        "otherOwner": "本機另一位使用者已經開啟了無人值守存取，需要先由該使用者關閉"
       }
     },
     "about": {
@@ -769,6 +778,25 @@
       "sameAccount": "同帳戶裝置免密直連",
       "sameAccountOn": "已登入生效。同一 OmniDesk 帳戶下的裝置可直接連線本機，無需輸入驗證碼；關閉後同帳戶也需輸入驗證碼。",
       "sameAccountOff": "需登入 OmniDesk 帳號後生效。未登入時僅使用預設一般節點且連線需驗證，登入後同一帳戶下的裝置可直接免密控制。"
+    },
+    "capture": {
+      "title": "系統授權",
+      "notice": "系統還沒有允許 OmniDesk 顯示或控制本機，其他裝置連線後看不到畫面或無法操作。",
+      "open": "前往授權",
+      "allow": "授權",
+      "macScreen": "螢幕錄製",
+      "macScreenDesc": "沒有這項授權，對方只能看到桌布。請在開啟的清單中啟用 OmniDesk。",
+      "macControl": "輔助使用",
+      "macControlDesc": "沒有這項授權，對方無法使用滑鼠和鍵盤。請在開啟的清單中啟用 OmniDesk。",
+      "restart": "授權後需要重新啟動",
+      "restartDesc": "螢幕錄製授權在重新啟動 OmniDesk 後生效。",
+      "restartNow": "重新啟動",
+      "portalScreen": "螢幕分享",
+      "portalControl": "滑鼠和鍵盤",
+      "portalDesc": "請在彈出的視窗中選擇顯示器，同時允許遠端控制並勾選記住選擇，以後連線時就不會再詢問。",
+      "asksEveryTime": "目前的桌面環境不能記住授權，每次連線都要有人在本機確認，不適合無人值守。改用 X11 工作階段可以避免。",
+      "tools": "缺少讀取螢幕所需的元件",
+      "toolsDesc": "請安裝後重試：{{packages}}（其他發行版的套件名稱可能不同）"
     }
   },
   "audit": {

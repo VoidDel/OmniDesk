@@ -14,6 +14,7 @@ import { api, type VaultEntry, type VaultProtocol } from '../../lib/api';
 import { hostErrorText } from '../../lib/hostError';
 import { useApp, type RecentConnectionRecord } from '../../store/app';
 import { DEFAULT_PORT, PROTOCOL_ICON } from '../devices/protocol';
+import { CapturePermissionNotice } from '../settings/CapturePermissions';
 
 function stripProtoPrefix(raw: string): string {
   return raw.trim().replace(/^(omnidesk|rdp|ssh|sftp):\/\//i, '');
@@ -368,6 +369,7 @@ export function HomeView() {
             )
           }
         >
+          <CapturePermissionNotice />
           <div className="id-pair">
             <div className="id-block">
               <span className="lbl-sm">{t('home.local.yourId')}</span>

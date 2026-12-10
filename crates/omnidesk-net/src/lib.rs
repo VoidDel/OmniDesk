@@ -15,13 +15,15 @@ pub mod timer_resolution;
 
 use omnidesk_proto::ConnectionMode;
 
+#[cfg(unix)]
+pub use daemon_ipc::unix_ipc_socket_path;
 pub use daemon_ipc::{
-    DEFAULT_UNIX_IPC_SOCKET, DEFAULT_WINDOWS_IPC_ADDR, DaemonChatMessage, DaemonControllerInfo,
+    DEFAULT_WINDOWS_IPC_ADDR, DaemonCaptureAccess, DaemonChatMessage, DaemonControllerInfo,
     DaemonIpcEnvelope, DaemonIpcRequest, DaemonIpcResponse, DaemonLanPeer, DaemonLanStatus,
     DaemonPendingConsent, DaemonServiceInfo, DaemonServicePolicy, DaemonStatusSnapshot,
-    DaemonTransferInfo, FALLBACK_UNIX_IPC_SOCKET, HostAccount, HostStateBundle,
-    IPC_ELEVATION_REQUIRED, candidate_unix_socket_paths, default_ipc_token_path,
-    load_or_generate_ipc_token, read_ipc_token, send_daemon_ipc_request, verify_ipc_token,
+    DaemonTransferInfo, HostAccount, HostStateBundle, IPC_ELEVATION_REQUIRED,
+    default_ipc_token_path, load_or_generate_ipc_token, read_ipc_token, send_daemon_ipc_request,
+    verify_ipc_token,
 };
 #[cfg(windows)]
 pub use daemon_ipc::{WINDOWS_AGENT_PIPE, send_agent_ipc_request};

@@ -53,6 +53,28 @@ pub fn unpack_cg_bgra_to_rgba(
     Ok(out)
 }
 
+/// Whether macOS lets this process read the screen. The answer stays the same until the process
+/// restarts.
+#[cfg(target_os = "macos")]
+pub fn screen_permission() -> bool {
+    // SAFETY: takes no arguments and has no preconditions.
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+/// Puts this program on the list in System Settings; the first time macOS also shows a prompt.
+#[cfg(target_os = "macos")]
+pub fn request_screen_permission() -> bool {
+    // SAFETY: takes no arguments and has no preconditions.
+    unsafe { CGRequestScreenCaptureAccess() }
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use super::*;

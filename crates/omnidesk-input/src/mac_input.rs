@@ -120,6 +120,55 @@ pub fn map_capture_to_quartz_point(
     (origin_x + local_x, origin_y + local_y)
 }
 
+/// Whether macOS lets this process move the mouse and press keys (the "Accessibility" list).
+/// With `prompt`, macOS adds this program to the list and asks the user to turn it on.
+#[cfg(target_os = "macos")]
+pub fn accessibility_permission(prompt: bool) -> bool {
+    use std::ffi::c_void;
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        static kAXTrustedCheckOptionPrompt: *const c_void;
+        fn AXIsProcessTrustedWithOptions(options: *const c_void) -> u8;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFBooleanTrue: *const c_void;
+        static kCFTypeDictionaryKeyCallBacks: c_void;
+        static kCFTypeDictionaryValueCallBacks: c_void;
+        fn CFDictionaryCreate(
+            allocator: *const c_void,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            count: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> *const c_void;
+        fn CFRelease(object: *const c_void);
+    }
+
+    // SAFETY: the constants are valid for the life of the process; the dictionary copies the one
+    // pair it is given and is released after its only use.
+    unsafe {
+        if !prompt {
+            return AXIsProcessTrustedWithOptions(std::ptr::null()) != 0;
+        }
+        let options = CFDictionaryCreate(
+            std::ptr::null(),
+            &raw const kAXTrustedCheckOptionPrompt,
+            &raw const kCFBooleanTrue,
+            1,
+            &raw const kCFTypeDictionaryKeyCallBacks,
+            &raw const kCFTypeDictionaryValueCallBacks,
+        );
+        let trusted = AXIsProcessTrustedWithOptions(options) != 0;
+        if !options.is_null() {
+            CFRelease(options);
+        }
+        trusted
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use super::*;

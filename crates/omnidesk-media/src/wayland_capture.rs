@@ -1,5 +1,5 @@
 //! Linux Wayland session detection and desktop frame capture (`grim -t ppm -` / Netpbm `P6`)
-//! for wlroots / Sway / Hyprland / Wayland environments when X11 MIT-SHM is unavailable.
+//! for wlroots / Sway / Hyprland. GNOME and KDE go through `portal_capture`.
 
 #[cfg(target_os = "linux")]
 use crate::FrameSource;
@@ -10,6 +10,27 @@ use omnidesk_proto::DisplayInfoWire;
 pub fn is_wayland_session() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
         || std::env::var("XDG_SESSION_TYPE").is_ok_and(|t| t.trim().eq_ignore_ascii_case("wayland"))
+}
+
+/// Reads the size from a line of `gst-launch-1.0 -v`, such as
+/// `...GstPad:sink: caps = video/x-raw, width=(int)1920, height=(int)1080, format=(string)RGBA`.
+pub fn raw_video_size(line: &str) -> Option<(u32, u32)> {
+    let caps = line.split_once("caps = video/x-raw")?.1;
+    let field = |name: &str| -> Option<u32> {
+        let rest = caps.split_once(name)?.1;
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().ok().filter(|n| (1..=16_384).contains(n))
+    };
+    Some((field(" width=(int)")?, field(" height=(int)")?))
+}
+
+/// Whether this process may create a virtual mouse and keyboard in the kernel.
+#[cfg(target_os = "linux")]
+pub fn uinput_writable() -> bool {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/uinput")
+        .is_ok()
 }
 
 /// Parses a binary Netpbm `P6` (`RGB888`) image (including `#` header comments) into `RGBA8`.
@@ -145,6 +166,19 @@ impl FrameSource for WaylandFrameSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_video_size_reads_gstreamer_caps() {
+        let line = "/GstPipeline:pipeline0/GstFdSink:fdsink0.GstPad:sink: caps = video/x-raw, \
+                    width=(int)2560, height=(int)1440, framerate=(fraction)0/1, \
+                    max-framerate=(fraction)60/1, format=(string)RGBA";
+        assert_eq!(raw_video_size(line), Some((2560, 1440)));
+        assert_eq!(raw_video_size("Setting pipeline to PLAYING ..."), None);
+        assert_eq!(
+            raw_video_size("caps = video/x-raw, width=(int)0, height=(int)1440"),
+            None
+        );
+    }
 
     #[test]
     fn ppm_p6_parser_handles_comments_and_rgb_pixels() {

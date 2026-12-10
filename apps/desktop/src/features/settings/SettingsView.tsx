@@ -10,6 +10,7 @@ import { Segmented, Select, Switch } from '../../components/ui';
 import { LANGUAGE_NAMES, SUPPORTED, systemLang } from '../../i18n';
 import { api, type AuditEvent } from '../../lib/api';
 import { useApp } from '../../store/app';
+import { CapturePermissions } from './CapturePermissions';
 import { HostServiceSettings } from './HostServiceSettings';
 
 const ALL_THEMES = builtinThemes.map((th) => summarize(th, true));
@@ -291,6 +292,7 @@ function SecuritySettings() {
         </SettingRow>
       </SettingGroup>
 
+      <CapturePermissions />
       <HostServiceSettings />
 
       <SettingGroup title={t('settings.security.permissions')}>

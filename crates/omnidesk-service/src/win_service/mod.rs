@@ -10,7 +10,6 @@
 //! binary and nothing extra has to be shipped.
 
 mod agent;
-mod indicator;
 mod install;
 mod pipe;
 mod process;
