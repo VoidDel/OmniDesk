@@ -185,10 +185,20 @@ export interface PacerSnapshot {
   observedQueueMs: number;
 }
 
+/** How a session reaches its peer. */
+export interface SessionLinkInfo {
+  kind: 'lan' | 'direct' | 'relay' | 'rdp' | 'loopback';
+  /** `QUIC`, `UDP`, `TCP`, `QUIC/TCP` or `E2EE` (loopback). */
+  transport: string;
+  /** Peer address on direct paths, relay server address on relayed ones. */
+  endpoint: string | null;
+}
+
 export interface SessionMonitorEntry {
   sessionId: string;
   peerDeviceId: string;
   transportPath: string;
+  link?: SessionLinkInfo | null;
   width: number;
   height: number;
   rttMs: number;
@@ -644,6 +654,13 @@ export const api = {
       };
     }
     return invoke<SessionHudSnapshot>('get_session_hud_snapshot', { sessionId });
+  },
+
+  async getSessionLink(sessionId: string): Promise<SessionLinkInfo | null> {
+    if (!isTauri()) {
+      return { kind: 'direct', transport: 'QUIC', endpoint: '203.0.113.7:21118' };
+    }
+    return invoke<SessionLinkInfo | null>('get_session_link', { sessionId });
   },
 
   async selectWindowsSession(sessionId: string, windowsSessionId: number): Promise<void> {

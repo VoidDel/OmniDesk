@@ -14,6 +14,7 @@ import {
   type KeyboardMode,
   type MouseButtonWire,
   type RemoteCursorSnapshot,
+  type SessionLinkInfo,
   type SessionTelemetry,
   type VideoQualityPreset,
   type ViewportRect,
@@ -140,6 +141,14 @@ function sameRemoteCursor(prev: RemoteCursorSnapshot | null, next: RemoteCursorS
   );
 }
 
+const LINK_LABEL_KEY: Record<SessionLinkInfo['kind'], string> = {
+  lan: 'linkLan',
+  direct: 'linkDirect',
+  relay: 'linkRelay',
+  rdp: 'linkRdp',
+  loopback: 'linkLoopback',
+};
+
 type ScaleMode = 'hidpi' | 'fit' | '75' | '100' | '125' | '150' | '200';
 type ResolutionPreset =
   | 'native'
@@ -182,6 +191,7 @@ export function SessionView({
   const [telemetry, setTelemetry] = useState<SessionTelemetry | null>(null);
   const [netRttMs, setNetRttMs] = useState<number | null>(null);
   const [frameMs, setFrameMs] = useState<number | null>(null);
+  const [link, setLink] = useState<SessionLinkInfo | null>(null);
   const [displays, setDisplays] = useState<DisplayInfoWire[]>([]);
   const [selectedDisplay, setSelectedDisplay] = useState('0');
   const [osSessions, setOsSessions] = useState<WindowsSessionInfo[]>([]);
@@ -246,6 +256,32 @@ export function SessionView({
       ro?.disconnect();
     };
   }, []);
+
+  // Connection type for the toolbar. Polled because a relayed session can upgrade to direct.
+  useEffect(() => {
+    let active = true;
+    const refresh = () => {
+      void api
+        .getSessionLink(sessionId)
+        .then((next) => {
+          if (!active) return;
+          setLink((prev) =>
+            prev?.kind === next?.kind &&
+            prev?.transport === next?.transport &&
+            prev?.endpoint === next?.endpoint
+              ? prev
+              : next,
+          );
+        })
+        .catch(() => {});
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 2000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [sessionId]);
 
   const flashNotice = (msg: string, ms = 2200) => {
     setHudNotice(msg);
@@ -849,6 +885,17 @@ export function SessionView({
   const hudShown = !fullscreen || hudPinned || hudHover || openMenu !== null;
   const pingMs = telemetry ? Math.round(netRttMs ?? telemetry.rttMs) : null;
   const dprLabel = dpr.toFixed(dpr % 1 === 0 ? 0 : 2);
+  const linkLabel = link
+    ? `${t(`session.tb.${LINK_LABEL_KEY[link.kind]}`)} · ${link.transport}`
+    : '—';
+  const linkShort =
+    link?.kind === 'lan'
+      ? t('session.tb.shortLan')
+      : link?.kind === 'direct' || link?.kind === 'rdp'
+        ? t('session.tb.shortDirect')
+        : link?.kind === 'relay'
+          ? t('session.tb.shortRelay')
+          : null;
   const placeholderCapture = displays.some(
     (d) => d.name === 'Primary Virtual Display' || d.name === 'Virtual Display',
   );
@@ -915,6 +962,14 @@ export function SessionView({
                 <span className="hud-lock" title={t('session.encrypted')}>
                   <Icon name="lock" />
                 </span>
+                {linkShort && (
+                  <span
+                    className={`hud-link${link?.kind === 'relay' ? ' relay' : ''}`}
+                    title={linkLabel}
+                  >
+                    {linkShort}
+                  </span>
+                )}
                 <SignalBars tone={quality} />
                 <span className="num hud-ping">{pingMs !== null ? `${pingMs} ms` : '—'}</span>
                 <Icon name="chevronDown" className="hud-chev" />
@@ -925,6 +980,19 @@ export function SessionView({
               <MenuInfo
                 rows={[
                   [t('session.tb.device'), formatDeviceId(targetId)],
+                  [t('session.tb.linkType'), linkLabel],
+                  ...(link?.endpoint
+                    ? [
+                        [
+                          t(
+                            link.kind === 'relay'
+                              ? 'session.tb.relayServer'
+                              : 'session.tb.peerAddress',
+                          ),
+                          link.endpoint,
+                        ] as [string, string],
+                      ]
+                    : []),
                   [t('session.tb.encryption'), t('session.tb.e2e')],
                   [t('session.tb.renderer'), wgpuBackend ?? 'WebGL2'],
                   [t('session.codec'), telemetry ? telemetry.codec.toUpperCase() : '—'],

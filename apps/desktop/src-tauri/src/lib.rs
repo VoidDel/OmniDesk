@@ -722,6 +722,44 @@ pub struct SessionMonitorEntry {
     pub rtt_ms: f64,
     pub connected_at_ms: u64,
     pub privacy_active: bool,
+    /// How the session reaches the peer, for the session toolbar.
+    pub link: Option<SessionLinkInfo>,
+    /// For a session tunnelled through a P2P session (RDP over P2P): that session's id, whose
+    /// link is the one to report.
+    #[serde(skip)]
+    pub link_via: Option<String>,
+}
+
+/// How a session reaches its peer.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionLinkInfo {
+    /// `lan` (direct to a LAN / overlay address), `direct` (direct over the Internet), `relay`
+    /// (through the relay server), `rdp` (direct TCP to an RDP server) or `loopback`.
+    pub kind: String,
+    /// `QUIC`, `UDP`, `TCP`, or `QUIC/TCP` (QUIC carried over the relay's WebSocket).
+    pub transport: String,
+    /// The peer's address on direct paths, the relay server's on relayed ones.
+    pub endpoint: Option<String>,
+}
+
+fn p2p_link_info(p2p: &EncryptedUdpPeerSession) -> SessionLinkInfo {
+    let (kind, endpoint) = match &p2p.path {
+        P2pTransportPath::DirectUdp(addr) if p2p.is_lan_path() => ("lan", *addr),
+        P2pTransportPath::DirectUdp(addr) => ("direct", *addr),
+        P2pTransportPath::BlindRelay { relay_addr, .. } => ("relay", *relay_addr),
+    };
+    let transport = match (p2p.is_quic(), p2p.is_ws_bridged()) {
+        (true, true) => "QUIC/TCP",
+        (false, true) => "TCP",
+        (true, false) => "QUIC",
+        (false, false) => "UDP",
+    };
+    SessionLinkInfo {
+        kind: kind.to_owned(),
+        transport: transport.to_owned(),
+        endpoint: Some(endpoint.to_string()),
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1681,6 +1719,12 @@ async fn establish_remote_session_internal(
                 rtt_ms: 1.0,
                 connected_at_ms: now_epoch_ms(),
                 privacy_active: false,
+                link: Some(SessionLinkInfo {
+                    kind: "loopback".to_owned(),
+                    transport: "E2EE".to_owned(),
+                    endpoint: None,
+                }),
+                link_via: None,
             },
         );
         return Ok(session_id);
@@ -1889,6 +1933,7 @@ async fn establish_remote_session_internal(
         format!("{path_prefix}{:?}", p2p.path)
     };
     let handshake_rtt = p2p.quic_rtt_ms().unwrap_or(p2p.handshake_rtt_ms as f64);
+    let initial_link = p2p_link_info(&p2p);
 
     // Native QUIC sessions multiplex Bulk-Plane transfers natively over independent QUIC Bi-Streams.
     // Only negotiate legacy auxiliary Bulk-UDP sockets for non-QUIC (v0.2.3) peers on DirectUdp!
@@ -2067,6 +2112,8 @@ async fn establish_remote_session_internal(
             rtt_ms: handshake_rtt,
             connected_at_ms: now_epoch_ms(),
             privacy_active: false,
+            link: Some(initial_link),
+            link_via: None,
         },
     );
     state.audit.record(
@@ -2477,6 +2524,8 @@ async fn get_controlled_monitor_snapshot(
                 rtt_ms: c.rtt_ms,
                 connected_at_ms: c.connected_at_ms,
                 privacy_active: c.privacy_active,
+                link: None,
+                link_via: None,
             });
         }
         for tr in snapshot.transfers {
@@ -3570,6 +3619,8 @@ async fn poll_session_frame_native(
                         meta.privacy_active = eff_privacy;
                         if meta.transport_path != live_path_desc {
                             meta.transport_path = live_path_desc;
+                            // The path can change mid-session (relay upgraded to direct).
+                            meta.link = Some(p2p_link_info(&live.session));
                         }
                     }
                     let seq = live.seq;
@@ -3897,6 +3948,20 @@ fn detach_session_wgpu(state: State<'_, Arc<AppState>>, session_id: String) -> R
         ctrl.stop.store(true, Ordering::Relaxed);
     }
     Ok(())
+}
+
+/// How the session reaches its peer (LAN / direct / relay), for the session toolbar.
+#[tauri::command]
+fn get_session_link(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+) -> Option<SessionLinkInfo> {
+    let metas = state.session_meta.lock();
+    let meta = metas.get(&session_id)?;
+    match &meta.link_via {
+        Some(via) => metas.get(via).and_then(|m| m.link.clone()),
+        None => meta.link.clone(),
+    }
 }
 
 #[tauri::command]
@@ -6164,6 +6229,15 @@ async fn launch_rdp_session(
                 rtt_ms: 1.5,
                 connected_at_ms: now_epoch_ms(),
                 privacy_active: false,
+                link: match bound_tunnel_port {
+                    Some(_) => None,
+                    None => Some(SessionLinkInfo {
+                        kind: "rdp".to_owned(),
+                        transport: "TCP".to_owned(),
+                        endpoint: Some(format!("{host}:{port}")),
+                    }),
+                },
+                link_via: bound_tunnel_port.and(matched_p2p_sid.clone()),
             },
         );
         state.audit.record(
@@ -7643,6 +7717,7 @@ pub fn run() {
             set_session_viewport,
             detach_session_wgpu,
             get_session_hud_snapshot,
+            get_session_link,
             capture_session_screenshot_png,
             poll_session_frame_binary,
             configure_session_media,

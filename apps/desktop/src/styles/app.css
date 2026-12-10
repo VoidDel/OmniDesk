@@ -302,6 +302,13 @@ button.card:focus-visible { outline-offset: 2px; }
 .hud-lock { display: inline-flex; color: var(--success-text, var(--success)); }
 .hud-lock .ic { width: 13px; height: 13px; }
 .hud-ping { font-size: .8rem; color: var(--fg-secondary); }
+/* Connection type next to the signal bars: direct paths in green, relayed in amber. */
+.hud-link {
+  display: inline-flex; align-items: center; height: 18px; padding: 0 6px; border-radius: 999px; flex: none;
+  font-size: .7rem; font-weight: 600; white-space: nowrap;
+  background: var(--success-subtle); color: var(--success-text, var(--success));
+}
+.hud-link.relay { background: var(--warning-subtle); color: var(--warning-text, var(--warning)); }
 
 .hud-signal { display: inline-flex; align-items: flex-end; gap: 2px; height: 12px; flex: none; }
 .hud-signal i { width: 3px; border-radius: 1px; background: var(--border-strong); }
