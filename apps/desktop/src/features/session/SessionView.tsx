@@ -31,6 +31,7 @@ import {
   SignalBars,
 } from './SessionToolbar';
 import { WebGlTileRenderer } from './WebGlCanvasRenderer';
+import { WheelAxis } from './wheel';
 
 const DOM_CODE_TO_SCANCODE: Record<string, number> = {
   Escape: 0x01,
@@ -173,6 +174,8 @@ export function SessionView({
   const lastSentCoordsRef = useRef<{ x: number; y: number } | null>(null);
   const pendingMoveTimerRef = useRef<number | null>(null);
   const remoteDimRef = useRef<{ w: number; h: number }>({ w: 1280, h: 720 });
+  const wheelXRef = useRef(new WheelAxis());
+  const wheelYRef = useRef(new WheelAxis());
 
   const [wgpuBackend, setWgpuBackend] = useState<string | null>(null);
   const [telemetry, setTelemetry] = useState<SessionTelemetry | null>(null);
@@ -1486,8 +1489,10 @@ export function SessionView({
             }}
             onWheel={(e) => {
               if (viewOnly || whiteboardOn) return;
-              const dx = e.deltaX === 0 ? 0 : Math.sign(e.deltaX);
-              const dy = e.deltaY === 0 ? 0 : Math.sign(e.deltaY);
+              const now = performance.now();
+              const page = e.currentTarget.getBoundingClientRect();
+              const dx = wheelXRef.current.push(e.deltaX, e.deltaMode, now, page.width);
+              const dy = wheelYRef.current.push(e.deltaY, e.deltaMode, now, page.height);
               if (dx !== 0 || dy !== 0) {
                 void api.sendSessionWheel(sessionId, dx, dy);
               }
