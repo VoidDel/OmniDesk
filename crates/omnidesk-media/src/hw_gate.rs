@@ -6,6 +6,11 @@
 //!
 //! The gate keeps hardware off for good when it never worked on this machine (an unsupported
 //! codec or driver), or when it keeps failing right after each retry.
+//!
+//! Only the Windows and macOS encoders consult `fail`; on other targets the failure path is
+//! never reached, so its constants and state are legitimately dead there.
+
+#![cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
 
 use std::time::{Duration, Instant};
 

@@ -1041,6 +1041,11 @@ impl UnifiedVideoEncoder {
     /// Temporarily boosts hardware encoder bitrate budget in-place (+50%, clamped to `[600, 100_000]` kbps)
     /// during post-motion static settling without resetting any encoder instances.
     pub fn set_settling_boost(&mut self, enabled: bool) {
+        // Only the Windows and macOS hardware arms below read `eff`.
+        #[cfg_attr(
+            not(any(target_os = "windows", target_os = "macos")),
+            allow(unused_variables)
+        )]
         let eff = if enabled {
             (self.target_bitrate_kbps.saturating_mul(3) / 2).clamp(600, 100_000)
         } else {
@@ -1387,7 +1392,16 @@ impl UnifiedVideoEncoder {
         let orig_eh = height.div_ceil(2) * 2;
         let stacked_w = width.div_ceil(2) * 2;
         let stacked_h = orig_eh.saturating_mul(3);
+        // Both tri-planar luma dims are only read by the Windows and macOS hardware paths below.
+        #[cfg_attr(
+            not(any(target_os = "windows", target_os = "macos")),
+            allow(unused_variables)
+        )]
         let tri_cw = stacked_w.div_ceil(16) * 16;
+        #[cfg_attr(
+            not(any(target_os = "windows", target_os = "macos")),
+            allow(unused_variables)
+        )]
         let tri_ch = stacked_h.div_ceil(16) * 16;
 
         // 1. Single-Surface GPU Hardware `OD44` Fast Path (100% wire-compatible with v0.2.5+ & Web):
