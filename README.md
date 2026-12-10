@@ -1,6 +1,6 @@
 # OmniDesk
 
-Cross-platform remote desktop client: low-latency peer-to-peer desktop control, RDP, SSH/SFTP, and file transfer. **Rust 2024**, **Tauri 2**, **React 19**, and the shared [**omni-ui**](https://github.com/VoidDel/omni-ui) design system. Current release is **v0.2.0**.
+Cross-platform remote desktop client: low-latency peer-to-peer desktop control, RDP, SSH/SFTP, and file transfer. **Rust 2024**, **Tauri 2**, **React 19**, and the shared [**omni-ui**](https://github.com/VoidDel/omni-ui) design system. Current release is **v0.3.0**.
 
 Part of the Omni desktop family with [OmniZip](https://github.com/VoidDel/OmniZip) and [Omni Download](https://github.com/VoidDel/OmniDownloadeManager). Signaling, STUN, and the signed `NetMap` live in [**OmniDesk-Server**](https://github.com/VoidDel/OmniDesk-Server). The account console is a separate tree; see [doc/09](doc/09-web-console-plan.md). Design notes are in Chinese under [doc/](doc/README.md).
 

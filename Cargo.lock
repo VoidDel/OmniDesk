@@ -4955,7 +4955,7 @@ dependencies = [
 
 [[package]]
 name = "omnidesk-core"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4988,7 +4988,7 @@ dependencies = [
 
 [[package]]
 name = "omnidesk-crypto"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "argon2",
@@ -5013,7 +5013,7 @@ dependencies = [
 
 [[package]]
 name = "omnidesk-desktop"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -5059,7 +5059,7 @@ dependencies = [
 
 [[package]]
 name = "omnidesk-ffi"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "ed25519-dalek 2.2.0",
  "omnidesk-core",
@@ -5077,7 +5077,7 @@ dependencies = [
 
 [[package]]
 name = "omnidesk-fs"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "arboard",
  "blake3",
@@ -5097,7 +5097,7 @@ dependencies = [
 
 [[package]]
 name = "omnidesk-input"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "libc",
  "omnidesk-proto",
@@ -5111,7 +5111,7 @@ dependencies = [
 
 [[package]]
 name = "omnidesk-media"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "cpal",
@@ -5135,7 +5135,7 @@ dependencies = [
 
 [[package]]
 name = "omnidesk-net"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "bincode",
@@ -5169,7 +5169,7 @@ dependencies = [
 
 [[package]]
 name = "omnidesk-privacy"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "libc",
  "omnidesk-proto",
@@ -5184,7 +5184,7 @@ dependencies = [
 
 [[package]]
 name = "omnidesk-proto"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "bincode",
  "bytes",
@@ -5196,7 +5196,7 @@ dependencies = [
 
 [[package]]
 name = "omnidesk-rdp"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "dashmap",
  "ironrdp",
@@ -5209,7 +5209,7 @@ dependencies = [
 
 [[package]]
 name = "omnidesk-service"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "bincode",
  "clap",
@@ -5239,7 +5239,7 @@ dependencies = [
 
 [[package]]
 name = "omnidesk-ssh"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "parking_lot",
  "portable-pty",
