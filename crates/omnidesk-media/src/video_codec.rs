@@ -414,8 +414,11 @@ struct Av1EncoderState {
     coded_w: u32,
     coded_h: u32,
     bitrate_kbps: u32,
+    target_fps: u32,
     chroma_sampling: ChromaSampling,
     ctx: Rav1eContext<u8>,
+    /// A frame has gone into `ctx`: a forced keyframe now needs a fresh context.
+    started: bool,
 }
 
 impl Av1EncoderState {
@@ -506,9 +509,29 @@ impl Av1EncoderState {
             coded_w,
             coded_h,
             bitrate_kbps,
+            target_fps,
             chroma_sampling,
             ctx,
+            started: false,
         })
+    }
+
+    /// rav1e holds frames back for keyframe placement, about four frames even in low-latency
+    /// mode, so a keyframe forced mid-stream came out four encoded frames later, and never while
+    /// the screen stood still, which left a recovering viewer waiting. A fresh context starts
+    /// with a keyframe of the very frame it is given, returned by the same call.
+    fn restart_for_keyframe(&mut self, force_keyframe: bool) -> Result<(), String> {
+        if force_keyframe && self.started {
+            *self = Self::new_with_chroma(
+                self.coded_w,
+                self.coded_h,
+                self.bitrate_kbps,
+                self.target_fps,
+                self.chroma_sampling,
+            )?;
+        }
+        self.started = true;
+        Ok(())
     }
 
     fn fill_frame_from_pixels_444<const BGRX: bool>(
@@ -560,6 +583,7 @@ impl Av1EncoderState {
         height: u32,
         force_keyframe: bool,
     ) -> Result<(Vec<u8>, bool), String> {
+        self.restart_for_keyframe(force_keyframe)?;
         let mut frame = self.ctx.new_frame();
         Self::fill_frame_from_pixels_444::<BGRX>(&mut frame, pixels, width, height)?;
 
@@ -649,6 +673,7 @@ impl Av1EncoderState {
         height: u32,
         force_keyframe: bool,
     ) -> Result<(Vec<u8>, bool), String> {
+        self.restart_for_keyframe(force_keyframe)?;
         let mut frame = self.ctx.new_frame();
         Self::fill_frame_from_pixels::<BGRX>(&mut frame, pixels, width, height)?;
 
@@ -700,6 +725,7 @@ impl Av1EncoderState {
         v_stride: usize,
         force_keyframe: bool,
     ) -> Result<(Vec<u8>, bool), String> {
+        self.restart_for_keyframe(force_keyframe)?;
         let mut frame = self.ctx.new_frame();
         frame.planes[0].copy_from_raw_u8(y, y_stride, 1);
         frame.planes[1].copy_from_raw_u8(u, u_stride, 1);
