@@ -500,9 +500,7 @@ fn open_host_capture_and_input() -> (Box<dyn FrameSource>, Box<dyn InputSink>, u
             return (Box::new(wl_src), input, w, h, true);
         }
     }
-    tracing::warn!(
-        "No live desktop capturer; streaming the 1920x1080 synthetic placeholder (dark field, moving blue bar)"
-    );
+    tracing::warn!("No live desktop capturer; streaming the 1920x1080 \"no signal\" placeholder");
     let src = SyntheticFrameSource::new(1920, 1080);
     (
         Box::new(src),
@@ -1315,6 +1313,11 @@ fn spawn_host_video_worker(
             let mut capture_down = !is_real_capture;
             let mut sessions_announced = false;
             let mut last_capture_notice = Instant::now() - Duration::from_secs(30);
+            // "No signal" picture streamed while capture is down, kept across requests.
+            let mut fallback_src: Option<SyntheticFrameSource> = None;
+            // `frame_seq` just after the last placeholder frame: while it still matches, the viewer's
+            // decoder holds the placeholder and the next one can be a small delta frame.
+            let mut placeholder_next_seq: Option<u64> = None;
             let mut last_motion_at: Option<Instant> = None;
             let mut last_settle_at: Option<Instant> = None;
             let mut settle_frames_remaining: u8 = 0;
@@ -1850,30 +1853,60 @@ fn spawn_host_video_worker(
                                                 );
                                             }
                                         }
-                                        let mut fallback_src = SyntheticFrameSource::new(1280, 720);
-                                        if let Ok((fw, fh, frgba)) = fallback_src.capture_rgba(0)
-                                            && let Ok(pkt) = video_encoder.encode_rgba_with_chroma(
-                                                &frgba,
-                                                fw,
-                                                fh,
-                                                active_chroma,
-                                                true,
-                                            )
-                                        {
-                                            let msg = SessionMessage::VideoFrame {
-                                                seq: frame_seq,
-                                                pts_us: av_clock.now_pts_us(),
-                                                display_id: active_display_id,
-                                                width: pkt.width,
-                                                height: pkt.height,
-                                                codec: pkt.codec,
-                                                chroma: active_chroma,
-                                                keyframe: pkt.keyframe,
-                                                tiles: Vec::new(),
-                                                bitstream: pkt.bitstream,
-                                            };
-                                            frame_seq += 1;
-                                            let _ = out_tx.send(msg);
+                                        // Stand in with the "no signal" picture at the display's own
+                                        // size, so the viewer's window keeps its shape. It is encoded
+                                        // as a keyframe once, then only when its dots pulse; between
+                                        // pulses an idle keepalive answers the request.
+                                        let placeholder = fallback_src
+                                            .get_or_insert_with(|| SyntheticFrameSource::new(enc_w, enc_h));
+                                        let _ = placeholder.set_target_resolution(enc_w, enc_h);
+                                        let keyframe = is_kf || placeholder_next_seq != Some(frame_seq);
+                                        match placeholder.capture_rgba_if_changed(0, keyframe) {
+                                            Ok((fw, fh, Some(frgba))) => {
+                                                if let Ok(pkt) = video_encoder.encode_rgba_with_chroma(
+                                                    &frgba,
+                                                    fw,
+                                                    fh,
+                                                    active_chroma,
+                                                    keyframe,
+                                                ) {
+                                                    if pkt.keyframe {
+                                                        force_next_keyframe = false;
+                                                    }
+                                                    let msg = SessionMessage::VideoFrame {
+                                                        seq: frame_seq,
+                                                        pts_us: av_clock.now_pts_us(),
+                                                        display_id: active_display_id,
+                                                        width: pkt.width,
+                                                        height: pkt.height,
+                                                        codec: pkt.codec,
+                                                        chroma: active_chroma,
+                                                        keyframe: pkt.keyframe,
+                                                        tiles: Vec::new(),
+                                                        bitstream: pkt.bitstream,
+                                                    };
+                                                    frame_seq += 1;
+                                                    placeholder_next_seq = Some(frame_seq);
+                                                    let _ = out_tx.send(msg);
+                                                }
+                                            }
+                                            Ok((fw, fh, None)) => {
+                                                // Same keepalive as a static desktop: no pixels, and
+                                                // `frame_seq` does not advance.
+                                                let _ = out_tx.send(SessionMessage::VideoFrame {
+                                                    seq: frame_seq.saturating_sub(1),
+                                                    pts_us: av_clock.now_pts_us(),
+                                                    display_id: active_display_id,
+                                                    width: fw,
+                                                    height: fh,
+                                                    codec: active_codec,
+                                                    chroma: active_chroma,
+                                                    keyframe: false,
+                                                    tiles: Vec::new(),
+                                                    bitstream: Vec::new(),
+                                                });
+                                            }
+                                            Err(_) => {}
                                         }
                                     }
                                 }

@@ -7,6 +7,7 @@ pub mod hw_probe;
 pub mod mac_capture;
 #[cfg(target_os = "macos")]
 pub mod mac_vt;
+pub mod placeholder;
 pub mod qos;
 pub mod video_codec;
 pub mod wayland_capture;
@@ -203,19 +204,41 @@ pub trait FrameSource: Send {
     }
 }
 
-/// Deterministic animated frame generator used for headless environments and loopback diagnostics.
+/// "No signal" source used when the host has no desktop to capture (headless hosts, a failed
+/// capturer) and for loopback diagnostics. See [`placeholder`] for the picture itself.
 pub struct SyntheticFrameSource {
     width: u32,
     height: u32,
-    tick: u32,
+    started: std::time::Instant,
+    /// Painted frame and the pulse phase it shows; repainted only where the dots are.
+    frame: Option<(u32, Vec<u8>)>,
 }
 
 impl SyntheticFrameSource {
     pub fn new(width: u32, height: u32) -> Self {
         Self {
-            width,
-            height,
-            tick: 0,
+            width: width.max(1),
+            height: height.max(1),
+            started: std::time::Instant::now(),
+            frame: None,
+        }
+    }
+
+    /// Brings the cached frame up to the current pulse phase; returns whether it changed.
+    fn refresh(&mut self) -> bool {
+        let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let phase = placeholder::pulse_phase(elapsed);
+        match &mut self.frame {
+            Some((shown, _)) if *shown == phase => false,
+            Some((shown, buf)) => {
+                placeholder::paint_dots(buf, self.width, self.height, phase);
+                *shown = phase;
+                true
+            }
+            None => {
+                self.frame = Some((phase, placeholder::paint(self.width, self.height, phase)));
+                true
+            }
         }
     }
 }
@@ -224,6 +247,7 @@ impl FrameSource for SyntheticFrameSource {
     fn displays(&self) -> Vec<DisplayInfoWire> {
         vec![DisplayInfoWire {
             id: 0,
+            // The controller recognises this name and explains that nothing is being captured.
             name: "Primary Virtual Display".to_owned(),
             x: 0,
             y: 0,
@@ -235,20 +259,31 @@ impl FrameSource for SyntheticFrameSource {
     }
 
     fn capture_rgba(&mut self, _display_id: u32) -> Result<(u32, u32, Vec<u8>), String> {
-        self.tick = self.tick.wrapping_add(4);
-        let mut buf = vec![0u8; (self.width * self.height * 4) as usize];
-        let bar_x = self.tick % self.width;
-        for y in 0..self.height {
-            for x in 0..self.width {
-                let idx = ((y * self.width + x) * 4) as usize;
-                let highlight = x.abs_diff(bar_x) < 24;
-                buf[idx] = if highlight { 76 } else { 24 };
-                buf[idx + 1] = if highlight { 134 } else { 32 };
-                buf[idx + 2] = if highlight { 245 } else { 48 };
-                buf[idx + 3] = 255;
-            }
-        }
+        self.refresh();
+        let buf = self
+            .frame
+            .as_ref()
+            .map(|(_, b)| b.clone())
+            .unwrap_or_default();
         Ok((self.width, self.height, buf))
+    }
+
+    fn capture_rgba_if_changed(
+        &mut self,
+        _display_id: u32,
+        force_frame: bool,
+    ) -> Result<CapturedRgbaFrame<'_>, String> {
+        let changed = self.refresh();
+        let (w, h) = (self.width, self.height);
+        if !changed && !force_frame {
+            return Ok((w, h, None));
+        }
+        let buf = self
+            .frame
+            .as_ref()
+            .map(|(_, b)| b.as_slice())
+            .unwrap_or_default();
+        Ok((w, h, Some(std::borrow::Cow::Borrowed(buf))))
     }
 
     fn set_target_resolution(&mut self, width: u32, height: u32) -> Result<(u32, u32), String> {
@@ -256,38 +291,17 @@ impl FrameSource for SyntheticFrameSource {
             // (0, 0) means "back to native". This source has no display mode to restore;
             // collapsing to 1280x720 made a failed capture look like a 720p desktop.
         } else {
-            self.width = width.clamp(320, 3840);
-            self.height = height.clamp(200, 2160);
+            let (w, h) = (width.clamp(320, 3840), height.clamp(200, 2160));
+            if (w, h) != (self.width, self.height) {
+                self.width = w;
+                self.height = h;
+                self.frame = None;
+            }
         }
         Ok((self.width, self.height))
     }
 
-    fn capture_cursor(&mut self, _display_id: u32) -> Option<CapturedCursor> {
-        let mut rgba = vec![0u8; 16 * 16 * 4];
-        for y in 0..16usize {
-            for x in 0..=(15 - y).min(10) {
-                let idx = (y * 16 + x) * 4;
-                let border = x == 0 || y == 0 || x == (15 - y).min(10);
-                let c = if border { 20 } else { 245 };
-                rgba[idx] = c;
-                rgba[idx + 1] = c;
-                rgba[idx + 2] = c;
-                rgba[idx + 3] = 255;
-            }
-        }
-        Some(CapturedCursor {
-            x: (self.tick % self.width.max(1)) as i32,
-            y: ((self.tick / 2) % self.height.max(1)) as i32,
-            visible: true,
-            shape: Some(CapturedCursorShape {
-                hot_x: 0,
-                hot_y: 0,
-                width: 16,
-                height: 16,
-                rgba,
-            }),
-        })
-    }
+    // No cursor: a pointer drifting over a "no signal" picture suggested a live desktop.
 }
 
 /// Deduplicates cursor RGBA bitmaps by hash so shape payloads are transmitted only when changed.
