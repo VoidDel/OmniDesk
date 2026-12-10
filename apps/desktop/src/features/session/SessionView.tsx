@@ -4,8 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { Icon } from '../../components/Icon';
-import { Panel, Pill } from '../../components/layout';
-import { Select } from '../../components/ui';
+import { Panel } from '../../components/layout';
 import {
   api,
   type ChatMessage,
@@ -21,6 +20,16 @@ import {
   type WindowsSessionInfo,
 } from '../../lib/api';
 import { useApp } from '../../store/app';
+import {
+  HudIconButton,
+  HudMenu,
+  MenuAction,
+  MenuInfo,
+  MenuRadio,
+  MenuSection,
+  MenuToggle,
+  SignalBars,
+} from './SessionToolbar';
 import { WebGlTileRenderer } from './WebGlCanvasRenderer';
 
 const DOM_CODE_TO_SCANCODE: Record<string, number> = {
@@ -141,6 +150,7 @@ type ResolutionPreset =
   | '1440x900'
   | '1280x720'
   | '1024x768';
+type HudMenuId = 'conn' | 'display' | 'view' | 'quality' | 'input' | 'tools';
 
 export function SessionView({
   sessionId,
@@ -190,6 +200,10 @@ export function SessionView({
   const [hudPinned, setHudPinned] = useState(false);
   const [hudHover, setHudHover] = useState(false);
   const hudHideTimerRef = useRef<number | null>(null);
+  const hudPointerInsideRef = useRef(false);
+  const [openMenu, setOpenMenu] = useState<HudMenuId | null>(null);
+  const openMenuRef = useRef<HudMenuId | null>(null);
+  openMenuRef.current = openMenu;
   const [privacyOn, setPrivacyOn] = useState(false);
   const [viewOnly, setViewOnly] = useState(false);
   const [whiteboardOn, setWhiteboardOn] = useState(false);
@@ -229,12 +243,18 @@ export function SessionView({
     };
   }, []);
 
-  const flashNotice = (msg: string) => {
+  const flashNotice = (msg: string, ms = 2200) => {
     setHudNotice(msg);
     window.setTimeout(() => {
       setHudNotice((cur) => (cur === msg ? null : cur));
-    }, 2200);
+    }, ms);
   };
+
+  const menuProps = (id: HudMenuId) => ({
+    open: openMenu === id,
+    onOpenChange: (open: boolean) =>
+      setOpenMenu((cur) => (open ? id : cur === id ? null : cur)),
+  });
 
   const computeViewportRect = (isFs = fullscreen): ViewportRect => {
     const scale = window.devicePixelRatio || 1;
@@ -245,9 +265,9 @@ export function SessionView({
     if (!r || r.width <= 0 || r.height <= 0) {
       return {
         x: 0,
-        y: Math.round(48 * scale),
+        y: Math.round(44 * scale),
         width: surfaceWidth,
-        height: Math.max(1, surfaceHeight - Math.round(48 * scale)),
+        height: Math.max(1, surfaceHeight - Math.round(44 * scale)),
         surfaceWidth,
         surfaceHeight,
         fullscreen: isFs,
@@ -609,6 +629,62 @@ export function SessionView({
     void api.selectSessionDisplay(sessionId, Number(nextId));
   };
 
+  const toggleAutoFit = (next: boolean) => {
+    setAutoFitResolution(next);
+    if (!next) {
+      void applyResolution('native');
+    } else {
+      setResPreset('window');
+      flashNotice(t('session.notice.autoFitOn'));
+    }
+  };
+
+  const toggleViewOnly = (next: boolean) => {
+    setViewOnly(next);
+    flashNotice(next ? t('session.notice.viewOnlyOn') : t('session.notice.viewOnlyOff'));
+  };
+
+  const setWhiteboard = (next: boolean) => {
+    setWhiteboardOn(next);
+    if (next) return;
+    const c = wbCanvasRef.current;
+    c?.getContext('2d')?.clearRect(0, 0, c.width, c.height);
+    void api.sendSessionWhiteboardStroke({
+      sessionId,
+      strokeId: wbStrokeIdRef.current++,
+      colorRgba: 0xef4444ff,
+      widthPx: 3,
+      points: [],
+      clearAll: true,
+    });
+  };
+
+  const toggleRecording = () => {
+    if (!recording) {
+      void api
+        .startSessionRecording(sessionId)
+        .then((path) => {
+          setRecording(true);
+          flashNotice(t('session.notice.recStarted', { path }), 6000);
+        })
+        .catch((err) => flashNotice(String(err), 6000));
+    } else {
+      void api
+        .stopSessionRecording(sessionId)
+        .then((saved) => {
+          setRecording(false);
+          flashNotice(
+            saved ? t('session.notice.recSaved', { path: saved }) : t('session.notice.recStopped'),
+            8000,
+          );
+        })
+        .catch((err) => {
+          setRecording(false);
+          flashNotice(String(err), 6000);
+        });
+    }
+  };
+
   const togglePrivacy = async () => {
     setPrivacyOn(await api.setSessionPrivacy(sessionId, !privacyOn));
   };
@@ -633,10 +709,16 @@ export function SessionView({
       window.clearTimeout(hudHideTimerRef.current);
     }
     hudHideTimerRef.current = window.setTimeout(() => {
-      setHudHover(false);
       hudHideTimerRef.current = null;
+      // Keep the floating bar up while the pointer is on it or one of its menus is open.
+      if (hudPointerInsideRef.current || openMenuRef.current !== null) return;
+      setHudHover(false);
     }, 600);
   };
+
+  useEffect(() => {
+    if (fullscreen && openMenu === null) scheduleHideFloatingHud();
+  }, [openMenu]);
 
   const toggleFullscreen = async () => {
     const next = !fullscreen;
@@ -758,7 +840,9 @@ export function SessionView({
         ? 'warn'
         : 'danger';
 
-  const hudShown = !fullscreen || hudPinned || hudHover;
+  const hudShown = !fullscreen || hudPinned || hudHover || openMenu !== null;
+  const pingMs = telemetry ? Math.round(netRttMs ?? telemetry.rttMs) : null;
+  const dprLabel = dpr.toFixed(dpr % 1 === 0 ? 0 : 2);
   const placeholderCapture = displays.some(
     (d) => d.name === 'Primary Virtual Display' || d.name === 'Virtual Display',
   );
@@ -795,371 +879,413 @@ export function SessionView({
         className={`hud${fullscreen ? ' fs-floating' : ''}${hudShown ? ' visible' : ' hidden'}`}
         role="toolbar"
         aria-label={t('session.toolbar')}
-        onMouseEnter={fullscreen ? showFloatingHud : undefined}
-        onMouseLeave={fullscreen ? scheduleHideFloatingHud : undefined}
+        onMouseEnter={
+          fullscreen
+            ? () => {
+                hudPointerInsideRef.current = true;
+                showFloatingHud();
+              }
+            : undefined
+        }
+        onMouseLeave={
+          fullscreen
+            ? () => {
+                hudPointerInsideRef.current = false;
+                scheduleHideFloatingHud();
+              }
+            : undefined
+        }
       >
-        <div className="hud-peer">
-          <span className="lrow-ico accent" aria-hidden="true">
-            <Icon name="monitor" />
-          </span>
-          <b>{formatDeviceId(targetId)}</b>
-          <Pill tone="ok" dot={false}>
-            <Icon name="lock" />
-            {t('session.encrypted')}
-          </Pill>
-          {telemetry && (
-            <Pill tone={quality} dot>
-              <span className="num">
-                {wgpuBackend ?? 'WebGL2'} · {telemetry.codec.toUpperCase()} · {telemetry.width}×
-                {telemetry.height}
-                {dpr > 1 ? ` · ${dpr.toFixed(dpr % 1 === 0 ? 0 : 2)}x HiDPI` : ''} · Ping{' '}
-                {(netRttMs ?? telemetry.rttMs).toFixed(0)} ms
-                {frameMs !== null ? t('session.hud.frame', { ms: frameMs.toFixed(0) }) : ''}
-              </span>
-            </Pill>
+        <div className="hud-left">
+          <HudMenu
+            {...menuProps('conn')}
+            className="hud-peer"
+            title={t('session.tb.connection')}
+            width={300}
+            trigger={
+              <>
+                <Icon name="monitor" />
+                <b>{formatDeviceId(targetId)}</b>
+                <span className="hud-lock" title={t('session.encrypted')}>
+                  <Icon name="lock" />
+                </span>
+                <SignalBars tone={quality} />
+                <span className="num hud-ping">{pingMs !== null ? `${pingMs} ms` : '—'}</span>
+                <Icon name="chevronDown" className="hud-chev" />
+              </>
+            }
+          >
+            <MenuSection title={t('session.tb.connection')}>
+              <MenuInfo
+                rows={[
+                  [t('session.tb.device'), formatDeviceId(targetId)],
+                  [t('session.tb.encryption'), t('session.tb.e2e')],
+                  [t('session.tb.renderer'), wgpuBackend ?? 'WebGL2'],
+                  [t('session.codec'), telemetry ? telemetry.codec.toUpperCase() : '—'],
+                  [
+                    t('session.hud.resolution'),
+                    telemetry ? `${telemetry.width} × ${telemetry.height}` : '—',
+                  ],
+                  [t('session.tb.latency'), pingMs !== null ? `${pingMs} ms` : '—'],
+                  [t('session.tb.frameTime'), frameMs !== null ? `${frameMs.toFixed(0)} ms` : '—'],
+                  [t('session.tb.localScale'), `${dprLabel}x`],
+                ]}
+              />
+            </MenuSection>
+          </HudMenu>
+          {recording && (
+            <span className="hud-tag rec" title={t('session.hud.recordTitle')}>
+              <i />
+              REC
+            </span>
           )}
+          {viewOnly && <span className="hud-tag">{t('session.hud.viewOnlyOn')}</span>}
+          {whiteboardOn && <span className="hud-tag">{t('session.hud.whiteboard')}</span>}
           {placeholderCapture && (
-            <Pill tone="warn" dot>
+            <span className="hud-tag warn" title={t('session.hud.noCapture')}>
               {t('session.hud.noCapture')}
-            </Pill>
+            </span>
           )}
-          {hudNotice && <Pill tone="accent">{hudNotice}</Pill>}
+          {hudNotice && (
+            <span className="hud-notice" role="status" title={hudNotice}>
+              {hudNotice}
+            </span>
+          )}
         </div>
 
-        <div className="hud-group">
-          {osSessions.length > 0 && (
-            <Select<string>
-              label={t('session.os.label')}
-              value={chosenOs ?? String(osSessions.find((s) => s.isCurrent)?.sessionId ?? osSessions[0].sessionId)}
-              onChange={(v) => {
-                setChosenOs(v);
-                void api.selectWindowsSession(sessionId, Number(v));
-              }}
-              options={osSessions.map((s): [string, string] => [String(s.sessionId), osSessionLabel(s)])}
-            />
-          )}
-          {displays.length > 1 && (
-            <Select<string>
-              label={t('session.display')}
-              value={selectedDisplay}
-              onChange={switchDisplay}
-              options={displays.map((d, idx): [string, string] => [
-                String(d.id),
-                t('session.displayItem', {
-                  index: idx + 1,
-                  w: d.width,
-                  h: d.height,
-                }),
-              ])}
-            />
-          )}
-          <Select<ResolutionPreset>
-            label={t('session.hud.resolution')}
-            value={resPreset}
-            onChange={(v) => {
-              if (autoFitResolution && v !== 'window') setAutoFitResolution(false);
-              void applyResolution(v);
-            }}
-            options={[
-              ['native', t('session.hud.resNative')],
-              ['window', t('session.hud.resWindow')],
-              ['3840x2160', '3840 × 2160 (4K)'],
-              ['2560x1440', '2560 × 1440 (2K)'],
-              ['1920x1080', '1920 × 1080 (1080P)'],
-              ['1600x900', '1600 × 900'],
-              ['1440x900', '1440 × 900'],
-              ['1280x720', '1280 × 720 (720P)'],
-              ['1024x768', '1024 × 768'],
-            ]}
-          />
-          <button
-            type="button"
-            className={`btn sm ${autoFitResolution ? 'primary' : ''}`}
-            onClick={() => {
-              const next = !autoFitResolution;
-              setAutoFitResolution(next);
-              if (!next) {
-                void applyResolution('native');
-              } else {
-                setResPreset('window');
-                flashNotice(t('session.notice.autoFitOn'));
+        <div className="hud-right">
+          {(displays.length > 1 || osSessions.length > 0) && (
+            <HudMenu
+              {...menuProps('display')}
+              icon="monitor"
+              label={
+                displays.length > 1
+                  ? t('session.tb.displayShort', {
+                      index: Math.max(0, displays.findIndex((d) => String(d.id) === selectedDisplay)) + 1,
+                    })
+                  : t('session.os.label')
               }
-            }}
-            title={t('session.hud.autoFitTitle')}
-          >
-            <span>{autoFitResolution ? t('session.hud.autoFitOn') : t('session.hud.autoFit')}</span>
-          </button>
-          <Select<ScaleMode>
-            label={t('session.hud.scale')}
-            value={scaleMode}
-            onChange={setScaleMode}
-            options={[
-              ['hidpi', t('session.hud.scaleHidpi', { x: dpr.toFixed(dpr % 1 === 0 ? 0 : 2) })],
-              ['fit', t('session.hud.scaleFit')],
-              ['75', t('session.hud.scalePct', { pct: 75 })],
-              ['100', t('session.hud.scale100')],
-              ['125', t('session.hud.scalePct', { pct: 125 })],
-              ['150', t('session.hud.scalePct', { pct: 150 })],
-              ['200', t('session.hud.scalePct', { pct: 200 })],
-            ]}
-          />
-          <Select<CodecFormat>
-            label={t('session.codec')}
-            value={codec}
-            onChange={(v) => {
-              applyMedia(v, chroma, kbMode);
-              flashNotice(t('session.notice.codecSet', { codec: v.toUpperCase() }));
-            }}
-            options={[
-              ['h265', 'H.265 / HEVC'],
-              ['av1', 'AV1'],
-              ['h264', 'H.264 / AVC'],
-              ['vp9', 'VP9'],
-              ['tilelz4', 'TileLZ4'],
-            ]}
-          />
-          <Select<VideoQualityPreset>
-            label={t('session.hud.preset')}
-            value={qualityPreset}
-            onChange={(v) => void applyQuality(v)}
-            options={[
-              ['balanced', t('session.hud.presetBalanced')],
-              ['ultra', t('session.hud.presetUltra')],
-              ['low_latency', t('session.hud.presetLowLatency')],
-              ['custom', t('session.hud.presetCustom')],
-            ]}
-          />
-          {qualityPreset === 'custom' && (
-            <div className="hud-group" style={{ gap: '6px' }}>
-              <label style={{ fontSize: '12px', opacity: 0.85 }}>
-                FPS
-                <input
-                  type="number"
-                  min={15}
-                  max={144}
-                  step={5}
-                  value={customFps}
-                  onChange={(e) => {
-                    const v = Number(e.target.value) || 60;
-                    void applyQuality('custom', v, customBitrateMbps);
-                  }}
-                  style={{ width: '52px', marginLeft: '4px' }}
-                />
-              </label>
-              <label style={{ fontSize: '12px', opacity: 0.85 }}>
-                Mbps
-                <input
-                  type="number"
-                  min={0.5}
-                  max={100}
-                  step={0.5}
-                  value={customBitrateMbps}
-                  onChange={(e) => {
-                    const v = Number(e.target.value) || 12;
-                    void applyQuality('custom', customFps, v);
-                  }}
-                  style={{ width: '58px', marginLeft: '4px' }}
-                />
-              </label>
-            </div>
-          )}
-          <Select<ChromaSubsampling>
-            label={t('session.quality')}
-            value={chroma}
-            onChange={(v) => applyMedia(codec, v, kbMode)}
-            options={[
-              ['yuv420', t('session.chroma420')],
-              ['yuv444', t('session.chroma444')],
-            ]}
-          />
-          <Select<KeyboardMode>
-            label={t('session.keyboard')}
-            value={kbMode}
-            onChange={(v) => applyMedia(codec, chroma, v)}
-            options={[
-              ['auto', t('session.kb.auto')],
-              ['map', t('session.kb.map')],
-              ['translate', t('session.kb.translate')],
-            ]}
-          />
-        </div>
-
-        <div className="hud-group">
-          <button
-            type="button"
-            className="btn sm"
-            onClick={() => void sendCombo([0x1d, 0x38, 0xe053], 'Ctrl+Alt+Del')}
-            title={t('session.hud.cad')}
-          >
-            <span>Ctrl+Alt+Del</span>
-          </button>
-          <button
-            type="button"
-            className="iconbtn"
-            onClick={() => void handleRefreshFrame()}
-            title={t('session.hud.keyframe')}
-            aria-label={t('session.hud.keyframe')}
-          >
-            <Icon name="refresh" />
-          </button>
-          <button
-            type="button"
-            className="iconbtn"
-            onClick={() => void syncClipboard()}
-            title={t('session.hud.clipboard')}
-            aria-label={t('session.hud.clipboard')}
-          >
-            <Icon name="copy" />
-          </button>
-          <button
-            type="button"
-            className="iconbtn"
-            onClick={() => void takeScreenshot()}
-            title={t('session.hud.screenshot')}
-            aria-label={t('session.hud.screenshot')}
-          >
-            <Icon name="download" />
-          </button>
-          {fullscreen && (
-            <button
-              type="button"
-              className="btn sm"
-              aria-pressed={hudPinned}
-              onClick={() => setHudPinned((v) => !v)}
-              title={hudPinned ? t('session.hud.unpinTitle') : t('session.hud.pinTitle')}
+              title={t('session.display')}
+              width={300}
             >
-              <span>{hudPinned ? t('session.hud.pinned') : t('session.hud.pin')}</span>
-            </button>
+              {displays.length > 1 && (
+                <MenuSection title={t('session.display')}>
+                  <MenuRadio<string>
+                    value={selectedDisplay}
+                    onChange={switchDisplay}
+                    options={displays.map((d, idx): [string, string] => [
+                      String(d.id),
+                      t('session.displayItem', { index: idx + 1, w: d.width, h: d.height }),
+                    ])}
+                  />
+                </MenuSection>
+              )}
+              {osSessions.length > 0 && (
+                <MenuSection title={t('session.os.label')}>
+                  <MenuRadio<string>
+                    value={
+                      chosenOs ??
+                      String(osSessions.find((s) => s.isCurrent)?.sessionId ?? osSessions[0].sessionId)
+                    }
+                    onChange={(v) => {
+                      setChosenOs(v);
+                      void api.selectWindowsSession(sessionId, Number(v));
+                    }}
+                    options={osSessions.map((s): [string, string] => [
+                      String(s.sessionId),
+                      osSessionLabel(s),
+                    ])}
+                  />
+                </MenuSection>
+              )}
+            </HudMenu>
           )}
-          <button
-            type="button"
-            className={fullscreen ? 'btn primary sm' : 'btn sm'}
-            aria-pressed={fullscreen}
-            onClick={() => void toggleFullscreen()}
-            title={fullscreen ? t('session.hud.exitFsTitle') : t('session.hud.enterFsTitle')}
-            aria-label={t('session.hud.fsToggle')}
+
+          <HudMenu
+            {...menuProps('view')}
+            icon="layout"
+            label={t('session.tb.view')}
+            title={t('session.tb.viewTitle')}
+            active={autoFitResolution}
+            width={280}
           >
-            <Icon name={fullscreen ? 'restore' : 'square'} />
-            <span>{fullscreen ? t('session.hud.exitFs') : t('session.hud.fs')}</span>
-          </button>
-          <button
-            type="button"
-            className={viewOnly ? 'btn primary sm' : 'btn sm'}
-            aria-pressed={viewOnly}
-            onClick={() => {
-              setViewOnly((v) => !v);
-              setHudNotice(!viewOnly ? t('session.notice.viewOnlyOn') : t('session.notice.viewOnlyOff'));
-            }}
-            title={t('session.hud.viewOnlyTitle')}
+            <MenuSection title={t('session.hud.scale')}>
+              <MenuRadio<ScaleMode>
+                value={scaleMode}
+                onChange={setScaleMode}
+                options={[
+                  ['hidpi', t('session.hud.scaleHidpi', { x: dprLabel })],
+                  ['fit', t('session.hud.scaleFit')],
+                  ['75', t('session.hud.scalePct', { pct: 75 })],
+                  ['100', t('session.hud.scale100')],
+                  ['125', t('session.hud.scalePct', { pct: 125 })],
+                  ['150', t('session.hud.scalePct', { pct: 150 })],
+                  ['200', t('session.hud.scalePct', { pct: 200 })],
+                ]}
+              />
+            </MenuSection>
+            <MenuSection title={t('session.hud.resolution')}>
+              <MenuToggle
+                label={t('session.hud.autoFit')}
+                desc={t('session.hud.autoFitTitle')}
+                checked={autoFitResolution}
+                onChange={toggleAutoFit}
+              />
+              <MenuRadio<ResolutionPreset>
+                value={resPreset}
+                onChange={(v) => {
+                  if (autoFitResolution && v !== 'window') setAutoFitResolution(false);
+                  void applyResolution(v);
+                }}
+                options={[
+                  ['native', t('session.hud.resNative')],
+                  ['window', t('session.hud.resWindow')],
+                  ['3840x2160', '3840 × 2160 (4K)'],
+                  ['2560x1440', '2560 × 1440 (2K)'],
+                  ['1920x1080', '1920 × 1080 (1080P)'],
+                  ['1600x900', '1600 × 900'],
+                  ['1440x900', '1440 × 900'],
+                  ['1280x720', '1280 × 720 (720P)'],
+                  ['1024x768', '1024 × 768'],
+                ]}
+              />
+            </MenuSection>
+          </HudMenu>
+
+          <HudMenu
+            {...menuProps('quality')}
+            icon="gauge"
+            label={t('session.tb.quality')}
+            title={t('session.tb.qualityTitle')}
+            width={280}
           >
-            <span>{viewOnly ? t('session.hud.viewOnlyOn') : t('session.hud.viewOnly')}</span>
-          </button>
-          <button
-            type="button"
-            className={whiteboardOn ? 'btn primary sm' : 'btn sm'}
-            aria-pressed={whiteboardOn}
-            onClick={() => {
-              const next = !whiteboardOn;
-              setWhiteboardOn(next);
-              if (!next) {
-                const ctx = wbCanvasRef.current?.getContext('2d');
-                if (ctx && wbCanvasRef.current) {
-                  ctx.clearRect(0, 0, wbCanvasRef.current.width, wbCanvasRef.current.height);
-                }
-                void api.sendSessionWhiteboardStroke({
-                  sessionId,
-                  strokeId: wbStrokeIdRef.current++,
-                  colorRgba: 0xef4444ff,
-                  widthPx: 3,
-                  points: [],
-                  clearAll: true,
-                });
-              }
-            }}
-            title={t('session.hud.whiteboardTitle')}
+            <MenuSection title={t('session.hud.preset')}>
+              <MenuRadio<VideoQualityPreset>
+                value={qualityPreset}
+                onChange={(v) => void applyQuality(v)}
+                options={[
+                  ['balanced', t('session.hud.presetBalanced')],
+                  ['ultra', t('session.hud.presetUltra')],
+                  ['low_latency', t('session.hud.presetLowLatency')],
+                  ['custom', t('session.hud.presetCustom')],
+                ]}
+              />
+              {qualityPreset === 'custom' && (
+                <div className="hud-inline">
+                  <label>
+                    <span>FPS</span>
+                    <input
+                      className="inp"
+                      type="number"
+                      min={15}
+                      max={144}
+                      step={5}
+                      value={customFps}
+                      onChange={(e) => {
+                        const v = Number(e.target.value) || 60;
+                        void applyQuality('custom', v, customBitrateMbps);
+                      }}
+                    />
+                  </label>
+                  <label>
+                    <span>Mbps</span>
+                    <input
+                      className="inp"
+                      type="number"
+                      min={0.5}
+                      max={100}
+                      step={0.5}
+                      value={customBitrateMbps}
+                      onChange={(e) => {
+                        const v = Number(e.target.value) || 12;
+                        void applyQuality('custom', customFps, v);
+                      }}
+                    />
+                  </label>
+                </div>
+              )}
+            </MenuSection>
+            <MenuSection title={t('session.codec')}>
+              <MenuRadio<CodecFormat>
+                value={codec}
+                onChange={(v) => {
+                  applyMedia(v, chroma, kbMode);
+                  flashNotice(t('session.notice.codecSet', { codec: v.toUpperCase() }));
+                }}
+                options={[
+                  ['h265', 'H.265 / HEVC'],
+                  ['av1', 'AV1'],
+                  ['h264', 'H.264 / AVC'],
+                  ['vp9', 'VP9'],
+                  ['tilelz4', 'TileLZ4'],
+                ]}
+              />
+            </MenuSection>
+            <MenuSection title={t('session.tb.chroma')}>
+              <MenuRadio<ChromaSubsampling>
+                value={chroma}
+                onChange={(v) => applyMedia(codec, v, kbMode)}
+                options={[
+                  ['yuv420', t('session.chroma420')],
+                  ['yuv444', t('session.chroma444')],
+                ]}
+              />
+            </MenuSection>
+          </HudMenu>
+
+          <HudMenu
+            {...menuProps('input')}
+            icon="keyboard"
+            label={t('session.tb.input')}
+            title={t('session.tb.inputTitle')}
+            active={viewOnly}
+            width={290}
           >
-            <span>{whiteboardOn ? t('session.hud.whiteboardOn') : t('session.hud.whiteboard')}</span>
-          </button>
-          <button
-            type="button"
-            className={recording ? 'btn danger sm' : 'btn sm'}
-            aria-pressed={recording}
-            onClick={() => {
-              if (!recording) {
-                void api
-                  .startSessionRecording(sessionId)
-                  .then((path) => {
-                    setRecording(true);
-                    setHudNotice(t('session.notice.recStarted', { path }));
-                  })
-                  .catch((err) => setHudNotice(String(err)));
-              } else {
-                void api
-                  .stopSessionRecording(sessionId)
-                  .then((saved) => {
-                    setRecording(false);
-                    setHudNotice(saved ? t('session.notice.recSaved', { path: saved }) : t('session.notice.recStopped'));
-                  })
-                  .catch((err) => {
-                    setRecording(false);
-                    setHudNotice(String(err));
-                  });
-              }
-            }}
-            title={t('session.hud.recordTitle')}
+            <MenuSection>
+              <MenuAction
+                icon="keyboard"
+                label="Ctrl + Alt + Del"
+                desc={t('session.hud.cad')}
+                onClick={() => {
+                  setOpenMenu(null);
+                  void sendCombo([0x1d, 0x38, 0xe053], 'Ctrl+Alt+Del');
+                }}
+              />
+              <MenuAction
+                icon="clipboard"
+                label={t('session.tb.clipboard')}
+                desc={t('session.hud.clipboard')}
+                onClick={() => {
+                  setOpenMenu(null);
+                  void syncClipboard();
+                }}
+              />
+              <MenuToggle
+                icon="eye"
+                label={t('session.hud.viewOnly')}
+                desc={t('session.hud.viewOnlyTitle')}
+                checked={viewOnly}
+                onChange={toggleViewOnly}
+              />
+            </MenuSection>
+            <MenuSection title={t('session.keyboard')}>
+              <MenuRadio<KeyboardMode>
+                value={kbMode}
+                onChange={(v) => applyMedia(codec, chroma, v)}
+                options={[
+                  ['auto', t('session.tb.kbAuto')],
+                  ['map', t('session.tb.kbMap')],
+                  ['translate', t('session.tb.kbTranslate')],
+                ]}
+              />
+            </MenuSection>
+          </HudMenu>
+
+          <HudMenu
+            {...menuProps('tools')}
+            icon="grid"
+            label={t('session.tb.tools')}
+            title={t('session.tb.toolsTitle')}
+            active={recording || whiteboardOn || privacyOn}
+            align="end"
+            width={300}
           >
-            <span>{recording ? t('session.hud.recordStop') : t('session.hud.record')}</span>
-          </button>
-          <button
-            type="button"
-            className="btn sm"
-            aria-pressed={!audioMuted}
-            onClick={() => void toggleAudioMute()}
+            <MenuSection>
+              <MenuAction
+                icon="camera"
+                label={t('session.tb.screenshot')}
+                desc={t('session.hud.screenshot')}
+                onClick={() => {
+                  setOpenMenu(null);
+                  void takeScreenshot();
+                }}
+              />
+              <MenuAction
+                icon="refresh"
+                label={t('session.tb.keyframe')}
+                desc={t('session.hud.keyframe')}
+                onClick={() => {
+                  setOpenMenu(null);
+                  void handleRefreshFrame();
+                }}
+              />
+            </MenuSection>
+            <MenuSection>
+              <MenuToggle
+                icon="record"
+                label={t('session.hud.record')}
+                desc={t('session.hud.recordTitle')}
+                checked={recording}
+                onChange={() => toggleRecording()}
+                tone="danger"
+              />
+              <MenuToggle
+                icon="pencil"
+                label={t('session.hud.whiteboard')}
+                desc={t('session.hud.whiteboardTitle')}
+                checked={whiteboardOn}
+                onChange={setWhiteboard}
+              />
+              <MenuToggle
+                icon="eyeOff"
+                label={t('session.tb.privacy')}
+                desc={t('session.tb.privacyDesc')}
+                checked={privacyOn}
+                onChange={() => void togglePrivacy()}
+              />
+            </MenuSection>
+          </HudMenu>
+
+          <span className="hud-div" aria-hidden="true" />
+
+          <HudIconButton
+            icon={audioMuted ? 'volumeOff' : 'volume'}
             title={audioMuted ? t('session.hud.unmuteTitle') : t('session.hud.muteTitle')}
-          >
-            <span>{audioMuted ? t('session.hud.audioOff') : t('session.hud.audio')}</span>
-          </button>
-          <button
-            type="button"
-            className="iconbtn"
-            aria-pressed={privacyOn}
-            onClick={() => void togglePrivacy()}
-            title={privacyOn ? t('session.privacyOff') : t('session.privacyOn')}
-            aria-label={privacyOn ? t('session.privacyOff') : t('session.privacyOn')}
-          >
-            <Icon name="eyeOff" />
-          </button>
-          <button
-            type="button"
-            className="iconbtn"
-            onClick={() => void api.openTransferWindow(sessionId, targetId)}
-            title={t('session.hud.openTransfer')}
-            aria-label={t('session.hud.openTransfer')}
-          >
-            <Icon name="folderOpen" />
-          </button>
-          <button
-            type="button"
-            className="iconbtn"
-            onClick={() => void api.openSshWindow(targetId, undefined, sessionId)}
-            title={t('session.hud.openTerminal')}
-            aria-label={t('session.hud.openTerminal')}
-          >
-            <Icon name="terminal" />
-          </button>
-          <button
-            type="button"
-            className="iconbtn"
-            aria-pressed={chatOpen}
-            onClick={() => setChatOpen((v) => !v)}
+            pressed={audioMuted}
+            onClick={() => void toggleAudioMute()}
+          />
+          <HudIconButton
+            icon="chat"
             title={t('session.chat')}
-            aria-label={t('session.chat')}
+            pressed={chatOpen}
+            onClick={() => setChatOpen((v) => !v)}
+          />
+          <HudIconButton
+            icon="folderOpen"
+            title={t('session.hud.openTransfer')}
+            onClick={() => void api.openTransferWindow(sessionId, targetId)}
+          />
+          <HudIconButton
+            icon="terminal"
+            title={t('session.hud.openTerminal')}
+            onClick={() => void api.openSshWindow(targetId, undefined, sessionId)}
+          />
+
+          <span className="hud-div" aria-hidden="true" />
+
+          {fullscreen && (
+            <HudIconButton
+              icon="pin"
+              title={hudPinned ? t('session.hud.unpinTitle') : t('session.hud.pinTitle')}
+              pressed={hudPinned}
+              onClick={() => setHudPinned((v) => !v)}
+            />
+          )}
+          <HudIconButton
+            icon={fullscreen ? 'minimize' : 'maximize'}
+            title={fullscreen ? t('session.hud.exitFsTitle') : t('session.hud.enterFsTitle')}
+            pressed={fullscreen}
+            onClick={() => void toggleFullscreen()}
+          />
+          <button
+            type="button"
+            className="hud-btn hud-disconnect"
+            onClick={onClose}
+            title={t('session.disconnect')}
+            aria-label={t('session.disconnect')}
           >
-            <Icon name="chat" />
-          </button>
-          <button type="button" className="btn danger" onClick={onClose}>
             <Icon name="power" />
-            <span>{t('session.disconnect')}</span>
+            <span className="hud-btn-lbl">{t('session.disconnect')}</span>
           </button>
         </div>
       </div>

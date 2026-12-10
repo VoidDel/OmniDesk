@@ -2153,23 +2153,41 @@ async fn open_session_window(
     } else {
         (1280, 720)
     };
-    let win_w = f64::from(remote_w + 28).clamp(800.0, 1680.0);
-    let win_h = f64::from(remote_h + 84).clamp(520.0, 1000.0);
+    // Size the window to the controller's screen: the monitor the user is working on, not the
+    // primary one. The window is created hidden, then moved and sized in physical pixels so a
+    // monitor with a different DPI than the primary still gets an exact fit.
+    let geometry = controller_monitor(&app).map(|m| {
+        let wa = m.work_area();
+        session_window_geometry(
+            m.scale_factor(),
+            (wa.position.x, wa.position.y, wa.size.width, wa.size.height),
+            (remote_w, remote_h),
+        )
+    });
 
     let label = format!("session-{}", session_id.replace('-', ""));
     let url = format!("index.html?sessionId={session_id}&targetId={target_id}");
     let title = format!("OmniDesk — {target_id} ({remote_w}×{remote_h})");
     let win = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
         .title(title)
-        .inner_size(win_w, win_h)
-        .min_inner_size(640.0, 420.0)
+        .inner_size(1280.0, 764.0)
+        .min_inner_size(SESSION_MIN_W, SESSION_MIN_H)
         .decorations(true)
         .resizable(true)
         .transparent(true)
         .background_color(tauri::window::Color(0, 0, 0, 0))
-        .visible(true)
+        .visible(geometry.is_none())
         .build()
         .map_err(|e| format!("failed to open standalone session window: {e}"))?;
+
+    if let Some(g) = geometry {
+        // Position first: crossing onto a monitor with another DPI rescales the window, and the
+        // exact size set afterwards must win.
+        let _ = win.set_position(tauri::PhysicalPosition::new(g.x, g.y));
+        let _ = win.set_size(tauri::PhysicalSize::new(g.width, g.height));
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
 
     #[cfg(target_os = "windows")]
     if let Ok(hwnd) = win.hwnd() {
@@ -2184,6 +2202,83 @@ async fn open_session_window(
         }
     });
     Ok(())
+}
+
+/// Height of the session toolbar in logical pixels; keep in step with `--hud-h` in app.css.
+const SESSION_HUD_H: f64 = 44.0;
+const SESSION_MIN_W: f64 = 640.0;
+const SESSION_MIN_H: f64 = 420.0;
+
+/// The monitor the controlling user is looking at: the focused OmniDesk window's, else the main
+/// window's, else the one under the cursor, else the primary.
+fn controller_monitor(app: &AppHandle) -> Option<tauri::Monitor> {
+    let windows = app.webview_windows();
+    let visible = |w: &&WebviewWindow| w.is_visible().unwrap_or(false);
+    let anchor = windows
+        .values()
+        .filter(visible)
+        .find(|w| w.is_focused().unwrap_or(false))
+        .or_else(|| windows.get("main").filter(visible));
+    if let Some(m) = anchor.and_then(|w| w.current_monitor().ok().flatten()) {
+        return Some(m);
+    }
+    if let Ok(p) = app.cursor_position()
+        && let Ok(Some(m)) = app.monitor_from_point(p.x, p.y)
+    {
+        return Some(m);
+    }
+    app.primary_monitor().ok().flatten()
+}
+
+/// Outer position and inner size, in physical pixels, of a new session window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SessionWindowGeometry {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+/// Fits the remote screen plus the toolbar into the controller monitor's work area.
+///
+/// The session view shows remote pixels 1:1 on local device pixels by default, so a remote
+/// screen that fits is shown at that size; a larger one is shrunk, keeping its aspect ratio,
+/// so the window fills the work area without letterboxing. The window is centred.
+fn session_window_geometry(
+    scale: f64,
+    work_area: (i32, i32, u32, u32),
+    remote: (u32, u32),
+) -> SessionWindowGeometry {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let (wx, wy, ww, wh) = work_area;
+    let (ww, wh) = (f64::from(ww.max(1)), f64::from(wh.max(1)));
+    // The OS title bar and borders are not part of the inner size.
+    let frame_w = 16.0 * scale;
+    let frame_h = 40.0 * scale;
+    let margin = 16.0 * scale;
+    let avail_w = (ww - frame_w - 2.0 * margin).max(1.0);
+    let avail_h = (wh - frame_h - 2.0 * margin).max(1.0);
+    let hud = SESSION_HUD_H * scale;
+    let (rw, rh) = if remote.0 >= 320 && remote.1 >= 200 {
+        (f64::from(remote.0), f64::from(remote.1))
+    } else {
+        (1920.0, 1080.0)
+    };
+    let fit = (avail_w / rw).min((avail_h - hud).max(1.0) / rh).min(1.0);
+    let width = (rw * fit).max(SESSION_MIN_W * scale).min(ww).round();
+    let height = (rh * fit + hud).max(SESSION_MIN_H * scale).min(wh).round();
+    let x = wx + ((ww - width - frame_w).max(0.0) / 2.0).round() as i32;
+    let y = wy + ((wh - height - frame_h).max(0.0) / 2.0).round() as i32;
+    SessionWindowGeometry {
+        x,
+        y,
+        width: width as u32,
+        height: height as u32,
+    }
 }
 
 fn encode_query_component(input: &str) -> String {
@@ -7580,6 +7675,38 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_window_shrinks_large_remote_to_work_area_keeping_aspect() {
+        // 4K host viewed from a 1080p laptop at 100 % with a 48 px taskbar.
+        let g = session_window_geometry(1.0, (0, 0, 1920, 1032), (3840, 2160));
+        assert!(g.width <= 1920 && g.height <= 1032, "{g:?}");
+        let content_h = f64::from(g.height) - SESSION_HUD_H;
+        let aspect = f64::from(g.width) / content_h;
+        assert!((aspect - 16.0 / 9.0).abs() < 0.01, "{g:?}");
+        assert!(g.x >= 0 && g.y >= 0);
+    }
+
+    #[test]
+    fn session_window_keeps_small_remote_at_native_pixels() {
+        let g = session_window_geometry(1.0, (0, 0, 2560, 1400), (1280, 720));
+        assert_eq!((g.width, g.height), (1280, 720 + SESSION_HUD_H as u32));
+    }
+
+    #[test]
+    fn session_window_follows_secondary_monitor_and_its_scale() {
+        // Second monitor to the right of the primary, 150 % scaling.
+        let g = session_window_geometry(1.5, (1920, 0, 2560, 1380), (1920, 1080));
+        assert!(g.x >= 1920, "{g:?}");
+        assert_eq!(g.width, 1920);
+        assert_eq!(g.height, 1080 + (SESSION_HUD_H * 1.5) as u32);
+    }
+
+    #[test]
+    fn session_window_respects_minimum_size() {
+        let g = session_window_geometry(1.0, (0, 0, 1920, 1040), (320, 200));
+        assert_eq!((g.width, g.height), (640, 420));
+    }
 
     #[test]
     fn app_state_initializes_valid_nine_digit_id_and_vault() {

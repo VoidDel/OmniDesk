@@ -30,6 +30,21 @@ const EXTRA_ICONS = {
   clock: ['circle:12,12,9', 'M12 7v5l3 2'],
   user: ['circle:12,8,4', 'M4 20a8 8 0 0 1 16 0'],
   externalLink: ['M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6', 'M15 3h6v6', 'M10 14L21 3'],
+  keyboard: [
+    'rect:2.5,6,19,12,2',
+    'M6.5 10h.01M10 10h.01M13.5 10h.01M17 10h.01',
+    'M8 14.5h8',
+  ],
+  volume: ['M11 5L6 9H3v6h3l5 4z', 'M15.5 8.5a5 5 0 0 1 0 7', 'M18.5 5.5a9 9 0 0 1 0 13'],
+  volumeOff: ['M11 5L6 9H3v6h3l5 4z', 'M16 9l5 6', 'M21 9l-5 6'],
+  camera: [
+    'M4.5 7.5h3l1.6-2.5h5.8l1.6 2.5h3A1.5 1.5 0 0 1 21 9v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18V9a1.5 1.5 0 0 1 1.5-1.5z',
+    'circle:12,13,3.5',
+  ],
+  record: ['circle:12,12,9', 'circle:12,12,4'],
+  pin: ['M9 3h6', 'M10 3v6l-3 4h10l-3-4V3', 'M12 13v8'],
+  maximize: ['M4 9V5a1 1 0 0 1 1-1h4', 'M15 4h4a1 1 0 0 1 1 1v4', 'M20 15v4a1 1 0 0 1-1 1h-4', 'M9 20H5a1 1 0 0 1-1-1v-4'],
+  minimize: ['M9 4v4a1 1 0 0 1-1 1H4', 'M20 9h-4a1 1 0 0 1-1-1V4', 'M15 20v-4a1 1 0 0 1 1-1h4', 'M4 15h4a1 1 0 0 1 1 1v4'],
 } satisfies Record<string, string[]>;
 
 registerIcons(EXTRA_ICONS);
