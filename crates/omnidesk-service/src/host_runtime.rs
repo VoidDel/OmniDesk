@@ -2,7 +2,6 @@
 //! and the omnidesk-desktop GUI (with automatic UDP-to-WebSocket /ws/session fallback and
 //! 30s RegisterPeer keepalive).
 
-#[cfg(not(unix))]
 use omnidesk_core::{LanDiscovery, LanIdentity};
 use omnidesk_crypto::generate_one_time_code;
 use omnidesk_fs::{
@@ -17,6 +16,7 @@ use omnidesk_media::{
     CursorShapeCache, FrameSource, SyntheticFrameSource, SystemAudioCapture, TileDeltaEncoder,
     UnifiedVideoEncoder,
 };
+#[cfg(not(unix))]
 use omnidesk_net::DEFAULT_WINDOWS_IPC_ADDR;
 use omnidesk_net::{
     BulkBurstPacer, BulkUdpLane, ConsoleNetClient, DaemonChatMessage, DaemonControllerInfo,
@@ -2746,7 +2746,7 @@ pub async fn run_host_daemon_with_reload(
                     )
                 };
                 // Without signal nodes (Console unreachable) only LAN sessions can arrive.
-                let mut next_listen = (!listen_nodes.is_empty()).then(&spawn_listen);
+                let mut next_listen = (!listen_nodes.is_empty()).then(spawn_listen);
                 let mut replaced: Option<Result<IncomingSession, String>> = None;
 
                 loop {
