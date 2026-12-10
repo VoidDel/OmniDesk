@@ -1798,6 +1798,10 @@ const FEC_MIN_CHUNKS: usize = 4;
 const PACE_DIRECT_CHUNKS_PER_MS: f64 = 40.0;
 const PACE_RELAY_CHUNKS_PER_MS: f64 = 16.0;
 const PACE_BURST_CHUNKS: f64 = 16.0;
+/// Shortest pacing sleep worth taking: timers round up to at least 1 ms (15.6 ms on Windows
+/// without [`crate::enable_high_resolution_timer`]), so shorter debts are carried by the bucket
+/// and paid in one sleep instead of a tick per chunk.
+const PACE_MIN_SLEEP_MS: f64 = 1.0;
 
 fn fec_group_count(total_chunks: usize) -> usize {
     if total_chunks < FEC_MIN_CHUNKS {
@@ -2721,7 +2725,7 @@ impl EncryptedUdpPeerSession {
                 let elapsed_ms = pace_start.elapsed().as_secs_f64() * 1000.0;
                 if sent > PACE_BURST_CHUNKS + elapsed_ms * rate {
                     let wait_ms = (sent - PACE_BURST_CHUNKS) / rate - elapsed_ms;
-                    if wait_ms > 0.0 {
+                    if wait_ms >= PACE_MIN_SLEEP_MS {
                         tokio::time::sleep(Duration::from_secs_f64(wait_ms / 1000.0)).await;
                     }
                 }
@@ -5367,6 +5371,7 @@ mod transport_bench {
 
     #[tokio::test]
     async fn transport_direct_vs_tcp_bench() {
+        crate::enable_high_resolution_timer();
         let (host, client) = EncryptedUdpPeerSession::establish_loopback_pair()
             .await
             .expect("direct pair");

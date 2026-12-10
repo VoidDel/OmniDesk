@@ -10,6 +10,7 @@ pub mod port_map;
 pub mod punch;
 pub mod quic_transport;
 pub mod scheduler;
+pub mod timer_resolution;
 
 use omnidesk_proto::ConnectionMode;
 
@@ -68,14 +69,15 @@ pub use punch::{
 };
 pub use quic_transport::{
     OMNIDESK_QUIC_ALPN, OmniQuicDirectHit, OmniQuicSocket, QUIC_DIRECT_MAGIC,
-    QUIC_HEARTBEAT_INTERVAL, QUIC_PEER_TIMEOUT, QUIC_STREAM_TAG_FILE,
-    QuicDualPlaneEndpoint, QuicDualPlaneRuntime, QuicEphemeralCert, QuicPeerSession,
-    is_rt_datagram_message, read_quic_stream_msg, write_quic_stream_msg,
+    QUIC_HEARTBEAT_INTERVAL, QUIC_PEER_TIMEOUT, QUIC_STREAM_TAG_FILE, QuicDualPlaneEndpoint,
+    QuicDualPlaneRuntime, QuicEphemeralCert, QuicPeerSession, is_rt_datagram_message,
+    read_quic_stream_msg, write_quic_stream_msg,
 };
 pub use scheduler::{
     ClientProbeSample, NodeScheduler, NodeSelection, SchedulerRole, estimate_packet_pair_mbps,
     evaluate_node_cost, evaluate_node_cost_for_role, select_pair_relay,
 };
+pub use timer_resolution::enable_high_resolution_timer;
 
 #[derive(Debug, Clone)]
 pub struct NetConfig {

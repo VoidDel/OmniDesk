@@ -7360,6 +7360,7 @@ fn open_controlled_card(app: &AppHandle) {
     .always_on_top(true)
     .decorations(false)
     .transparent(true)
+    .background_color(tauri::window::Color(0, 0, 0, 0))
     .shadow(false)
     .skip_taskbar(true)
     .visible(false)
@@ -7448,6 +7449,41 @@ fn spawn_controlled_guard_watcher(app: AppHandle) {
             }
         }
     });
+}
+
+/// Sizes the controlled-side card window to its content (`width` x `height`, logical pixels),
+/// keeping its right edge where it is: the card is docked top-right, and the minimized pill
+/// shrinks toward that corner. One call so the size and position never race each other.
+#[tauri::command]
+fn fit_controlled_card(window: WebviewWindow, width: f64, height: f64) -> Result<(), String> {
+    if !(width >= 1.0 && height >= 1.0) {
+        return Err("invalid card size".to_owned());
+    }
+    let scale = window.scale_factor().map_err(|e| e.to_string())?;
+    let pos = window.outer_position().map_err(|e| e.to_string())?;
+    let outer = window.outer_size().map_err(|e| e.to_string())?;
+    let right = pos.x + outer.width as i32;
+    let w = (width * scale).ceil() as u32;
+    let h = (height * scale).ceil() as u32;
+    window
+        .set_size(tauri::PhysicalSize::new(w, h))
+        .map_err(|e| e.to_string())?;
+    let now = window.outer_size().map_err(|e| e.to_string())?;
+    if now.width != w || now.height != h {
+        tracing::debug!(
+            want_w = w,
+            want_h = h,
+            got_w = now.width,
+            got_h = now.height,
+            "card size clamped"
+        );
+    }
+    window
+        .set_position(tauri::PhysicalPosition::new(
+            right - now.width as i32,
+            pos.y,
+        ))
+        .map_err(|e| e.to_string())
 }
 
 /// Brings the controlled-side card back after the user hid it.
@@ -7876,7 +7912,7 @@ fn setup_tray_icon(app: &AppHandle) -> tauri::Result<()> {
 }
 
 pub fn run() {
-    omnidesk_media::enable_high_resolution_timer();
+    omnidesk_net::enable_high_resolution_timer();
     let state = Arc::new(AppState::new());
     let initial_settings = state.settings.read().clone();
     let setup_state = Arc::clone(&state);
@@ -7981,6 +8017,7 @@ pub fn run() {
             open_connection_manager_window,
             get_controlled_monitor_snapshot,
             show_controlled_card,
+            fit_controlled_card,
             read_local_clipboard_files,
             send_session_clipboard_files,
             respond_incoming_consent,

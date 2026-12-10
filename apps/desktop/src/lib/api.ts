@@ -590,6 +590,12 @@ export const api = {
     return invoke<void>('send_controlled_chat', { sessionId, text });
   },
 
+  /** Sizes the controlled-side card window to its content, keeping its right edge in place. */
+  async fitControlledCard(width: number, height: number): Promise<void> {
+    if (!isTauri()) return;
+    await invoke('fit_controlled_card', { width, height });
+  },
+
   /** Brings back the controlled-side connection card after it was hidden. */
   async showControlledCard(): Promise<void> {
     if (!isTauri()) return;

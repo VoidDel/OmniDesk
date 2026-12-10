@@ -1,5 +1,4 @@
 import { formatBytes, formatDeviceId } from '@omnidesk/ui-shared';
-import { LogicalSize, PhysicalPosition } from '@tauri-apps/api/dpi';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import type { TFunction } from 'i18next';
 import { type ComponentProps, useCallback, useEffect, useRef, useState } from 'react';
@@ -106,39 +105,38 @@ export function ControlledBannerView() {
   }, [refresh]);
 
   // The window is exactly the size of the card (or the pill), so nothing around it covers the
-  // screen. Width changes keep the right edge in place: the card is docked top-right.
+  // screen. Resizes keep the right edge in place: the card is docked top-right. Requests are
+  // sent one at a time, always with the latest size.
   useEffect(() => {
     const el = rootRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
-    const win = getCurrentWindow();
-    let lastW = 0;
-    let lastH = 0;
+    let sent = '';
+    let busy = false;
+    let want: { width: number; height: number } | null = null;
+    const flush = async () => {
+      if (busy) return;
+      busy = true;
+      while (want) {
+        const next = want;
+        want = null;
+        const key = `${next.width}x${next.height}`;
+        if (key === sent) continue;
+        try {
+          await api.fitControlledCard(next.width, next.height);
+          sent = key;
+        } catch {
+          /* window closing */
+        }
+      }
+      busy = false;
+    };
     const ro = new ResizeObserver(() => {
       const rect = el.getBoundingClientRect();
-      const w = Math.ceil(rect.width);
-      const h = Math.ceil(rect.height);
-      if (w <= 0 || h <= 0 || (w === lastW && h === lastH)) return;
-      const widthChanged = lastW !== 0 && w !== lastW;
-      lastW = w;
-      lastH = h;
-      void (async () => {
-        try {
-          if (widthChanged) {
-            const [pos, size, scale] = await Promise.all([
-              win.outerPosition(),
-              win.outerSize(),
-              win.scaleFactor(),
-            ]);
-            const right = pos.x + size.width;
-            await win.setSize(new LogicalSize(w, h));
-            await win.setPosition(new PhysicalPosition(Math.round(right - w * scale), pos.y));
-          } else {
-            await win.setSize(new LogicalSize(w, h));
-          }
-        } catch {
-          /* window gone */
-        }
-      })();
+      const width = Math.ceil(rect.width);
+      const height = Math.ceil(rect.height);
+      if (width <= 0 || height <= 0) return;
+      want = { width, height };
+      void flush();
     });
     ro.observe(el);
     return () => ro.disconnect();

@@ -41,19 +41,6 @@ pub use hw_probe::{
 pub use mac_capture::{MacOsFrameSource, enumerate_macos_displays};
 pub use qos::{VideoQosController, VideoQosSnapshot, VideoQualityPreset};
 
-/// Raises the process timer resolution to 1 ms on Windows (default 15.6 ms) so the UDP frame
-/// pacer's short `tokio::time::sleep`s wake on time instead of stretching keyframe bursts.
-/// No-op on other platforms. Safe to call more than once.
-pub fn enable_high_resolution_timer() {
-    #[cfg(target_os = "windows")]
-    {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            // SAFETY: plain Win32 call with a constant argument; balanced by process exit.
-            let _ = unsafe { windows::Win32::Media::timeBeginPeriod(1) };
-        });
-    }
-}
 pub use video_codec::{
     DecodedRgbaFrame, DecodedVideoOutput, EncodedVideoPacket, UnifiedVideoDecoder,
     UnifiedVideoEncoder, probe_local_codec_support,

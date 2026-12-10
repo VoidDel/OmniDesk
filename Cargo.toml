@@ -128,3 +128,12 @@ panic = "unwind"
 
 [profile.dev.package."*"]
 opt-level = 2
+# The crates on the media path: dependencies' generic encryption and serialization code is
+# compiled into them, and unoptimized it moved ~2 MB/s, which made debug sessions stutter and
+# failed the transport latency test. Optimized, a 160 KiB keyframe round-trips in ~2 ms.
+[profile.dev.package.omnidesk-crypto]
+opt-level = 2
+[profile.dev.package.omnidesk-proto]
+opt-level = 2
+[profile.dev.package.omnidesk-net]
+opt-level = 2

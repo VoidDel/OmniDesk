@@ -44,9 +44,11 @@ pub fn prepare<'a>(
     }
 }
 
+/// Re-applies the material after a settings change, to the main window only: it is the one
+/// window built for it (see [`prepare`]). Others are opaque or deliberately transparent, such as
+/// the controlled-side card, where a backdrop would paint a grey box around the card.
 pub fn apply(app: &AppHandle, settings: &Settings) {
-    let fx = effects(settings);
-    for (_, w) in app.webview_windows() {
-        let _ = w.set_effects(fx.clone());
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.set_effects(effects(settings));
     }
 }
