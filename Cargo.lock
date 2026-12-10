@@ -5020,6 +5020,7 @@ dependencies = [
  "directories",
  "ed25519-dalek 2.2.0",
  "image",
+ "objc2-app-kit",
  "omnidesk-core",
  "omnidesk-crypto",
  "omnidesk-fs",

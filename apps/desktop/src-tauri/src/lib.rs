@@ -2426,6 +2426,35 @@ async fn open_remote_session(
     .await
 }
 
+/// Ends a window's content at its title bar instead of running underneath it.
+///
+/// Tauri's default title bar style sets `FullSizeContentView`. The native video layer then also
+/// covers the strip behind the title bar while WebKit lays the page out below it, so the picture
+/// sat a title bar's height too high and was stretched (fullscreen, with no title bar, was fine).
+#[cfg(target_os = "macos")]
+fn end_content_at_title_bar(win: &WebviewWindow) {
+    let window = win.clone();
+    let queued = win.run_on_main_thread(move || {
+        let Ok(ptr) = window.ns_window() else {
+            return;
+        };
+        // SAFETY: `ns_window` returns this live window's `NSWindow`, which `window` keeps alive,
+        // and this closure runs on the main thread as AppKit requires.
+        let Some(ns_window) = (unsafe { ptr.cast::<objc2_app_kit::NSWindow>().as_ref() }) else {
+            return;
+        };
+        // Changing the style can drop keyboard focus from the web view: put it back.
+        let focused = ns_window.firstResponder();
+        ns_window.setStyleMask(
+            ns_window.styleMask() & !objc2_app_kit::NSWindowStyleMask::FullSizeContentView,
+        );
+        ns_window.makeFirstResponder(focused.as_deref());
+    });
+    if let Err(e) = queued {
+        tracing::warn!(error = %e, "Could not adjust the session window's title bar");
+    }
+}
+
 #[tauri::command]
 async fn open_session_window(
     app: AppHandle,
@@ -2471,6 +2500,10 @@ async fn open_session_window(
         .visible(geometry.is_none())
         .build()
         .map_err(|e| format!("failed to open standalone session window: {e}"))?;
+
+    // Before sizing: the size set below is then the page's own, title bar excluded.
+    #[cfg(target_os = "macos")]
+    end_content_at_title_bar(&win);
 
     if let Some(g) = geometry {
         // Position first: crossing onto a monitor with another DPI rescales the window, and the

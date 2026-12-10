@@ -72,6 +72,13 @@ windows = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSResponder",
+    "NSWindow",
+] }
+
 [features]
 # `tauri build` is supposed to turn this on. Workspace inheritance blocks that rewrite,
 # so a plain `cargo build --release` leaves the window pointed at http://localhost:1440.
