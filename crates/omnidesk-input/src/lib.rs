@@ -238,12 +238,19 @@ impl InputSink for X11InputSink {
                     .map_err(|e| e.to_string())?;
                 conn.flush().map_err(|e| e.to_string())?;
             }
-            SessionMessage::PointerWheel { delta_y, .. } => {
-                let detail = if *delta_y >= 0 { 4 } else { 5 };
-                conn.xtest_fake_input(BUTTON_PRESS_EVENT, detail, 0, self.root, 0, 0, 0)
-                    .map_err(|e| e.to_string())?;
-                conn.xtest_fake_input(BUTTON_RELEASE_EVENT, detail, 0, self.root, 0, 0, 0)
-                    .map_err(|e| e.to_string())?;
+            SessionMessage::PointerWheel { delta_x, delta_y } => {
+                // X11 wheel buttons: 4 up, 5 down, 6 left, 7 right. The wire uses DOM
+                // orientation, so positive delta_y is down (5) and positive delta_x right (7).
+                let clicks = [(*delta_y, 5u8, 4u8), (*delta_x, 7u8, 6u8)];
+                for (delta, positive, negative) in clicks {
+                    let detail = if delta > 0 { positive } else { negative };
+                    for _ in 0..delta.unsigned_abs().min(10) {
+                        conn.xtest_fake_input(BUTTON_PRESS_EVENT, detail, 0, self.root, 0, 0, 0)
+                            .map_err(|e| e.to_string())?;
+                        conn.xtest_fake_input(BUTTON_RELEASE_EVENT, detail, 0, self.root, 0, 0, 0)
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
                 conn.flush().map_err(|e| e.to_string())?;
             }
             SessionMessage::KeyEvent {

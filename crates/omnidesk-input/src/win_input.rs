@@ -203,7 +203,7 @@ impl InputSink for WindowsInputSink {
             SessionMessage::PointerWheel { delta_x, delta_y } => {
                 let mut batch = Vec::with_capacity(2);
                 if *delta_y != 0 {
-                    let notches = (*delta_y).clamp(-10, 10) * (WHEEL_DELTA as i32);
+                    let notches = wheel_mouse_data(*delta_y, true);
                     batch.push(INPUT {
                         r#type: INPUT_MOUSE,
                         Anonymous: INPUT_0 {
@@ -219,7 +219,7 @@ impl InputSink for WindowsInputSink {
                     });
                 }
                 if *delta_x != 0 {
-                    let notches = (*delta_x).clamp(-10, 10) * (WHEEL_DELTA as i32);
+                    let notches = wheel_mouse_data(*delta_x, false);
                     batch.push(INPUT {
                         r#type: INPUT_MOUSE,
                         Anonymous: INPUT_0 {
@@ -295,9 +295,28 @@ impl InputSink for WindowsInputSink {
     }
 }
 
+/// `mouseData` for `MOUSEEVENTF_WHEEL` / `MOUSEEVENTF_HWHEEL` from a wire wheel delta.
+///
+/// The wire uses DOM orientation (positive `delta_y` = scroll down), while Windows treats a
+/// positive vertical wheel value as rotation away from the user (scroll up); horizontal agrees.
+fn wheel_mouse_data(delta: i32, vertical: bool) -> i32 {
+    let notches = delta.clamp(-10, 10) * (WHEEL_DELTA as i32);
+    if vertical { -notches } else { notches }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_down_on_the_wire_scrolls_down_on_windows() {
+        // DOM wheel down (deltaY > 0) must become a negative WHEEL value (toward the user).
+        assert_eq!(wheel_mouse_data(1, true), -(WHEEL_DELTA as i32));
+        assert_eq!(wheel_mouse_data(-1, true), WHEEL_DELTA as i32);
+        // Horizontal: DOM right and Windows HWHEEL right are both positive.
+        assert_eq!(wheel_mouse_data(1, false), WHEEL_DELTA as i32);
+        assert_eq!(wheel_mouse_data(50, true), -10 * (WHEEL_DELTA as i32));
+    }
 
     #[test]
     fn virtual_desktop_mapping_stays_within_normalized_bounds() {

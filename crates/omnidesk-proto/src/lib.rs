@@ -504,6 +504,8 @@ pub enum SessionMessage {
         button: MouseButtonWire,
         pressed: bool,
     },
+    /// Wheel notches in DOM `WheelEvent` orientation: positive `delta_y` scrolls down (content
+    /// moves up), positive `delta_x` scrolls right. Host sinks convert to their platform's sign.
     PointerWheel {
         delta_x: i32,
         delta_y: i32,
