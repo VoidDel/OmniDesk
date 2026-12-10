@@ -9,7 +9,7 @@ import type { Platform, ToastItem, ToastTone } from 'omni-ui';
 import { create } from 'zustand';
 
 import i18n, { systemLang } from '../i18n';
-import { api, type VaultEntry, type VaultProtocol } from '../lib/api';
+import { api, type DeviceRegistration, type VaultEntry, type VaultProtocol } from '../lib/api';
 import {
   accountServerApi,
   ConsoleApiError,
@@ -21,6 +21,7 @@ import {
   type PrivateRelayServer,
   type UpdateDevicePatch,
 } from '../lib/consoleClient';
+import { hostErrorText } from '../lib/hostError';
 import { applyTheme } from '../lib/theme';
 
 export type NavSection = 'remote' | 'devices' | 'discovery' | 'monitor' | 'settings';
@@ -228,6 +229,8 @@ export interface AppStore {
   markUserActivity: () => void;
   withValidAccountToken: <T>(fn: (token: string) => Promise<T>) => Promise<T>;
   syncAccountDevices: (opts?: { silent?: boolean }) => Promise<ManagedDevice[] | null>;
+  /** Adds the computer's system service to the signed-in account. */
+  registerHostService: (registration: DeviceRegistration) => Promise<void>;
   updateAccountDevice: (deviceId: string, patch: UpdateDevicePatch) => Promise<ManagedDevice | null>;
   removeAccountDevice: (deviceId: string) => Promise<boolean>;
   syncCloudVault: (opts?: { silent?: boolean; pushLocal?: boolean }) => Promise<VaultEntry[] | null>;
@@ -310,7 +313,6 @@ export const useApp = create<AppStore>((set, get) => ({
     security: {
       allowIncomingControl: true,
       allowSameAccountDirect: true,
-      unattendedEnabled: true,
       autoLockOnDisconnect: false,
       privacyModePreferred: false,
       require2fa: false,
@@ -609,7 +611,15 @@ export const useApp = create<AppStore>((set, get) => ({
         const hasSelf =
           Boolean(cleanSelfId) &&
           list.some((d) => d.deviceId.replace(/\s+/g, '') === cleanSelfId && !d.revoked);
-        if (!hasSelf && cleanSelfId && /^[0-9a-fA-F]{64}$/.test(identityPubkeyHex)) {
+        // The system service belongs to the whole computer: it joins an account only when
+        // someone binds it in the settings.
+        const ownHost = (await api.hostServiceStatus()).state !== 'running';
+        if (
+          !hasSelf &&
+          ownHost &&
+          cleanSelfId &&
+          /^[0-9a-fA-F]{64}$/.test(identityPubkeyHex)
+        ) {
           try {
             const registered = await accountServerApi.registerDevice(consoleUrl, tok, {
               deviceId: cleanSelfId,
@@ -634,6 +644,21 @@ export const useApp = create<AppStore>((set, get) => ({
       }
       return null;
     }
+  },
+
+  registerHostService: async (registration) => {
+    const { consoleUrl, hostname, version, withValidAccountToken, syncAccountDevices } = get();
+    const name = hostname || `omnidesk-${registration.deviceId}`;
+    await withValidAccountToken((tok) =>
+      accountServerApi.registerDevice(consoleUrl, tok, {
+        ...registration,
+        alias: name,
+        hostname: name,
+        platform: 'windows',
+        clientVersion: version,
+      }),
+    );
+    await syncAccountDevices({ silent: true });
   },
 
   updateAccountDevice: async (targetDeviceId, patch) => {
@@ -1082,7 +1107,14 @@ export const useApp = create<AppStore>((set, get) => ({
     const prev = get().settings;
     const draft = structuredClone(prev);
     mutator(draft);
-    const saved = await api.saveSettings(draft);
+    let saved: Settings;
+    try {
+      saved = await api.saveSettings(draft);
+    } catch (err) {
+      // The host refused, e.g. because the administrator prompt was closed: nothing changed.
+      get().notify(hostErrorText(err), 'error');
+      return;
+    }
     set({ settings: saved });
     const lang = saved.language === 'auto' ? systemLang() : saved.language;
     void i18n.changeLanguage(lang);

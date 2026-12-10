@@ -12,7 +12,10 @@ pub use linux_uinput::xt_scancode_to_linux_evdev;
 pub use mac_input::MacOsInputSink;
 pub use mac_input::xt_scancode_to_macos_keycode;
 #[cfg(target_os = "windows")]
-pub use win_input::{OMNIDESK_SYNTHETIC_EXTRA, WindowsInputSink, send_sas_ctrl_alt_del};
+pub use win_input::{
+    OMNIDESK_SYNTHETIC_EXTRA, WindowsInputSink, send_sas_ctrl_alt_del, send_sas_from_service,
+    set_sas_handler,
+};
 
 use omnidesk_proto::{MouseButtonWire, SessionMessage};
 use parking_lot::Mutex;

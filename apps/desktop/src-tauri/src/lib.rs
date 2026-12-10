@@ -1,3 +1,4 @@
+mod host_service;
 pub mod material;
 pub mod settings;
 pub mod wgpu_renderer;
@@ -57,6 +58,7 @@ use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
+use tauri_plugin_window_state::StateFlags;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
@@ -1260,6 +1262,17 @@ async fn bootstrap(state: State<'_, Arc<AppState>>) -> Result<BootstrapPayload, 
         settings.security.allow_remote_input = snapshot.allow_remote_input;
         settings.security.allow_clipboard_sync = snapshot.allow_clipboard_sync;
         settings.security.allow_file_transfer = snapshot.allow_file_transfer;
+        if let Some(service) = snapshot.service {
+            let policy = service.policy;
+            settings.security.auto_lock_on_disconnect = policy.auto_lock_on_disconnect;
+            settings.security.require_2fa = policy.require_2fa;
+            settings.security.access_code_mode = policy.access_code_mode;
+            settings.security.temp_code_rotation = policy.temp_code_rotation;
+            settings.network.peer_relay_assist = policy.peer_relay_assist;
+            settings.network.max_peer_relay_mbps = policy.max_peer_relay_mbps;
+            settings.network.enable_ipv6 = policy.enable_ipv6;
+            settings.network.enable_upnp = policy.enable_upnp;
+        }
         *state.settings.write() = settings.clone();
     }
 
@@ -1606,6 +1619,29 @@ fn save_account_session(
     }
 }
 
+/// The account the system service should work for: the one signed in here.
+fn signed_in_host_account(state: &AppState) -> omnidesk_net::HostAccount {
+    let (console_url, _, group_hash, _) = read_persisted_account_session(state);
+    let name = std::fs::read(account_session_path())
+        .ok()
+        .and_then(|blob| open_vault_blob(&state.vault_key_phrase, &blob).ok())
+        .and_then(|plain| serde_json::from_slice::<serde_json::Value>(&plain).ok())
+        .and_then(|session| {
+            let user = session.get("accountUser")?;
+            ["displayName", "username"]
+                .iter()
+                .filter_map(|key| user.get(key)?.as_str())
+                .find(|name| !name.trim().is_empty())
+                .map(ToOwned::to_owned)
+        });
+    omnidesk_net::HostAccount {
+        console_url,
+        account: name.filter(|_| group_hash.is_some()),
+        group_hash_hex: group_hash
+            .map(|hash| hash.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+    }
+}
+
 fn settings_file_path() -> Option<std::path::PathBuf> {
     Some(desktop_data_dir().join("settings.json"))
 }
@@ -1616,6 +1652,8 @@ async fn save_settings(
     state: State<'_, Arc<AppState>>,
     settings: Settings,
 ) -> Result<Settings, String> {
+    let before = state.settings.read().clone();
+    host_service::push_settings(&before, &settings).await?;
     *state.settings.write() = settings.clone();
     if let Some(path) = settings_file_path() {
         if let Some(parent) = path.parent() {
@@ -1625,23 +1663,6 @@ async fn save_settings(
             let _ = std::fs::write(path, json);
         }
     }
-    let _ = send_daemon_ipc_request(&DaemonIpcRequest::UpdatePolicy {
-        allow_incoming_control: Some(settings.security.allow_incoming_control),
-        allow_same_account_direct: Some(settings.security.allow_same_account_direct),
-        allow_remote_input: Some(settings.security.allow_remote_input),
-        allow_clipboard_sync: Some(settings.security.allow_clipboard_sync),
-        allow_file_transfer: Some(settings.security.allow_file_transfer),
-        auto_lock_on_disconnect: Some(settings.security.auto_lock_on_disconnect),
-        require_2fa: Some(settings.security.require_2fa),
-        peer_relay_assist: Some(settings.network.peer_relay_assist),
-        max_peer_relay_mbps: Some(settings.network.max_peer_relay_mbps),
-        require_manual_consent: None,
-        access_code_mode: Some(settings.security.access_code_mode.clone()),
-        temp_code_rotation: Some(settings.security.temp_code_rotation.clone()),
-        enable_ipv6: Some(settings.network.enable_ipv6),
-        enable_upnp: Some(settings.network.enable_upnp),
-    })
-    .await;
     material::apply(&app, &settings);
     Ok(settings)
 }
@@ -2352,10 +2373,15 @@ const PEER_ENDED_SESSION: &str = "被控端已结束会话";
 /// Shown when the host stopped answering: the network between the two is gone.
 const NETWORK_LOST_HEARTBEAT: &str = "网络已断开（10 秒没有收到被控端的心跳）";
 
+/// Shown when the host process is being replaced; it is back within seconds.
+const HOST_RESTARTING: &str = "被控端正在切换登录用户或重启服务，请稍后重新连接";
+
 /// Turns a closed connection's reason into the message the user sees.
 fn describe_peer_close(reason: &str) -> String {
     if reason.contains(omnidesk_net::CLOSE_REASON_HOST_DISCONNECTED) {
         HOST_ENDED_SESSION.to_owned()
+    } else if reason.contains(omnidesk_net::CLOSE_REASON_HOST_RESTARTING) {
+        HOST_RESTARTING.to_owned()
     } else if reason.contains("timed out") {
         NETWORK_LOST_HEARTBEAT.to_owned()
     } else if reason.starts_with("application_closed") {
@@ -2903,14 +2929,14 @@ async fn respond_incoming_consent(
 
 #[tauri::command]
 async fn set_host_permanent_password(password: Option<String>) -> Result<bool, String> {
-    send_daemon_ipc_request(&DaemonIpcRequest::SetPermanentPassword { password })
+    host_service::send_privileged(&DaemonIpcRequest::SetPermanentPassword { password })
         .await
         .map(|_| true)
 }
 
 #[tauri::command]
 async fn configure_host_totp(secret_b32: Option<String>, enabled: bool) -> Result<bool, String> {
-    send_daemon_ipc_request(&DaemonIpcRequest::ConfigureTotp {
+    host_service::send_privileged(&DaemonIpcRequest::ConfigureTotp {
         secret_b32,
         enabled,
     })
@@ -7549,12 +7575,18 @@ fn evaluate_scavenger_pacer(
     pacer.update(input)
 }
 
+/// Whether these arguments ask for a start without the main window. The Windows session agent
+/// does that to show who is connected.
+fn starts_in_background(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--background")
+}
+
 fn create_main_window(app: &AppHandle, settings: &Settings) -> tauri::Result<()> {
     let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("OmniDesk")
         .inner_size(1200.0, 760.0)
         .min_inner_size(900.0, 600.0)
-        .visible(true);
+        .visible(!starts_in_background(&std::env::args().collect::<Vec<_>>()));
 
     #[cfg(target_os = "macos")]
     let builder = builder
@@ -7727,22 +7759,35 @@ fn show_controlled_card(app: AppHandle) {
     }
 }
 
-fn spawn_embedded_host_worker(state: Arc<AppState>) {
-    tauri::async_runtime::spawn(async move {
-        // Yield if a standalone privileged `omnidesk-service` system daemon is already running.
-        if send_daemon_ipc_request(&DaemonIpcRequest::GetStatus)
+/// Returns once no other host runs on this computer: neither the system service nor a daemon
+/// started by hand.
+async fn wait_for_other_host_to_end() {
+    let mut reported = false;
+    while host_service::service_active()
+        || send_daemon_ipc_request(&DaemonIpcRequest::GetStatus)
             .await
             .is_ok()
-        {
-            tracing::info!(
-                "External omnidesk-service daemon detected via local IPC; skipping embedded host"
-            );
-            return;
+    {
+        if !reported {
+            tracing::info!("Another OmniDesk host is running; the embedded host stays off");
+            reported = true;
         }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
 
+async fn wait_for_service_to_start() {
+    while !host_service::service_active() {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+fn spawn_embedded_host_worker(state: Arc<AppState>) {
+    tauri::async_runtime::spawn(async move {
         let data_dir = desktop_data_dir();
         let mut reload_rx = state.host_reload_tx.subscribe();
 
+        wait_for_other_host_to_end().await;
         loop {
             let settings = state.settings.read().clone();
             let (console_url, access_token, group_hash, user_id) =
@@ -7764,6 +7809,7 @@ fn spawn_embedded_host_worker(state: Arc<AppState>) {
                 allow_same_account_direct: settings.security.allow_same_account_direct,
                 auto_lock_on_disconnect: settings.security.auto_lock_on_disconnect,
                 data_dir: data_dir.clone(),
+                agent: None,
             };
 
             tracing::info!(
@@ -7773,12 +7819,19 @@ fn spawn_embedded_host_worker(state: Arc<AppState>) {
                 "Starting embedded unattended P2P host runtime inside desktop app"
             );
             let _ = reload_rx.borrow_and_update();
-            match omnidesk_service::host_runtime::run_host_daemon_with_reload(
+            let host = omnidesk_service::host_runtime::run_host_daemon_with_reload(
                 &cfg,
                 reload_rx.clone(),
-            )
-            .await
-            {
+            );
+            let ended = tokio::select! {
+                ended = host => ended,
+                () = wait_for_service_to_start() => {
+                    tracing::info!("The system service takes over as this computer's host");
+                    wait_for_other_host_to_end().await;
+                    Ok(())
+                }
+            };
+            match ended {
                 Ok(()) => {
                     // Brief pause so aborted IPC listener drops cleanly before rebinding.
                     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -8164,6 +8217,9 @@ pub fn run() {
         .manage(state)
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             use tauri::Emitter as _;
+            if starts_in_background(&args) {
+                return;
+            }
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.show();
                 let _ = win.unminimize();
@@ -8183,7 +8239,12 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(
+            // Without visibility: a background start must not bring the main window back.
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(StateFlags::all() - StateFlags::VISIBLE)
+                .build(),
+        )
         .plugin(tauri_plugin_notification::init())
         .on_page_load(|webview, payload| {
             #[cfg(target_os = "windows")]
@@ -8244,6 +8305,10 @@ pub fn run() {
             bootstrap,
             detect_tun_proxy,
             save_settings,
+            host_service::host_service_status,
+            host_service::enable_host_service,
+            host_service::disable_host_service,
+            host_service::bind_host_service,
             rotate_one_time_code,
             get_network_status,
             host_listen_status,
@@ -8336,6 +8401,10 @@ mod tests {
             omnidesk_net::CLOSE_REASON_HOST_DISCONNECTED
         );
         assert_eq!(describe_peer_close(&host), HOST_ENDED_SESSION);
+        assert_eq!(
+            describe_peer_close(omnidesk_net::CLOSE_REASON_HOST_RESTARTING),
+            HOST_RESTARTING
+        );
         assert_eq!(describe_peer_close("timed out"), NETWORK_LOST_HEARTBEAT);
         assert_eq!(
             describe_peer_close("application_closed:session_closed"),

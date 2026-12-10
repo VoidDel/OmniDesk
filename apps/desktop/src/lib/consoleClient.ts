@@ -118,6 +118,8 @@ export interface RegisterDevicePayload {
   osVersion?: string;
   arch?: string;
   clientVersion?: string;
+  /** Signed with the device key: proves that the caller speaks for this device. */
+  deviceProof?: string;
 }
 
 export interface UpdateDevicePatch {

@@ -13,7 +13,12 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 pub const DEFAULT_UNIX_IPC_SOCKET: &str = "/run/omnidesk/daemon.sock";
 /// Fallback Unix Domain Socket path when running unprivileged without `/run/omnidesk`.
 pub const FALLBACK_UNIX_IPC_SOCKET: &str = "/tmp/omnidesk-daemon.sock";
-/// Default Windows localhost-only IPC port for the `omnidesk-service --host` daemon.
+/// Named pipe of the Windows session agent, created by SYSTEM. It identifies its callers, so it
+/// needs no token.
+pub const WINDOWS_AGENT_PIPE: &str = r"\\.\pipe\omnidesk-agent";
+/// The agent's answer when a change needs administrator rights.
+pub const IPC_ELEVATION_REQUIRED: &str = "ELEVATION_REQUIRED";
+/// Windows localhost-only IPC port of the host embedded in the desktop app.
 pub const DEFAULT_WINDOWS_IPC_ADDR: &str = "127.0.0.1:36589";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +100,76 @@ pub struct DaemonStatusSnapshot {
     /// Chat with the connected controllers, oldest first.
     #[serde(default)]
     pub chats: Vec<DaemonChatMessage>,
+    /// Set when the host is the system service, not the desktop app itself.
+    #[serde(default)]
+    pub service: Option<DaemonServiceInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonServiceInfo {
+    pub version: String,
+    /// Whether a desktop app has handed over its identity and settings yet.
+    pub set_up: bool,
+    pub console_url: String,
+    /// The account the device is bound to; `None` when it is not bound.
+    pub account: Option<String>,
+    pub policy: DaemonServicePolicy,
+}
+
+/// Settings in force in the service, beyond those the status always carries. The app shows
+/// these instead of its own, which belong to one Windows user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonServicePolicy {
+    pub auto_lock_on_disconnect: bool,
+    pub require_2fa: bool,
+    pub access_code_mode: String,
+    pub temp_code_rotation: String,
+    pub peer_relay_assist: bool,
+    pub max_peer_relay_mbps: u32,
+    pub enable_ipv6: bool,
+    pub enable_upnp: bool,
+}
+
+/// The state a desktop app hands over when its host moves into the system service, so the
+/// device keeps its ID, passwords and account.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostStateBundle {
+    pub identity_seed_hex: String,
+    pub access_code: Option<String>,
+    pub fixed_password: Option<crate::FixedPassword>,
+    pub totp_secret_b32: Option<String>,
+    /// `host_policy.json` as written by the host.
+    pub policy_json: Option<String>,
+    pub account: HostAccount,
+}
+
+impl std::fmt::Debug for HostStateBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HostStateBundle(..)")
+    }
+}
+
+/// The Console and account a service host works for.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostAccount {
+    pub console_url: String,
+    /// Shown in the settings.
+    pub account: Option<String>,
+    /// Proves membership of the account to its other devices. `None` when not signed in.
+    pub group_hash_hex: Option<String>,
+}
+
+impl std::fmt::Debug for HostAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostAccount")
+            .field("console_url", &self.console_url)
+            .field("account", &self.account)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,6 +233,19 @@ pub enum DaemonIpcRequest {
         #[serde(default)]
         probe: bool,
     },
+    /// Service only: lets the process `pid` change protected settings until it exits. Sent by
+    /// an elevated helper after the user agreed to the UAC prompt.
+    GrantAdmin {
+        pid: u32,
+    },
+    /// Service only: binds the device to an account, or unbinds it.
+    SetHostAccount {
+        account: HostAccount,
+    },
+    /// Service only: takes over identity and settings from the desktop app.
+    ImportHostState {
+        state: Box<HostStateBundle>,
+    },
 }
 
 /// A machine found by LAN discovery.
@@ -214,6 +302,14 @@ pub enum DaemonIpcResponse {
         count: usize,
     },
     ChatSent,
+    /// A service request was carried out.
+    Done,
+    /// The account changed. The proof lets the account's owner register this device.
+    HostAccountSet {
+        device_id: String,
+        identity_pubkey_hex: String,
+        device_proof: String,
+    },
     LanPeers {
         peers: Vec<DaemonLanPeer>,
         discovery: Option<DaemonLanStatus>,
@@ -335,15 +431,132 @@ pub fn candidate_unix_socket_paths() -> Vec<PathBuf> {
     out
 }
 
-/// Sends a single authenticated JSON-RPC request to the local `omnidesk-service` daemon.
-pub async fn send_daemon_ipc_request(req: &DaemonIpcRequest) -> Result<DaemonIpcResponse, String> {
-    let auth_token = read_ipc_token().unwrap_or_default();
+/// Sends a request and reads the answer on an open connection.
+async fn exchange<S>(mut stream: S, line: &str) -> Result<DaemonIpcResponse, String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    tokio::time::timeout(
+        Duration::from_millis(800),
+        stream.write_all(line.as_bytes()),
+    )
+    .await
+    .map_err(|_| "IPC write timed out".to_owned())?
+    .map_err(|e| format!("IPC write failed: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    tokio::time::timeout(
+        Duration::from_millis(1500),
+        reader.read_line(&mut resp_line),
+    )
+    .await
+    .map_err(|_| "IPC read timed out".to_owned())?
+    .map_err(|e| format!("IPC read failed: {e}"))?;
+    serde_json::from_str::<DaemonIpcResponse>(resp_line.trim())
+        .map_err(|e| format!("invalid daemon IPC response: {e}"))
+}
+
+fn request_line(req: &DaemonIpcRequest, auth_token: String) -> Result<String, String> {
     let envelope = DaemonIpcEnvelope {
         auth_token,
         request: req.clone(),
     };
     let payload = serde_json::to_string(&envelope).map_err(|e| e.to_string())?;
-    let line = format!("{payload}\n");
+    Ok(format!("{payload}\n"))
+}
+
+/// Sends a request to the Windows session agent. `Ok(None)` means no agent is running.
+/// Unless `trust_any_owner` is set, the pipe must belong to SYSTEM or the administrators, so
+/// another program cannot stand in for the agent.
+#[cfg(windows)]
+pub async fn send_agent_ipc_request(
+    pipe: &str,
+    req: &DaemonIpcRequest,
+    trust_any_owner: bool,
+) -> Result<Option<DaemonIpcResponse>, String> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::io::{AsRawHandle as _, IntoRawHandle as _};
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY};
+
+    // Reading and writing without `GENERIC_WRITE`, which would also ask for the right to create
+    // pipe instances. The agent denies that right.
+    const ACCESS: u32 = 0x0012_019B;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    // Lets the agent see who we are, not act as us.
+    const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(800);
+    let client = loop {
+        let opened = std::fs::OpenOptions::new()
+            .access_mode(ACCESS)
+            .custom_flags(FILE_FLAG_OVERLAPPED)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(pipe);
+        match opened {
+            Ok(client) => break client,
+            Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND.0 as i32) => return Ok(None),
+            Err(e)
+                if e.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32)
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(e) => return Err(format!("opening the agent pipe failed: {e}")),
+        }
+    };
+    if !trust_any_owner && !pipe_owned_by_system(client.as_raw_handle()) {
+        return Err("the agent pipe does not belong to the system".to_owned());
+    }
+    // SAFETY: the handle is an open named pipe in overlapped mode, owned by nobody else.
+    let client = unsafe {
+        tokio::net::windows::named_pipe::NamedPipeClient::from_raw_handle(client.into_raw_handle())
+    }
+    .map_err(|e| format!("using the agent pipe failed: {e}"))?;
+    exchange(client, &request_line(req, String::new())?)
+        .await
+        .map(Some)
+}
+
+#[cfg(windows)]
+fn pipe_owned_by_system(pipe: std::os::windows::io::RawHandle) -> bool {
+    use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+    use windows::Win32::Security::{
+        IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    };
+    let mut owner = PSID::default();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: `pipe` is open for the whole call. `owner` points into `descriptor`, which is
+    // freed only after the last use.
+    unsafe {
+        let status = GetSecurityInfo(
+            HANDLE(pipe),
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            Some(&mut descriptor),
+        );
+        let trusted = status.is_ok()
+            && !owner.is_invalid()
+            && (IsWellKnownSid(owner, WinLocalSystemSid).as_bool()
+                || IsWellKnownSid(owner, WinBuiltinAdministratorsSid).as_bool());
+        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        trusted
+    }
+}
+
+/// Sends a single request to the local host: the system service if there is one, otherwise the
+/// host embedded in the desktop app.
+pub async fn send_daemon_ipc_request(req: &DaemonIpcRequest) -> Result<DaemonIpcResponse, String> {
+    #[cfg(windows)]
+    if let Some(response) = send_agent_ipc_request(WINDOWS_AGENT_PIPE, req, false).await? {
+        return Ok(response);
+    }
+    let line = request_line(req, read_ipc_token().unwrap_or_default())?;
 
     #[cfg(unix)]
     {
@@ -355,26 +568,7 @@ pub async fn send_daemon_ipc_request(req: &DaemonIpcRequest) -> Result<DaemonIpc
             }
             match tokio::time::timeout(Duration::from_millis(500), UnixStream::connect(&path)).await
             {
-                Ok(Ok(mut stream)) => {
-                    tokio::time::timeout(
-                        Duration::from_millis(800),
-                        stream.write_all(line.as_bytes()),
-                    )
-                    .await
-                    .map_err(|_| "IPC write timed out".to_owned())?
-                    .map_err(|e| format!("IPC write failed: {e}"))?;
-                    let mut reader = BufReader::new(stream);
-                    let mut resp_line = String::new();
-                    tokio::time::timeout(
-                        Duration::from_millis(1000),
-                        reader.read_line(&mut resp_line),
-                    )
-                    .await
-                    .map_err(|_| "IPC read timed out".to_owned())?
-                    .map_err(|e| format!("IPC read failed: {e}"))?;
-                    return serde_json::from_str::<DaemonIpcResponse>(resp_line.trim())
-                        .map_err(|e| format!("invalid daemon IPC response: {e}"));
-                }
+                Ok(Ok(stream)) => return exchange(stream, &line).await,
                 Ok(Err(e)) => last_err = format!("connect {} failed: {e}", path.display()),
                 Err(_) => last_err = format!("connect {} timed out", path.display()),
             }
@@ -389,29 +583,11 @@ pub async fn send_daemon_ipc_request(req: &DaemonIpcRequest) -> Result<DaemonIpc
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_WINDOWS_IPC_ADDR.to_owned());
-        let mut stream =
-            tokio::time::timeout(Duration::from_millis(350), TcpStream::connect(&addr))
-                .await
-                .map_err(|_| format!("connect {addr} timed out"))?
-                .map_err(|e| format!("connect {addr} failed: {e}"))?;
-        tokio::time::timeout(
-            Duration::from_millis(800),
-            stream.write_all(line.as_bytes()),
-        )
-        .await
-        .map_err(|_| "IPC write timed out".to_owned())?
-        .map_err(|e| format!("IPC write failed: {e}"))?;
-        let mut reader = BufReader::new(stream);
-        let mut resp_line = String::new();
-        tokio::time::timeout(
-            Duration::from_millis(1000),
-            reader.read_line(&mut resp_line),
-        )
-        .await
-        .map_err(|_| "IPC read timed out".to_owned())?
-        .map_err(|e| format!("IPC read failed: {e}"))?;
-        serde_json::from_str::<DaemonIpcResponse>(resp_line.trim())
-            .map_err(|e| format!("invalid daemon IPC response: {e}"))
+        let stream = tokio::time::timeout(Duration::from_millis(350), TcpStream::connect(&addr))
+            .await
+            .map_err(|_| format!("connect {addr} timed out"))?
+            .map_err(|e| format!("connect {addr} failed: {e}"))?;
+        exchange(stream, &line).await
     }
 }
 

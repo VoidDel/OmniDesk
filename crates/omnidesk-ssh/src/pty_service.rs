@@ -68,11 +68,106 @@ impl RingScrollback {
     }
 }
 
+/// A running shell, whichever process hosts it.
+pub trait ShellControl: Send {
+    fn write_input(&mut self, data: &[u8]) -> std::io::Result<()>;
+    fn resize(&mut self, cols: u16, rows: u16) -> std::io::Result<()>;
+    fn is_running(&mut self) -> bool;
+    fn kill(&mut self);
+}
+
+pub struct SpawnedShell {
+    pub name: String,
+    pub output: Box<dyn Read + Send>,
+    pub control: Box<dyn ShellControl>,
+}
+
+/// Starts a shell: columns, rows and the program (`None` for the default shell).
+pub type ShellSpawner = fn(u16, u16, Option<&str>) -> Result<SpawnedShell, String>;
+
+static SHELL_SPAWNER: std::sync::OnceLock<ShellSpawner> = std::sync::OnceLock::new();
+
+/// Replaces how interactive shells start. The Windows agent runs as SYSTEM and uses this to
+/// start them as the logged-in user.
+pub fn set_shell_spawner(spawner: ShellSpawner) {
+    let _ = SHELL_SPAWNER.set(spawner);
+}
+
+struct LocalShell {
+    master: Box<dyn MasterPty + Send>,
+    writer: Box<dyn Write + Send>,
+    child: Box<dyn Child + Send + Sync>,
+}
+
+impl ShellControl for LocalShell {
+    fn write_input(&mut self, data: &[u8]) -> std::io::Result<()> {
+        self.writer.write_all(data)?;
+        self.writer.flush()
+    }
+
+    fn resize(&mut self, cols: u16, rows: u16) -> std::io::Result<()> {
+        self.master
+            .resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(std::io::Error::other)
+    }
+
+    fn is_running(&mut self) -> bool {
+        self.child.try_wait().is_ok_and(|status| status.is_none())
+    }
+
+    fn kill(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
+/// Starts a shell in this process's own account.
+pub fn spawn_local_shell(
+    cols: u16,
+    rows: u16,
+    program: Option<&str>,
+    args: &[&str],
+) -> Result<SpawnedShell, String> {
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: rows.max(10),
+            cols: cols.max(20),
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|e| e.to_string())?;
+    let name = match program {
+        Some(program) => program.to_owned(),
+        None if cfg!(windows) => "powershell.exe".to_owned(),
+        None => std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned()),
+    };
+    let mut cmd = CommandBuilder::new(&name);
+    cmd.args(args);
+    if cfg!(windows)
+        && let Ok(home) = std::env::var("USERPROFILE")
+    {
+        cmd.cwd(home);
+    }
+    let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
+    drop(pair.slave);
+    Ok(SpawnedShell {
+        name,
+        output: pair.master.try_clone_reader().map_err(|e| e.to_string())?,
+        control: Box::new(LocalShell {
+            writer: pair.master.take_writer().map_err(|e| e.to_string())?,
+            master: pair.master,
+            child,
+        }),
+    })
+}
+
 struct PtySessionHandle {
     shell_name: String,
-    master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Mutex<Box<dyn Write + Send>>,
-    child: Mutex<Box<dyn Child + Send + Sync>>,
+    control: Mutex<Box<dyn ShellControl>>,
     scrollback: Arc<Mutex<RingScrollback>>,
     reader_eof: Arc<AtomicBool>,
 }
@@ -110,12 +205,7 @@ impl PersistentPtyManager {
         if let Some(req_id) = requested_id.map(str::trim).filter(|s| !s.is_empty()) {
             let existing = self.sessions.lock().get(req_id).cloned();
             if let Some(handle) = existing {
-                let alive = handle
-                    .child
-                    .lock()
-                    .try_wait()
-                    .ok()
-                    .is_some_and(|st| st.is_none());
+                let alive = handle.control.lock().is_running();
                 if alive {
                     let _ = self.resize_with_redraw(req_id, cols, rows);
                     return Ok((req_id.to_owned(), handle.shell_name.clone(), true));
@@ -124,46 +214,20 @@ impl PersistentPtyManager {
             }
         }
 
-        let pty_system = native_pty_system();
-        let pair = pty_system
-            .openpty(PtySize {
-                rows: rows.max(10),
-                cols: cols.max(20),
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|e| PtyError::Backend(e.to_string()))?;
-
-        let (cmd, shell_name) = match custom_program {
-            Some((prog, args)) => {
-                let mut c = CommandBuilder::new(prog);
-                c.args(args);
-                (c, prog.to_owned())
+        let (cols, rows) = (cols.max(20), rows.max(10));
+        let shell = match (custom_program, SHELL_SPAWNER.get()) {
+            (program, Some(spawner)) => spawner(cols, rows, program.map(|(p, _)| p)),
+            (program, None) => {
+                let (name, args) = program.map_or((None, &[][..]), |(p, args)| (Some(p), args));
+                spawn_local_shell(cols, rows, name, args)
             }
-            None => {
-                let default_shell = if cfg!(windows) {
-                    "powershell.exe".to_owned()
-                } else {
-                    std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned())
-                };
-                (CommandBuilder::new(&default_shell), default_shell)
-            }
-        };
-
-        let child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(|e| PtyError::Backend(e.to_string()))?;
-        drop(pair.slave);
-
-        let mut reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|e| PtyError::Backend(e.to_string()))?;
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|e| PtyError::Backend(e.to_string()))?;
+        }
+        .map_err(PtyError::Backend)?;
+        let SpawnedShell {
+            name: shell_name,
+            output: mut reader,
+            control,
+        } = shell;
 
         let scrollback = Arc::new(Mutex::new(RingScrollback::new(DEFAULT_PTY_RING_BYTES)));
         let reader_eof = Arc::new(AtomicBool::new(false));
@@ -188,9 +252,7 @@ impl PersistentPtyManager {
             session_id.clone(),
             Arc::new(PtySessionHandle {
                 shell_name: shell_name.clone(),
-                master: Mutex::new(pair.master),
-                writer: Mutex::new(writer),
-                child: Mutex::new(child),
+                control: Mutex::new(control),
                 scrollback,
                 reader_eof,
             }),
@@ -205,9 +267,10 @@ impl PersistentPtyManager {
             .get(session_id)
             .cloned()
             .ok_or_else(|| PtyError::SessionNotFound(session_id.to_owned()))?;
-        let mut w = handle.writer.lock();
-        w.write_all(data)
-            .and_then(|()| w.flush())
+        handle
+            .control
+            .lock()
+            .write_input(data)
             .map_err(|e| PtyError::Backend(e.to_string()))
     }
 
@@ -230,11 +293,7 @@ impl PersistentPtyManager {
         if h.reader_eof.load(Ordering::Acquire) {
             return false;
         }
-        h.child
-            .lock()
-            .try_wait()
-            .ok()
-            .is_some_and(|status| status.is_none())
+        h.control.lock().is_running()
     }
 
     /// Two-phase resize redraw so full-screen TUIs (`htop`, `vim`, `tmux`) repaint cleanly on reattach.
@@ -250,29 +309,17 @@ impl PersistentPtyManager {
             .get(session_id)
             .cloned()
             .ok_or_else(|| PtyError::SessionNotFound(session_id.to_owned()))?;
-        let master = handle.master.lock();
-        let temp_cols = cols.saturating_sub(1).max(20);
-        master
-            .resize(PtySize {
-                rows: rows.max(10),
-                cols: temp_cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|e| PtyError::Backend(e.to_string()))?;
-        master
-            .resize(PtySize {
-                rows: rows.max(10),
-                cols: cols.max(20),
-                pixel_width: 0,
-                pixel_height: 0,
-            })
+        let mut control = handle.control.lock();
+        let rows = rows.max(10);
+        control
+            .resize(cols.saturating_sub(1).max(20), rows)
+            .and_then(|()| control.resize(cols.max(20), rows))
             .map_err(|e| PtyError::Backend(e.to_string()))
     }
 
     pub fn close_session(&self, session_id: &str) -> bool {
         if let Some(handle) = self.sessions.lock().remove(session_id) {
-            let _ = handle.child.lock().kill();
+            handle.control.lock().kill();
             true
         } else {
             false

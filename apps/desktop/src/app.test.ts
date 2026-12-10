@@ -1,8 +1,8 @@
 import { formatDeviceId } from '@omnidesk/ui-shared';
 import { describe, expect, it, vi } from 'vitest';
 
-import { decodeBinarySessionFrame } from './lib/api';
-import { accountServerApi } from './lib/consoleClient';
+import { api, decodeBinarySessionFrame } from './lib/api';
+import { accountServerApi, type AccountUserProfile } from './lib/consoleClient';
 import { SESSION_INACTIVITY_LIMIT_MS, useApp } from './store/app';
 
 describe('desktop shell bootstrap & URI routing', () => {
@@ -207,6 +207,54 @@ describe('desktop shell bootstrap & URI routing', () => {
     listSpy.mockRestore();
     regSpy.mockRestore();
     pubNmSpy.mockRestore();
+  });
+
+  it('leaves the system service out of the account until it is bound', async () => {
+    const statusSpy = vi
+      .spyOn(api, 'hostServiceStatus')
+      .mockResolvedValue({ state: 'running', outdated: false, account: null });
+    const listSpy = vi.spyOn(accountServerApi, 'listDevices').mockResolvedValue([]);
+    const regSpy = vi
+      .spyOn(accountServerApi, 'registerDevice')
+      .mockResolvedValue({ deviceId: '254302511' } as Awaited<
+        ReturnType<typeof accountServerApi.registerDevice>
+      >);
+    useApp.setState({
+      deviceId: '254302511',
+      identityPubkeyHex: 'cc'.repeat(32),
+      hostname: 'DESKTOP-LOCAL',
+      accountToken: 'sync_tok',
+      accountUser: { id: 'u-sync', username: 'carol' } as AccountUserProfile,
+      accountDevices: [],
+    });
+
+    await useApp.getState().syncAccountDevices({ silent: true });
+    expect(regSpy).not.toHaveBeenCalled();
+
+    const registration = {
+      deviceId: '254302511',
+      identityPubkeyHex: 'cc'.repeat(32),
+      deviceProof: 'proof',
+    };
+    await useApp.getState().registerHostService(registration);
+    expect(regSpy.mock.calls[0]?.[2]).toMatchObject(registration);
+
+    useApp.setState({ accountToken: null, accountUser: null, accountDevices: [] });
+    statusSpy.mockRestore();
+    listSpy.mockRestore();
+    regSpy.mockRestore();
+  });
+
+  it('keeps the old settings when the administrator prompt is closed', async () => {
+    const saveSpy = vi.spyOn(api, 'saveSettings').mockRejectedValue('ELEVATION_CANCELLED');
+    const before = useApp.getState().settings;
+    useApp.setState({ toasts: [] });
+    await useApp.getState().saveSettings((s) => (s.security.allowFileTransfer = false));
+    expect(useApp.getState().settings).toBe(before);
+    const toast = useApp.getState().toasts[0];
+    expect(toast?.tone).toBe('error');
+    expect(toast?.text).not.toContain('ELEVATION');
+    saveSpy.mockRestore();
   });
 
   it('decodes both planar I420 and RGBA tile binary session frames accurately', () => {

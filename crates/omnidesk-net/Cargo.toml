@@ -40,6 +40,7 @@ uuid.workspace = true
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Media",
+    "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_System_Threading",
 ] }

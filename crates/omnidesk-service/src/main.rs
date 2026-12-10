@@ -135,43 +135,9 @@ impl Cli {
             allow_same_account_direct: self.allow_same_account_direct,
             auto_lock_on_disconnect: self.auto_lock_on_disconnect,
             data_dir: self.data_dir.clone(),
+            agent: None,
         }
     }
-}
-
-/// Name of the inbound Windows Firewall rule for the service's LAN traffic.
-#[cfg(target_os = "windows")]
-const LAN_FIREWALL_RULE: &str = "OmniDesk Service LAN";
-
-/// Adds (or removes) the inbound UDP rule that lets LAN discovery beacons and LAN-direct
-/// connections reach the service, limited to the local subnet. Needs an elevated shell, which
-/// `--install-service` already requires.
-#[cfg(target_os = "windows")]
-fn set_lan_firewall_rule(exe: &str, add: bool) {
-    use std::os::windows::process::CommandExt as _;
-    // netsh wants `key="value with spaces"`; `raw_arg` keeps those quotes as written.
-    let name = format!("name=\"{LAN_FIREWALL_RULE}\"");
-    let _ = std::process::Command::new("netsh")
-        .args(["advfirewall", "firewall", "delete", "rule"])
-        .raw_arg(&name)
-        .output();
-    if !add {
-        return;
-    }
-    let status = std::process::Command::new("netsh")
-        .args(["advfirewall", "firewall", "add", "rule"])
-        .raw_arg(&name)
-        .args([
-            "dir=in",
-            "action=allow",
-            "protocol=UDP",
-            "remoteip=localsubnet",
-            "profile=any",
-        ])
-        .raw_arg(format!("program=\"{exe}\""))
-        .arg("enable=yes")
-        .status();
-    println!("Windows Firewall LAN rule result: {status:?}");
 }
 
 async fn run_pair(cli: &Cli) -> Result<(), String> {
@@ -417,8 +383,16 @@ async fn run_rdp_tunnel(cli: &Cli, target_device_id: &str) -> Result<(), String>
     Ok(())
 }
 
+fn main() {
+    #[cfg(windows)]
+    if let Some(code) = omnidesk_service::win_service::run_from_args() {
+        std::process::exit(code);
+    }
+    run_cli();
+}
+
 #[tokio::main]
-async fn main() {
+async fn run_cli() {
     omnidesk_net::enable_high_resolution_timer();
     tracing_subscriber::fmt::init();
     let cli = Cli::parse();
@@ -451,26 +425,10 @@ async fn main() {
     }
 
     if cli.install_service {
+        #[cfg(not(windows))]
         let exe = std::env::current_exe()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "omnidesk-service".to_owned());
-        #[cfg(target_os = "windows")]
-        {
-            let bin_arg = format!("binPath= \"\\\"{exe}\\\" --host\"");
-            let status = std::process::Command::new("sc.exe")
-                .args([
-                    "create",
-                    "OmniDeskService",
-                    &bin_arg,
-                    "start=",
-                    "auto",
-                    "DisplayName=",
-                    "OmniDesk Unattended Remote Service",
-                ])
-                .status();
-            println!("Windows SCM install result: {status:?}");
-            set_lan_firewall_rule(&exe, true);
-        }
         #[cfg(target_os = "linux")]
         {
             let unit = generate_systemd_unit(&exe);
@@ -497,17 +455,6 @@ async fn main() {
     }
 
     if cli.uninstall_service {
-        #[cfg(target_os = "windows")]
-        {
-            let _ = std::process::Command::new("sc.exe")
-                .args(["stop", "OmniDeskService"])
-                .status();
-            let status = std::process::Command::new("sc.exe")
-                .args(["delete", "OmniDeskService"])
-                .status();
-            println!("Windows SCM uninstall result: {status:?}");
-            set_lan_firewall_rule("", false);
-        }
         #[cfg(target_os = "linux")]
         {
             let _ = std::process::Command::new("systemctl")

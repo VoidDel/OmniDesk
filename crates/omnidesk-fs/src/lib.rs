@@ -21,6 +21,25 @@ pub use transfer::{
     sanitize_relative_path, should_compress_extension, unique_destination,
 };
 
+/// Keeps a thread in the identity it switched to; dropping it switches back.
+pub type AccessGuard = Box<dyn std::any::Any>;
+
+static ACCESS_SCOPE: std::sync::OnceLock<fn() -> Result<AccessGuard, String>> =
+    std::sync::OnceLock::new();
+
+/// Makes every file operation a remote peer can trigger run inside `enter`. The Windows agent
+/// runs as SYSTEM and uses this to touch files only as the logged-in user.
+pub fn set_access_scope(enter: fn() -> Result<AccessGuard, String>) {
+    let _ = ACCESS_SCOPE.set(enter);
+}
+
+pub(crate) fn access_scope() -> Result<Option<AccessGuard>, FsError> {
+    ACCESS_SCOPE
+        .get()
+        .map(|enter| enter().map_err(FsError::NoAccess))
+        .transpose()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DirectoryEntryInfo {
@@ -88,6 +107,7 @@ pub fn default_remote_browse_path() -> String {
 }
 
 pub fn list_directory_or_drives(path: &str) -> Result<(String, Vec<DirectoryEntryInfo>), FsError> {
+    let _scope = access_scope()?;
     if path == DRIVES_PATH {
         return Ok((DRIVES_PATH.to_owned(), list_drive_roots()));
     }

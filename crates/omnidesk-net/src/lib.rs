@@ -18,10 +18,13 @@ use omnidesk_proto::ConnectionMode;
 pub use daemon_ipc::{
     DEFAULT_UNIX_IPC_SOCKET, DEFAULT_WINDOWS_IPC_ADDR, DaemonChatMessage, DaemonControllerInfo,
     DaemonIpcEnvelope, DaemonIpcRequest, DaemonIpcResponse, DaemonLanPeer, DaemonLanStatus,
-    DaemonPendingConsent, DaemonStatusSnapshot, DaemonTransferInfo, FALLBACK_UNIX_IPC_SOCKET,
-    candidate_unix_socket_paths, default_ipc_token_path, load_or_generate_ipc_token,
-    read_ipc_token, send_daemon_ipc_request, verify_ipc_token,
+    DaemonPendingConsent, DaemonServiceInfo, DaemonServicePolicy, DaemonStatusSnapshot,
+    DaemonTransferInfo, FALLBACK_UNIX_IPC_SOCKET, HostAccount, HostStateBundle,
+    IPC_ELEVATION_REQUIRED, candidate_unix_socket_paths, default_ipc_token_path,
+    load_or_generate_ipc_token, read_ipc_token, send_daemon_ipc_request, verify_ipc_token,
 };
+#[cfg(windows)]
+pub use daemon_ipc::{WINDOWS_AGENT_PIPE, send_agent_ipc_request};
 pub use dual_plane::{
     BULK_UDP_MAGIC, BulkBurstPacer, BulkUdpLane, BulkUdpRouteKind, DualPlaneRoutes, RtRouteKind,
     local_ip_facing_peer, plan_dual_plane_routes, resolve_peer_bulk_addr,
@@ -69,10 +72,11 @@ pub use punch::{
     target_addr_for_socket, try_into_std_udp_socket,
 };
 pub use quic_transport::{
-    CLOSE_REASON_HOST_DISCONNECTED, OMNIDESK_QUIC_ALPN, OmniQuicDirectHit, OmniQuicSocket,
-    QUIC_DIRECT_MAGIC, QUIC_HEARTBEAT_INTERVAL, QUIC_PEER_TIMEOUT, QUIC_STREAM_TAG_FILE,
-    QuicDualPlaneEndpoint, QuicDualPlaneRuntime, QuicEphemeralCert, QuicPeerSession,
-    is_rt_datagram_message, read_quic_stream_msg, write_quic_stream_msg,
+    CLOSE_REASON_HOST_DISCONNECTED, CLOSE_REASON_HOST_RESTARTING, OMNIDESK_QUIC_ALPN,
+    OmniQuicDirectHit, OmniQuicSocket, QUIC_DIRECT_MAGIC, QUIC_HEARTBEAT_INTERVAL,
+    QUIC_PEER_TIMEOUT, QUIC_STREAM_TAG_FILE, QuicDualPlaneEndpoint, QuicDualPlaneRuntime,
+    QuicEphemeralCert, QuicPeerSession, is_rt_datagram_message, read_quic_stream_msg,
+    write_quic_stream_msg,
 };
 pub use scheduler::{
     ClientProbeSample, NodeScheduler, NodeSelection, SchedulerRole, estimate_packet_pair_mbps,

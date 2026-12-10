@@ -81,7 +81,6 @@ pub struct SecuritySettings {
     /// Whether devices logged into the same Console account can connect directly without entering a verification code.
     #[serde(default = "default_true")]
     pub allow_same_account_direct: bool,
-    pub unattended_enabled: bool,
     pub auto_lock_on_disconnect: bool,
     pub privacy_mode_preferred: bool,
     pub require_2fa: bool,
@@ -104,7 +103,6 @@ impl Default for SecuritySettings {
         Self {
             allow_incoming_control: true,
             allow_same_account_direct: true,
-            unattended_enabled: true,
             auto_lock_on_disconnect: false,
             privacy_mode_preferred: false,
             require_2fa: false,

@@ -9,5 +9,14 @@
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  ; The system service is a copy of the app in Program Files. It stays during an update and is
+  ; removed together with the app; that needs administrator rights, so Windows asks for them.
+  ${If} $UpdateMode <> 1
+    nsExec::Exec 'sc.exe query OmniDeskService'
+    Pop $0
+    ${If} $0 == 0
+      ExecShellWait "runas" "$INSTDIR\omnidesk-desktop.exe" "--uninstall-service" SW_HIDE
+    ${EndIf}
+  ${EndIf}
   nsExec::Exec 'netsh advfirewall firewall delete rule name="OmniDesk LAN"'
 !macroend

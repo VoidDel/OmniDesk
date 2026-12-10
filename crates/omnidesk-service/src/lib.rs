@@ -2,6 +2,8 @@
 
 pub mod host_runtime;
 pub mod logging;
+#[cfg(windows)]
+pub mod win_service;
 
 use omnidesk_privacy::{PrivacyManager, PrivacyState};
 use parking_lot::RwLock;

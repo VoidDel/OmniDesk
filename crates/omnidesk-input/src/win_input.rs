@@ -5,10 +5,14 @@ use crate::InputSink;
 use omnidesk_proto::{MouseButtonWire, SessionMessage};
 use parking_lot::Mutex;
 use std::mem::size_of;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::StationsAndDesktops::{
-    CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, OpenInputDesktop, SetThreadDesktop,
+    CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, GetThreadDesktop,
+    GetUserObjectInformationW, HDESK, OpenInputDesktop, SetThreadDesktop, UOI_NAME,
 };
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
@@ -81,9 +85,25 @@ impl WindowsInputSink {
     }
 }
 
-/// Triggers Windows Secure Attention Sequence (`Ctrl+Alt+Del`) via `sas.dll!SendSAS`.
-/// Requires running in a privileged service/elevated process with `SoftwareSASGeneration` enabled.
+static SAS_HANDLER: std::sync::OnceLock<fn() -> Result<(), String>> = std::sync::OnceLock::new();
+
+/// Lets the session agent pass Ctrl+Alt+Del on to the system service, which is the only process
+/// Windows accepts it from.
+pub fn set_sas_handler(handler: fn() -> Result<(), String>) {
+    let _ = SAS_HANDLER.set(handler);
+}
+
+/// Triggers Windows Secure Attention Sequence (`Ctrl+Alt+Del`).
 pub fn send_sas_ctrl_alt_del() -> Result<(), String> {
+    match SAS_HANDLER.get() {
+        Some(handler) => handler(),
+        None => send_sas_from_service(),
+    }
+}
+
+/// Calls `sas.dll!SendSAS`. Windows ignores it unless the caller is a LocalSystem service and
+/// the `SoftwareSASGeneration` policy allows services.
+pub fn send_sas_from_service() -> Result<(), String> {
     type SendSasFn = unsafe extern "system" fn(as_user: i32);
     let module = unsafe { LoadLibraryW(w!("sas.dll")) }
         .map_err(|e| format!("LoadLibraryW(sas.dll) failed: {e}"))?;
@@ -96,22 +116,67 @@ pub fn send_sas_ctrl_alt_del() -> Result<(), String> {
     Ok(())
 }
 
+fn desktop_name(desktop: HDESK) -> Option<Vec<u16>> {
+    let mut buf = [0u16; 64];
+    // SAFETY: `buf` is valid for the stated number of bytes.
+    unsafe {
+        GetUserObjectInformationW(
+            HANDLE(desktop.0),
+            UOI_NAME,
+            Some(buf.as_mut_ptr().cast()),
+            (buf.len() * 2) as u32,
+            None,
+        )
+    }
+    .ok()?;
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(buf[..len].to_vec())
+}
+
+thread_local! {
+    /// The desktop this thread switched to. It has to stay open while the thread uses it.
+    static CURRENT_DESKTOP: std::cell::Cell<Option<HDESK>> = const { std::cell::Cell::new(None) };
+    static LAST_DESKTOP_CHECK: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
 /// Switches the calling thread onto the currently active Windows input desktop
 /// (`Default`, `Winlogon` lock screen, or UAC Secure Desktop) so `SendInput` succeeds
-/// across Session 0 / UAC desktop transitions.
+/// across lock-screen and UAC transitions. Returns whether the thread changed desktop.
+/// Only SYSTEM can open the secure desktop.
 pub fn sync_thread_to_input_desktop() -> bool {
+    // SAFETY: plain Win32 calls; every opened handle is either kept in `CURRENT_DESKTOP` or closed.
     unsafe {
-        if let Ok(hdesk) = OpenInputDesktop(
+        let Ok(input) = OpenInputDesktop(
             DESKTOP_CONTROL_FLAGS(0),
             false,
             DESKTOP_ACCESS_FLAGS(0x01FF),
-        ) {
-            let switched = SetThreadDesktop(hdesk).is_ok();
-            let _ = CloseDesktop(hdesk);
-            switched
-        } else {
-            false
+        ) else {
+            return false;
+        };
+        let here = GetThreadDesktop(GetCurrentThreadId())
+            .ok()
+            .and_then(desktop_name);
+        if here == desktop_name(input) || SetThreadDesktop(input).is_err() {
+            let _ = CloseDesktop(input);
+            return false;
         }
+        if let Some(previous) = CURRENT_DESKTOP.replace(Some(input)) {
+            let _ = CloseDesktop(previous);
+        }
+        true
+    }
+}
+
+/// `SendInput` reports success even when the thread's desktop is no longer the visible one, so
+/// look for a switch a few times per second.
+fn follow_input_desktop() {
+    let now = Instant::now();
+    let due = LAST_DESKTOP_CHECK
+        .get()
+        .is_none_or(|at| now.duration_since(at) >= Duration::from_millis(200));
+    if due {
+        LAST_DESKTOP_CHECK.set(Some(now));
+        sync_thread_to_input_desktop();
     }
 }
 
@@ -119,6 +184,7 @@ fn send_inputs(inputs: &[INPUT]) -> Result<(), String> {
     if inputs.is_empty() {
         return Ok(());
     }
+    follow_input_desktop();
     let mut sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
     if sent == 0 && sync_thread_to_input_desktop() {
         sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };

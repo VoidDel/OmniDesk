@@ -10,6 +10,7 @@ import { Segmented, Select, Switch } from '../../components/ui';
 import { LANGUAGE_NAMES, SUPPORTED, systemLang } from '../../i18n';
 import { api, type AuditEvent } from '../../lib/api';
 import { useApp } from '../../store/app';
+import { HostServiceSettings } from './HostServiceSettings';
 
 const ALL_THEMES = builtinThemes.map((th) => summarize(th, true));
 
@@ -267,14 +268,6 @@ function SecuritySettings() {
             onChange={(v) => void save((s) => (s.security.allowSameAccountDirect = v))}
           />
         </SettingRow>
-        <SettingRow title={t('settings.security.unattended')} desc={t('settings.security.unattendedDesc')}>
-          <Switch
-            label={t('settings.security.unattended')}
-            checked={security.unattendedEnabled}
-            disabled={!security.allowIncomingControl}
-            onChange={(v) => void save((s) => (s.security.unattendedEnabled = v))}
-          />
-        </SettingRow>
         <SettingRow title={t('settings.security.require2fa')} desc={t('settings.security.require2faDesc')}>
           <Switch
             label={t('settings.security.require2fa')}
@@ -297,6 +290,8 @@ function SecuritySettings() {
           />
         </SettingRow>
       </SettingGroup>
+
+      <HostServiceSettings />
 
       <SettingGroup title={t('settings.security.permissions')}>
         <SettingRow title={t('settings.security.allowInput')} desc={t('settings.security.allowInputDesc')}>

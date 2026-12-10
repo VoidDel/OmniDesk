@@ -296,6 +296,21 @@ export interface ControlledMonitorSnapshot {
   chats?: ControlledChatMessage[];
 }
 
+/** The Windows system service that lets this computer be reached while nobody is logged in. */
+export interface HostServiceStatus {
+  state: 'unsupported' | 'off' | 'stopped' | 'running';
+  /** Installed by another version of the app. */
+  outdated: boolean;
+  /** Name of the account the service is bound to. */
+  account: string | null;
+}
+
+export interface DeviceRegistration {
+  deviceId: string;
+  identityPubkeyHex: string;
+  deviceProof: string;
+}
+
 export interface BootstrapPayload {
   version: string;
   platform: Platform;
@@ -333,7 +348,6 @@ const FALLBACK_SETTINGS: Settings = {
   security: {
     allowIncomingControl: true,
     allowSameAccountDirect: true,
-    unattendedEnabled: true,
     autoLockOnDisconnect: false,
     privacyModePreferred: false,
     require2fa: false,
@@ -665,6 +679,24 @@ export const api = {
   async configureHostTotp(secretB32: string | null, enabled: boolean): Promise<boolean> {
     if (!isTauri()) return false;
     return invoke<boolean>('configure_host_totp', { secretB32, enabled });
+  },
+
+  async hostServiceStatus(): Promise<HostServiceStatus> {
+    if (!isTauri()) return { state: 'unsupported', outdated: false, account: null };
+    return invoke<HostServiceStatus>('host_service_status');
+  },
+
+  /** Installs, updates or starts the service; asks for administrator rights. */
+  async enableHostService(): Promise<DeviceRegistration | null> {
+    return invoke<DeviceRegistration | null>('enable_host_service');
+  },
+
+  async disableHostService(): Promise<void> {
+    await invoke<void>('disable_host_service');
+  },
+
+  async bindHostService(bind: boolean): Promise<DeviceRegistration | null> {
+    return invoke<DeviceRegistration | null>('bind_host_service', { bind });
   },
 
   async sendSessionWhiteboardStroke(params: {

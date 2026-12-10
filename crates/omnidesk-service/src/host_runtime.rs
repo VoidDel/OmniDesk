@@ -22,8 +22,9 @@ use omnidesk_net::secret_store::{read_secret, write_secret};
 use omnidesk_net::{
     BulkBurstPacer, BulkUdpLane, ConsoleNetClient, DaemonChatMessage, DaemonControllerInfo,
     DaemonIpcEnvelope, DaemonIpcRequest, DaemonIpcResponse, DaemonLanPeer, DaemonLanStatus,
-    DaemonPendingConsent, DaemonStatusSnapshot, DaemonTransferInfo, EncryptedUdpPeerSession,
-    FixedPassword, HostAuthPolicy, NodeScheduler, P2pTransportPath, QUIC_STREAM_TAG_FILE,
+    DaemonPendingConsent, DaemonServiceInfo, DaemonServicePolicy, DaemonStatusSnapshot,
+    DaemonTransferInfo, EncryptedUdpPeerSession, FixedPassword, HostAccount, HostAuthPolicy,
+    HostStateBundle, IPC_ELEVATION_REQUIRED, NodeScheduler, P2pTransportPath, QUIC_STREAM_TAG_FILE,
     QuicPeerSession, authenticate_host_session, load_or_generate_access_code,
     load_or_generate_device_identity, load_or_generate_ipc_token, local_ip_facing_peer,
     read_quic_stream_msg, resolve_peer_bulk_addr, verify_ipc_token, write_quic_stream_msg,
@@ -72,6 +73,32 @@ pub struct HostDaemonConfig {
     pub allow_same_account_direct: bool,
     pub auto_lock_on_disconnect: bool,
     pub data_dir: PathBuf,
+    /// Set when this host is the Windows session agent started by the system service.
+    pub agent: Option<AgentHooks>,
+}
+
+/// What the session agent adds around the host runtime.
+#[derive(Debug, Clone)]
+pub struct AgentHooks {
+    pub pipe: String,
+    pub account: Arc<RwLock<HostAccount>>,
+    /// Bumped to restart the host with the state now on disk.
+    pub reload: watch::Sender<u64>,
+    /// Turns `true` when the agent is about to exit.
+    pub shutdown: watch::Receiver<bool>,
+}
+
+/// File name of the account a service host is bound to, in its data folder.
+pub const HOST_ACCOUNT_FILE: &str = "host_account";
+
+/// Where files from a controller land. A session agent runs as SYSTEM and uses the folder of
+/// whoever is logged in at that moment.
+fn receive_dir(data_dir: &std::path::Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(dir) = crate::win_service::user_receive_dir() {
+        return dir;
+    }
+    data_dir.join("received-files")
 }
 
 /// What this host presents to the Console. Normally a token signed with the device key, so the
@@ -796,7 +823,7 @@ fn now_epoch_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct HostRuntimePolicy {
     allow_incoming_control: bool,
@@ -872,6 +899,62 @@ impl HostRuntimePolicy {
         }
     }
 
+    /// Takes over the fields an `UpdatePolicy` request sets.
+    fn apply(&mut self, req: &DaemonIpcRequest) {
+        let DaemonIpcRequest::UpdatePolicy {
+            allow_incoming_control,
+            allow_same_account_direct,
+            allow_remote_input,
+            allow_clipboard_sync,
+            allow_file_transfer,
+            auto_lock_on_disconnect,
+            require_2fa,
+            peer_relay_assist,
+            max_peer_relay_mbps,
+            require_manual_consent,
+            access_code_mode,
+            temp_code_rotation,
+            enable_ipv6,
+            enable_upnp,
+        } = req
+        else {
+            return;
+        };
+        fn set<T: Clone>(field: &mut T, value: &Option<T>) {
+            if let Some(value) = value {
+                *field = value.clone();
+            }
+        }
+        set(&mut self.allow_incoming_control, allow_incoming_control);
+        set(
+            &mut self.allow_same_account_direct,
+            allow_same_account_direct,
+        );
+        set(&mut self.allow_remote_input, allow_remote_input);
+        set(&mut self.allow_clipboard_sync, allow_clipboard_sync);
+        set(&mut self.allow_file_transfer, allow_file_transfer);
+        set(&mut self.auto_lock_on_disconnect, auto_lock_on_disconnect);
+        set(&mut self.require_2fa, require_2fa);
+        set(&mut self.require_manual_consent, require_manual_consent);
+        set(&mut self.peer_relay_assist, peer_relay_assist);
+        set(
+            &mut self.max_peer_relay_mbps,
+            &max_peer_relay_mbps.map(|v| v.clamp(1, 1000)),
+        );
+        if let Some(mode @ ("temp_only" | "temp_and_fixed" | "fixed_only")) =
+            access_code_mode.as_deref()
+        {
+            self.access_code_mode = mode.to_owned();
+        }
+        if let Some(rotation @ ("after_session" | "hourly" | "daily" | "manual")) =
+            temp_code_rotation.as_deref()
+        {
+            self.temp_code_rotation = rotation.to_owned();
+        }
+        set(&mut self.enable_ipv6, enable_ipv6);
+        set(&mut self.enable_upnp, enable_upnp);
+    }
+
     fn save(&self, data_dir: &std::path::Path) {
         let _ = std::fs::create_dir_all(data_dir);
         if let Ok(json) = serde_json::to_string_pretty(self) {
@@ -915,7 +998,7 @@ const MAX_HOST_CHAT_MESSAGES: usize = 200;
 /// Longest chat message accepted, in characters.
 const MAX_HOST_CHAT_CHARS: usize = 4000;
 
-struct HostRuntimeState {
+pub(crate) struct HostRuntimeState {
     device_id: String,
     data_dir: PathBuf,
     ipc_token: String,
@@ -937,7 +1020,9 @@ struct HostRuntimeState {
     pending_consent: RwLock<Option<DaemonPendingConsent>>,
     consent_responder: RwLock<Option<(String, tokio::sync::oneshot::Sender<ConsentDecision>)>>,
     pty_manager: PersistentPtyManager,
+    /// Ends all sessions on every change; `HOST_RESTARTING` says why.
     disconnect_tx: watch::Sender<u64>,
+    agent: Option<AgentHooks>,
     /// Wakes the Console heartbeat immediately when a session starts or ends,
     /// so presence does not stay `in_session` for a full 30s tick.
     presence_bump: Arc<tokio::sync::Notify>,
@@ -945,7 +1030,93 @@ struct HostRuntimeState {
     lan: Option<LanDiscovery>,
 }
 
+/// `disconnect_tx` value when the host process is about to be replaced.
+const HOST_RESTARTING: u64 = u64::MAX;
+
 impl HostRuntimeState {
+    /// Whether a request changes who may access this computer.
+    fn changes_protected_settings(&self, req: &DaemonIpcRequest) -> bool {
+        match req {
+            DaemonIpcRequest::UpdatePolicy { .. } => {
+                let current = self.policy.read().clone();
+                let mut next = current.clone();
+                next.apply(req);
+                next != current
+            }
+            DaemonIpcRequest::SetPermanentPassword { .. }
+            | DaemonIpcRequest::ConfigureTotp { .. }
+            | DaemonIpcRequest::GrantAdmin { .. }
+            | DaemonIpcRequest::SetHostAccount { .. }
+            | DaemonIpcRequest::ImportHostState { .. } => true,
+            DaemonIpcRequest::GetStatus
+            | DaemonIpcRequest::RotateAccessCode
+            | DaemonIpcRequest::RespondConsent { .. }
+            | DaemonIpcRequest::DisconnectSession { .. }
+            | DaemonIpcRequest::DisconnectAll
+            | DaemonIpcRequest::SendChat { .. }
+            | DaemonIpcRequest::ListLanPeers { .. } => false,
+        }
+    }
+
+    fn set_host_account(&self, account: &HostAccount) -> Result<DaemonIpcResponse, String> {
+        let hooks = self.agent.as_ref().ok_or("not a service host")?.clone();
+        let raw = serde_json::to_vec(account).map_err(|e| e.to_string())?;
+        write_secret(&self.data_dir.join(HOST_ACCOUNT_FILE), &raw).map_err(|e| e.to_string())?;
+        let (sk, vk, device_id) = load_or_generate_device_identity(&self.data_dir)?;
+        tracing::info!(
+            bound = account.group_hash_hex.is_some(),
+            "Service host account changed"
+        );
+        *hooks.account.write() = account.clone();
+        tokio::spawn(async move {
+            // The app registers the device with the proof below; the host signs in after that.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            hooks.reload.send_modify(|g| *g = g.wrapping_add(1));
+        });
+        Ok(DaemonIpcResponse::HostAccountSet {
+            device_id,
+            identity_pubkey_hex: hex::encode(vk.as_bytes()),
+            device_proof: omnidesk_crypto::sign_device_token(&sk, now_unix()),
+        })
+    }
+
+    fn import_host_state(&self, state: &HostStateBundle) -> Result<DaemonIpcResponse, String> {
+        if self.agent.is_none() {
+            return Err("not a service host".to_owned());
+        }
+        let seed = hex::decode(&state.identity_seed_hex).map_err(|e| e.to_string())?;
+        if seed.len() != 32 {
+            return Err("invalid device key".to_owned());
+        }
+        let dir = &self.data_dir;
+        let write = |name: &str, bytes: &[u8]| {
+            write_secret(&dir.join(name), bytes).map_err(|e| e.to_string())
+        };
+        write("device_ed25519", hex::encode(seed).as_bytes())?;
+        FixedPassword::save(dir, state.fixed_password.as_ref())?;
+        if let Some(b32) = &state.totp_secret_b32 {
+            write("totp_secret.b32", b32.as_bytes())?;
+        }
+        if let Some(code) = &state.access_code {
+            std::fs::write(dir.join("access_code"), code).map_err(|e| e.to_string())?;
+        }
+        if let Some(policy) = state
+            .policy_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<HostRuntimePolicy>(raw).ok())
+        {
+            policy.save(dir);
+        }
+        tracing::info!("Took over identity and settings from the desktop app");
+        self.set_host_account(&state.account)
+    }
+
+    /// Whether there is something the person at this computer has to see.
+    #[cfg(windows)]
+    pub(crate) fn needs_attention(&self) -> bool {
+        !self.controllers.read().is_empty() || self.pending_consent.read().is_some()
+    }
+
     fn snapshot(&self) -> DaemonStatusSnapshot {
         let policy = self.policy.read().clone();
         DaemonStatusSnapshot {
@@ -965,6 +1136,25 @@ impl HostRuntimeState {
             has_permanent_password: self.permanent_password.read().is_some(),
             require_2fa: policy.require_2fa && self.totp_secret.read().is_some(),
             chats: self.chats.read().clone(),
+            service: self.agent.as_ref().map(|hooks| {
+                let account = hooks.account.read();
+                DaemonServiceInfo {
+                    version: env!("CARGO_PKG_VERSION").to_owned(),
+                    set_up: self.data_dir.join(HOST_ACCOUNT_FILE).exists(),
+                    console_url: account.console_url.clone(),
+                    account: account.account.clone(),
+                    policy: DaemonServicePolicy {
+                        auto_lock_on_disconnect: policy.auto_lock_on_disconnect,
+                        require_2fa: policy.require_2fa,
+                        access_code_mode: policy.access_code_mode.clone(),
+                        temp_code_rotation: policy.temp_code_rotation.clone(),
+                        peer_relay_assist: policy.peer_relay_assist,
+                        max_peer_relay_mbps: policy.max_peer_relay_mbps,
+                        enable_ipv6: policy.enable_ipv6,
+                        enable_upnp: policy.enable_upnp,
+                    },
+                }
+            }),
         }
     }
 
@@ -991,7 +1181,14 @@ impl HostRuntimeState {
         next
     }
 
-    fn handle_ipc(&self, req: DaemonIpcRequest) -> DaemonIpcResponse {
+    /// Carries out a local request. `admin` tells whether the caller may change protected
+    /// settings.
+    pub(crate) fn handle_ipc(&self, req: DaemonIpcRequest, admin: bool) -> DaemonIpcResponse {
+        if !admin && self.changes_protected_settings(&req) {
+            return DaemonIpcResponse::Error {
+                message: IPC_ELEVATION_REQUIRED.to_owned(),
+            };
+        }
         match req {
             DaemonIpcRequest::GetStatus => DaemonIpcResponse::Status {
                 snapshot: self.snapshot(),
@@ -1000,85 +1197,35 @@ impl HostRuntimeState {
                 let next = self.rotate_access_code_now("ipc_manual");
                 DaemonIpcResponse::AccessCode { code: next }
             }
-            DaemonIpcRequest::UpdatePolicy {
-                allow_incoming_control,
-                allow_same_account_direct,
-                allow_remote_input,
-                allow_clipboard_sync,
-                allow_file_transfer,
-                auto_lock_on_disconnect,
-                require_2fa,
-                peer_relay_assist,
-                max_peer_relay_mbps,
-                require_manual_consent,
-                access_code_mode,
-                temp_code_rotation,
-                enable_ipv6,
-                enable_upnp,
-            } => {
-                let mut kick_all = false;
-                {
-                    let mut p = self.policy.write();
-                    if let Some(v) = allow_incoming_control {
-                        p.allow_incoming_control = v;
-                        if !v {
-                            kick_all = true;
-                        }
+            DaemonIpcRequest::UpdatePolicy { .. } => {
+                let kick_all = {
+                    let mut policy = self.policy.write();
+                    let before = policy.clone();
+                    policy.apply(&req);
+                    if *policy != before {
+                        policy.save(&self.data_dir);
+                        tracing::info!(device_id = %self.device_id, "Updated host security policy via local IPC");
                     }
-                    if let Some(v) = allow_same_account_direct {
-                        p.allow_same_account_direct = v;
-                    }
-                    if let Some(v) = allow_remote_input {
-                        p.allow_remote_input = v;
-                    }
-                    if let Some(v) = allow_clipboard_sync {
-                        p.allow_clipboard_sync = v;
-                    }
-                    if let Some(v) = allow_file_transfer {
-                        p.allow_file_transfer = v;
-                    }
-                    if let Some(v) = auto_lock_on_disconnect {
-                        p.auto_lock_on_disconnect = v;
-                    }
-                    if let Some(v) = require_2fa {
-                        p.require_2fa = v;
-                    }
-                    if let Some(v) = require_manual_consent {
-                        p.require_manual_consent = v;
-                    }
-                    if let Some(v) = peer_relay_assist {
-                        p.peer_relay_assist = v;
-                    }
-                    if let Some(v) = max_peer_relay_mbps {
-                        p.max_peer_relay_mbps = v.clamp(1, 1000);
-                    }
-                    if let Some(v) = access_code_mode
-                        && matches!(v.as_str(), "temp_only" | "temp_and_fixed" | "fixed_only")
-                    {
-                        p.access_code_mode = v;
-                    }
-                    if let Some(v) = temp_code_rotation
-                        && matches!(v.as_str(), "after_session" | "hourly" | "daily" | "manual")
-                    {
-                        p.temp_code_rotation = v;
-                    }
-                    if let Some(v) = enable_ipv6 {
-                        p.enable_ipv6 = v;
-                    }
-                    if let Some(v) = enable_upnp {
-                        p.enable_upnp = v;
-                    }
-                    p.save(&self.data_dir);
-                }
+                    before.allow_incoming_control && !policy.allow_incoming_control
+                };
                 if kick_all {
                     let next_gen = self.disconnect_tx.borrow().wrapping_add(1);
                     let _ = self.disconnect_tx.send(next_gen);
                 }
-                tracing::info!(device_id = %self.device_id, "Updated host security policy via local IPC");
                 DaemonIpcResponse::PolicyUpdated {
                     snapshot: self.snapshot(),
                 }
             }
+            DaemonIpcRequest::SetHostAccount { account } => self
+                .set_host_account(&account)
+                .unwrap_or_else(|message| DaemonIpcResponse::Error { message }),
+            DaemonIpcRequest::ImportHostState { state } => self
+                .import_host_state(&state)
+                .unwrap_or_else(|message| DaemonIpcResponse::Error { message }),
+            // Answered by the pipe server, which knows the calling process.
+            DaemonIpcRequest::GrantAdmin { .. } => DaemonIpcResponse::Error {
+                message: "not a service host".to_owned(),
+            },
             DaemonIpcRequest::RespondConsent {
                 request_id,
                 accepted,
@@ -1254,7 +1401,7 @@ where
         let resp = match serde_json::from_str::<DaemonIpcEnvelope>(line.trim()) {
             Ok(env) => {
                 if verify_ipc_token(&env.auth_token, &runtime.ipc_token) {
-                    runtime.handle_ipc(env.request)
+                    runtime.handle_ipc(env.request, true)
                 } else {
                     DaemonIpcResponse::Error {
                         message: "unauthorized local IPC token".to_owned(),
@@ -2274,7 +2421,11 @@ pub async fn run_host_daemon_with_reload(
             (generated, format!("file:{code_file}"))
         }
     };
-    let ipc_token = load_or_generate_ipc_token()?;
+    // The agent's pipe identifies its callers itself.
+    let ipc_token = match cfg.agent {
+        Some(_) => String::new(),
+        None => load_or_generate_ipc_token()?,
+    };
     // LAN first: discovery and LAN-direct connections work before (and without) the server.
     let (lan_discovery, mut lan_rx, lan_tasks) = start_lan_services(&sk, &device_id).await;
     let initial_policy = HostRuntimePolicy::load_or_default(&cfg.data_dir, cfg);
@@ -2309,14 +2460,30 @@ pub async fn run_host_daemon_with_reload(
         consent_responder: RwLock::new(None),
         pty_manager: PersistentPtyManager::new(),
         disconnect_tx,
+        agent: cfg.agent.clone(),
         presence_bump: Arc::new(tokio::sync::Notify::new()),
         lan: lan_discovery,
     });
     // Start local daemon IPC immediately so GUI controls work even before network comes online.
     let mut bg_tasks = AbortTasksOnDrop(lan_tasks);
-    bg_tasks
-        .0
-        .push(spawn_daemon_ipc_server(Arc::clone(&runtime)));
+    if let Some(hooks) = &cfg.agent {
+        #[cfg(windows)]
+        bg_tasks.0.push(tokio::spawn(crate::win_service::serve_pipe(
+            hooks.pipe.clone(),
+            Arc::clone(&runtime),
+        )));
+        let mut shutdown = hooks.shutdown.clone();
+        let runtime = Arc::clone(&runtime);
+        bg_tasks.0.push(tokio::spawn(async move {
+            if shutdown.wait_for(|stop| *stop).await.is_ok() {
+                let _ = runtime.disconnect_tx.send(HOST_RESTARTING);
+            }
+        }));
+    } else {
+        bg_tasks
+            .0
+            .push(spawn_daemon_ipc_server(Arc::clone(&runtime)));
+    }
     {
         let rt_rot = Arc::clone(&runtime);
         bg_tasks.0.push(tokio::spawn(async move {
@@ -2362,14 +2529,10 @@ pub async fn run_host_daemon_with_reload(
     });
     let mut console_credential: Option<Arc<ConsoleCredential>> = None;
     let privacy = PrivacyManager::with_system_adapter();
-    let recv_dir = cfg.data_dir.join("received-files");
-    {
-        // Files pasted into this host's sessions are staged here; drop day-old batches.
-        let recv_dir = recv_dir.clone();
-        tokio::task::spawn_blocking(move || {
-            omnidesk_fs::prune_paste_staging(&recv_dir, Duration::from_secs(24 * 3600))
-        });
-    }
+    let recv_dir = {
+        let data_dir = cfg.data_dir.clone();
+        move || receive_dir(&data_dir)
+    };
 
     let mut failed_auth: HashMap<String, (u32, Instant)> = HashMap::new();
     let mut carried_listen: Option<tokio::task::JoinHandle<Result<IncomingSession, String>>> = None;
@@ -2703,6 +2866,17 @@ pub async fn run_host_daemon_with_reload(
                 };
                 let mut sas_ctrl_down = false;
                 let mut sas_alt_down = false;
+                {
+                    // Files pasted into this host's sessions are staged here; drop day-old
+                    // batches.
+                    let recv_dir = recv_dir.clone();
+                    tokio::task::spawn_blocking(move || {
+                        omnidesk_fs::prune_paste_staging(
+                            &recv_dir(),
+                            Duration::from_secs(24 * 3600),
+                        )
+                    });
+                }
                 let mut last_host_clipboard: Option<String> = get_system_clipboard_text().ok();
                 let mut last_clipboard_poll = Instant::now();
 
@@ -2837,11 +3011,19 @@ pub async fn run_host_daemon_with_reload(
                 loop {
                     let msg_res = tokio::select! {
                         _ = disconnect_rx.changed() => {
-                            tracing::info!(session_id = %session.session_id, "Session terminated via local GUI/IPC");
+                            let restarting = *disconnect_rx.borrow() == HOST_RESTARTING;
+                            tracing::info!(session_id = %session.session_id, restarting, "Session terminated by this host");
                             // Tell the controller this side ended it: `SessionClose`, then (QUIC)
                             // close the connection with that reason at once instead of after the
                             // teardown below, so the controller never waits on a silent session.
-                            if session.is_quic() {
+                            if let (true, Some(quic)) = (restarting, session.quic_peer()) {
+                                // No `SessionClose`: that means the user ended the session.
+                                quic.close_with_reason(
+                                    1,
+                                    omnidesk_net::CLOSE_REASON_HOST_RESTARTING.as_bytes(),
+                                );
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            } else if session.is_quic() {
                                 session
                                     .send_final_and_close(
                                         &SessionMessage::SessionClose,
@@ -3506,7 +3688,7 @@ pub async fn run_host_daemon_with_reload(
                             }
                             // Only files in this host's paste staging folder: the controller
                             // uploaded them there just before.
-                            let staging = paste_staging_dir(&recv_dir);
+                            let staging = paste_staging_dir(&recv_dir());
                             let files: Vec<PathBuf> = relative_paths
                                 .iter()
                                 .filter_map(|rel| sanitize_relative_path(rel).ok())
@@ -3619,6 +3801,7 @@ pub async fn run_host_daemon_with_reload(
                                 file_blake3_hex,
                                 compressed,
                             };
+                            let recv_dir = recv_dir();
                             match ResumableReceiver::open(&recv_dir, manifest) {
                                 Ok(rx) => {
                                     active_receivers.insert(transfer_id.clone(), rx);
@@ -4211,7 +4394,7 @@ fn paste_shortcut_keys() -> [(u32, bool); 4] {
 fn spawn_quic_bulk_file_acceptor(
     quic_peer: QuicPeerSession,
     runtime: Arc<HostRuntimeState>,
-    recv_dir: PathBuf,
+    recv_dir: impl Fn() -> PathBuf + Clone + Send + 'static,
     session_id_str: String,
     peer_device_id: String,
     download_cap_kbps: u64,
@@ -4219,7 +4402,7 @@ fn spawn_quic_bulk_file_acceptor(
     tokio::spawn(async move {
         while let Ok((mut send, mut recv)) = quic_peer.accept_bulk_stream().await {
             let rt = Arc::clone(&runtime);
-            let dir = recv_dir.clone();
+            let recv_dir = recv_dir.clone();
             let sid = session_id_str.clone();
             let peer = peer_device_id.clone();
             tokio::spawn(async move {
@@ -4265,6 +4448,7 @@ fn spawn_quic_bulk_file_acceptor(
                                 file_blake3_hex,
                                 compressed,
                             };
+                            let dir = recv_dir();
                             match ResumableReceiver::open(&dir, manifest) {
                                 Ok(rx) => {
                                     active_rx = Some((transfer_id.clone(), rx));
@@ -4654,6 +4838,7 @@ mod file_transfer_tests {
             consent_responder: RwLock::new(None),
             pty_manager: PersistentPtyManager::new(),
             disconnect_tx,
+            agent: None,
             presence_bump: Arc::new(tokio::sync::Notify::new()),
             lan: None,
         })
@@ -4675,7 +4860,10 @@ mod file_transfer_tests {
         let acceptor = spawn_quic_bulk_file_acceptor(
             host_conn.unwrap(),
             Arc::clone(runtime),
-            recv_dir.to_path_buf(),
+            {
+                let dir = recv_dir.to_path_buf();
+                move || dir.clone()
+            },
             "session-test".into(),
             "controller-test".into(),
             120_000,
@@ -4861,6 +5049,91 @@ mod file_transfer_tests {
         acceptor.abort();
     }
 
+    /// Without administrator rights a caller can use the host, but not change who gets in.
+    #[test]
+    fn protected_settings_need_administrator_rights() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = test_runtime(dir.path());
+        let policy = |allow_control| {
+            serde_json::from_value::<DaemonIpcRequest>(serde_json::json!({
+                "op": "update_policy",
+                "allow_incoming_control": allow_control,
+                "allow_same_account_direct": true,
+            }))
+            .unwrap()
+        };
+        let refused = |resp: DaemonIpcResponse| matches!(resp, DaemonIpcResponse::Error { message } if message == IPC_ELEVATION_REQUIRED);
+        // The app sends all settings on every save; only a real change needs the rights.
+        assert!(!refused(runtime.handle_ipc(policy(true), false)));
+        assert!(refused(runtime.handle_ipc(policy(false), false)));
+        assert!(runtime.policy.read().allow_incoming_control);
+        assert!(!refused(runtime.handle_ipc(policy(false), true)));
+        assert!(!runtime.policy.read().allow_incoming_control);
+
+        let account = HostAccount::default();
+        assert!(refused(runtime.handle_ipc(
+            DaemonIpcRequest::SetHostAccount { account },
+            false
+        )));
+        assert!(!refused(
+            runtime.handle_ipc(DaemonIpcRequest::RotateAccessCode, false)
+        ));
+    }
+
+    /// Moving into the service keeps the device ID, passwords and account.
+    #[tokio::test]
+    async fn a_service_host_takes_over_the_app_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let (reload, mut reloaded) = watch::channel(0);
+        let mut runtime = test_runtime(dir.path());
+        Arc::get_mut(&mut runtime).unwrap().agent = Some(AgentHooks {
+            pipe: String::new(),
+            account: Arc::default(),
+            reload,
+            shutdown: watch::channel(false).1,
+        });
+        let (key, _) = omnidesk_crypto::generate_identity_keypair();
+        let account = HostAccount {
+            console_url: "https://console.example".to_owned(),
+            account: Some("someone".to_owned()),
+            group_hash_hex: Some("ab".repeat(32)),
+        };
+        let state = Box::new(HostStateBundle {
+            identity_seed_hex: hex::encode(key.to_bytes()),
+            access_code: Some("135790".to_owned()),
+            fixed_password: None,
+            totp_secret_b32: None,
+            policy_json: None,
+            account: account.clone(),
+        });
+        let resp = runtime.handle_ipc(DaemonIpcRequest::ImportHostState { state }, true);
+        let (loaded, _, id) = load_or_generate_device_identity(dir.path()).unwrap();
+        let DaemonIpcResponse::HostAccountSet {
+            device_id,
+            device_proof,
+            ..
+        } = resp
+        else {
+            panic!("unexpected answer {resp:?}");
+        };
+        assert_eq!(device_id, id);
+        assert!(!device_proof.is_empty());
+        let service = runtime.snapshot().service.unwrap();
+        assert!(service.set_up);
+        assert_eq!(service.account.as_deref(), Some("someone"));
+        tokio::time::timeout(Duration::from_secs(5), reloaded.changed())
+            .await
+            .expect("the host restarts with the new state")
+            .unwrap();
+        assert_eq!(loaded.to_bytes(), key.to_bytes());
+        let code = load_or_generate_access_code(dir.path()).unwrap();
+        assert_eq!(code, "135790");
+        let raw = read_secret(&dir.path().join(HOST_ACCOUNT_FILE))
+            .unwrap()
+            .unwrap();
+        assert!(serde_json::from_slice::<HostAccount>(&raw).unwrap() == account);
+    }
+
     /// The host's user replies through IPC: the message goes to that session's outbound queue,
     /// is kept for the connection card, and an unknown session is refused.
     #[test]
@@ -4870,10 +5143,13 @@ mod file_transfer_tests {
         let (tx, mut rx) = mpsc::channel::<SessionMessage>(4);
         runtime.session_outbox.write().insert("s1".into(), tx);
 
-        let resp = runtime.handle_ipc(DaemonIpcRequest::SendChat {
-            session_id: "s1".into(),
-            text: "  hello there  ".into(),
-        });
+        let resp = runtime.handle_ipc(
+            DaemonIpcRequest::SendChat {
+                session_id: "s1".into(),
+                text: "  hello there  ".into(),
+            },
+            true,
+        );
         assert!(matches!(resp, DaemonIpcResponse::ChatSent));
         match rx.try_recv() {
             Ok(SessionMessage::ChatMessage { sender, text, .. }) => {
@@ -4887,15 +5163,21 @@ mod file_transfer_tests {
         assert!(!chats[0].incoming);
         assert_eq!(chats[0].session_id, "s1");
 
-        let missing = runtime.handle_ipc(DaemonIpcRequest::SendChat {
-            session_id: "gone".into(),
-            text: "hi".into(),
-        });
+        let missing = runtime.handle_ipc(
+            DaemonIpcRequest::SendChat {
+                session_id: "gone".into(),
+                text: "hi".into(),
+            },
+            true,
+        );
         assert!(matches!(missing, DaemonIpcResponse::Error { .. }));
-        let empty = runtime.handle_ipc(DaemonIpcRequest::SendChat {
-            session_id: "s1".into(),
-            text: "   ".into(),
-        });
+        let empty = runtime.handle_ipc(
+            DaemonIpcRequest::SendChat {
+                session_id: "s1".into(),
+                text: "   ".into(),
+            },
+            true,
+        );
         assert!(matches!(empty, DaemonIpcResponse::Error { .. }));
         assert_eq!(runtime.snapshot().chats.len(), 1);
     }
@@ -4925,6 +5207,7 @@ mod lan_smoke {
             allow_same_account_direct: true,
             auto_lock_on_disconnect: false,
             data_dir: dir.path().to_path_buf(),
+            agent: None,
         };
         let (_, _, host_id) = load_or_generate_device_identity(&cfg.data_dir).unwrap();
         let (_tx, rx) = watch::channel(0u64);

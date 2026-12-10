@@ -27,7 +27,6 @@ export interface NetworkSettings {
 export interface SecuritySettings {
   allowIncomingControl: boolean;
   allowSameAccountDirect: boolean;
-  unattendedEnabled: boolean;
   autoLockOnDisconnect: boolean;
   privacyModePreferred: boolean;
   require2fa: boolean;

@@ -33,6 +33,7 @@ cargo test --release -p omnidesk-core --lib m1_1080p60_udp_session_roundtrip -- 
 - **UDP punch and blind relay.** LAN, IPv6, UPnP/PCP, RFC 5780 cone punch, linear port prediction, and a birthday-paradox spray for random symmetric NAT. `PeerRelay` splices datagrams by a blinded `session_tag`. The relay sees ciphertext: X25519 + ChaCha20-Poly1305, with the host identity pinned by Ed25519.
 - **Privacy desktop.** Screen blackout and local input lock on Windows, macOS, and Linux, with a disconnect watchdog and a local emergency exit.
 - **Capture, codecs, and `VideoQoS`.** DXGI (GDI fallback) on Windows, CoreGraphics on macOS, and X11 on Linux. Wayland capture needs `grim`, so it works on wlroots compositors but not on GNOME or KDE. H.264, H.265, AV1, and VP9, plus 4:4:4 text chroma. Windows uses a Media Foundation hardware encoder unless `OMNIDESK_WIN_MFT_HW=0`. Queuing delay drives frame rate and bitrate.
+- **Unattended access on Windows.** Settings → Security installs a system service that keeps the host running before anyone logs in and shows the lock screen and UAC prompts. Files and shells still run as the logged-in user, and changing who may connect needs administrator rights. macOS and Linux do not have this yet.
 - **RDP, SSH, and file transfer.** Direct or P2P-tunneled `ironrdp` and `russh` sessions, a host PTY, and chunked file transfer that yields when the desktop is busy (`ScavengerPacer`) and can move bulk bytes on a separate UDP plane.
 - **omni-ui shell.** Twelve built-in themes, Windows 11 Mica, macOS vibrancy, and catalogs for zh-CN, zh-TW, en-US, and ja-JP.
 
@@ -56,7 +57,7 @@ omnidesk/
 │  ├─ omnidesk-ssh/     # SSH/SFTP and host PTY
 │  ├─ omnidesk-rdp/     # RDP bridge and port forwards
 │  ├─ omnidesk-core/    # Session orchestration, address book, LAN, WoL
-│  ├─ omnidesk-service/ # Privileged helper (systemd / Session 0 / LaunchDaemon)
+│  ├─ omnidesk-service/ # Host runtime, Windows system service and session agent
 │  └─ omnidesk-ffi/     # C ABI sketches for a future mobile shell
 ├─ themes/builtin/      # 12 themes synced from omni-ui
 ├─ locales/             # zh-CN, en-US, zh-TW, ja-JP

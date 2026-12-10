@@ -707,8 +707,6 @@
     },
     "security": {
       "access": "访问本机",
-      "unattended": "无人值守访问",
-      "unattendedDesc": "无需本机有人确认即可接受连接。",
       "require2fa": "要求两步验证",
       "require2faDesc": "无人值守会话开始前需输入身份验证器中的验证码。",
       "autoLock": "会话结束时锁定",
@@ -724,6 +722,32 @@
       "allowFilesDesc": "在会话中发送和接收文件。",
       "audit": "活动记录",
       "auditEmpty": "暂无活动记录"
+    },
+    "service": {
+      "title": "无人值守访问",
+      "enable": "作为系统服务运行",
+      "enableDesc": "未登录、锁屏和弹出管理员确认时也能远程控制本机，不需要打开 OmniDesk。开启时需要管理员权限。",
+      "onDesc": "本机随时可以被远程控制，包括登录界面、锁屏和管理员确认窗口。更改访问设置需要管理员权限。",
+      "stopped": "服务没有运行",
+      "start": "启动",
+      "outdated": "服务的版本与应用不同",
+      "update": "更新",
+      "account": "绑定的账号",
+      "accountNone": "未绑定。只能用验证码或固定密码连接本机。",
+      "accountBound": "已绑定 {{name}}，该账号的其他设备可以直接连接。即使退出登录，绑定也会保留。",
+      "bind": "绑定当前账号",
+      "unbind": "解除绑定",
+      "signInFirst": "登录账号后可以绑定。",
+      "working": "正在处理，请在弹出的窗口中确认…",
+      "enabled": "无人值守访问已开启",
+      "disabled": "无人值守访问已关闭。固定密码已清除，需要时请重新设置。",
+      "noPassword": "还没有固定密码。没有人在本机时看不到临时验证码，请在首页设置固定密码。",
+      "errors": {
+        "cancelled": "没有获得管理员授权，设置未更改",
+        "failed": "操作没有完成，详情见 C:\\ProgramData\\OmniDesk\\logs 中的日志",
+        "notSignedIn": "请先登录账号",
+        "registerFailed": "服务已绑定，但没能把本机加入账号的设备列表：{{reason}}"
+      }
     },
     "about": {
       "tagline": "快速、安全、人人可用的远程桌面。",

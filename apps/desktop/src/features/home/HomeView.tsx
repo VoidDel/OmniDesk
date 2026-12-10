@@ -11,6 +11,7 @@ import { Icon } from '../../components/Icon';
 import { EmptyState, Field, Panel, Pill } from '../../components/layout';
 import { ContextMenu, Modal, PasswordInput, Select, type MenuItem } from '../../components/ui';
 import { api, type VaultEntry, type VaultProtocol } from '../../lib/api';
+import { hostErrorText } from '../../lib/hostError';
 import { useApp, type RecentConnectionRecord } from '../../store/app';
 import { DEFAULT_PORT, PROTOCOL_ICON } from '../devices/protocol';
 
@@ -203,7 +204,7 @@ export function HomeView() {
       setFixedConfirm('');
       notify(t('home.local.fixed.saved'), 'success');
     } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), 'error');
+      notify(hostErrorText(err), 'error');
     } finally {
       setFixedSaving(false);
     }

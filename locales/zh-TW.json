@@ -707,8 +707,6 @@
     },
     "security": {
       "access": "存取本機",
-      "unattended": "無人值守存取",
-      "unattendedDesc": "無需本機有人確認即可接受連線。",
       "require2fa": "需要兩步驟驗證",
       "require2faDesc": "無人值守工作階段開始前需輸入驗證器中的驗證碼。",
       "autoLock": "工作階段結束時鎖定",
@@ -724,6 +722,32 @@
       "allowFilesDesc": "在工作階段中傳送與接收檔案。",
       "audit": "活動記錄",
       "auditEmpty": "尚無活動記錄"
+    },
+    "service": {
+      "title": "無人值守存取",
+      "enable": "作為系統服務執行",
+      "enableDesc": "未登入、鎖定畫面和出現管理員確認時也能遠端控制本機，不需要開啟 OmniDesk。開啟時需要管理員權限。",
+      "onDesc": "本機隨時可以被遠端控制，包括登入畫面、鎖定畫面和管理員確認視窗。變更存取設定需要管理員權限。",
+      "stopped": "服務沒有執行",
+      "start": "啟動",
+      "outdated": "服務的版本與應用程式不同",
+      "update": "更新",
+      "account": "綁定的帳號",
+      "accountNone": "未綁定。只能用驗證碼或固定密碼連線到本機。",
+      "accountBound": "已綁定 {{name}}，該帳號的其他裝置可以直接連線。即使登出，綁定也會保留。",
+      "bind": "綁定目前帳號",
+      "unbind": "解除綁定",
+      "signInFirst": "登入帳號後可以綁定。",
+      "working": "正在處理，請在彈出的視窗中確認…",
+      "enabled": "無人值守存取已開啟",
+      "disabled": "無人值守存取已關閉。固定密碼已清除，需要時請重新設定。",
+      "noPassword": "還沒有固定密碼。沒有人在本機時看不到臨時驗證碼，請在首頁設定固定密碼。",
+      "errors": {
+        "cancelled": "沒有取得管理員授權，設定未變更",
+        "failed": "操作沒有完成，詳情見 C:\\ProgramData\\OmniDesk\\logs 中的記錄",
+        "notSignedIn": "請先登入帳號",
+        "registerFailed": "服務已綁定，但無法把本機加入帳號的裝置清單：{{reason}}"
+      }
     },
     "about": {
       "tagline": "快速、安全、人人可用的遠端桌面。",

@@ -88,6 +88,8 @@ pub enum FsError {
     Decompress(String),
     #[error("manifest serialization error: {0}")]
     Manifest(String),
+    #[error("{0}")]
+    NoAccess(String),
 }
 
 const PRECOMPRESSED_EXTENSIONS: &[&str] = &[
@@ -127,6 +129,9 @@ pub fn paste_staging_dir(default_root: &Path) -> PathBuf {
 /// Deletes paste staging batches older than `max_age`: once pasted, the host keeps its own copy,
 /// and the clipboard rarely holds files that long. Returns how many batches were removed.
 pub fn prune_paste_staging(default_root: &Path, max_age: Duration) -> usize {
+    let Ok(_scope) = crate::access_scope() else {
+        return 0;
+    };
     let Ok(entries) = fs::read_dir(paste_staging_dir(default_root)) else {
         return 0;
     };
@@ -366,6 +371,7 @@ impl StreamingFileSender {
         let compress = should_compress_extension(&clean_str);
         let step = chunk_size.max(1024);
 
+        let _scope = crate::access_scope()?;
         let file = File::open(path)?;
         let meta = file.metadata()?;
         let total_bytes = meta.len();
@@ -464,6 +470,7 @@ impl ResumableReceiver {
     /// Opens (or resumes) the `.omnipart` for `manifest`. The file lands under `dest_root`, or
     /// under the folder a targeted path names (see [`encode_targeted_path`]).
     pub fn open(dest_root: &Path, manifest: FileTransferManifest) -> Result<Self, FsError> {
+        let _scope = crate::access_scope()?;
         let final_path = resolve_incoming_path(dest_root, &manifest.relative_path)?;
         if let Some(parent) = final_path.parent() {
             fs::create_dir_all(parent)?;
@@ -539,6 +546,7 @@ impl ResumableReceiver {
         }
         let sidecar_bytes =
             serde_json::to_vec(&self.sidecar).map_err(|e| FsError::Manifest(e.to_string()))?;
+        let _scope = crate::access_scope()?;
         fs::write(&self.digest_path, sidecar_bytes)?;
         self.sidecar_dirty = false;
         self.chunks_since_checkpoint = 0;
@@ -584,6 +592,7 @@ impl ResumableReceiver {
             f.flush()?;
         }
         self.sidecar_dirty = false;
+        let _scope = crate::access_scope()?;
         // Streamed: the old `fs::read` held the whole file in RAM (multi-GB downloads ran out).
         let actual_hex = blake3_file_hex(&self.part_path)?;
         if actual_hex != self.manifest.file_blake3_hex {

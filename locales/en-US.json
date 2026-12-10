@@ -707,8 +707,6 @@
     },
     "security": {
       "access": "Access to this device",
-      "unattended": "Unattended access",
-      "unattendedDesc": "Allow connections without someone at this computer accepting them.",
       "require2fa": "Require two-step verification",
       "require2faDesc": "Ask for an authenticator code before an unattended session starts.",
       "autoLock": "Lock when a session ends",
@@ -724,6 +722,32 @@
       "allowFilesDesc": "Send and receive files during a session.",
       "audit": "Activity log",
       "auditEmpty": "No activity yet"
+    },
+    "service": {
+      "title": "Unattended access",
+      "enable": "Run as a system service",
+      "enableDesc": "Control this computer even before anyone logs in, while it is locked and at administrator prompts, without OmniDesk being open. Turning it on needs administrator rights.",
+      "onDesc": "This computer can be controlled at any time, including its login screen, lock screen and administrator prompts. Changing who may connect needs administrator rights.",
+      "stopped": "The service is not running",
+      "start": "Start",
+      "outdated": "The service is of a different version than the app",
+      "update": "Update",
+      "account": "Bound account",
+      "accountNone": "Not bound. This computer can only be reached with a code or the fixed code.",
+      "accountBound": "Bound to {{name}}. Other devices of that account can connect directly. The binding stays when you sign out.",
+      "bind": "Bind to my account",
+      "unbind": "Unbind",
+      "signInFirst": "Sign in to bind the service to your account.",
+      "working": "Working… confirm the prompt if one appears.",
+      "enabled": "Unattended access is on",
+      "disabled": "Unattended access is off. The fixed code was cleared; set it again if you need it.",
+      "noPassword": "There is no fixed code yet. Nobody can read the one-time code while the computer is unattended, so set a fixed code on the home page.",
+      "errors": {
+        "cancelled": "Administrator rights were not given. Nothing was changed.",
+        "failed": "This did not complete. See the logs in C:\\ProgramData\\OmniDesk\\logs.",
+        "notSignedIn": "Sign in first",
+        "registerFailed": "The service is bound, but this computer could not be added to your devices: {{reason}}"
+      }
     },
     "about": {
       "tagline": "Fast, secure remote desktop for everyone.",

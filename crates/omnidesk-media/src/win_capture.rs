@@ -73,20 +73,24 @@ thread_local! {
     static THREAD_INPUT_DESKTOP: std::cell::Cell<Option<HDESK>> = const { std::cell::Cell::new(None) };
 }
 
-fn sync_thread_to_active_input_desktop() {
-    // Already on the interactive desktop. Switching again invalidates GDI
-    // handles on some RDP display drivers (BitBlt then returns ERROR_INVALID_HANDLE).
-    if thread_desktop_name().eq_ignore_ascii_case("Default") {
-        return;
-    }
+/// Moves this thread to the desktop the user sees (the normal one, the lock screen or the UAC
+/// prompt) and returns whether it moved. Only SYSTEM can open the secure desktop; for anyone
+/// else this keeps the current one.
+fn sync_thread_to_active_input_desktop() -> bool {
     unsafe {
         let Ok(hdesk) = OpenInputDesktop(
             DESKTOP_CONTROL_FLAGS(0),
             false,
             DESKTOP_ACCESS_FLAGS(0x01FF),
         ) else {
-            return;
+            return false;
         };
+        // Already there. Switching again invalidates GDI handles on some RDP display drivers
+        // (BitBlt then returns ERROR_INVALID_HANDLE).
+        if desktop_name(hdesk).eq_ignore_ascii_case(&thread_desktop_name()) {
+            let _ = CloseDesktop(hdesk);
+            return false;
+        }
         if SetThreadDesktop(hdesk).is_ok() {
             THREAD_INPUT_DESKTOP.with(|slot| {
                 if let Some(prev) = slot.replace(Some(hdesk))
@@ -95,8 +99,10 @@ fn sync_thread_to_active_input_desktop() {
                     let _ = CloseDesktop(prev);
                 }
             });
+            true
         } else {
             let _ = CloseDesktop(hdesk);
+            false
         }
     }
 }
@@ -1141,9 +1147,12 @@ impl DxgiDuplicator {
 
 fn thread_desktop_name() -> String {
     unsafe {
-        let Ok(desk) = GetThreadDesktop(GetCurrentThreadId()) else {
-            return "none".to_owned();
-        };
+        GetThreadDesktop(GetCurrentThreadId()).map_or_else(|_| "none".to_owned(), desktop_name)
+    }
+}
+
+fn desktop_name(desk: HDESK) -> String {
+    unsafe {
         let mut buf = [0u16; 64];
         if GetUserObjectInformationW(
             HANDLE(desk.0),
@@ -1392,6 +1401,7 @@ pub struct WindowsFrameSource {
     rgba_buf: Vec<u8>,
     last_gdi_hash: u64,
     has_frame: bool,
+    last_desktop_check: Option<std::time::Instant>,
     original_mode: Option<(Vec<u16>, DEVMODEW)>,
     last_hcursor: isize,
     cached_cursor_shape: Option<CapturedCursorShape>,
@@ -1542,6 +1552,7 @@ impl WindowsFrameSource {
             duplicator,
             dxgi_note,
             dxgi_retry_countdown: 0,
+            last_desktop_check: None,
             d3d11_zero_copy_disabled: false,
             bgrx_valid: false,
             bgrx_buf: vec![0u8; (w * h * 4) as usize],
@@ -1568,7 +1579,34 @@ impl WindowsFrameSource {
     }
 
     /// Captures into `self.bgrx_buf`, returning `(width, height, changed)`.
+    /// Follows a switch to the lock screen or a UAC prompt and back. Duplication reports that
+    /// by itself, but the GDI path would keep copying the hidden desktop.
+    fn follow_input_desktop(&mut self) {
+        let now = std::time::Instant::now();
+        if self
+            .last_desktop_check
+            .is_some_and(|at| now.duration_since(at) < std::time::Duration::from_millis(250))
+        {
+            return;
+        }
+        self.last_desktop_check = Some(now);
+        if !sync_thread_to_active_input_desktop() {
+            return;
+        }
+        tracing::info!(desktop = %thread_desktop_name(), "Capture followed the input desktop");
+        let monitors = enumerate_monitor_records();
+        if !monitors.is_empty() {
+            self.monitors = monitors;
+        }
+        self.duplicator = None;
+        self.dxgi_retry_countdown = 0;
+        self.has_frame = false;
+        self.bgrx_valid = false;
+        self.last_gdi_hash = 0;
+    }
+
     fn capture_bgrx_frame(&mut self, display_id: u32) -> Result<(u32, u32, bool), String> {
+        self.follow_input_desktop();
         if display_id != self.active_display && (display_id as usize) < self.monitors.len() {
             self.active_display = display_id;
             self.has_frame = false;
@@ -1769,6 +1807,7 @@ impl FrameSource for WindowsFrameSource {
         force_keyframe: bool,
         force_encode: bool,
     ) -> Result<(u32, u32, Option<EncodedVideoPacket>), CaptureEncodeError> {
+        self.follow_input_desktop();
         if display_id != self.active_display && (display_id as usize) < self.monitors.len() {
             self.active_display = display_id;
             self.has_frame = false;

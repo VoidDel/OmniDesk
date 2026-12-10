@@ -238,6 +238,9 @@ pub const QUIC_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 /// A peer not heard from for this long is treated as disconnected.
 /// QUIC close reason a host sends when its user ended the session (not a network failure).
 pub const CLOSE_REASON_HOST_DISCONNECTED: &str = "HOST_DISCONNECTED";
+/// The host process is being replaced (another Windows session became active, or the service is
+/// restarting). The host is reachable again shortly.
+pub const CLOSE_REASON_HOST_RESTARTING: &str = "HOST_RESTARTING";
 
 pub const QUIC_PEER_TIMEOUT: Duration = Duration::from_secs(10);
 
