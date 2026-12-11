@@ -71,7 +71,7 @@ omnidesk/
 
 ## Development
 
-- Rust **1.89+** (edition 2024, `rust-version` in the workspace)
+- Rust **1.94+** (edition 2024, `rust-version` in the workspace)
 - Node.js **22+** and pnpm **12** (the repo pins `pnpm@12.23.0`)
 - Windows: MSVC build tools and the WebView2 runtime
 - macOS: Xcode command-line tools

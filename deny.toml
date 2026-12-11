@@ -9,7 +9,12 @@ targets = [
 [advisories]
 version = 2
 unmaintained = "workspace"
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2023-0071", reason = "sspi and picky pin rsa 0.10.0-rc.18 exactly. RSA only signs with the user's own SSH key here; nothing is decrypted for a peer." },
+    { id = "RUSTSEC-2026-0620", reason = "Only nightly builds select the AVX-512 backend in curve25519-dalek 4; releases are built on stable." },
+    { id = "RUSTSEC-2025-0141", reason = "bincode is unmaintained but has no known flaw. It defines the wire format, so replacing it breaks older peers." },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained but has no known flaw." },
+]
 
 [licenses]
 version = 2

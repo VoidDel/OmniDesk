@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 portable-pty.workspace = true
 parking_lot.workspace = true
+rand.workspace = true
 russh.workspace = true
 russh-sftp.workspace = true
 serde.workspace = true

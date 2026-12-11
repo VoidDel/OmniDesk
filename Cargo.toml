@@ -19,7 +19,7 @@ members = [
 [workspace.package]
 version = "0.3.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.94"
 license = "MIT"
 authors = ["OmniDesk Contributors"]
 publish = false
@@ -111,10 +111,14 @@ mousiki = "0.2"
 cpal = "0.18"
 wgpu = "24"
 image = { version = "0.25", default-features = false, features = ["png"] }
-russh = "0.52"
+russh = { version = "0.65.1", default-features = false, features = ["ring", "flate2", "rsa"] }
 russh-sftp = "4.0"
-ironrdp = { version = "0.17", default-features = false, features = ["core", "pdu", "connector", "session", "graphics", "input", "displaycontrol", "cliprdr"] }
-ironrdp-tokio = { version = "0.10", features = ["reqwest-rustls-ring"] }
+ironrdp-connector = "0.12"
+ironrdp-graphics = "0.11"
+ironrdp-input = "0.9"
+ironrdp-pdu = "0.11"
+ironrdp-session = "0.13"
+ironrdp-tokio = { version = "0.12", features = ["reqwest-rustls-ring"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [profile.release]

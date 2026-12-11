@@ -1,20 +1,21 @@
 //! Pure-Rust async RDP client (`ironrdp` + `ironrdp-tokio`) with RGBA framebuffer & FastPath input.
 
-use ironrdp::connector::{
-    self, ClientConnector, ConnectorErrorKind, Credentials, DesktopSize, ServerName,
+use ironrdp_connector::{
+    ClientConnector, Config, ConnectionOutcome, ConnectorError, ConnectorErrorKind, Credentials,
+    DesktopSize, ServerName,
 };
-use ironrdp::graphics::image_processing::PixelFormat;
-use ironrdp::input::{
+use ironrdp_graphics::image_processing::PixelFormat;
+use ironrdp_input::{
     Database as InputDatabase, MouseButton as RdpMouseButton, MousePosition,
     Operation as InputOperation, Scancode as RdpScancode, WheelRotations,
 };
-use ironrdp::pdu::gcc::KeyboardType;
-use ironrdp::pdu::geometry::Rectangle as _;
-use ironrdp::pdu::nego::FailureCode;
-use ironrdp::pdu::rdp::capability_sets::MajorPlatformType;
-use ironrdp::pdu::rdp::client_info::{CompressionType, PerformanceFlags, TimezoneInfo};
-use ironrdp::session::image::DecodedImage;
-use ironrdp::session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
+use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
+use ironrdp_pdu::geometry::Rectangle as _;
+use ironrdp_pdu::nego::FailureCode;
+use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
+use ironrdp_pdu::rdp::client_info::{CompressionType, PerformanceFlags, TimezoneInfo};
+use ironrdp_session::image::DecodedImage;
+use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_tokio::reqwest::ReqwestNetworkClient;
 use ironrdp_tokio::{TokioFramed, connect_begin, connect_finalize, mark_as_upgraded};
 use serde::{Deserialize, Serialize};
@@ -109,11 +110,8 @@ pub enum RdpFrameOutcome {
     Terminated,
 }
 
-/// Builds a negotiated `ironrdp::connector::Config` for cross-platform desktop control.
-fn build_connector_config(
-    opts: &IronRdpConnectOptions,
-    security: RdpSecurity,
-) -> connector::Config {
+/// Builds a negotiated `ironrdp_connector::Config` for cross-platform desktop control.
+fn build_connector_config(opts: &IronRdpConnectOptions, security: RdpSecurity) -> Config {
     let platform = if cfg!(windows) {
         MajorPlatformType::WINDOWS
     } else if cfg!(target_os = "macos") {
@@ -122,7 +120,7 @@ fn build_connector_config(
         MajorPlatformType::UNIX
     };
 
-    connector::Config {
+    Config {
         credentials: Credentials::UsernamePassword {
             username: opts.username.clone(),
             password: opts.password.clone(),
@@ -130,7 +128,7 @@ fn build_connector_config(
         domain: opts.domain.clone().filter(|d| !d.trim().is_empty()),
         enable_tls: security == RdpSecurity::TlsOnly,
         enable_credssp: security == RdpSecurity::Nla,
-        keyboard_type: KeyboardType::IbmEnhanced,
+        keyboard_type: KeyboardType::IBM_ENHANCED,
         keyboard_subtype: 0,
         keyboard_layout: 0x0409,
         keyboard_functional_keys_count: 12,
@@ -140,6 +138,17 @@ fn build_connector_config(
             width: opts.width.clamp(640, 7680),
             height: opts.height.clamp(480, 4320),
         },
+        monitor_layout: None,
+        monitor_extended_layout: None,
+        desktop_physical_size: None,
+        desktop_orientation: None,
+        device_scale_factor: None,
+        relative_mouse_input: false,
+        enable_standard_rdp_security: false,
+        connection_type: ConnectionType::Lan,
+        remote_application_mode: false,
+        rail_support_level: RailSupportLevel::empty(),
+        support_dyn_vc_gfx_protocol: false,
         bitmap: None,
         client_build: 26100,
         client_name: "OmniDesk".to_owned(),
@@ -149,6 +158,7 @@ fn build_connector_config(
         request_data: None,
         autologon: true,
         enable_audio_playback: false,
+        enable_audio_capture: false,
         compression_type: Some(CompressionType::Rdp61),
         pointer_software_rendering: true,
         multitransport_flags: None,
@@ -354,7 +364,7 @@ fn check_certificate(
 
 /// Whether a refused NLA request means that the server has no NLA but may accept plain TLS:
 /// either it says so, or (xrdp) it answers with a protocol that was not offered.
-fn server_lacks_nla(err: &connector::ConnectorError) -> bool {
+fn server_lacks_nla(err: &ConnectorError) -> bool {
     match err.kind() {
         ConnectorErrorKind::Negotiation(failure) => {
             failure.code() == FailureCode::SSL_REQUIRED_BY_SERVER
@@ -427,6 +437,7 @@ impl IronRdpClientSession {
             None,
         )
         .await
+        .and_then(ConnectionOutcome::into_connected)
         .map_err(|e| RdpClientError::Connector(format!("connect_finalize failed: {e}")))?;
 
         let image = DecodedImage::new(
@@ -492,7 +503,12 @@ impl IronRdpClientSession {
 
             let outputs = self
                 .active_stage
-                .process(&mut self.image, action, &payload)
+                .process(
+                    &mut self.image,
+                    action,
+                    &payload,
+                    self.framed.last_read_at(),
+                )
                 .map_err(|e| RdpClientError::Session(e.to_string()))?;
 
             for out in outputs {

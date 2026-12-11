@@ -1,9 +1,13 @@
 //! Pure-Rust SSHv2 (`russh`) + SFTP (`russh-sftp`) session manager with TOFU/Strict host-key verification.
 
 use parking_lot::{Mutex, RwLock};
+use rand::RngCore;
 use russh::ChannelMsg;
 use russh::client;
-use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, decode_secret_key, ssh_key};
+use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
+use russh::keys::{
+    HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key, ssh_key,
+};
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::OpenFlags;
 use serde::{Deserialize, Serialize};
@@ -159,9 +163,13 @@ impl client::Handler for VerifiedClientHandler {
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &ssh_key::PublicKey,
+        server_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        let sha256_fp = server_public_key.fingerprint(HashAlg::Sha256).to_string();
+        // Host certificates are never offered in the key exchange, and no CA is configured.
+        let PublicKeyOrCertificate::PublicKey { key, .. } = server_key else {
+            return Ok(false);
+        };
+        let sha256_fp = key.fingerprint(HashAlg::Sha256).to_string();
         self.known_hosts
             .verify_or_pin(&self.host_label, &sha256_fp, self.policy)?;
         Ok(true)
@@ -182,11 +190,17 @@ struct ActiveSshSession {
     active: Arc<AtomicBool>,
 }
 
+fn random_ed25519_key() -> Result<PrivateKey, SshClientError> {
+    let mut seed = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut seed);
+    PrivateKey::new(KeypairData::Ed25519(Ed25519Keypair::from_seed(&seed)), "")
+        .map_err(|e| SshClientError::Protocol(e.to_string()))
+}
+
 /// Generates a fresh OpenSSH-formatted Ed25519 private key PEM string.
 pub fn generate_ed25519_private_key_pem() -> Result<String, SshClientError> {
-    let key = PrivateKey::random(&mut ssh_key::rand_core::OsRng, ssh_key::Algorithm::Ed25519)
-        .map_err(|e| SshClientError::Protocol(e.to_string()))?;
-    key.to_openssh(ssh_key::LineEnding::LF)
+    random_ed25519_key()?
+        .to_openssh(ssh_key::LineEnding::LF)
         .map(|z| z.to_string())
         .map_err(|e| SshClientError::Protocol(e.to_string()))
 }
@@ -571,7 +585,7 @@ impl SshSessionManager {
 mod tests {
     use super::*;
     use russh::server::{Auth, Msg, Server as _, Session as ServerSession};
-    use russh::{Channel, ChannelId, CryptoVec, Pty};
+    use russh::{Channel, ChannelId, Pty};
     use russh_sftp::protocol::{
         Data, File, FileAttributes, Handle, Name, OpenFlags as ServerOpenFlags, SftpHandle, Status,
         StatusCode, Version,
@@ -630,7 +644,7 @@ mod tests {
         async fn auth_publickey(
             &mut self,
             user: &str,
-            _public_key: &ssh_key::PublicKey,
+            _public_key: russh::server::VerifiedPublicKey<'_>,
         ) -> Result<Auth, Self::Error> {
             if user == "devops" {
                 Ok(Auth::Accept)
@@ -650,10 +664,12 @@ mod tests {
         async fn channel_open_session(
             &mut self,
             channel: Channel<Msg>,
+            reply: russh::server::ChannelOpenHandle,
             _session: &mut ServerSession,
-        ) -> Result<bool, Self::Error> {
+        ) -> Result<(), Self::Error> {
             self.channels.lock().await.insert(channel.id(), channel);
-            Ok(true)
+            reply.accept().await;
+            Ok(())
         }
 
         async fn pty_request(
@@ -678,7 +694,7 @@ mod tests {
         ) -> Result<(), Self::Error> {
             self.shell_channels.lock().insert(channel);
             session.channel_success(channel)?;
-            session.data(channel, CryptoVec::from_slice(b"omnidesk-ssh-ready$ "))?;
+            session.data(channel, &b"omnidesk-ssh-ready$ "[..])?;
             Ok(())
         }
 
@@ -692,7 +708,7 @@ mod tests {
             session: &mut ServerSession,
         ) -> Result<(), Self::Error> {
             let msg = format!("[resize:{col_width}x{row_height}]");
-            session.data(channel, CryptoVec::from_slice(msg.as_bytes()))?;
+            session.data(channel, msg)?;
             Ok(())
         }
 
@@ -705,7 +721,7 @@ mod tests {
             if self.shell_channels.lock().contains(&channel) {
                 let mut reply = b"echo:".to_vec();
                 reply.extend_from_slice(data);
-                session.data(channel, CryptoVec::from_slice(&reply))?;
+                session.data(channel, reply)?;
             }
             Ok(())
         }
@@ -897,9 +913,7 @@ mod tests {
     async fn spawn_test_ssh_server() -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
-        let host_key =
-            PrivateKey::random(&mut ssh_key::rand_core::OsRng, ssh_key::Algorithm::Ed25519)
-                .expect("host key");
+        let host_key = random_ed25519_key().expect("host key");
         let config = Arc::new(russh::server::Config {
             auth_rejection_time: Duration::from_millis(10),
             auth_rejection_time_initial: Some(Duration::from_millis(0)),

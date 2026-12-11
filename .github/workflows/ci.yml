@@ -60,7 +60,7 @@ jobs:
       - name: Supply-chain & permissive license check (cargo-deny)
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          command: check licenses bans sources
+          command: check advisories licenses bans sources
       - name: Translations check
         run: pnpm check:locales
       - name: TypeScript
