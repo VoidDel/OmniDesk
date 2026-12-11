@@ -4,7 +4,7 @@ use super::lan::lan_peer_addr;
 use super::session::{ActiveRemoteSession, LiveP2pGuiSession, p2p_link_info, spawn_p2p_keepalive};
 use super::video_order::VideoSeqTracker;
 use super::{Controller, SessionMonitorEntry, cleanup_session_resources, now_epoch_ms};
-use crate::bulk_link::BulkLink;
+use crate::bulk_link::{BulkLink, relay_screen_kbps};
 use crate::{AuditKind, EncryptedSessionPipeline};
 use omnidesk_input::KeyboardMode;
 use omnidesk_media::{
@@ -421,7 +421,8 @@ pub async fn open_remote_session(
     let is_relay = matches!(p2p.path, P2pTransportPath::BlindRelay { .. });
     // 60 fps is the "Balanced" preset the toolbar shows by default. Allowing up to 144 spread
     // the same bitrate over more than twice as many frames, so each moving frame was blurrier.
-    let qos = VideoQosController::new(init_w, init_h, 60).with_path_profile(is_lan, is_relay);
+    let mut qos = VideoQosController::new(init_w, init_h, 60).with_path_profile(is_lan, is_relay);
+    qos.set_path_cap_kbps(relay_screen_kbps(&p2p.path));
     let initial_bitrate_kbps = qos.current_bitrate_kbps();
     state
         .session_cmd_tx

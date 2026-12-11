@@ -3,6 +3,7 @@
 use super::session::{ActiveRemoteSession, bitrate_push_due, p2p_link_info};
 use super::video_order::{PendingOrderedFrame, RemoteCursorSnapshot, SeqOrderDecision};
 use super::{Controller, SessionHudSnapshot, now_epoch_ms, session_numeric_tag};
+use crate::bulk_link::relay_screen_kbps;
 use crate::{ChatMessage, SessionTelemetry};
 use omnidesk_media::{DecodedVideoOutput, TileDeltaDecoder};
 use omnidesk_net::P2pTransportPath;
@@ -779,6 +780,8 @@ async fn poll_session_frame_native_inner(
                         Some(lat) if !live.session.is_lan_path() => lat,
                         _ => live.net_rtt_ms,
                     };
+                    live.qos
+                        .set_path_cap_kbps(relay_screen_kbps(&live.session.path));
                     let qos_snap = live.qos.on_delay_sample(
                         delay_sample_ms,
                         dirty_tiles > 0,

@@ -3,7 +3,7 @@
 //! 30s RegisterPeer keepalive).
 
 use crate::host_access::{Feature, SessionAccess, SessionConsent};
-use omnidesk_core::bulk_link::{BulkLink, BulkPacer};
+use omnidesk_core::bulk_link::{BulkLink, BulkPacer, relay_screen_kbps};
 use omnidesk_core::{LanDiscovery, LanIdentity};
 use omnidesk_crypto::generate_one_time_code;
 use omnidesk_fs::{
@@ -2919,6 +2919,10 @@ pub async fn run_host_daemon_with_reload(
                         session.is_lan_path(),
                         matches!(session.path, P2pTransportPath::BlindRelay { .. }),
                     );
+                let initial_bitrate_kbps = relay_screen_kbps(&session.path)
+                    .map_or(initial_bitrate_kbps, |cap| {
+                        initial_bitrate_kbps.min(cap.max(300))
+                    });
                 let shared_capture_dims = Arc::new(RwLock::new((enc_w, enc_h)));
                 let av_clock = omnidesk_media::AvSyncClock::new();
                 let (video_out_tx, mut video_out_rx) = mpsc::unbounded_channel::<SessionMessage>();

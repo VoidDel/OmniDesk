@@ -51,6 +51,8 @@ pub struct VideoQosController {
     refreshed_since_idle: bool,
     degraded_since_refresh: bool,
     max_bitrate_kbps: u32,
+    /// What the path allows, whatever quality the user chose.
+    path_cap_kbps: Option<u32>,
     preset: VideoQualityPreset,
     path_profile: Option<(bool, bool)>,
     /// Queuing delays seen since the last adjustment.
@@ -74,6 +76,7 @@ impl VideoQosController {
             refreshed_since_idle: true,
             degraded_since_refresh: false,
             max_bitrate_kbps: 100_000,
+            path_cap_kbps: None,
             preset: VideoQualityPreset::Balanced,
             path_profile: None,
             window_delays_ms: Vec::with_capacity(32),
@@ -138,6 +141,18 @@ impl VideoQosController {
         self.preset = VideoQualityPreset::Custom;
     }
 
+    /// Limits the bitrate to what the path can carry; quality presets do not lift this. A relay
+    /// drops the excess without adding delay, so the delay samples would never show it.
+    pub fn set_path_cap_kbps(&mut self, cap: Option<u32>) {
+        self.path_cap_kbps = cap;
+    }
+
+    fn ceiling_kbps(&self) -> u32 {
+        self.max_bitrate_kbps
+            .min(self.path_cap_kbps.unwrap_or(u32::MAX))
+            .max(300)
+    }
+
     /// Computes resolution-scaled `(initial_kbps, max_kbps)` for LAN, BlindRelay, or WAN Direct paths.
     pub fn recommended_path_limits(
         width: u32,
@@ -182,8 +197,7 @@ impl VideoQosController {
 
     /// Current bitrate target without recording a new delay sample.
     pub fn current_bitrate_kbps(&self) -> u32 {
-        ((f64::from(self.base_bitrate_kbps()) * self.ratio) as u32)
-            .clamp(300, self.max_bitrate_kbps)
+        ((f64::from(self.base_bitrate_kbps()) * self.ratio) as u32).clamp(300, self.ceiling_kbps())
     }
 
     pub fn set_dimensions(&mut self, width: u32, height: u32) {
@@ -248,11 +262,9 @@ impl VideoQosController {
             self.degraded_since_refresh = false;
         }
 
-        let target_bitrate_kbps = ((f64::from(self.base_bitrate_kbps()) * self.ratio) as u32)
-            .clamp(300, self.max_bitrate_kbps);
+        let target_bitrate_kbps = self.current_bitrate_kbps();
         // Do not let the ratio drift far above the cap, so congestion backs off immediately.
-        let cap_ratio =
-            f64::from(self.max_bitrate_kbps) / f64::from(self.base_bitrate_kbps().max(1));
+        let cap_ratio = f64::from(self.ceiling_kbps()) / f64::from(self.base_bitrate_kbps().max(1));
         self.ratio = self.ratio.min(cap_ratio.max(0.15));
 
         VideoQosSnapshot {
@@ -341,6 +353,36 @@ mod tests {
         let start = qos.on_delay_sample(20.0, true, 16).target_bitrate_kbps;
         let spike = qos.on_delay_sample(400.0, true, 16).target_bitrate_kbps;
         assert_eq!(spike, start);
+    }
+
+    #[test]
+    fn no_quality_choice_exceeds_what_the_path_carries() {
+        let mut qos = VideoQosController::new(1920, 1080, 60).with_path_profile(false, true);
+        qos.set_path_cap_kbps(Some(2_400));
+        let run = |qos: &mut VideoQosController| {
+            (0..600)
+                .map(|_| qos.on_delay_sample(40.0, true, 16).target_bitrate_kbps)
+                .last()
+                .unwrap()
+        };
+        assert_eq!(run(&mut qos), 2_400);
+        qos.apply_quality_preset(VideoQualityPreset::Ultra);
+        assert_eq!(qos.current_bitrate_kbps(), 2_400);
+        qos.set_max_bitrate_kbps(50_000);
+        assert_eq!(run(&mut qos), 2_400);
+        // A lower choice still counts.
+        qos.set_max_bitrate_kbps(1_000);
+        assert_eq!(run(&mut qos), 1_000);
+
+        // The session moved to a direct path.
+        qos.set_max_bitrate_kbps(10_000);
+        run(&mut qos);
+        qos.set_path_cap_kbps(None);
+        assert_eq!(run(&mut qos), 10_000);
+
+        // Smaller than the encoder's minimum.
+        qos.set_path_cap_kbps(Some(100));
+        assert_eq!(run(&mut qos), 300);
     }
 
     #[test]

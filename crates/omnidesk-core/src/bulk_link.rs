@@ -154,10 +154,23 @@ impl Drop for ReceivingFile {
 /// grant, video included, counting whole packets of both directions second by second, so stay a
 /// sixth below.
 fn relay_budget_kbps(granted_kbps: Option<u32>) -> u64 {
-    match granted_kbps {
-        Some(kbps) if kbps <= LARGEST_SESSION_GRANT_KBPS => (u64::from(kbps) * 5 / 6).max(1),
-        _ => RELAY_KBPS,
-    }
+    session_grant_kbps(granted_kbps).map_or(RELAY_KBPS, |kbps| (u64::from(kbps) * 5 / 6).max(1))
+}
+
+/// The grant, if it was given to this session.
+fn session_grant_kbps(granted_kbps: Option<u32>) -> Option<u32> {
+    granted_kbps.filter(|kbps| *kbps <= LARGEST_SESSION_GRANT_KBPS)
+}
+
+/// Highest bitrate at which the screen can be encoded on a relay that granted this session a
+/// rate. Error correction, packet headers and keyframes come on top, and audio needs its part.
+pub fn relay_screen_kbps(path: &P2pTransportPath) -> Option<u32> {
+    let P2pTransportPath::BlindRelay { granted_kbps, .. } = path else {
+        return None;
+    };
+    session_grant_kbps(*granted_kbps)?;
+    let budget = relay_budget_kbps(*granted_kbps);
+    Some((budget.saturating_sub(200) * 100 / 135) as u32)
 }
 
 /// Most that all files of one session may use together. `relay_kbps` is the relay's budget, if the
@@ -311,6 +324,23 @@ mod tests {
         ] {
             assert_eq!(relay_budget_kbps(granted), budget, "{granted:?}");
         }
+    }
+
+    #[test]
+    fn the_screen_fits_into_the_grant() {
+        let relay = |granted_kbps| P2pTransportPath::BlindRelay {
+            relay_addr: "127.0.0.1:1".parse().unwrap(),
+            session_tag: [0; 16],
+            granted_kbps,
+        };
+        assert_eq!(relay_screen_kbps(&relay(Some(4_096))), Some(2_380));
+        assert_eq!(relay_screen_kbps(&relay(Some(24_000))), Some(14_666));
+        assert_eq!(relay_screen_kbps(&relay(Some(100))), Some(0));
+        // Not a grant for this session.
+        assert_eq!(relay_screen_kbps(&relay(Some(200_000))), None);
+        assert_eq!(relay_screen_kbps(&relay(None)), None);
+        let direct = P2pTransportPath::DirectUdp("127.0.0.1:1".parse().unwrap());
+        assert_eq!(relay_screen_kbps(&direct), None);
     }
 
     #[tokio::test]
