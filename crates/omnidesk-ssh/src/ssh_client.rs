@@ -1,6 +1,6 @@
-//! Pure-Rust SSHv2 (`russh`) + SFTP (`russh-sftp`) session manager with TOFU/Strict host-key verification.
+//! Pure-Rust SSHv2 (`russh`) + SFTP (`russh-sftp`) session manager that verifies the host key before authenticating.
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use rand::RngCore;
 use russh::ChannelMsg;
 use russh::client;
@@ -25,14 +25,16 @@ use crate::{DEFAULT_PTY_RING_BYTES, RingScrollback};
 
 #[derive(Debug, Error)]
 pub enum SshClientError {
-    #[error("SSH host key mismatch for {host} (expected {expected}, got {actual})")]
-    HostKeyMismatch {
-        host: String,
-        expected: String,
-        actual: String,
+    /// No credential was sent: the user has to accept `presented` first.
+    #[error("SSH host key {presented} ({key_type}) is not trusted")]
+    HostKeyUntrusted {
+        /// Such as `ssh-ed25519`. A server has one key of each type.
+        key_type: String,
+        /// Fingerprint of the key the server showed, as `ssh-keygen -l` prints it.
+        presented: String,
+        /// The fingerprint trusted for this server, when it has changed.
+        expected: Option<String>,
     },
-    #[error("unknown SSH host key for {0} under strict policy")]
-    UnknownHostKey(String),
     #[error("SSH I/O error: {0}")]
     Io(String),
     #[error("SSH protocol error: {0}")]
@@ -80,11 +82,15 @@ pub struct SshConnectionProfile {
     pub via_omnidesk_peer: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// How the server's key is checked before any credential is sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostKeyPolicy {
-    TrustOnFirstUse,
-    StrictKnownHosts,
+    /// The server is the loopback of a device already authenticated by the end-to-end encrypted
+    /// tunnel, so nobody can sit between the two.
+    AuthenticatedTunnel,
+    /// The fingerprint (`SHA256:…`) trusted for this server, or `None` on first contact, which
+    /// always stops: a password would go to whoever answered.
+    Pinned(Option<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,65 +103,8 @@ pub struct SftpDirEntry {
     pub modified_ms: u64,
 }
 
-#[derive(Default)]
-pub struct KnownHostsStore {
-    fingerprints: RwLock<HashMap<String, String>>,
-}
-
-impl KnownHostsStore {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn from_map(entries: HashMap<String, String>) -> Self {
-        Self {
-            fingerprints: RwLock::new(entries),
-        }
-    }
-
-    pub fn snapshot_map(&self) -> HashMap<String, String> {
-        self.fingerprints.read().clone()
-    }
-
-    pub fn pinned_fingerprint(&self, host_port: &str) -> Option<String> {
-        self.fingerprints.read().get(host_port).cloned()
-    }
-
-    pub fn verify_or_pin(
-        &self,
-        host_port: &str,
-        presented_sha256_fp: &str,
-        policy: HostKeyPolicy,
-    ) -> Result<(), SshClientError> {
-        if let Some(existing) = self.fingerprints.read().get(host_port) {
-            if existing == presented_sha256_fp {
-                return Ok(());
-            }
-            return Err(SshClientError::HostKeyMismatch {
-                host: host_port.to_owned(),
-                expected: existing.clone(),
-                actual: presented_sha256_fp.to_owned(),
-            });
-        }
-
-        match policy {
-            HostKeyPolicy::TrustOnFirstUse => {
-                self.fingerprints
-                    .write()
-                    .insert(host_port.to_owned(), presented_sha256_fp.to_owned());
-                Ok(())
-            }
-            HostKeyPolicy::StrictKnownHosts => {
-                Err(SshClientError::UnknownHostKey(host_port.to_owned()))
-            }
-        }
-    }
-}
-
 struct VerifiedClientHandler {
-    host_label: String,
     policy: HostKeyPolicy,
-    known_hosts: Arc<KnownHostsStore>,
 }
 
 impl client::Handler for VerifiedClientHandler {
@@ -169,10 +118,18 @@ impl client::Handler for VerifiedClientHandler {
         let PublicKeyOrCertificate::PublicKey { key, .. } = server_key else {
             return Ok(false);
         };
-        let sha256_fp = key.fingerprint(HashAlg::Sha256).to_string();
-        self.known_hosts
-            .verify_or_pin(&self.host_label, &sha256_fp, self.policy)?;
-        Ok(true)
+        let HostKeyPolicy::Pinned(expected) = &self.policy else {
+            return Ok(true);
+        };
+        let presented = key.fingerprint(HashAlg::Sha256).to_string();
+        if expected.as_ref() == Some(&presented) {
+            return Ok(true);
+        }
+        Err(SshClientError::HostKeyUntrusted {
+            key_type: key.algorithm().as_str().to_owned(),
+            presented,
+            expected: expected.clone(),
+        })
     }
 }
 
@@ -207,27 +164,14 @@ pub fn generate_ed25519_private_key_pem() -> Result<String, SshClientError> {
 
 /// Multiplexed SSHv2 client manager supporting interactive PTY shells and SFTP channels
 /// over either Direct TCP (`:22`) or local P2P `PortForwardMux` streams.
+#[derive(Default)]
 pub struct SshSessionManager {
-    known_hosts: Arc<KnownHostsStore>,
     sessions: Mutex<HashMap<String, Arc<ActiveSshSession>>>,
 }
 
-impl Default for SshSessionManager {
-    fn default() -> Self {
-        Self::new(Arc::new(KnownHostsStore::new()))
-    }
-}
-
 impl SshSessionManager {
-    pub fn new(known_hosts: Arc<KnownHostsStore>) -> Self {
-        Self {
-            known_hosts,
-            sessions: Mutex::new(HashMap::new()),
-        }
-    }
-
-    pub fn known_hosts(&self) -> &Arc<KnownHostsStore> {
-        &self.known_hosts
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Connects to a TCP SSH endpoint (`host:port`), verifies its host key under `policy`,
@@ -276,11 +220,7 @@ impl SshSessionManager {
             keepalive_max: 4,
             ..client::Config::default()
         });
-        let handler = VerifiedClientHandler {
-            host_label: host_label.to_owned(),
-            policy,
-            known_hosts: Arc::clone(&self.known_hosts),
-        };
+        let handler = VerifiedClientHandler { policy };
 
         let mut handle = tokio::time::timeout(
             Duration::from_secs(15),
@@ -591,33 +531,6 @@ mod tests {
         StatusCode, Version,
     };
     use tokio::net::TcpListener;
-
-    #[test]
-    fn tofu_pins_first_fingerprint_and_rejects_mitm_change() {
-        let store = KnownHostsStore::new();
-        store
-            .verify_or_pin(
-                "prod.example.com:22",
-                "SHA256:abc123",
-                HostKeyPolicy::TrustOnFirstUse,
-            )
-            .expect("first tofu");
-        store
-            .verify_or_pin(
-                "prod.example.com:22",
-                "SHA256:abc123",
-                HostKeyPolicy::StrictKnownHosts,
-            )
-            .expect("subsequent strict match");
-        assert!(matches!(
-            store.verify_or_pin(
-                "prod.example.com:22",
-                "SHA256:evil999",
-                HostKeyPolicy::TrustOnFirstUse
-            ),
-            Err(SshClientError::HostKeyMismatch { .. })
-        ));
-    }
 
     #[derive(Clone, Default)]
     struct LoopbackSshServer {
@@ -932,9 +845,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn russh_pty_and_sftp_loopback_with_tofu_and_mitm_guard() {
+    async fn russh_pty_and_sftp_loopback_after_the_host_key_is_trusted() {
         let port = spawn_test_ssh_server().await;
-        let rogue_port = spawn_test_ssh_server().await;
 
         let mgr = SshSessionManager::default();
         let client_pem = generate_ed25519_private_key_pem().expect("ed25519 pem");
@@ -943,41 +855,38 @@ mod tests {
             passphrase: None,
         };
 
-        let sid = mgr
-            .connect_tcp(
+        let connect = |policy| {
+            mgr.connect_tcp(
                 "127.0.0.1",
                 port,
                 Some("prod-bastion:22"),
                 "devops",
                 &creds,
-                HostKeyPolicy::TrustOnFirstUse,
+                policy,
                 100,
                 30,
             )
+        };
+        let Err(SshClientError::HostKeyUntrusted {
+            presented,
+            expected: None,
+            ..
+        }) = connect(HostKeyPolicy::Pinned(None)).await
+        else {
+            panic!("first contact must stop");
+        };
+        let other = Some("SHA256:other".to_owned());
+        assert!(matches!(
+            connect(HostKeyPolicy::Pinned(other.clone())).await,
+            Err(SshClientError::HostKeyUntrusted { expected, .. }) if expected == other
+        ));
+        let tunnelled = connect(HostKeyPolicy::AuthenticatedTunnel)
+            .await
+            .expect("the tunnel vouches for the server");
+        assert!(mgr.close_session(&tunnelled).await);
+        let sid = connect(HostKeyPolicy::Pinned(Some(presented)))
             .await
             .expect("ssh connect");
-
-        assert!(
-            mgr.known_hosts()
-                .pinned_fingerprint("prod-bastion:22")
-                .is_some()
-        );
-
-        // Rogue server presenting a different host key for the same logical host must fail!
-        let mitm_err = mgr
-            .connect_tcp(
-                "127.0.0.1",
-                rogue_port,
-                Some("prod-bastion:22"),
-                "devops",
-                &creds,
-                HostKeyPolicy::TrustOnFirstUse,
-                80,
-                24,
-            )
-            .await
-            .expect_err("rogue host key must be rejected");
-        assert!(matches!(mitm_err, SshClientError::HostKeyMismatch { .. }));
 
         // Interactive PTY shell I/O + dynamic window resize
         mgr.write_input(&sid, b"uname -a\n").expect("write pty");

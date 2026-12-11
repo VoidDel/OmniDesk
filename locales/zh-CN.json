@@ -473,7 +473,7 @@
     "titleP2p": "P2P 远端免端口终端 · {{id}}",
     "titleSsh": "SSHv2 终端 · {{target}}",
     "descP2p": "无需目标开启 22 端口 · E2EE P2P 加密直达被控端持久 Shell (1 MiB 环形回滚)",
-    "descSsh": "纯 Rust russh SSHv2 客户端 · 支持 TOFU 主机指纹固定、SFTP 多路复用与 P2P 内网穿透",
+    "descSsh": "纯 Rust russh SSHv2 客户端 · 核对主机密钥、SFTP 多路复用与 P2P 内网穿透",
     "mode": "终端模式",
     "noP2p": "当前没有活跃的 P2P 远程会话，请先建立远程控制或使用 SSHv2 直连",
     "modeLocal": "本机终端",
@@ -489,7 +489,14 @@
     "keyPem": "OpenSSH 私钥 PEM",
     "sshPassword": "SSH 密码",
     "p2pTunnel": "P2P 隧道",
-    "startSsh": "建立 SSHv2 会话"
+    "startSsh": "建立 SSHv2 会话",
+    "hostKey": {
+      "title": "确认 SSH 服务器",
+      "first": "第一次连接 {{target}}。请先与服务器核对下面的指纹；登录信息尚未发送。",
+      "changed": "{{target}} 的主机密钥与上次不同。重装系统或更换密钥后会这样，但也可能是有人在拦截连接。请先与服务器核对指纹；登录信息尚未发送。",
+      "check": "在 Linux 服务器上查看指纹：",
+      "rejected": "未信任服务器的主机密钥，没有连接"
+    }
   },
   "transfers": {
     "speed": {

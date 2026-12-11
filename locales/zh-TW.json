@@ -473,7 +473,7 @@
     "titleP2p": "P2P 遠端免連接埠終端機 · {{id}}",
     "titleSsh": "SSHv2 終端機 · {{target}}",
     "descP2p": "無需目標開啟 22 連接埠 · E2EE P2P 加密直達被控端持久 Shell (1 MiB 環形回捲)",
-    "descSsh": "純 Rust russh SSHv2 用戶端 · 支援 TOFU 主機指紋固定、SFTP 多路複用與 P2P 內網穿透",
+    "descSsh": "純 Rust russh SSHv2 用戶端 · 核對主機金鑰、SFTP 多路複用與 P2P 內網穿透",
     "mode": "終端機模式",
     "noP2p": "目前沒有作用中的 P2P 遠端工作階段，請先建立遠端控制或使用 SSHv2 直連",
     "modeLocal": "本機終端機",
@@ -489,7 +489,14 @@
     "keyPem": "OpenSSH 私鑰 PEM",
     "sshPassword": "SSH 密碼",
     "p2pTunnel": "P2P 通道",
-    "startSsh": "建立 SSHv2 工作階段"
+    "startSsh": "建立 SSHv2 工作階段",
+    "hostKey": {
+      "title": "確認 SSH 伺服器",
+      "first": "第一次連線到 {{target}}。請先與伺服器核對下面的指紋；登入資訊尚未傳送。",
+      "changed": "{{target}} 的主機金鑰與上次不同。重新安裝系統或更換金鑰後會這樣，但也可能是有人在攔截連線。請先與伺服器核對指紋；登入資訊尚未傳送。",
+      "check": "在 Linux 伺服器上查看指紋：",
+      "rejected": "未信任伺服器的主機金鑰，沒有連線"
+    }
   },
   "transfers": {
     "speed": {

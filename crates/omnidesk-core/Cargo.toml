@@ -47,4 +47,5 @@ windows = { version = "0.61", features = [
 libc = "0.2"
 
 [dev-dependencies]
+russh.workspace = true
 tempfile.workspace = true

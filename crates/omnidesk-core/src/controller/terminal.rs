@@ -5,40 +5,20 @@ use super::session::ActiveRemoteSession;
 use super::tunnel::bind_local_p2p_tunnel_listener;
 use super::{
     Controller, SavedAccount, SharedPtyBuffer, SshMonitorEntry, SshTunnelLease,
-    abort_ssh_tunnel_attempt, cleanup_session_resources, enqueue_session_cmd, now_epoch_ms,
+    abort_ssh_tunnel_attempt, cleanup_session_resources, enqueue_session_cmd, now_epoch_ms, pins,
     release_ssh_tunnel_lease,
 };
 use crate::AuditKind;
 use omnidesk_proto::SessionMessage;
-use omnidesk_ssh::{HostKeyPolicy, KnownHostsStore, SshCredentials};
+use omnidesk_ssh::{HostKeyPolicy, SshClientError, SshCredentials};
 use serde::Serialize;
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-fn known_hosts_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("known_hosts.json")
-}
-
-pub(super) fn load_known_hosts_store(data_dir: &Path) -> Arc<KnownHostsStore> {
-    let map = std::fs::read_to_string(known_hosts_path(data_dir))
-        .ok()
-        .and_then(|raw| serde_json::from_str::<HashMap<String, String>>(&raw).ok())
-        .unwrap_or_default();
-    Arc::new(KnownHostsStore::from_map(map))
-}
-
-fn persist_known_hosts_store(data_dir: &Path, store: &KnownHostsStore) {
-    let path = known_hosts_path(data_dir);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(&store.snapshot_map()) {
-        let _ = std::fs::write(path, json);
-    }
-}
+/// Error code for an SSH server whose key the user has to accept first, followed by
+/// `<key type>|<presented fingerprint>|<trusted fingerprint or empty>`.
+const SSH_HOST_KEY_UNTRUSTED: &str = "SSH_HOST_KEY_UNTRUSTED:";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -174,6 +154,9 @@ pub async fn open_remote_pty_session(
 }
 
 /// Connects a pure-Rust `russh` SSHv2 interactive PTY + multiplexed SFTP client (Direct TCP or P2P-tunneled).
+///
+/// Fails with [`SSH_HOST_KEY_UNTRUSTED`] before sending `secret` to a server whose key the user
+/// has not accepted, or whose key has changed. `accepted_host_key` is the fingerprint they accept.
 #[allow(clippy::too_many_arguments)]
 pub async fn open_ssh_session(
     state: &Arc<Controller>,
@@ -183,7 +166,7 @@ pub async fn open_ssh_session(
     auth_kind: String,
     secret: String,
     passphrase: Option<String>,
-    strict_host_key: Option<bool>,
+    accepted_host_key: Option<String>,
     via_session_id: Option<String>,
     cols: u16,
     rows: u16,
@@ -195,11 +178,6 @@ pub async fn open_ssh_session(
         }
     } else {
         SshCredentials::Password(secret)
-    };
-    let policy = if strict_host_key.unwrap_or(false) {
-        HostKeyPolicy::StrictKnownHosts
-    } else {
-        HostKeyPolicy::TrustOnFirstUse
     };
 
     let device_id_opt = parse_nine_digit_device_id(&host);
@@ -298,6 +276,22 @@ pub async fn open_ssh_session(
             (host.clone(), port, None, None)
         };
 
+    // A device's own SSH server is reached over the tunnel that already authenticated it; any
+    // other server has to show the key the user accepted for it.
+    let policy = if device_id_opt.is_some() {
+        HostKeyPolicy::AuthenticatedTunnel
+    } else {
+        let via_device = matched_p2p_sid.as_deref().map(|sid| state.peer_of(sid));
+        let server = pins::server_key(via_device.as_deref(), &host, port);
+        if let Some(fingerprint) = &accepted_host_key {
+            pins::trust(&state.data_dir, pins::SSH_HOST_KEYS, &server, fingerprint);
+        }
+        HostKeyPolicy::Pinned(
+            accepted_host_key
+                .or_else(|| pins::trusted(&state.data_dir, pins::SSH_HOST_KEYS, &server)),
+        )
+    };
+
     let ssh_sid = match state
         .ssh_manager
         .connect_tcp(
@@ -316,6 +310,17 @@ pub async fn open_ssh_session(
         Err(err) => {
             if let Some(local_port) = bound_tunnel_port {
                 abort_ssh_tunnel_attempt(state, local_port, &auto_opened_p2p_sid);
+            }
+            if let SshClientError::HostKeyUntrusted {
+                key_type,
+                presented,
+                expected,
+            } = &err
+            {
+                return Err(format!(
+                    "{SSH_HOST_KEY_UNTRUSTED}{key_type}|{presented}|{}",
+                    expected.as_deref().unwrap_or_default()
+                ));
             }
             let msg = err.to_string();
             let hint = if bound_tunnel_port.is_some()
@@ -345,8 +350,6 @@ pub async fn open_ssh_session(
             },
         );
     }
-
-    persist_known_hosts_store(&state.data_dir, state.ssh_manager.known_hosts());
 
     let target_desc = label_override.unwrap_or_else(|| format!("{username}@{host}:{port}"));
     state.ssh_records.lock().insert(
@@ -555,4 +558,152 @@ pub async fn close_pty_session(
         return Ok(false);
     }
     Ok(state.pty_manager.close_session(&session_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::Headless;
+    use super::*;
+    use parking_lot::Mutex;
+    use russh::server::{Auth, ChannelOpenHandle, Msg, Server as _, Session};
+    use russh::{Channel, ChannelId, Pty};
+
+    /// An SSH server that lets everybody in and notes the passwords it was given.
+    #[derive(Clone, Default)]
+    struct Server(Arc<Mutex<Vec<String>>>);
+
+    impl russh::server::Server for Server {
+        type Handler = Self;
+
+        fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self {
+            self.clone()
+        }
+    }
+
+    impl russh::server::Handler for Server {
+        type Error = russh::Error;
+
+        async fn auth_password(&mut self, _: &str, password: &str) -> Result<Auth, Self::Error> {
+            self.0.lock().push(password.to_owned());
+            Ok(Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _: Channel<Msg>,
+            reply: ChannelOpenHandle,
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn pty_request(
+            &mut self,
+            channel: ChannelId,
+            _: &str,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: &[(Pty, u32)],
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)
+        }
+
+        async fn shell_request(
+            &mut self,
+            channel: ChannelId,
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)
+        }
+    }
+
+    /// Serves on `port` (0: any) with a new host key until the returned task is aborted.
+    async fn serve(port: u16, server: &Server) -> (u16, tokio::task::JoinHandle<()>) {
+        let pem = omnidesk_ssh::generate_ed25519_private_key_pem().expect("host key");
+        let config = Arc::new(russh::server::Config {
+            keys: vec![russh::keys::decode_secret_key(&pem, None).expect("host key")],
+            ..Default::default()
+        });
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let mut server = server.clone();
+        let task = tokio::spawn(async move {
+            let _ = server.run_on_socket(config, &listener).await;
+        });
+        (port, task)
+    }
+
+    /// The presented and the trusted fingerprint of a refusal.
+    fn untrusted(result: Result<String, String>) -> (String, String) {
+        let error = result.expect_err("the key is not trusted");
+        let details = error.strip_prefix(SSH_HOST_KEY_UNTRUSTED).expect("code");
+        let parts: Vec<_> = details.split('|').collect();
+        assert_eq!(parts[0], "ssh-ed25519");
+        assert!(parts[1].starts_with("SHA256:"));
+        (parts[1].to_owned(), parts[2].to_owned())
+    }
+
+    #[tokio::test]
+    async fn ssh_password_waits_until_the_host_key_is_accepted() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let controller = Arc::new(Controller::new(
+            "123456789".to_owned(),
+            dir.path().to_owned(),
+            tokio::runtime::Handle::current(),
+            Box::new(Headless(Arc::default())),
+        ));
+        let server = Server::default();
+        let passwords = Arc::clone(&server.0);
+        let (port, task) = serve(0, &server).await;
+        let connect = |accepted: Option<&str>| {
+            open_ssh_session(
+                &controller,
+                "127.0.0.1".to_owned(),
+                port,
+                "root".to_owned(),
+                "password".to_owned(),
+                "secret".to_owned(),
+                None,
+                accepted.map(str::to_owned),
+                None,
+                80,
+                24,
+            )
+        };
+
+        // First contact, also when tried again without an answer.
+        let (first, trusted) = untrusted(connect(None).await);
+        assert_eq!(trusted, "");
+        assert_eq!(untrusted(connect(None).await), (first.clone(), trusted));
+        assert!(passwords.lock().is_empty());
+
+        // Accepted once, it is not asked about again.
+        for accepted in [Some(first.as_str()), None] {
+            let id = connect(accepted).await.expect("accepted key");
+            close_pty_session(&controller, id).await.expect("close");
+        }
+        assert_eq!(passwords.lock().len(), 2);
+
+        // The server comes back with another key.
+        task.abort();
+        let _ = task.await;
+        let (_, _task) = serve(port, &server).await;
+        let (second, trusted) = untrusted(connect(None).await);
+        assert_ne!(second, first);
+        assert_eq!(trusted, first);
+        // Accepting one key does not let another one in.
+        assert_eq!(untrusted(connect(Some(&first)).await).0, second);
+        assert_eq!(passwords.lock().len(), 2);
+
+        let id = connect(Some(&second)).await.expect("new key accepted");
+        close_pty_session(&controller, id).await.expect("close");
+        let id = connect(None).await.expect("new key remembered");
+        close_pty_session(&controller, id).await.expect("close");
+    }
 }

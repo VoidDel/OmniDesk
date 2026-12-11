@@ -2,7 +2,7 @@
 
 use super::connect::{open_remote_session, parse_nine_digit_device_id};
 use super::session::{ActiveRemoteSession, LiveP2pGuiSession, LiveRdpGuiSession};
-use super::{Controller, SessionMonitorEntry, cleanup_session_resources, now_epoch_ms};
+use super::{Controller, SessionMonitorEntry, cleanup_session_resources, now_epoch_ms, pins};
 use crate::AuditKind;
 use omnidesk_net::{HOST_DENIED, SessionLinkSummary as SessionLinkInfo};
 use omnidesk_proto::SessionMessage;
@@ -10,8 +10,6 @@ use omnidesk_rdp::{
     INITIAL_CHANNEL_CREDITS, IronRdpClientSession, IronRdpConnectOptions, MuxFrame, RdpCertPolicy,
     RdpClientError, RdpSessionProfile, RdpTransportMode, generate_rdp_launch_config,
 };
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -292,51 +290,6 @@ pub async fn open_p2p_tcp_tunnel(
 /// `<presented sha256>|<pinned sha256 or empty>|<nla or tls>`.
 const RDP_CERT_UNTRUSTED: &str = "RDP_CERT_UNTRUSTED:";
 
-/// Serialises changes to the pinned RDP certificates.
-static RDP_PINS_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-
-fn rdp_pins_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("rdp_known_hosts.json")
-}
-
-fn load_rdp_pins(data_dir: &Path) -> BTreeMap<String, String> {
-    let path = rdp_pins_path(data_dir);
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return BTreeMap::new();
-    };
-    serde_json::from_str(&raw).unwrap_or_else(|e| {
-        tracing::warn!(path = %path.display(), error = %e, "Pinned RDP certificates are unreadable");
-        BTreeMap::new()
-    })
-}
-
-/// Remembers the certificate a server completed a session with.
-fn pin_rdp_cert(data_dir: &Path, server: &str, cert_sha256: &str) {
-    let _guard = RDP_PINS_LOCK.lock();
-    let mut pins = load_rdp_pins(data_dir);
-    if pins.get(server).is_some_and(|known| known == cert_sha256) {
-        return;
-    }
-    pins.insert(server.to_owned(), cert_sha256.to_owned());
-    let path = rdp_pins_path(data_dir);
-    let saved = serde_json::to_string_pretty(&pins)
-        .map_err(|e| e.to_string())
-        .and_then(|json| std::fs::write(&path, json).map_err(|e| e.to_string()));
-    if let Err(e) = saved {
-        tracing::warn!(path = %path.display(), error = %e, "Could not pin the RDP certificate");
-    }
-}
-
-/// The name a server's certificate is pinned under. Private addresses repeat across networks, so
-/// one reached through a device is kept apart from the same address reached directly.
-fn rdp_pin_key(via_device: Option<&str>, host: &str, port: u16) -> String {
-    let host = host.to_ascii_lowercase();
-    match via_device {
-        Some(device) => format!("{device}/{host}:{port}"),
-        None => format!("{host}:{port}"),
-    }
-}
-
 /// What [`launch_rdp_session`] started.
 pub enum RdpLaunch {
     /// A session in this process, to be shown in a session window.
@@ -454,19 +407,14 @@ pub async fn launch_rdp_session(
         // A device's own RDP service is reached over the tunnel that already authenticated it;
         // any other server has to show the certificate pinned for it.
         let pin_key = device_id_opt.is_none().then(|| {
-            let via_device = matched_p2p_sid.as_deref().map(|sid| {
-                state
-                    .session_meta
-                    .lock()
-                    .get(sid)
-                    .map_or_else(|| sid.to_owned(), |m| m.peer_device_id.clone())
-            });
-            rdp_pin_key(via_device.as_deref(), &host, port)
+            let via_device = matched_p2p_sid.as_deref().map(|sid| state.peer_of(sid));
+            pins::server_key(via_device.as_deref(), &host, port)
         });
         let cert_policy = match &pin_key {
             None => RdpCertPolicy::AuthenticatedTunnel,
             Some(key) => RdpCertPolicy::Pinned(
-                accepted_cert_sha256.or_else(|| load_rdp_pins(&state.data_dir).remove(key)),
+                accepted_cert_sha256
+                    .or_else(|| pins::trusted(&state.data_dir, pins::RDP_CERTS, key)),
             ),
         };
         let opts = IronRdpConnectOptions {
@@ -512,7 +460,12 @@ pub async fn launch_rdp_session(
             }
         };
         if let Some(key) = &pin_key {
-            pin_rdp_cert(&state.data_dir, key, rdp_client.cert_sha256());
+            pins::trust(
+                &state.data_dir,
+                pins::RDP_CERTS,
+                key,
+                rdp_client.cert_sha256(),
+            );
         }
         let (rw, rh) = rdp_client.dimensions();
         let rdp_session_id = format!("rdp-{}", Uuid::new_v4());
@@ -610,27 +563,5 @@ pub async fn launch_rdp_session(
             connect_host,
             connect_port
         )))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rdp_certificates_are_pinned_per_server() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let direct = rdp_pin_key(None, "HOST.lan", 3389);
-        let via_device = rdp_pin_key(Some("829401552"), "host.lan", 3389);
-        assert_eq!(direct, "host.lan:3389");
-        assert_ne!(direct, via_device);
-
-        pin_rdp_cert(dir.path(), &direct, "aa");
-        pin_rdp_cert(dir.path(), &via_device, "bb");
-        // The user accepted a renewed certificate.
-        pin_rdp_cert(dir.path(), &direct, "cc");
-        let pins = load_rdp_pins(dir.path());
-        assert_eq!(pins.get(&direct).map(String::as_str), Some("cc"));
-        assert_eq!(pins.get(&via_device).map(String::as_str), Some("bb"));
     }
 }

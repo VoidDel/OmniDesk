@@ -8,8 +8,10 @@ import { useTranslation } from 'react-i18next';
 
 import { Icon } from '../../components/Icon';
 import { Field, Panel, Pill } from '../../components/layout';
+import { SshHostKeyDialog } from '../../components/SshHostKeyDialog';
 import { PasswordInput, Segmented } from '../../components/ui';
 import { api } from '../../lib/api';
+import { parseSshHostKeyError, type SshHostKeyPrompt } from '../../lib/sshHostKey';
 import { useApp } from '../../store/app';
 
 type TerminalMode = 'local' | 'p2p' | 'ssh';
@@ -86,6 +88,9 @@ export function TerminalView({
   const [sshConnectTrigger, setSshConnectTrigger] = useState(0);
   const [connecting, setConnecting] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
+  const [hostKeyPrompt, setHostKeyPrompt] = useState<SshHostKeyPrompt | null>(null);
+  /** Host key accepted for the next connection attempt only. */
+  const acceptedHostKeyRef = useRef<string | undefined>(undefined);
 
   const hostRef = useRef<HTMLDivElement>(null);
   const initialCmdSentRef = useRef(false);
@@ -146,6 +151,7 @@ export function TerminalView({
     setPtyId(null);
     setConnectError(null);
     setConnecting(false);
+    setHostKeyPrompt(null);
 
     const safeFit = () => {
       try {
@@ -190,6 +196,8 @@ export function TerminalView({
         );
       }
       setConnecting(true);
+      const acceptedHostKey = acceptedHostKeyRef.current;
+      acceptedHostKeyRef.current = undefined;
 
       const openPromise =
         mode === 'p2p' && effectiveP2pSessionId
@@ -201,6 +209,7 @@ export function TerminalView({
                 username: sshUser.trim() || 'root',
                 authKind: sshAuthKind,
                 secret: sshSecret,
+                acceptedHostKey,
                 viaSessionId: sshViaP2p ? effectiveP2pSessionId : undefined,
                 cols,
                 rows,
@@ -219,7 +228,13 @@ export function TerminalView({
         })
         .catch((err) => {
           if (!active) return;
-          const msg = err instanceof Error ? err.message : String(err);
+          const hostKey = parseSshHostKeyError(err);
+          const msg = hostKey
+            ? t('terminal.hostKey.rejected')
+            : err instanceof Error
+              ? err.message
+              : String(err);
+          setHostKeyPrompt(hostKey ?? null);
           setConnecting(false);
           setConnectError(msg);
           term.writeln(`\x1b[31m${t('terminal.connectFailed', { msg })}\x1b[0m`);
@@ -460,6 +475,18 @@ export function TerminalView({
         <div ref={hostRef} className="term-host" />
         <p className="hint">{t('terminal.hint')}</p>
       </Panel>
+      {hostKeyPrompt && (
+        <SshHostKeyDialog
+          target={`${sshHost.trim()}:${Number(sshPort) || 22}`}
+          prompt={hostKeyPrompt}
+          onCancel={() => setHostKeyPrompt(null)}
+          onTrust={() => {
+            acceptedHostKeyRef.current = hostKeyPrompt.presented;
+            setHostKeyPrompt(null);
+            setSshConnectTrigger((n) => n + 1);
+          }}
+        />
+      )}
     </div>
   );
 }

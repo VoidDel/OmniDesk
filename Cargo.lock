@@ -4903,6 +4903,7 @@ dependencies = [
  "omnidesk-rdp",
  "omnidesk-ssh",
  "parking_lot",
+ "russh",
  "serde",
  "serde_json",
  "socket2 0.5.10",

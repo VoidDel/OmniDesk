@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { api, decodeBinarySessionFrame } from './lib/api';
 import { accountServerApi, type AccountUserProfile } from './lib/consoleClient';
 import { explainHostDenied } from './lib/hostDenied';
+import { fingerprintCommand, parseSshHostKeyError } from './lib/sshHostKey';
 import { parseRdpCertError, SESSION_INACTIVITY_LIMIT_MS, useApp } from './store/app';
 
 describe('desktop shell bootstrap & URI routing', () => {
@@ -53,6 +54,22 @@ describe('desktop shell bootstrap & URI routing', () => {
       nla: false,
     });
     expect(parseRdpCertError('IronRDP connection failed')).toBeUndefined();
+  });
+
+  it('reads which SSH host key has to be accepted', () => {
+    const presented = `SHA256:${'aB3+/'.repeat(8)}abc`;
+    const expected = `SHA256:${'zY9+/'.repeat(8)}abc`;
+    expect(parseSshHostKeyError(`SSH_HOST_KEY_UNTRUSTED:ssh-ed25519|${presented}|`)).toEqual({
+      keyType: 'ssh-ed25519',
+      presented,
+      expected: undefined,
+    });
+    expect(
+      parseSshHostKeyError(`SSH_HOST_KEY_UNTRUSTED:ecdsa-sha2-nistp256|${presented}|${expected}`),
+    ).toMatchObject({ presented, expected });
+    expect(parseSshHostKeyError(new Error('SSH TCP connect failed'))).toBeUndefined();
+    expect(fingerprintCommand('ecdsa-sha2-nistp256')).toContain('ssh_host_ecdsa_key.pub');
+    expect(fingerprintCommand('ssh-rsa')).toContain('ssh_host_rsa_key.pub');
   });
 
   it('rejects browser auth callbacks with an unrecognized state nonce', async () => {

@@ -5,6 +5,7 @@ import { useTranslation } from 'react-i18next';
 
 import { FileIcon, Icon } from '../../components/Icon';
 import { EmptyState, Field, Panel, Pill } from '../../components/layout';
+import { SshHostKeyDialog } from '../../components/SshHostKeyDialog';
 import { PasswordInput, ProgressBar, Segmented } from '../../components/ui';
 import {
   api,
@@ -15,6 +16,7 @@ import {
   type PacerSnapshot,
   type TransferMonitorEntry,
 } from '../../lib/api';
+import { parseSshHostKeyError, type SshHostKeyPrompt } from '../../lib/sshHostKey';
 import { useApp } from '../../store/app';
 import {
   describeLocalPaths,
@@ -139,6 +141,7 @@ export function FileTransferView({
   });
   const [sftpPassword, setSftpPassword] = useState('');
   const [sftpConnecting, setSftpConnecting] = useState(false);
+  const [sftpHostKey, setSftpHostKey] = useState<SshHostKeyPrompt | null>(null);
 
   // Memoized on the ids: a fresh object every render made `loadRemote` change every render, so
   // the initial-listing effect re-listed the default folder after each render. That overrode
@@ -430,6 +433,34 @@ export function FileTransferView({
    * Sends local files and folders to `dir` on the remote side (its open folder by default).
    * Folders are sent file by file, rebuilding their tree under `dir`.
    */
+  const connectSftp = async (acceptedHostKey?: string) => {
+    const username = sftpUser.trim() || 'root';
+    const host = sftpHost.trim();
+    const port = Number(sftpPort) || 22;
+    setSftpHostKey(null);
+    setSftpConnecting(true);
+    try {
+      const sessionId = await api.openSshSession({
+        host,
+        port,
+        username,
+        authKind: 'password',
+        secret: sftpPassword,
+        acceptedHostKey,
+        cols: 80,
+        rows: 24,
+      });
+      setSftpSession({ sessionId, targetId: `${username}@${host}:${port}` });
+      notify(t('transfers.sftpConnected'), 'success');
+    } catch (err) {
+      const hostKey = parseSshHostKeyError(err);
+      if (hostKey) setSftpHostKey(hostKey);
+      else notify(String(err), 'error');
+    } finally {
+      setSftpConnecting(false);
+    }
+  };
+
   const uploadItems = async (items: DirectoryEntryInfo[], dir = destDir(remotePath)) => {
     if (!activeSession || items.length === 0) return;
     const sessionId = activeSession.sessionId;
@@ -980,29 +1011,7 @@ export function FileTransferView({
                   type="button"
                   className="btn primary"
                   disabled={sftpConnecting || !sftpHost.trim() || !sftpPassword}
-                  onClick={async () => {
-                    setSftpConnecting(true);
-                    try {
-                      const sid = await api.openSshSession({
-                        host: sftpHost.trim(),
-                        port: Number(sftpPort) || 22,
-                        username: sftpUser.trim() || 'root',
-                        authKind: 'password',
-                        secret: sftpPassword,
-                        cols: 80,
-                        rows: 24,
-                      });
-                      setSftpSession({
-                        sessionId: sid,
-                        targetId: `${sftpUser.trim() || 'root'}@${sftpHost.trim()}:${Number(sftpPort) || 22}`,
-                      });
-                      notify(t('transfers.sftpConnected'), 'success');
-                    } catch (err) {
-                      notify(String(err), 'error');
-                    } finally {
-                      setSftpConnecting(false);
-                    }
-                  }}
+                  onClick={() => void connectSftp()}
                 >
                   <Icon name="lock" />
                   <span>{sftpConnecting ? t('common.connecting') : t('transfers.sftpConnect')}</span>
@@ -1175,6 +1184,14 @@ export function FileTransferView({
             })}
           </div>
         </Panel>
+      )}
+      {sftpHostKey && (
+        <SshHostKeyDialog
+          target={`${sftpHost.trim()}:${Number(sftpPort) || 22}`}
+          prompt={sftpHostKey}
+          onCancel={() => setSftpHostKey(null)}
+          onTrust={() => void connectSftp(sftpHostKey.presented)}
+        />
       )}
     </div>
   );

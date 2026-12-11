@@ -1039,7 +1039,8 @@ export const api = {
     authKind: 'password' | 'private_key';
     secret: string;
     passphrase?: string;
-    strictHostKey?: boolean;
+    /** Fingerprint of the host key the user accepted; see `parseSshHostKeyError`. */
+    acceptedHostKey?: string;
     viaSessionId?: string;
     cols: number;
     rows: number;
@@ -1052,7 +1053,7 @@ export const api = {
       authKind: params.authKind,
       secret: params.secret,
       passphrase: params.passphrase ?? null,
-      strictHostKey: params.strictHostKey ?? false,
+      acceptedHostKey: params.acceptedHostKey ?? null,
       viaSessionId: params.viaSessionId ?? null,
       cols: params.cols,
       rows: params.rows,

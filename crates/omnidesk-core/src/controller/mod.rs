@@ -10,6 +10,7 @@ mod frames;
 mod input;
 mod lan;
 mod media;
+mod pins;
 mod session;
 mod terminal;
 mod transfer;
@@ -132,7 +133,6 @@ impl Controller {
         runtime: tokio::runtime::Handle,
         frontend: Box<dyn Frontend>,
     ) -> Self {
-        let known_hosts = load_known_hosts_store(&data_dir);
         Self {
             device_id,
             data_dir,
@@ -148,7 +148,7 @@ impl Controller {
             session_chats: Mutex::new(HashMap::new()),
             scheduler: Mutex::new(NodeScheduler::default()),
             pty_manager: PersistentPtyManager::new(),
-            ssh_manager: SshSessionManager::new(known_hosts),
+            ssh_manager: SshSessionManager::new(),
             remote_pty_map: Mutex::new(HashMap::new()),
             remote_pty_rings: Mutex::new(HashMap::new()),
             session_cmd_tx: Mutex::new(HashMap::new()),
@@ -169,6 +169,14 @@ impl Controller {
 
     pub fn frontend(&self) -> &dyn Frontend {
         &*self.frontend
+    }
+
+    /// The device at the other end of a session.
+    fn peer_of(&self, session_id: &str) -> String {
+        self.session_meta
+            .lock()
+            .get(session_id)
+            .map_or_else(|| session_id.to_owned(), |m| m.peer_device_id.clone())
     }
 
     /// Drops a session without telling the peer; for sessions whose other end was just cut off.
@@ -403,7 +411,7 @@ mod tests {
     use super::*;
 
     /// A front end without windows: it only notes which sessions are gone.
-    struct Headless(Arc<Mutex<Vec<String>>>);
+    pub(super) struct Headless(pub(super) Arc<Mutex<Vec<String>>>);
 
     impl Frontend for Headless {
         fn network(&self) -> NetworkDefaults {

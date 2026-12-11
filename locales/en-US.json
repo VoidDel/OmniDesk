@@ -473,7 +473,7 @@
     "titleP2p": "P2P remote terminal · {{id}}",
     "titleSsh": "SSHv2 terminal · {{target}}",
     "descP2p": "No open port 22 needed · E2EE P2P straight to a persistent shell on the host (1 MiB scrollback)",
-    "descSsh": "Pure-Rust russh SSHv2 client · TOFU host key pinning, SFTP multiplexing and P2P NAT traversal",
+    "descSsh": "Pure-Rust russh SSHv2 client · host key verification, SFTP multiplexing and P2P NAT traversal",
     "mode": "Terminal mode",
     "noP2p": "No active P2P remote session. Start remote control first, or use SSHv2 directly.",
     "modeLocal": "Local terminal",
@@ -489,7 +489,14 @@
     "keyPem": "OpenSSH private key (PEM)",
     "sshPassword": "SSH password",
     "p2pTunnel": "P2P tunnel",
-    "startSsh": "Start SSHv2 session"
+    "startSsh": "Start SSHv2 session",
+    "hostKey": {
+      "title": "Confirm the SSH server",
+      "first": "This is the first connection to {{target}}. Compare the fingerprint below with the server before you go on. Your credentials haven't been sent.",
+      "changed": "The host key of {{target}} has changed since you last connected. This happens when the server is reinstalled or gets a new key, but someone may also be intercepting the connection. Compare the fingerprint with the server before you go on. Your credentials haven't been sent.",
+      "check": "To see the fingerprint on a Linux server:",
+      "rejected": "Not connected: the server's host key wasn't trusted"
+    }
   },
   "transfers": {
     "speed": {
