@@ -223,7 +223,16 @@ impl VideoQosController {
             .min(1000.0)
     }
 
-    /// Updates QoS targets from an observed round-trip sample and frame motion state.
+    /// The host is making the still picture sharper by itself. A keyframe would start that over
+    /// with a coarser picture and several times the bytes, so none is asked for until the picture
+    /// has changed again.
+    pub fn on_refinement(&mut self) {
+        self.refreshed_since_idle = true;
+        self.degraded_since_refresh = false;
+    }
+
+    /// Updates QoS targets from an observed round-trip sample and frame motion state. A frame that
+    /// only refines a still picture is no motion: it says little about what the path carries.
     pub fn on_delay_sample(
         &mut self,
         rtt_ms: f64,
@@ -328,6 +337,26 @@ mod tests {
         let _ = qos.on_delay_sample(14.0, false, 150);
         let settled = qos.on_delay_sample(14.0, false, 150);
         assert!(settled.needs_quality_refresh);
+    }
+
+    #[test]
+    fn refining_a_still_picture_asks_for_no_keyframe_and_keeps_the_bitrate() {
+        let mut qos = VideoQosController::new(1920, 1080, 60);
+        qos.on_delay_sample(12.0, true, 16);
+        for _ in 0..40 {
+            qos.on_delay_sample(260.0, true, 16);
+        }
+        let mut refine = || {
+            qos.on_refinement();
+            let snap = qos.on_delay_sample(14.0, false, 50);
+            assert!(!snap.needs_quality_refresh);
+            snap.target_bitrate_kbps
+        };
+        // The first windows still hold samples from the congestion.
+        let settled = (0..12).map(|_| refine()).last().unwrap();
+        for _ in 0..100 {
+            assert_eq!(refine(), settled);
+        }
     }
 
     #[test]

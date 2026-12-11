@@ -438,6 +438,7 @@ async fn poll_session_frame_native_inner(
             match next_video {
                 Some(SessionMessage::VideoFrame {
                     seq: wire_seq,
+                    pts_us,
                     width,
                     height,
                     tiles,
@@ -531,6 +532,7 @@ async fn poll_session_frame_native_inner(
                     let seq_decision = live.seq_tracker.push(
                         PendingOrderedFrame {
                             seq: wire_seq,
+                            pts_us,
                             width,
                             height,
                             codec,
@@ -548,6 +550,7 @@ async fn poll_session_frame_native_inner(
                     let mut out_height = height.max(1);
                     let mut out_codec = codec;
                     let mut out_chroma = chroma;
+                    let mut new_picture = false;
 
                     let (pixels, dirty_tiles, wire_bytes) = match seq_decision {
                         SeqOrderDecision::NoOpIdle => {
@@ -600,6 +603,7 @@ async fn poll_session_frame_native_inner(
                         }
                         SeqOrderDecision::Ready(ordered_frames) => {
                             live.force_keyframe = false;
+                            new_picture = live.seq_tracker.shows_new_picture(&ordered_frames);
                             let mut latest_decoded: Option<DecodedVideoOutput> = None;
                             let mut accumulated_tiles: Vec<(u16, u16, u16, u16, Vec<u8>)> =
                                 Vec::new();
@@ -782,9 +786,12 @@ async fn poll_session_frame_native_inner(
                     };
                     live.qos
                         .set_path_cap_kbps(relay_screen_kbps(&live.session.path));
+                    if dirty_tiles > 0 && !new_picture {
+                        live.qos.on_refinement();
+                    }
                     let qos_snap = live.qos.on_delay_sample(
                         delay_sample_ms,
-                        dirty_tiles > 0,
+                        dirty_tiles > 0 && new_picture,
                         elapsed_ms.max(1),
                     );
                     live.last_target_bitrate_kbps = qos_snap.target_bitrate_kbps;

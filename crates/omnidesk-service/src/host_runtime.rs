@@ -1745,9 +1745,13 @@ fn spawn_signal_listen(
 /// and 4:4:4 colour detail never arrives. While due, the same picture is encoded again.
 #[derive(Default)]
 struct Settle {
+    /// When the picture last changed; `None` while there is nothing to refine.
     changed_at: Option<Instant>,
+    /// Timestamp of the picture being refined. Refinement frames repeat it, which tells the viewer
+    /// that nothing moved.
+    pts_us: u64,
     refined_at: Option<Instant>,
-    frames_left: u8,
+    refined_bytes: u64,
     /// Refinement frames in a row that carried next to nothing.
     empty_run: u8,
 }
@@ -1755,53 +1759,61 @@ struct Settle {
 impl Settle {
     /// How long the picture must hold still first.
     const DELAY: Duration = Duration::from_millis(140);
-    /// Most refinement frames after one change: a second at [`omnidesk_media::SETTLE_INTERVAL`].
-    const MAX_FRAMES: u8 = 20;
+    /// How long after a change the picture is refined at most. At 1 Mbps a page of text takes
+    /// almost this long to become sharp.
+    const MAX_TIME: Duration = Duration::from_secs(5);
     /// A frame smaller than this changed nothing visible.
     const EMPTY_BYTES: usize = 1024;
-    /// Empty frames in a row that mean the picture is as good as it gets. An encoder may emit one
-    /// or two while it saves up bits.
-    const EMPTY_RUN: u8 = 4;
+    /// Empty frames in a row that mean the picture is as good as it gets. An encoder refines in
+    /// bursts: at low bitrates it sends up to 11 empty frames while it saves up bits.
+    const EMPTY_RUN: u8 = 12;
 
     fn reset(&mut self) {
         *self = Self::default();
     }
 
-    /// A frame with new content was sent.
-    fn on_change(&mut self, now: Instant) {
+    /// A frame with new content, captured at `pts_us`, was sent.
+    fn on_change(&mut self, now: Instant, pts_us: u64) {
         *self = Self {
             changed_at: Some(now),
-            refined_at: None,
-            frames_left: Self::MAX_FRAMES,
-            empty_run: 0,
+            pts_us,
+            ..Self::default()
         };
     }
 
     fn active(&self) -> bool {
-        self.frames_left > 0
+        self.changed_at.is_some()
     }
 
-    /// Whether to encode the unchanged picture again now.
-    fn due(&self, now: Instant) -> bool {
-        let waited = |since: Option<Instant>, wait| {
-            since.is_none_or(|t| now.saturating_duration_since(t) >= wait)
+    /// Whether to encode the unchanged picture again now. Refinement as a whole stays within
+    /// `target_kbps`, also when an encoder cannot make its frames small enough: a relay drops what
+    /// exceeds its grant.
+    fn due(&self, now: Instant, target_kbps: u32) -> bool {
+        let Some(changed_at) = self.changed_at else {
+            return false;
         };
-        self.active()
-            && waited(self.changed_at, Self::DELAY)
-            && waited(self.refined_at, omnidesk_media::SETTLE_INTERVAL)
+        let still = now.saturating_duration_since(changed_at);
+        still >= Self::DELAY
+            && self
+                .refined_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= omnidesk_media::SETTLE_INTERVAL)
+            && u128::from(self.refined_bytes) * 8 <= u128::from(target_kbps) * still.as_millis()
     }
 
     /// A refinement frame of `bytes` was sent.
     fn on_refined(&mut self, now: Instant, bytes: usize) {
         self.refined_at = Some(now);
-        self.frames_left = self.frames_left.saturating_sub(1);
+        self.refined_bytes += bytes as u64;
         self.empty_run = if bytes < Self::EMPTY_BYTES {
             self.empty_run + 1
         } else {
             0
         };
-        if self.empty_run >= Self::EMPTY_RUN {
-            self.frames_left = 0;
+        let expired = self
+            .changed_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= Self::MAX_TIME);
+        if expired || self.empty_run >= Self::EMPTY_RUN {
+            self.reset();
         }
     }
 }
@@ -2158,7 +2170,9 @@ fn spawn_host_video_worker(
                             ) {
                                 Ok((w, h, None)) => {
                                     let mut settled_pkt = None;
-                                    if settle.due(Instant::now()) {
+                                    let target_kbps = video_encoder.target_bitrate_kbps();
+                                    if settle.due(Instant::now(), target_kbps) {
+                                        let pts_us = settle.pts_us;
                                         video_encoder.set_settling_boost(true);
                                         match source.capture_and_encode_video_with_options(
                                             active_display_id,
@@ -2172,7 +2186,7 @@ fn spawn_host_video_worker(
                                                     Instant::now(),
                                                     pkt.bitstream.len(),
                                                 );
-                                                settled_pkt = Some(pkt);
+                                                settled_pkt = Some((pkt, pts_us));
                                             }
                                             _ => settle.reset(),
                                         }
@@ -2180,10 +2194,10 @@ fn spawn_host_video_worker(
                                             video_encoder.set_settling_boost(false);
                                         }
                                     }
-                                    if let Some(pkt) = settled_pkt {
+                                    if let Some((pkt, pts_us)) = settled_pkt {
                                         let msg = SessionMessage::VideoFrame {
                                             seq: frame_seq,
-                                            pts_us: av_clock.now_pts_us(),
+                                            pts_us,
                                             display_id: active_display_id,
                                             width: pkt.width,
                                             height: pkt.height,
@@ -2220,14 +2234,15 @@ fn spawn_host_video_worker(
                                     }
                                 }
                                 Ok((_w, _h, Some(pkt))) => {
-                                    settle.on_change(Instant::now());
+                                    let pts_us = av_clock.now_pts_us();
+                                    settle.on_change(Instant::now(), pts_us);
                                     video_encoder.set_settling_boost(false);
                                     if pkt.keyframe {
                                         force_next_keyframe = false;
                                     }
                                     let msg = SessionMessage::VideoFrame {
                                         seq: frame_seq,
-                                        pts_us: av_clock.now_pts_us(),
+                                        pts_us,
                                         display_id: active_display_id,
                                         width: pkt.width,
                                         height: pkt.height,
@@ -4813,32 +4828,37 @@ mod settle_tests {
     use super::Settle;
     use std::time::{Duration, Instant};
 
-    /// Refinement frames sent when the picture stays still, polling every 10 ms for `ms`.
-    fn refine(settle: &mut Settle, start: Instant, ms: u64, bytes: usize) -> u32 {
-        (0..ms / 10)
-            .map(|i| start + Duration::from_millis(i * 10))
-            .filter(|&now| {
-                let due = settle.due(now);
-                if due {
-                    settle.on_refined(now, bytes);
-                }
-                due
-            })
-            .count() as u32
+    /// Refinement frames sent within `ms` of a change at `start`, polling every 10 ms. `bytes`
+    /// gives the size of each.
+    fn refine(
+        settle: &mut Settle,
+        start: Instant,
+        ms: u64,
+        kbps: u32,
+        bytes: impl Fn(u32) -> usize,
+    ) -> u32 {
+        let mut sent = 0;
+        for i in 0..ms / 10 {
+            let now = start + Duration::from_millis(i * 10);
+            if settle.due(now, kbps) {
+                settle.on_refined(now, bytes(sent));
+                sent += 1;
+            }
+        }
+        sent
     }
 
     #[test]
-    fn refines_a_still_picture_for_about_a_second() {
+    fn refines_a_still_picture_for_five_seconds() {
         let start = Instant::now();
         let mut settle = Settle::default();
-        assert_eq!(refine(&mut settle, start, 500, 9_000), 0);
+        assert_eq!(refine(&mut settle, start, 500, 4_000, |_| 9_000), 0);
 
-        settle.on_change(start);
-        assert!(!settle.due(start + Duration::from_millis(100)));
-        assert_eq!(refine(&mut settle, start, 600, 9_000), 10);
-        // Ten frames are left, then nothing until the next change.
-        let later = start + Duration::from_millis(600);
-        assert_eq!(refine(&mut settle, later, 5_000, 9_000), 10);
+        settle.on_change(start, 7);
+        assert_eq!(settle.pts_us, 7);
+        assert!(!settle.due(start + Duration::from_millis(100), 4_000));
+        // One every 50 ms from 140 ms to 5040 ms, then nothing until the next change.
+        assert_eq!(refine(&mut settle, start, 9_000, 4_000, |_| 9_000), 99);
         assert!(!settle.active());
     }
 
@@ -4846,13 +4866,34 @@ mod settle_tests {
     fn stops_once_frames_carry_nothing_and_restarts_on_change() {
         let start = Instant::now();
         let mut settle = Settle::default();
-        settle.on_change(start);
-        assert_eq!(refine(&mut settle, start, 5_000, 40), 4);
+        settle.on_change(start, 0);
+        assert_eq!(refine(&mut settle, start, 5_000, 4_000, |_| 40), 12);
+        assert!(!settle.active());
 
         let later = start + Duration::from_secs(5);
-        settle.on_change(later);
+        settle.on_change(later, 0);
         assert!(settle.active());
-        assert!(!settle.due(later + Duration::from_millis(50)));
+        assert!(!settle.due(later + Duration::from_millis(50), 4_000));
+    }
+
+    #[test]
+    fn goes_on_while_the_encoder_saves_up_bits() {
+        let start = Instant::now();
+        let mut settle = Settle::default();
+        settle.on_change(start, 0);
+        let bursts = |i| if i % 12 == 11 { 30_000 } else { 40 };
+        assert!(refine(&mut settle, start, 5_000, 1_000, bursts) > 90);
+    }
+
+    #[test]
+    fn stays_within_the_target_bitrate() {
+        let start = Instant::now();
+        let mut settle = Settle::default();
+        settle.on_change(start, 0);
+        // 24 kB every 50 ms would be 3.8 Mbps.
+        let sent = refine(&mut settle, start, 9_000, 1_000, |_| 24_000);
+        assert!((25..=28).contains(&sent), "{sent} frames");
+        assert!(!settle.active());
     }
 }
 

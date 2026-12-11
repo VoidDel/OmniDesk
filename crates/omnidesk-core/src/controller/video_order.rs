@@ -42,6 +42,8 @@ pub(super) fn encode_cursor_png_data_url(width: u16, height: u16, rgba: &[u8]) -
 #[derive(Debug, Clone)]
 pub(crate) struct PendingOrderedFrame {
     pub seq: u64,
+    /// When the picture was captured. The host repeats it on frames that only refine that picture.
+    pub pts_us: u64,
     pub width: u32,
     pub height: u32,
     pub codec: CodecFormat,
@@ -77,6 +79,8 @@ pub(crate) enum SeqOrderDecision {
 pub(crate) struct VideoSeqTracker {
     pub last_seq: Option<u64>,
     pub reorder_buf: std::collections::BTreeMap<u64, PendingOrderedFrame>,
+    /// `pts_us` of the picture shown last.
+    shown_pts_us: Option<u64>,
     pub gap_since: Option<Instant>,
     pub seq_reset_pending: bool,
     /// True once the host exhibits v0.2.7+ non-incrementing static keepalives (`seq == last_seq`).
@@ -96,6 +100,16 @@ impl VideoSeqTracker {
 
     pub(crate) fn mark_remote_epoch_reset(&mut self) {
         self.seq_reset_pending = true;
+    }
+
+    /// Notes that `frames` are shown now. Returns whether any of them carries a new picture rather
+    /// than refining the one already shown.
+    pub(crate) fn shows_new_picture(&mut self, frames: &[PendingOrderedFrame]) -> bool {
+        let mut new = false;
+        for f in frames {
+            new |= self.shown_pts_us.replace(f.pts_us) != Some(f.pts_us);
+        }
+        new
     }
 
     fn insert_reorder_bounded(&mut self, frame: PendingOrderedFrame) {
@@ -281,6 +295,7 @@ mod tests {
     fn dummy_h264_frame(seq: u64, keyframe: bool, payload: bool) -> PendingOrderedFrame {
         PendingOrderedFrame {
             seq,
+            pts_us: seq * 16_666,
             width: 1920,
             height: 1080,
             codec: CodecFormat::H264,
@@ -293,6 +308,21 @@ mod tests {
                 Vec::new()
             },
         }
+    }
+
+    #[test]
+    fn frames_that_repeat_the_timestamp_show_no_new_picture() {
+        let mut tracker = VideoSeqTracker::default();
+        let frame = |seq, pts_us| PendingOrderedFrame {
+            pts_us,
+            ..dummy_h264_frame(seq, false, true)
+        };
+        assert!(tracker.shows_new_picture(&[frame(0, 0)]));
+        assert!(!tracker.shows_new_picture(&[frame(1, 0)]));
+        assert!(tracker.shows_new_picture(&[frame(2, 0), frame(3, 50), frame(4, 50)]));
+        assert!(!tracker.shows_new_picture(&[frame(5, 50), frame(6, 50)]));
+        assert!(!tracker.shows_new_picture(&[]));
+        assert!(tracker.shows_new_picture(&[frame(7, 90)]));
     }
 
     #[test]
