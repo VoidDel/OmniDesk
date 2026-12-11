@@ -955,9 +955,7 @@ unsafe fn submit_mft_encoder_input(
     for attempt in 0..3u8 {
         let pts = *frame_idx * dur;
         *frame_idx += 1;
-        // TODO: ask GPU encoders too. They are restarted below instead, which takes far longer,
-        // but asking has not been tried on one.
-        if force_keyframe && !active.hardware {
+        if force_keyframe {
             unsafe {
                 let _ = codec_api_set_u32(&active.mft, &CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME, 1);
             }
@@ -1148,6 +1146,11 @@ unsafe fn submit_mft_encoder_input(
             continue;
         }
         if force_keyframe && !raw_idr && attempt == 1 {
+            // Takes up to a second, but its first frame is a keyframe for certain.
+            tracing::info!(
+                ?codec,
+                "Encoder ignored the keyframe request; restarting it"
+            );
             let prev = std::mem::replace(active, unsafe {
                 activate_and_configure_hw_encoder(
                     codec,
@@ -2470,6 +2473,48 @@ mod tests {
             .decode_to_rgba(CodecFormat::H264, w, h, kf2.keyframe, &kf2.bitstream)
             .expect("fresh software OpenH264 must decode forced keyframe #2 without Native:16");
         assert_eq!((out.width, out.height), (w, h));
+    }
+
+    /// Needs a GPU encoder. An encoder that ignores the request is restarted, so its requested
+    /// keyframes take many times longer than the other frames (run: cargo test --release
+    /// -p omnidesk-media gpu_encoders_answer -- --ignored --nocapture).
+    #[test]
+    #[ignore]
+    fn gpu_encoders_answer_keyframe_requests() {
+        let (w, h) = (1920u32, 1088u32);
+        for codec in [CodecFormat::H264, CodecFormat::H265, CodecFormat::Av1] {
+            let enc = match MftHardwareEncoder::try_new_with_fps(codec, w, h, 6_000, 60) {
+                Ok(enc) => enc,
+                Err(e) => {
+                    println!("{codec:?}: no GPU encoder ({e})");
+                    continue;
+                }
+            };
+            let mut frames_ms = Vec::new();
+            let mut requested_ms = Vec::new();
+            for i in 0..60u32 {
+                let page: Vec<u8> = (0..w * h)
+                    .flat_map(|p| [(((p / w + i * 8) / 16 * 37) ^ (p % w / 16 * 11)) as u8; 4])
+                    .collect();
+                let asked = i % 20 == 0;
+                let started = std::time::Instant::now();
+                let (bitstream, keyframe) = enc.encode_bgrx(&page, w, h, asked).expect("encode");
+                let ms = started.elapsed().as_secs_f64() * 1000.0;
+                assert!(!bitstream.is_empty());
+                assert_eq!(keyframe, asked, "{codec:?}: keyframe at frame {i}");
+                if i > 0 {
+                    if asked {
+                        requested_ms.push(ms);
+                    } else {
+                        frames_ms.push(ms);
+                    }
+                }
+            }
+            let average = frames_ms.iter().sum::<f64>() / frames_ms.len() as f64;
+            println!(
+                "{codec:?}: {average:.1} ms a frame, requested keyframes {requested_ms:.1?} ms"
+            );
+        }
     }
 
     #[test]
