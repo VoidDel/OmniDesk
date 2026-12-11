@@ -28,9 +28,9 @@ pub use transfer::*;
 pub use tunnel::*;
 pub use video_order::RemoteCursorSnapshot;
 
+use crate::bulk_link::{BulkLink, TransferSpeed};
 use crate::{AuditLogRing, ChatMessage, SessionTelemetry};
 use chrono::Utc;
-use omnidesk_fs::{PacerMode, ScavengerPacer};
 use omnidesk_input::KeyboardMode;
 use omnidesk_net::{DaemonLanPeer, NodeScheduler, SessionLinkSummary as SessionLinkInfo};
 use omnidesk_privacy::PrivacyManager;
@@ -42,8 +42,8 @@ use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 use tokio::sync::mpsc;
 
@@ -120,7 +120,10 @@ pub struct Controller {
     /// Serializes device-id SSH dials so two clicks cannot each open a session.
     ssh_dial: tokio::sync::Mutex<()>,
     tunnel_listeners: Mutex<HashMap<u16, tokio::task::JoinHandle<()>>>,
-    pacer: Mutex<ScavengerPacer>,
+    /// Shared with the [`BulkLink`] of every session.
+    transfer_speed: Arc<RwLock<TransferSpeed>>,
+    /// Links of the open sessions, readable while a transfer or the frame pump holds a session.
+    bulk_links: Mutex<HashMap<String, Weak<BulkLink>>>,
     frontend: Box<dyn Frontend>,
     /// Background work also starts from functions called outside any runtime.
     runtime: tokio::runtime::Handle,
@@ -157,11 +160,8 @@ impl Controller {
             ssh_created_p2p: Mutex::new(HashSet::new()),
             ssh_dial: tokio::sync::Mutex::new(()),
             tunnel_listeners: Mutex::new(HashMap::new()),
-            pacer: Mutex::new(ScavengerPacer::new(
-                PacerMode::AutoScavenger,
-                12_000,
-                120_000,
-            )),
+            transfer_speed: Arc::default(),
+            bulk_links: Mutex::default(),
             frontend,
             runtime,
         }

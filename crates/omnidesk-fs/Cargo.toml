@@ -1,6 +1,6 @@
 [package]
 name = "omnidesk-fs"
-description = "Resumable chunked file transfer, ScavengerPacer congestion-yielding rate limiter, and CLIPRDR clipboard."
+description = "Resumable chunked file transfer, rate limiter that yields to the screen stream, and CLIPRDR clipboard."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -2408,7 +2408,7 @@ pub fn run() {
             session_commands::cancel_file_transfer,
             session_commands::open_p2p_tcp_tunnel,
             session_commands::launch_rdp_session,
-            session_commands::evaluate_scavenger_pacer,
+            session_commands::transfer_speed,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OmniDesk desktop application");

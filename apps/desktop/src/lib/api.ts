@@ -191,24 +191,15 @@ export interface NetworkStatusPayload {
   nodes: SignalNodeMetrics[];
 }
 
-export type PacerModeWire =
-  | { mode: 'auto_scavenger' }
-  | { mode: 'fixed_cap_kbps'; kbps: number }
+export type TransferSpeed =
+  | { mode: 'auto' }
+  | { mode: 'cap_kbps'; kbps: number }
   | { mode: 'unlimited' };
 
-export interface PacerTelemetryInput {
-  estimatedLinkKbps: number;
-  videoTargetKbps: number;
-  rtQueuingDelayMs: number;
-  bulkQueuingDelayMs: number;
-  screenInMotion: boolean;
-}
-
-export interface PacerSnapshot {
-  mode: PacerModeWire;
-  allowedBulkKbps: number;
-  yieldingToScreen: boolean;
-  observedQueueMs: number;
+export interface TransferSpeedStatus {
+  speed: TransferSpeed;
+  /** The files being sent in the session; null when there are none. */
+  sending: { kbps: number; givingWay: boolean } | null;
 }
 
 /** How a session reaches its peer. */
@@ -1213,21 +1204,13 @@ export const api = {
     });
   },
 
-  async evaluateScavengerPacer(
-    mode: PacerModeWire,
-    input: PacerTelemetryInput,
-  ): Promise<PacerSnapshot> {
-    if (!isTauri()) {
-      const yielding =
-        mode.mode === 'auto_scavenger' && (input.screenInMotion || input.rtQueuingDelayMs > 8);
-      return {
-        mode,
-        allowedBulkKbps: yielding ? 8_200 : 42_000,
-        yieldingToScreen: yielding,
-        observedQueueMs: Math.max(input.rtQueuingDelayMs, input.bulkQueuingDelayMs),
-      };
-    }
-    return invoke<PacerSnapshot>('evaluate_scavenger_pacer', { mode, input });
+  /** How fast files are sent and how the ones of a session are doing; `speed` changes it first. */
+  async transferSpeed(sessionId?: string, speed?: TransferSpeed): Promise<TransferSpeedStatus> {
+    if (!isTauri()) return { speed: speed ?? { mode: 'auto' }, sending: null };
+    return invoke<TransferSpeedStatus>('transfer_speed', {
+      speed: speed ?? null,
+      sessionId: sessionId ?? null,
+    });
   },
 
   async beginBrowserAuth(consoleUrl: string, state: string, deviceName: string): Promise<string> {

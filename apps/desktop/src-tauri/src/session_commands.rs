@@ -2,11 +2,12 @@
 
 use crate::AppState;
 use omnidesk_core::ChatMessage;
+use omnidesk_core::bulk_link::TransferSpeed;
 use omnidesk_core::controller::{
     self, KeyInputPayload, LanPeersSnapshot, PtyChunkPayload, RdpLaunch, RemoteDirListingPayload,
-    SessionCodecOptions, SessionHudSnapshot,
+    SessionCodecOptions, SessionHudSnapshot, TransferSpeedStatus,
 };
-use omnidesk_fs::{DirectoryEntryInfo, PacerMode, PacerSnapshot, PacerTelemetryInput};
+use omnidesk_fs::DirectoryEntryInfo;
 use omnidesk_input::KeyboardMode;
 use omnidesk_net::SessionLinkSummary;
 use omnidesk_proto::{ChromaSubsampling, CodecFormat, MouseButtonWire};
@@ -506,10 +507,10 @@ pub(crate) fn list_directory_entries(
 }
 
 #[tauri::command]
-pub(crate) fn evaluate_scavenger_pacer(
+pub(crate) fn transfer_speed(
     state: State<'_, Arc<AppState>>,
-    mode: PacerMode,
-    input: PacerTelemetryInput,
-) -> PacerSnapshot {
-    controller::evaluate_scavenger_pacer(&state.controller, mode, input)
+    speed: Option<TransferSpeed>,
+    session_id: Option<String>,
+) -> TransferSpeedStatus {
+    controller::transfer_speed(&state.controller, speed, session_id)
 }

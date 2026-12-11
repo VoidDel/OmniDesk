@@ -12,9 +12,9 @@ import {
   DRIVES_PATH,
   TRANSFER_CANCELLED,
   type DirectoryEntryInfo,
-  type PacerModeWire,
-  type PacerSnapshot,
   type TransferMonitorEntry,
+  type TransferSpeed,
+  type TransferSpeedStatus,
 } from '../../lib/api';
 import { parseSshHostKeyError, type SshHostKeyPrompt } from '../../lib/sshHostKey';
 import { useApp } from '../../store/app';
@@ -29,11 +29,11 @@ import {
   walkFolder,
 } from './transferOps';
 
-type UiPacerChoice = 'auto' | 'cap20' | 'unlimited';
+type SpeedChoice = 'auto' | 'cap20' | 'unlimited';
 
-const PACER_MODE: Record<UiPacerChoice, PacerModeWire> = {
-  auto: { mode: 'auto_scavenger' },
-  cap20: { mode: 'fixed_cap_kbps', kbps: 20_000 },
+const SPEEDS: Record<SpeedChoice, TransferSpeed> = {
+  auto: { mode: 'auto' },
+  cap20: { mode: 'cap_kbps', kbps: 20_000 },
   unlimited: { mode: 'unlimited' },
 };
 
@@ -196,8 +196,12 @@ export function FileTransferView({
   const localSeqRef = useRef(0);
   const remoteSeqRef = useRef(0);
   const [remoteLoading, setRemoteLoading] = useState(false);
-  const [choice, setChoice] = useState<UiPacerChoice>('auto');
-  const [snapshot, setSnapshot] = useState<PacerSnapshot | null>(null);
+  const [speedStatus, setSpeedStatus] = useState<TransferSpeedStatus>({
+    speed: SPEEDS.auto,
+    sending: null,
+  });
+  const choice: SpeedChoice =
+    speedStatus.speed.mode === 'cap_kbps' ? 'cap20' : speedStatus.speed.mode;
   /** Selected rows: one pane at a time, Ctrl toggles and Shift extends like a file manager. */
   const [selection, setSelection] = useState<{ side: Side; paths: Set<string> }>({
     side: 'local',
@@ -320,40 +324,20 @@ export function FileTransferView({
   );
   const hasActive = activeTransfers.length > 0;
 
+  // The choice is kept by the backend, so every window shows the same one.
   useEffect(() => {
     let alive = true;
-    const refreshPacer = async () => {
-      let videoTargetKbps = 1_200;
-      let rtQueueMs = 2.0;
-      let inMotion = false;
-      if (activeSession) {
-        try {
-          const hud = await api.getSessionHudSnapshot(activeSession.sessionId);
-          if (hud.telemetry) {
-            videoTargetKbps = hud.telemetry.targetBitrateKbps;
-            rtQueueMs = hud.telemetry.queuingDelayMs;
-            inMotion = hud.telemetry.dirtyTiles > 2;
-          }
-        } catch {
-          // Session idle
-        }
-      }
-      const snap = await api.evaluateScavengerPacer(PACER_MODE[choice], {
-        estimatedLinkKbps: 60_000,
-        videoTargetKbps,
-        rtQueuingDelayMs: rtQueueMs,
-        bulkQueuingDelayMs: hasActive ? Math.max(4.5, rtQueueMs) : 1.5,
-        screenInMotion: inMotion,
-      });
-      if (alive) setSnapshot(snap);
+    const refresh = async () => {
+      const status = await api.transferSpeed(activeSessionId);
+      if (alive) setSpeedStatus(status);
     };
-    void refreshPacer();
-    const timer = window.setInterval(() => void refreshPacer(), 2500);
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), hasActive ? 1000 : 5000);
     return () => {
       alive = false;
       window.clearInterval(timer);
     };
-  }, [choice, activeSession, hasActive]);
+  }, [activeSessionId, hasActive]);
 
   const localVirtualizer = useVirtualizer({
     count: entries.length,
@@ -748,16 +732,16 @@ export function FileTransferView({
                 {isSftpMode ? t('transfers.sftpChannel') : t('transfers.udpChannel')}
               </Pill>
             )}
-            {snapshot && !isSftpMode && (
+            {speedStatus.sending && (
               <>
                 <Pill tone="accent" dot={false}>
                   <span className="num">
                     {t('transfers.speed.rate', {
-                      mbps: (snapshot.allowedBulkKbps / 1000).toFixed(1),
+                      mbps: (speedStatus.sending.kbps / 1000).toFixed(1),
                     })}
                   </span>
                 </Pill>
-                {snapshot.yieldingToScreen ? (
+                {speedStatus.sending.givingWay ? (
                   <Pill tone="warn">{t('transfers.speed.yielding')}</Pill>
                 ) : (
                   <Pill tone="ok">{t('transfers.speed.full')}</Pill>
@@ -779,10 +763,12 @@ export function FileTransferView({
           </div>
         }
         footer={
-          <Segmented<UiPacerChoice>
+          <Segmented<SpeedChoice>
             label={t('transfers.speed.title')}
             value={choice}
-            onChange={setChoice}
+            onChange={(next) =>
+              void api.transferSpeed(activeSessionId, SPEEDS[next]).then(setSpeedStatus)
+            }
             options={[
               ['auto', t('transfers.speed.auto')],
               ['cap20', t('transfers.speed.cap20')],

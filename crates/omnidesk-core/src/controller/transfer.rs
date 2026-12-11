@@ -3,14 +3,13 @@
 use super::session::ActiveRemoteSession;
 use super::{Controller, TransferMonitorEntry, now_epoch_ms};
 use crate::AuditKind;
+use crate::bulk_link::{BulkLink, BulkPacer, SendPace, TransferSpeed};
 use omnidesk_fs::{
-    DirectoryEntryInfo, FILE_PREPARING_MARKER, FileTransferManifest, PacerMode, PacerSnapshot,
-    PacerTelemetryInput, QUIC_STREAM_CHUNK_SIZE, ResumableReceiver, StreamingFileSender,
-    TransferChunkWire, list_directory_or_drives,
+    DirectoryEntryInfo, FILE_PREPARING_MARKER, FileTransferManifest, QUIC_STREAM_CHUNK_SIZE,
+    ResumableReceiver, StreamingFileSender, TransferChunkWire, list_directory_or_drives,
 };
 use omnidesk_net::{
-    BulkBurstPacer, P2pTransportPath, QUIC_STREAM_TAG_FILE, read_quic_stream_msg,
-    write_quic_stream_msg,
+    QUIC_STREAM_TAG_FILE, QuicPeerSession, read_quic_stream_msg, write_quic_stream_msg,
 };
 use omnidesk_proto::SessionMessage;
 use serde::Serialize;
@@ -133,28 +132,6 @@ pub async fn list_remote_directory(
                 other => Err(format!("unexpected remote dir response: {other:?}")),
             }
         }
-    }
-}
-
-fn pace_bulk_target_kbps(state: &Controller, session_id: &str, is_direct: bool) -> u64 {
-    let hud = state.hud_snapshots.lock().get(session_id).cloned();
-    let (video_kbps, rt_q_ms, in_motion) = match hud.and_then(|h| h.telemetry) {
-        Some(t) => (t.target_bitrate_kbps, t.queuing_delay_ms, t.dirty_tiles > 2),
-        None => (2_500, 2.0, false),
-    };
-    let default_cap = if is_direct { 120_000 } else { 32_000 };
-    let snap = state.pacer.lock().update(PacerTelemetryInput {
-        estimated_link_kbps: default_cap,
-        video_target_kbps: u64::from(video_kbps),
-        rt_queuing_delay_ms: rt_q_ms,
-        bulk_queuing_delay_ms: rt_q_ms.max(2.5),
-        screen_in_motion: in_motion,
-    });
-    let should_pace = snap.yielding_to_screen || matches!(snap.mode, PacerMode::FixedCapKbps(_));
-    if should_pace && snap.allowed_bulk_kbps > 0 {
-        snap.allowed_bulk_kbps.clamp(512, default_cap)
-    } else {
-        default_cap
     }
 }
 
@@ -484,6 +461,115 @@ pub fn cancel_file_transfer(state: &Arc<Controller>, transfer_id: String) -> boo
     }
 }
 
+/// Progress of [`send_file_over_quic`].
+pub enum UploadStep {
+    /// This many more bytes of the file are on their way.
+    Sent(u64),
+    /// Everything is sent; the other side is checking the file.
+    Verifying,
+}
+
+/// How [`send_file_over_quic`] ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum QuicUpload {
+    /// The other side confirmed or refused the file.
+    Answered {
+        success: bool,
+        message: Option<String>,
+    },
+    Cancelled,
+    /// The stream failed or nobody answered; another path may still work.
+    Unavailable,
+}
+
+/// Sends one file on its own QUIC stream, which works the same on direct, relayed and TCP-bridged
+/// sessions and does not hold the session's lock.
+pub async fn send_file_over_quic(
+    peer: &QuicPeerSession,
+    link: &Arc<BulkLink>,
+    sender: &StreamingFileSender,
+    offer_path: &str,
+    cancel: &AtomicBool,
+    mut on_step: impl FnMut(UploadStep),
+) -> Result<QuicUpload, String> {
+    let Ok((mut send, mut recv)) = peer.open_bulk_stream().await else {
+        return Ok(QuicUpload::Unavailable);
+    };
+    // A reliable stream carries 256 KiB chunks: ten times fewer frames and chunk hashes than the
+    // 24 KiB chunks the datagram lanes need.
+    let sender = sender.with_chunk_size(QUIC_STREAM_CHUNK_SIZE);
+    let manifest = sender.manifest();
+    let offer = SessionMessage::FileTransferOffer {
+        transfer_id: manifest.transfer_id.clone(),
+        relative_path: offer_path.to_owned(),
+        total_bytes: manifest.total_bytes,
+        chunk_size: manifest.chunk_size,
+        total_chunks: manifest.total_chunks,
+        mtime_unix: manifest.mtime_unix,
+        file_blake3_hex: manifest.file_blake3_hex.clone(),
+        compressed: manifest.compressed,
+    };
+    let complete = |success: bool, message: Option<String>| SessionMessage::FileTransferComplete {
+        transfer_id: manifest.transfer_id.clone(),
+        success,
+        message,
+    };
+    if send.write_all(QUIC_STREAM_TAG_FILE).await.is_err()
+        || write_quic_stream_msg(&mut send, &offer).await.is_err()
+    {
+        return Ok(QuicUpload::Unavailable);
+    }
+
+    let mut pacer = BulkPacer::new(link);
+    for idx in 0..manifest.total_chunks {
+        if cancel.load(Ordering::Relaxed) {
+            let message = Some("Cancelled by sender".to_owned());
+            let _ = write_quic_stream_msg(&mut send, &complete(false, message)).await;
+            let _ = send.finish();
+            return Ok(QuicUpload::Cancelled);
+        }
+        let chunk = sender
+            .read_chunk(idx)
+            .map_err(|e| format!("failed reading chunk {idx}: {e}"))?;
+        let bytes = u64::from(chunk.uncompressed_len);
+        let msg = SessionMessage::FileTransferChunk {
+            transfer_id: manifest.transfer_id.clone(),
+            chunk_index: chunk.chunk_index,
+            uncompressed_len: chunk.uncompressed_len,
+            chunk_blake3: chunk.chunk_blake3,
+            compressed: chunk.compressed,
+            payload: chunk.payload,
+        };
+        if pacer.write_msg(&mut send, &msg).await.is_err() {
+            return Ok(QuicUpload::Unavailable);
+        }
+        on_step(UploadStep::Sent(bytes));
+    }
+    drop(pacer);
+    if write_quic_stream_msg(&mut send, &complete(true, None))
+        .await
+        .is_err()
+    {
+        return Ok(QuicUpload::Unavailable);
+    }
+    let _ = send.finish();
+    on_step(UploadStep::Verifying);
+    let answer = read_quic_stream_msg(&mut recv);
+    Ok(
+        match wait_cancellable(answer, TRANSFER_VERIFY_TIMEOUT, cancel).await {
+            WaitOutcome::Ready(Ok(Some(SessionMessage::FileTransferComplete {
+                transfer_id,
+                success,
+                message,
+            }))) if transfer_id == manifest.transfer_id => {
+                QuicUpload::Answered { success, message }
+            }
+            WaitOutcome::Cancelled => QuicUpload::Cancelled,
+            _ => QuicUpload::Unavailable,
+        },
+    )
+}
+
 pub async fn send_file_to_remote(
     state: &Arc<Controller>,
     session_id: String,
@@ -653,134 +739,59 @@ pub async fn send_file_to_remote(
         // 1. Prefer lock-free QUIC Multi-Stream Bulk-Plane (works identically over DirectUdp,
         //    BlindRelay, and TCP-WS with BBR flow control and zero RT-Plane mutex contention),
         //    or legacy decoupled Bulk-UDP-Plane for non-QUIC peers.
-        let (quic_peer, is_direct_path, bulk_lane) = {
+        let (quic_peer, bulk_lane, bulk_link) = {
             let guard = arc.lock().await;
             if let ActiveRemoteSession::P2p(live) = &*guard {
-                let qp = live.session.quic_peer();
-                let is_direct = matches!(live.session.path, P2pTransportPath::DirectUdp(_));
-                let bl = live
-                    .bulk_lane
-                    .as_ref()
-                    .filter(|l| l.peer_addr().is_some())
-                    .cloned();
-                (qp, is_direct, bl)
+                // Frames are not polled without a session window; the path may have changed since.
+                live.bulk_link.set_path(&live.session.path);
+                (
+                    live.session.quic_peer(),
+                    live.bulk_lane
+                        .as_ref()
+                        .filter(|l| l.peer_addr().is_some())
+                        .cloned(),
+                    Some(Arc::clone(&live.bulk_link)),
+                )
             } else {
-                (None, false, None)
+                (None, None, None)
             }
         };
 
         let mut sent_via_bulk_plane = false;
-        if let Some(qp) = quic_peer
-            && let Ok((mut q_send, mut q_recv)) = qp.open_bulk_stream().await
-        {
-            // A reliable stream carries 256 KiB chunks: ten times fewer frames, chunk hashes and
-            // pacer steps than the 24 KiB chunks the datagram lanes need.
-            let q_sender = sender.with_chunk_size(QUIC_STREAM_CHUNK_SIZE);
-            let qm = q_sender.manifest().clone();
-            let offer_ok = q_send.write_all(QUIC_STREAM_TAG_FILE).await.is_ok()
-                && write_quic_stream_msg(
-                    &mut q_send,
-                    &SessionMessage::FileTransferOffer {
-                        transfer_id: qm.transfer_id.clone(),
-                        relative_path: offer_path.clone(),
-                        total_bytes: qm.total_bytes,
-                        chunk_size: qm.chunk_size,
-                        total_chunks: qm.total_chunks,
-                        mtime_unix: qm.mtime_unix,
-                        file_blake3_hex: qm.file_blake3_hex.clone(),
-                        compressed: qm.compressed,
+        if let (Some(peer), Some(link)) = (&quic_peer, &bulk_link) {
+            let cancel = Arc::clone(&tracker.cancel);
+            let outcome =
+                send_file_over_quic(
+                    peer,
+                    link,
+                    &sender,
+                    &offer_path,
+                    &cancel,
+                    |step| match step {
+                        UploadStep::Sent(bytes) => tracker.add_bytes(bytes),
+                        UploadStep::Verifying => tracker.set_status(TRANSFER_VERIFYING),
                     },
                 )
-                .await
-                .is_ok();
-
-            if offer_ok {
-                let mut chunks_ok = true;
-                let mut pacer =
-                    BulkBurstPacer::new(pace_bulk_target_kbps(state, &session_id, is_direct_path));
-                for idx in 0..qm.total_chunks {
-                    if tracker.is_cancelled() {
-                        cancelled = true;
-                        break;
-                    }
-                    let ch = q_sender
-                        .read_chunk(idx)
-                        .map_err(|e| format!("failed reading chunk {idx}: {e}"))?;
-                    pacer.set_target_kbps(pace_bulk_target_kbps(
-                        state,
-                        &session_id,
-                        is_direct_path,
-                    ));
-                    let payload_len = ch.payload.len();
-                    let raw_len = u64::from(ch.uncompressed_len);
-                    if write_quic_stream_msg(
-                        &mut q_send,
-                        &SessionMessage::FileTransferChunk {
-                            transfer_id: qm.transfer_id.clone(),
-                            chunk_index: ch.chunk_index,
-                            uncompressed_len: ch.uncompressed_len,
-                            chunk_blake3: ch.chunk_blake3,
-                            compressed: ch.compressed,
-                            payload: ch.payload,
-                        },
-                    )
-                    .await
-                    .is_err()
-                    {
-                        chunks_ok = false;
-                        break;
-                    }
-                    tracker.add_bytes(raw_len);
-                    pacer.pace_bytes(payload_len).await;
-                }
-                if cancelled {
-                    let _ = write_quic_stream_msg(&mut q_send, &cancel_msg(&qm.transfer_id)).await;
-                    let _ = q_send.finish();
-                } else if chunks_ok
-                    && write_quic_stream_msg(
-                        &mut q_send,
-                        &SessionMessage::FileTransferComplete {
-                            transfer_id: qm.transfer_id.clone(),
-                            success: true,
-                            message: None,
-                        },
-                    )
-                    .await
-                    .is_ok()
-                {
-                    let _ = q_send.finish();
-                    tracker.set_status(TRANSFER_VERIFYING);
-                    if let WaitOutcome::Ready(Ok(Some(SessionMessage::FileTransferComplete {
-                        transfer_id: tid,
-                        success,
-                        message,
-                    }))) = wait_cancellable(
-                        read_quic_stream_msg(&mut q_recv),
-                        TRANSFER_VERIFY_TIMEOUT,
-                        &tracker.cancel,
-                    )
-                    .await
-                        && tid == qm.transfer_id
-                    {
-                        sent_via_bulk_plane = true;
-                        if !success {
-                            final_status = "failed".to_owned();
-                            result_msg = message
-                                .unwrap_or_else(|| "Remote host rejected file transfer".to_owned());
-                        } else if let Some(m) = message {
-                            result_msg = format!("Saved remotely (QUIC-Stream) at {m}");
-                        }
-                    }
-                    if tracker.is_cancelled() && !sent_via_bulk_plane {
-                        cancelled = true;
+                .await?;
+            match outcome {
+                QuicUpload::Answered { success, message } => {
+                    sent_via_bulk_plane = true;
+                    if !success {
+                        final_status = "failed".to_owned();
+                        result_msg = message
+                            .unwrap_or_else(|| "Remote host rejected file transfer".to_owned());
+                    } else if let Some(m) = message {
+                        result_msg = format!("Saved remotely (QUIC-Stream) at {m}");
                     }
                 }
+                QuicUpload::Cancelled => cancelled = true,
+                QuicUpload::Unavailable => {}
             }
         }
 
         if !sent_via_bulk_plane
             && !cancelled
-            && let Some(lane) = bulk_lane
+            && let (Some(lane), Some(link)) = (bulk_lane, &bulk_link)
         {
             tracker.restart();
             tracker.set_status(TRANSFER_RUNNING);
@@ -800,8 +811,7 @@ pub async fn send_file_to_remote(
 
             if offer_ok {
                 let mut chunks_ok = true;
-                let mut pacer =
-                    BulkBurstPacer::new(pace_bulk_target_kbps(state, &session_id, true));
+                let mut pacer = BulkPacer::new(link);
                 for idx in 0..manifest.total_chunks {
                     if tracker.is_cancelled() {
                         cancelled = true;
@@ -810,7 +820,6 @@ pub async fn send_file_to_remote(
                     let ch = sender
                         .read_chunk(idx)
                         .map_err(|e| format!("failed reading chunk {idx}: {e}"))?;
-                    pacer.set_target_kbps(pace_bulk_target_kbps(state, &session_id, true));
                     let payload_len = ch.payload.len();
                     let raw_len = u64::from(ch.uncompressed_len);
                     if lane
@@ -829,7 +838,7 @@ pub async fn send_file_to_remote(
                         break;
                     }
                     tracker.add_bytes(raw_len);
-                    pacer.pace_bytes(payload_len).await;
+                    pacer.pace(payload_len).await;
                 }
                 if cancelled {
                     let _ = lane.send_message(&cancel_msg(&manifest.transfer_id)).await;
@@ -890,7 +899,7 @@ pub async fn send_file_to_remote(
                                             payload: ch.payload,
                                         })
                                         .await;
-                                    pacer.pace_bytes(payload_len).await;
+                                    pacer.pace(payload_len).await;
                                 }
                             }
                             let _ = lane
@@ -935,9 +944,7 @@ pub async fn send_file_to_remote(
                     })
                     .await?;
 
-                let is_direct = matches!(live.session.path, P2pTransportPath::DirectUdp(_));
-                let mut pacer =
-                    BulkBurstPacer::new(pace_bulk_target_kbps(state, &session_id, is_direct));
+                let mut pacer = BulkPacer::new(&live.bulk_link);
                 for idx in 0..manifest.total_chunks {
                     if tracker.is_cancelled() {
                         cancelled = true;
@@ -946,7 +953,6 @@ pub async fn send_file_to_remote(
                     let ch = sender
                         .read_chunk(idx)
                         .map_err(|e| format!("failed reading chunk {idx}: {e}"))?;
-                    pacer.set_target_kbps(pace_bulk_target_kbps(state, &session_id, is_direct));
                     let payload_len = ch.payload.len();
                     let raw_len = u64::from(ch.uncompressed_len);
                     live.session
@@ -960,7 +966,7 @@ pub async fn send_file_to_remote(
                         })
                         .await?;
                     tracker.add_bytes(raw_len);
-                    pacer.pace_bytes(payload_len).await;
+                    pacer.pace(payload_len).await;
                 }
 
                 if cancelled {
@@ -1018,7 +1024,7 @@ pub async fn send_file_to_remote(
                                             payload: ch.payload,
                                         })
                                         .await?;
-                                    pacer.pace_bytes(payload_len).await;
+                                    pacer.pace(payload_len).await;
                                 }
                             }
                             live.session
@@ -1169,7 +1175,7 @@ pub async fn pull_file_from_remote(
         remote_path: remote_path.clone(),
     };
 
-    let (quic_peer, bulk_lane) = {
+    let (quic_peer, bulk_lane, _receiving) = {
         let guard = session_arc.lock().await;
         if let ActiveRemoteSession::P2p(live) = &*guard {
             (
@@ -1178,9 +1184,10 @@ pub async fn pull_file_from_remote(
                     .as_ref()
                     .filter(|l| l.peer_addr().is_some())
                     .cloned(),
+                Some(live.bulk_link.receiving()),
             )
         } else {
-            (None, None)
+            (None, None, None)
         }
     };
 
@@ -1355,12 +1362,28 @@ pub fn list_directory_entries(path: Option<String>) -> Result<Vec<DirectoryEntry
         .map_err(|e| e.to_string())
 }
 
-pub fn evaluate_scavenger_pacer(
+/// Answer of [`transfer_speed`].
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferSpeedStatus {
+    pub speed: TransferSpeed,
+    /// The files being sent in the session; `None` when there are none.
+    pub sending: Option<SendPace>,
+}
+
+/// How fast files are sent, and how the ones of a session are doing. `speed` changes it first,
+/// also for files that are already on their way.
+pub fn transfer_speed(
     state: &Arc<Controller>,
-    mode: PacerMode,
-    input: PacerTelemetryInput,
-) -> PacerSnapshot {
-    let mut pacer = state.pacer.lock();
-    pacer.set_mode(mode);
-    pacer.update(input)
+    speed: Option<TransferSpeed>,
+    session_id: Option<String>,
+) -> TransferSpeedStatus {
+    if let Some(speed) = speed {
+        *state.transfer_speed.write() = speed;
+    }
+    let link = session_id.and_then(|id| state.bulk_links.lock().get(&id)?.upgrade());
+    TransferSpeedStatus {
+        speed: *state.transfer_speed.read(),
+        sending: link.map(|link| link.pace()).filter(|pace| pace.kbps > 0),
+    }
 }

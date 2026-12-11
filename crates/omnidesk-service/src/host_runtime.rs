@@ -3,14 +3,15 @@
 //! 30s RegisterPeer keepalive).
 
 use crate::host_access::{Feature, SessionAccess, SessionConsent};
+use omnidesk_core::bulk_link::{BulkLink, BulkPacer};
 use omnidesk_core::{LanDiscovery, LanIdentity};
 use omnidesk_crypto::generate_one_time_code;
 use omnidesk_fs::{
-    BulkLinkSample, BulkRateGovernor, FILE_PREPARING_HEARTBEAT, FILE_PREPARING_MARKER,
-    FileTransferManifest, QUIC_STREAM_CHUNK_SIZE, ResumableReceiver, StreamingFileSender,
-    TransferChunkWire, default_remote_browse_path, get_system_clipboard_text, incoming_file_name,
-    list_directory_or_drives, paste_staging_dir, resolve_incoming_path, sanitize_relative_path,
-    set_system_clipboard_files, set_system_clipboard_text,
+    FILE_PREPARING_HEARTBEAT, FILE_PREPARING_MARKER, FileTransferManifest, QUIC_STREAM_CHUNK_SIZE,
+    ResumableReceiver, StreamingFileSender, TransferChunkWire, default_remote_browse_path,
+    get_system_clipboard_text, incoming_file_name, list_directory_or_drives, paste_staging_dir,
+    resolve_incoming_path, sanitize_relative_path, set_system_clipboard_files,
+    set_system_clipboard_text,
 };
 use omnidesk_input::{InputSink, RecordedInputSink};
 use omnidesk_media::{
@@ -23,15 +24,14 @@ use omnidesk_net::secret_store::{read_secret, write_secret};
 #[cfg(unix)]
 use omnidesk_net::unix_ipc_socket_path;
 use omnidesk_net::{
-    BulkBurstPacer, BulkUdpLane, ConsoleNetClient, DaemonChatMessage, DaemonControllerInfo,
-    DaemonIpcEnvelope, DaemonIpcRequest, DaemonIpcResponse, DaemonLanPeer, DaemonLanStatus,
-    DaemonPendingConsent, DaemonServiceInfo, DaemonServicePolicy, DaemonStatusSnapshot,
-    DaemonTransferInfo, EncryptedUdpPeerSession, FixedPassword, HostAccount, HostAuthPolicy,
-    HostFeatures, HostStateBundle, IPC_ELEVATION_REQUIRED, NodeScheduler, P2pTransportPath,
-    QUIC_STREAM_TAG_FILE, QuicPeerSession, authenticate_host_session, encode_quic_stream_msg,
-    load_or_generate_access_code, load_or_generate_device_identity, load_or_generate_ipc_token,
-    local_ip_facing_peer, read_quic_stream_msg, resolve_peer_bulk_addr, verify_ipc_token,
-    write_quic_stream_msg,
+    BulkUdpLane, ConsoleNetClient, DaemonChatMessage, DaemonControllerInfo, DaemonIpcEnvelope,
+    DaemonIpcRequest, DaemonIpcResponse, DaemonLanPeer, DaemonLanStatus, DaemonPendingConsent,
+    DaemonServiceInfo, DaemonServicePolicy, DaemonStatusSnapshot, DaemonTransferInfo,
+    EncryptedUdpPeerSession, FixedPassword, HostAccount, HostAuthPolicy, HostFeatures,
+    HostStateBundle, IPC_ELEVATION_REQUIRED, NodeScheduler, P2pTransportPath, QUIC_STREAM_TAG_FILE,
+    QuicPeerSession, authenticate_host_session, load_or_generate_access_code,
+    load_or_generate_device_identity, load_or_generate_ipc_token, local_ip_facing_peer,
+    read_quic_stream_msg, resolve_peer_bulk_addr, verify_ipc_token, write_quic_stream_msg,
 };
 use omnidesk_net::{LAN_DIRECT_PORT, LanDirectListener};
 use omnidesk_privacy::PrivacyManager;
@@ -47,7 +47,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// End a remote session when the controller has sent nothing for this long (controllers send a
@@ -3025,10 +3025,11 @@ pub async fn run_host_daemon_with_reload(
                     .write()
                     .insert(session_id_str.clone(), session_out_tx.clone());
 
-                let download_link = Arc::new(DownloadLink::new(
+                let bulk_link = Arc::new(BulkLink::new(
                     session.quic_peer(),
                     &session.path,
                     initial_bitrate_kbps,
+                    Arc::default(),
                 ));
                 let quic_bulk_accept_task = session.quic_peer().map(|quic_peer| {
                     spawn_quic_bulk_file_acceptor(
@@ -3038,7 +3039,7 @@ pub async fn run_host_daemon_with_reload(
                         recv_dir.clone(),
                         session_id_str.clone(),
                         session.peer_device_id.clone(),
-                        Arc::clone(&download_link),
+                        Arc::clone(&bulk_link),
                     )
                 });
                 let bulk_lane = if session.is_quic() {
@@ -3097,7 +3098,7 @@ pub async fn run_host_daemon_with_reload(
 
                 loop {
                     // A relayed session can upgrade to direct at any time, also mid-download.
-                    download_link.set_path(&session.path);
+                    bulk_link.set_path(&session.path);
                     let msg_res = tokio::select! {
                         _ = disconnect_rx.changed() => {
                             let restarting = *disconnect_rx.borrow() == HOST_RESTARTING;
@@ -3339,7 +3340,7 @@ pub async fn run_host_daemon_with_reload(
                             chroma,
                             target_bitrate_kbps,
                         }) => {
-                            download_link.set_video_kbps(target_bitrate_kbps);
+                            bulk_link.set_video_kbps(target_bitrate_kbps);
                             let _ = video_cmd_tx.send(HostVideoCmd::SetCodec {
                                 codec,
                                 chroma,
@@ -3708,7 +3709,7 @@ pub async fn run_host_daemon_with_reload(
                             sent_at_us,
                             target_bitrate_kbps,
                         }) => {
-                            download_link.set_video_kbps(target_bitrate_kbps);
+                            bulk_link.set_video_kbps(target_bitrate_kbps);
                             if target_bitrate_kbps > 0 {
                                 let _ = video_cmd_tx.send(HostVideoCmd::SetBitrate {
                                     target_bitrate_kbps,
@@ -3983,7 +3984,7 @@ pub async fn run_host_daemon_with_reload(
                                 if let Some(sender) = active_download_senders.get(&transfer_id)
                                     && runtime.permit(access, Feature::FileRead).is_ok()
                                 {
-                                    let mut pacer = DownloadPacer::new(&download_link);
+                                    let mut pacer = BulkPacer::new(&bulk_link);
                                     for part in csv.split(',') {
                                         if let Ok(idx) = part.trim().parse::<u32>()
                                             && let Ok(ch) = sender.read_chunk(idx)
@@ -4134,7 +4135,7 @@ pub async fn run_host_daemon_with_reload(
                             if let Some(lane) = lane {
                                 // Hashing and streaming both run off the session loop.
                                 let tid = transfer_id.clone();
-                                let link = Arc::clone(&download_link);
+                                let link = Arc::clone(&bulk_link);
                                 let rt = Arc::clone(&runtime);
                                 let task = tokio::spawn(async move {
                                     match open_download_with_lane_heartbeat(
@@ -4181,7 +4182,7 @@ pub async fn run_host_daemon_with_reload(
                                     stream_host_download(
                                         DownloadSink::Session(&mut session),
                                         &sender,
-                                        &download_link,
+                                        &bulk_link,
                                         || runtime.permit(access, Feature::FileRead),
                                     )
                                     .await;
@@ -4312,117 +4313,6 @@ pub async fn run_host_daemon_with_reload(
 /// Entries returned per remote directory listing (the old cap of 64 hid most of a large folder).
 const MAX_REMOTE_DIR_ENTRIES: usize = 1000;
 
-/// Most a direct path is given for downloads; its own delay and loss usually decide sooner.
-const DIRECT_DOWNLOAD_KBPS: u64 = 120_000;
-
-/// What downloads and the screen stream may use of a relay together. The smallest paid relay
-/// grant is 24 Mbps; a relay drops everything above its grant, video included.
-const RELAY_SESSION_KBPS: u64 = 20_000;
-
-/// Most handed to the connection at once. A whole 256 KiB chunk would leave as one burst that
-/// fills the queue the screen stream shares, whatever the average rate.
-const DOWNLOAD_BURST_BYTES: usize = 16 * 1024;
-
-/// Most that all downloads of one session may send together.
-fn download_ceiling_kbps(relayed: bool, measured: bool, video_kbps: u64) -> u64 {
-    let budget = if relayed {
-        RELAY_SESSION_KBPS
-    } else {
-        DIRECT_DOWNLOAD_KBPS
-    };
-    if !relayed && measured {
-        return budget;
-    }
-    // Nothing would tell in time that the screen is being squeezed, so set its share aside: the
-    // target with headroom for keyframes, plus audio and control.
-    let screen_kbps = video_kbps * 135 / 100 + 1_500;
-    budget.saturating_sub(screen_kbps).max(budget / 4)
-}
-
-/// What the downloads of one session need to know about it, kept current by the session loop
-/// while they run on their own tasks.
-struct DownloadLink {
-    quic: Option<QuicPeerSession>,
-    relayed: AtomicBool,
-    video_kbps: AtomicU32,
-    active: AtomicU32,
-}
-
-impl DownloadLink {
-    fn new(quic: Option<QuicPeerSession>, path: &P2pTransportPath, video_kbps: u32) -> Self {
-        Self {
-            quic,
-            relayed: AtomicBool::new(matches!(path, P2pTransportPath::BlindRelay { .. })),
-            video_kbps: AtomicU32::new(video_kbps),
-            active: AtomicU32::new(0),
-        }
-    }
-
-    fn set_path(&self, path: &P2pTransportPath) {
-        self.relayed.store(
-            matches!(path, P2pTransportPath::BlindRelay { .. }),
-            Ordering::Relaxed,
-        );
-    }
-
-    /// The bitrate the controller asked for; zero means that it did not ask.
-    fn set_video_kbps(&self, kbps: u32) {
-        if kbps > 0 {
-            self.video_kbps.store(kbps, Ordering::Relaxed);
-        }
-    }
-}
-
-/// Paces one download; the downloads of a session share its ceiling equally.
-struct DownloadPacer {
-    link: Arc<DownloadLink>,
-    governor: BulkRateGovernor,
-    burst: BulkBurstPacer,
-}
-
-impl DownloadPacer {
-    fn new(link: &Arc<DownloadLink>) -> Self {
-        link.active.fetch_add(1, Ordering::Relaxed);
-        Self {
-            link: Arc::clone(link),
-            governor: BulkRateGovernor::default(),
-            burst: BulkBurstPacer::new(0),
-        }
-    }
-
-    /// Waits as long as the `bytes` just sent should take.
-    async fn pace(&mut self, bytes: usize) {
-        let link = &self.link;
-        let relayed = link.relayed.load(Ordering::Relaxed);
-        let sample = link.quic.as_ref().map(|quic| {
-            let (sent_packets, lost_packets) = quic.packet_counts();
-            BulkLinkSample {
-                rtt_ms: quic.rtt().as_secs_f64() * 1000.0,
-                sent_packets,
-                lost_packets,
-            }
-        });
-        let ceiling = download_ceiling_kbps(
-            relayed,
-            sample.is_some(),
-            u64::from(link.video_kbps.load(Ordering::Relaxed)),
-        ) / u64::from(link.active.load(Ordering::Relaxed).max(1));
-        self.burst.set_target_kbps(self.governor.next_kbps(
-            Instant::now(),
-            ceiling,
-            relayed,
-            sample,
-        ));
-        self.burst.pace_bytes(bytes).await;
-    }
-}
-
-impl Drop for DownloadPacer {
-    fn drop(&mut self) {
-        self.link.active.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
 /// Opens (hashes) a download off the async workers, sending a preparing heartbeat over the lane
 /// every 2 s so the controller does not time out while a large file is hashed.
 async fn open_download_with_lane_heartbeat(
@@ -4480,7 +4370,7 @@ impl DownloadSink<'_> {
 async fn stream_host_download(
     mut sink: DownloadSink<'_>,
     sender: &StreamingFileSender,
-    link: &Arc<DownloadLink>,
+    link: &Arc<BulkLink>,
     permit: impl Fn() -> Result<(), String>,
 ) {
     let manifest = sender.manifest().clone();
@@ -4497,7 +4387,7 @@ async fn stream_host_download(
     if !sink.send(&offer).await {
         return;
     }
-    let mut pacer = DownloadPacer::new(link);
+    let mut pacer = BulkPacer::new(link);
     for idx in 0..manifest.total_chunks {
         if let Err(reason) = permit() {
             sink.send(&SessionMessage::FileTransferComplete {
@@ -4553,7 +4443,7 @@ fn spawn_quic_bulk_file_acceptor(
     recv_dir: impl Fn() -> PathBuf + Clone + Send + 'static,
     session_id_str: String,
     peer_device_id: String,
-    download_link: Arc<DownloadLink>,
+    bulk_link: Arc<BulkLink>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Ok((mut send, mut recv)) = quic_peer.accept_bulk_stream().await {
@@ -4561,13 +4451,14 @@ fn spawn_quic_bulk_file_acceptor(
             let recv_dir = recv_dir.clone();
             let sid = session_id_str.clone();
             let peer = peer_device_id.clone();
-            let link = Arc::clone(&download_link);
+            let link = Arc::clone(&bulk_link);
             tokio::spawn(async move {
                 let mut tag = [0u8; 4];
                 if recv.read_exact(&mut tag).await.is_err() || &tag != QUIC_STREAM_TAG_FILE {
                     return;
                 }
                 let mut active_rx: Option<(String, ResumableReceiver)> = None;
+                let mut _receiving = None;
                 while let Ok(Some(msg)) = read_quic_stream_msg(&mut recv).await {
                     match msg {
                         SessionMessage::FileTransferOffer {
@@ -4607,6 +4498,7 @@ fn spawn_quic_bulk_file_acceptor(
                             match ResumableReceiver::open(&dir, manifest) {
                                 Ok(rx) => {
                                     active_rx = Some((transfer_id.clone(), rx));
+                                    _receiving = Some(link.receiving());
                                     let mut transfers = rt.transfers.write();
                                     transfers.insert(
                                         0,
@@ -4844,7 +4736,7 @@ fn spawn_quic_bulk_file_acceptor(
                                 compressed: manifest.compressed,
                             };
                             let mut ok = write_quic_stream_msg(&mut send, &offer).await.is_ok();
-                            let mut pacer = DownloadPacer::new(&link);
+                            let mut pacer = BulkPacer::new(&link);
                             let mut idx = 0;
                             while ok && idx < manifest.total_chunks {
                                 if let Err(reason) = rt.permit(access, Feature::FileRead) {
@@ -4859,26 +4751,15 @@ fn spawn_quic_bulk_file_acceptor(
                                 };
                                 idx += 1;
                                 let sent = u64::from(ch.uncompressed_len);
-                                let Ok(wire) =
-                                    encode_quic_stream_msg(&SessionMessage::FileTransferChunk {
-                                        transfer_id: transfer_id.clone(),
-                                        chunk_index: ch.chunk_index,
-                                        uncompressed_len: ch.uncompressed_len,
-                                        chunk_blake3: ch.chunk_blake3,
-                                        compressed: ch.compressed,
-                                        payload: ch.payload,
-                                    })
-                                else {
-                                    ok = false;
-                                    break;
+                                let msg = SessionMessage::FileTransferChunk {
+                                    transfer_id: transfer_id.clone(),
+                                    chunk_index: ch.chunk_index,
+                                    uncompressed_len: ch.uncompressed_len,
+                                    chunk_blake3: ch.chunk_blake3,
+                                    compressed: ch.compressed,
+                                    payload: ch.payload,
                                 };
-                                for part in wire.chunks(DOWNLOAD_BURST_BYTES) {
-                                    ok = send.write_all(part).await.is_ok();
-                                    if !ok {
-                                        break;
-                                    }
-                                    pacer.pace(part.len()).await;
-                                }
+                                ok = pacer.write_msg(&mut send, &msg).await.is_ok();
                                 if let Some(t) = rt
                                     .transfers
                                     .write()
@@ -4974,6 +4855,7 @@ mod settle_tests {
 #[cfg(test)]
 mod file_transfer_tests {
     use super::*;
+    use omnidesk_core::controller::{QuicUpload, UploadStep, send_file_over_quic};
     use omnidesk_net::{QuicDualPlaneEndpoint, bind_tuned_udp_socket};
 
     const VISITOR: SessionAccess = SessionAccess {
@@ -5106,7 +4988,12 @@ mod file_transfer_tests {
                 .unwrap();
         let (host_conn, client_conn) = tokio::join!(host.accept(), client.connect(host_addr));
         let host_conn = host_conn.unwrap();
-        let link = Arc::new(DownloadLink::new(Some(host_conn.clone()), &path, 6_000));
+        let link = Arc::new(BulkLink::new(
+            Some(host_conn.clone()),
+            &path,
+            6_000,
+            Arc::default(),
+        ));
         let acceptor = spawn_quic_bulk_file_acceptor(
             host_conn,
             Arc::clone(runtime),
@@ -5412,14 +5299,62 @@ mod file_transfer_tests {
         acceptor.abort();
     }
 
-    #[test]
-    fn the_download_ceiling_follows_the_path_and_the_screen() {
-        assert_eq!(download_ceiling_kbps(true, true, 6_000), 10_400);
-        // Even a 4K screen at full bitrate leaves a quarter of the relay.
-        assert_eq!(download_ceiling_kbps(true, true, 17_000), 5_000);
-        assert_eq!(download_ceiling_kbps(false, true, 45_000), 120_000);
-        // Without measurements (legacy UDP sessions) the screen's share is set aside.
-        assert_eq!(download_ceiling_kbps(false, false, 10_000), 105_000);
+    /// Uploads used to send 32 Mbps into any relay, whatever it had granted, and the relay dropped
+    /// the screen stream along with the excess.
+    #[tokio::test]
+    async fn a_relayed_upload_is_fast_without_flooding_the_relay() {
+        const LEN: u32 = 6 * 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let (src, data) = sample_file(dir.path(), "relayed.zip", LEN);
+        let inbox = dir.path().join("inbox");
+        let runtime = test_runtime(dir.path());
+        let relay = Some((Duration::from_millis(40), 24_000));
+        let (peer, acceptor) = connect(&runtime, &inbox, relay).await;
+        let path = P2pTransportPath::BlindRelay {
+            relay_addr: peer.remote_address(),
+            session_tag: [7; 16],
+        };
+        let link = Arc::new(BulkLink::new(
+            Some(peer.clone()),
+            &path,
+            6_000,
+            Arc::default(),
+        ));
+        let file = StreamingFileSender::open("up-relayed", &src, "relayed.zip", 24 * 1024).unwrap();
+
+        let (_, lost_before) = peer.packet_counts();
+        let (mut sent, mut verifying) = (0, false);
+        let started = Instant::now();
+        let outcome = send_file_over_quic(
+            &peer,
+            &link,
+            &file,
+            "relayed.zip",
+            &AtomicBool::new(false),
+            |step| match step {
+                UploadStep::Sent(bytes) => sent += bytes,
+                UploadStep::Verifying => verifying = true,
+            },
+        )
+        .await
+        .unwrap();
+        let kbps = f64::from(LEN) * 8.0 / 1000.0 / started.elapsed().as_secs_f64();
+        let (packets, lost) = peer.packet_counts();
+        println!(
+            "relayed upload: {kbps:.0} kbps, {} of {packets} packets lost",
+            lost - lost_before
+        );
+        assert!(matches!(
+            outcome,
+            QuicUpload::Answered { success: true, .. }
+        ));
+        assert!(verifying);
+        assert_eq!(sent, u64::from(LEN));
+        assert_eq!(std::fs::read(inbox.join("relayed.zip")).unwrap(), data);
+        assert_eq!(link.pace().kbps, 0);
+        assert!(kbps > 4_000.0, "{kbps:.0} kbps");
+        assert!((lost - lost_before) * 20 < packets, "{lost} packets lost");
+        acceptor.abort();
     }
 
     /// A download requested on a QUIC bulk stream is served by the acceptor task (not the session

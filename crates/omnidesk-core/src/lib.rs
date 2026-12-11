@@ -1,6 +1,7 @@
 //! Core host runtime, session orchestrator, audit log, collaboration, and LAN discovery/WoL.
 
 pub mod audit;
+pub mod bulk_link;
 pub mod collaboration;
 pub mod controller;
 pub mod lan_discovery;

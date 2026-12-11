@@ -787,6 +787,8 @@ async fn poll_session_frame_native_inner(
                     live.last_target_bitrate_kbps = qos_snap.target_bitrate_kbps;
                     live.last_target_fps = qos_snap.target_fps;
                     live.last_queuing_delay_ms = qos_snap.queuing_delay_ms;
+                    live.bulk_link.set_video_kbps(qos_snap.target_bitrate_kbps);
+                    live.bulk_link.set_path(&live.session.path);
                     if qos_snap.needs_quality_refresh {
                         live.force_keyframe = true;
                     }

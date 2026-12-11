@@ -2,6 +2,7 @@
 
 use super::video_order::{RemoteCursorSnapshot, VideoSeqTracker, encode_cursor_png_data_url};
 use super::{Controller, SharedPtyBuffer, now_epoch_ms};
+use crate::bulk_link::BulkLink;
 use crate::{ChatMessage, EncryptedSessionPipeline};
 use omnidesk_input::KeyboardMode;
 use omnidesk_media::{
@@ -81,6 +82,7 @@ pub struct LiveP2pGuiSession {
     pub tunnel_open_acks: HashMap<u32, oneshot::Sender<Result<(), String>>>,
     pub(crate) pty_buffers: HashMap<String, Arc<SharedPtyBuffer>>,
     pub bulk_lane: Option<Arc<BulkUdpLane>>,
+    pub bulk_link: Arc<BulkLink>,
     pub cursor_shapes: HashMap<u64, (u16, u16, u16, u16, String)>,
     pub cursor_state: Option<RemoteCursorSnapshot>,
     pub remote_privacy_active: Option<bool>,

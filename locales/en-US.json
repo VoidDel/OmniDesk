@@ -500,19 +500,18 @@
   },
   "transfers": {
     "speed": {
-      "title": "Transfer speed",
+      "title": "Upload speed",
       "desc": {
-        "auto": "Uses spare bandwidth and slows down automatically while you control a screen.",
-        "cap20": "Never uses more than 20 Mbps.",
-        "unlimited": "Uses as much bandwidth as possible; remote control may lag."
+        "auto": "Uploads use spare bandwidth and slow down when the connection gets busy, so the screen stays smooth.",
+        "cap20": "Uploads never use more than 20 Mbps, and still slow down when the connection gets busy.",
+        "unlimited": "Uploads use as much bandwidth as possible; remote control may lag."
       },
       "auto": "Smart",
       "cap20": "Limit 20 Mbps",
       "unlimited": "Unlimited",
-      "rate": "{{mbps}} Mbps available",
-      "yielding": "Giving way to screen",
-      "full": "Full speed",
-      "simulate": "Simulate busy screen"
+      "rate": "Upload limit {{mbps}} Mbps",
+      "yielding": "Connection busy, slowing down",
+      "full": "Connection clear"
     },
     "local": {
       "title": "This computer",

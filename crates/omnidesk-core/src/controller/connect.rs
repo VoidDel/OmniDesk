@@ -4,6 +4,7 @@ use super::lan::lan_peer_addr;
 use super::session::{ActiveRemoteSession, LiveP2pGuiSession, p2p_link_info, spawn_p2p_keepalive};
 use super::video_order::VideoSeqTracker;
 use super::{Controller, SessionMonitorEntry, cleanup_session_resources, now_epoch_ms};
+use crate::bulk_link::BulkLink;
 use crate::{AuditKind, EncryptedSessionPipeline};
 use omnidesk_input::KeyboardMode;
 use omnidesk_media::{
@@ -429,6 +430,17 @@ pub async fn open_remote_session(
         .session_kb_modes
         .lock()
         .insert(session_id.clone(), KeyboardMode::Auto);
+    let bulk_link = Arc::new(BulkLink::new(
+        p2p.quic_peer(),
+        &p2p.path,
+        initial_bitrate_kbps,
+        Arc::clone(&state.transfer_speed),
+    ));
+    {
+        let mut links = state.bulk_links.lock();
+        links.retain(|_, link| link.strong_count() > 0);
+        links.insert(session_id.clone(), Arc::downgrade(&bulk_link));
+    }
     state.sessions.lock().insert(
         session_id.clone(),
         Arc::new(tokio::sync::Mutex::new(ActiveRemoteSession::P2p(Box::new(
@@ -478,6 +490,7 @@ pub async fn open_remote_session(
                 tunnel_open_acks: HashMap::new(),
                 pty_buffers: HashMap::new(),
                 bulk_lane,
+                bulk_link,
                 cursor_shapes: HashMap::new(),
                 cursor_state: None,
                 remote_privacy_active: None,

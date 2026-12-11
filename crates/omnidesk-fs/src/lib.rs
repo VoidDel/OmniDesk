@@ -1,4 +1,4 @@
-//! Resumable chunked file transfer, ScavengerPacer congestion-yielding limiter, and CLIPRDR clipboard.
+//! Resumable chunked file transfer, the rate limiter that yields to the screen stream, and CLIPRDR clipboard.
 
 pub mod pacer;
 pub mod transfer;
@@ -8,10 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-pub use pacer::{
-    BulkLinkSample, BulkRateGovernor, MIN_BULK_FLOOR_KBPS, PacerMode, PacerSnapshot,
-    PacerTelemetryInput, SCAVENGER_TARGET_QUEUE_MS, ScavengerPacer,
-};
+pub use pacer::{BulkLinkSample, BulkRateGovernor, MIN_BULK_FLOOR_KBPS};
 pub use transfer::{
     ClipboardFileDescriptor, DEFAULT_CHUNK_SIZE, FILE_PREPARING_HEARTBEAT, FILE_PREPARING_MARKER,
     FileTransferManifest, FsError, LazyClipboardRegistry, PASTE_STAGING_TARGET,
@@ -145,10 +142,6 @@ pub fn list_local_directory(dir: &Path) -> Result<Vec<DirectoryEntryInfo>, FsErr
     Ok(items)
 }
 
-pub fn default_target_queue_ms() -> f64 {
-    SCAVENGER_TARGET_QUEUE_MS
-}
-
 /// Writes UTF-8 text to the host OS clipboard (Windows/macOS/Linux) via `arboard`.
 pub fn set_system_clipboard_text(text: &str) -> Result<(), String> {
     let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
@@ -190,11 +183,5 @@ mod tests {
         let (drives, entries) = list_directory_or_drives(DRIVES_PATH).unwrap();
         assert_eq!(drives, DRIVES_PATH);
         assert_eq!(entries.len(), roots.len());
-    }
-
-    #[test]
-    fn target_queue_is_sub_frame() {
-        let budget = default_target_queue_ms();
-        assert!(budget > 0.0 && budget < 16.6);
     }
 }
