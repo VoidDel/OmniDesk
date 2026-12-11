@@ -12,7 +12,7 @@ use omnidesk_crypto::{
 use omnidesk_proto::{
     CodecFormat, ConnectionMode, DiscoPacket, DisplayInfoWire, HostCertificateWire, NatMappingKind,
     NatProfile, NodeLifecycle, NodeTelemetry, PEER_RELAY_MAGIC, SessionMessage, SignalEnvelope,
-    SignedNetMap, SignedRelayTicket, decode_blind_relay_packet, decode_frame,
+    SignedNetMap, SignedPeerRelayGrant, SignedRelayTicket, decode_blind_relay_packet, decode_frame,
     encode_blind_relay_packet, encode_frame,
 };
 use parking_lot::RwLock;
@@ -1738,7 +1738,25 @@ pub enum P2pTransportPath {
     BlindRelay {
         relay_addr: SocketAddr,
         session_tag: [u8; 16],
+        /// `max_kbps` of the relay's grant, both directions together. The server puts its whole
+        /// capacity here when it relays without a ticket, so a very large value is no promise.
+        granted_kbps: Option<u32>,
     },
+}
+
+impl P2pTransportPath {
+    /// The path described by a `PeerRelayReady`.
+    fn granted_relay(
+        relay_addr: SocketAddr,
+        session_tag: [u8; 16],
+        grant: &SignedPeerRelayGrant,
+    ) -> Self {
+        Self::BlindRelay {
+            relay_addr: normalize_socket_addr(relay_addr),
+            session_tag,
+            granted_kbps: Some(grant.payload.max_kbps),
+        }
+    }
 }
 
 /// Parameters for background L3/L4 direct UDP upgrade after an `Auto` 800ms race falls back to relay.
@@ -2297,6 +2315,7 @@ impl EncryptedUdpPeerSession {
         let new_path = P2pTransportPath::BlindRelay {
             relay_addr: target_relay,
             session_tag: new_session_tag,
+            granted_kbps: None,
         };
         if let Some(ref mut quic) = self.quic {
             quic.omni_socket.swap_route(None, new_path.clone());
@@ -2602,6 +2621,7 @@ impl EncryptedUdpPeerSession {
             P2pTransportPath::BlindRelay {
                 relay_addr,
                 session_tag,
+                ..
             } => {
                 let wire = encode_blind_relay_packet(&session_tag, &sealed);
                 send_to_compat(&self.socket, &wire, relay_addr)
@@ -3425,6 +3445,7 @@ async fn send_framed_on_path(
         P2pTransportPath::BlindRelay {
             relay_addr,
             session_tag,
+            ..
         } => {
             let wire = encode_blind_relay_packet(&session_tag, &framed);
             send_to_compat(socket, &wire, relay_addr)
@@ -3615,7 +3636,7 @@ async fn request_relay_path_inner(
     .map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; 8192];
     let normalized_server = normalize_socket_addr(server_addr);
-    let (relay_addr, session_tag) = loop {
+    let (relay_addr, session_tag, path) = loop {
         let (n, src) =
             tokio::time::timeout(Duration::from_secs(5), recv_from_compat(socket, &mut buf))
                 .await
@@ -3630,8 +3651,11 @@ async fn request_relay_path_inner(
                     session_id: sid,
                     relay_addr,
                     session_tag,
-                    ..
-                } if sid == session_id => break (normalize_socket_addr(relay_addr), session_tag),
+                    grant,
+                } if sid == session_id => {
+                    let path = P2pTransportPath::granted_relay(relay_addr, session_tag, &grant);
+                    break (normalize_socket_addr(relay_addr), session_tag, path);
+                }
                 SignalEnvelope::Error { code, message } => {
                     return Err(format!("PeerRelay failed ({code}): {message}"));
                 }
@@ -3642,10 +3666,7 @@ async fn request_relay_path_inner(
     // Prime relay leg A
     let prime = encode_blind_relay_packet(&session_tag, b"prime");
     let _ = send_to_compat(socket, &prime, relay_addr).await;
-    Ok(P2pTransportPath::BlindRelay {
-        relay_addr,
-        session_tag,
-    })
+    Ok(path)
 }
 
 async fn request_blind_relay_path(
@@ -4372,19 +4393,16 @@ async fn punch_or_accept_host_relay(
                         session_id: sid,
                         relay_addr,
                         session_tag,
-                        ..
+                        grant,
                     },
                     _,
                 )) = decode_frame::<SignalEnvelope>(&buf[..n])
                 && sid == session_id
             {
-                let relay_addr = normalize_socket_addr(relay_addr);
+                let path = P2pTransportPath::granted_relay(relay_addr, session_tag, &grant);
                 let prime = encode_blind_relay_packet(&session_tag, b"prime-host");
-                let _ = send_to_compat(&socket, &prime, relay_addr).await;
-                return Ok(P2pTransportPath::BlindRelay {
-                    relay_addr,
-                    session_tag,
-                });
+                let _ = send_to_compat(&socket, &prime, normalize_socket_addr(relay_addr)).await;
+                return Ok(path);
             }
             if n <= 128
                 && let Ok((pkt, _)) = decode_frame::<DiscoPacket>(&buf[..n])
@@ -4444,7 +4462,7 @@ async fn wait_for_host_relay(
 ) -> Result<P2pTransportPath, String> {
     let mut buf = vec![0u8; 8192];
     let normalized_server = normalize_socket_addr(server_addr);
-    let (relay_addr, session_tag) = loop {
+    let (relay_addr, session_tag, path) = loop {
         let (n, src) =
             tokio::time::timeout(Duration::from_secs(6), recv_from_compat(socket, &mut buf))
                 .await
@@ -4458,21 +4476,19 @@ async fn wait_for_host_relay(
                 session_id: sid,
                 relay_addr,
                 session_tag,
-                ..
+                grant,
             },
             _,
         )) = decode_frame::<SignalEnvelope>(&buf[..n])
             && sid == session_id
         {
-            break (normalize_socket_addr(relay_addr), session_tag);
+            let path = P2pTransportPath::granted_relay(relay_addr, session_tag, &grant);
+            break (normalize_socket_addr(relay_addr), session_tag, path);
         }
     };
     let prime = encode_blind_relay_packet(&session_tag, b"prime-host");
     let _ = send_to_compat(socket, &prime, relay_addr).await;
-    Ok(P2pTransportPath::BlindRelay {
-        relay_addr,
-        session_tag,
-    })
+    Ok(path)
 }
 
 /// Host-side multi-node listener with explicit `P2pNetworkOptions` (dual-stack IPv6 + UPnP/PCP/NAT-PMP
@@ -5167,6 +5183,7 @@ mod transport_bench {
                 P2pTransportPath::BlindRelay {
                     relay_addr,
                     session_tag,
+                    ..
                 } => {
                     let wire = encode_blind_relay_packet(&session_tag, &sealed);
                     session
@@ -5256,10 +5273,12 @@ mod transport_bench {
         host.path = P2pTransportPath::BlindRelay {
             relay_addr: bridge_a.local_server_addr,
             session_tag: tag,
+            granted_kbps: None,
         };
         client.path = P2pTransportPath::BlindRelay {
             relay_addr: bridge_b.local_server_addr,
             session_tag: tag,
+            granted_kbps: None,
         };
         host._ws_bridge = Some(Arc::clone(&bridge_a));
         client._ws_bridge = Some(Arc::clone(&bridge_b));
@@ -5507,21 +5526,16 @@ async fn recv_host_handshake_step(
                     session_id: sid,
                     relay_addr,
                     session_tag,
-                    ..
+                    grant,
                 },
                 _,
             )) = decode_frame::<SignalEnvelope>(raw)
             && sid == session_id
         {
-            let relay_addr = normalize_socket_addr(relay_addr);
+            let path = P2pTransportPath::granted_relay(relay_addr, session_tag, &grant);
             let prime = encode_blind_relay_packet(&session_tag, b"prime-host");
-            let _ = send_to_compat(socket, &prime, relay_addr).await;
-            return Ok(HostHandshakeStep::SwitchedToRelay(
-                P2pTransportPath::BlindRelay {
-                    relay_addr,
-                    session_tag,
-                },
-            ));
+            let _ = send_to_compat(socket, &prime, normalize_socket_addr(relay_addr)).await;
+            return Ok(HostHandshakeStep::SwitchedToRelay(path));
         }
         if raw.len() <= 128
             && let Ok((
@@ -6051,6 +6065,77 @@ pub async fn authenticate_client_session(
             }
         }
         other => Err(format!("被控端验证响应异常: {other:?}")),
+    }
+}
+
+#[cfg(test)]
+mod relay_grant_tests {
+    use super::*;
+
+    /// Both ends must know what the relay granted, whichever way they learn of the relay.
+    #[tokio::test]
+    async fn the_relay_grant_reaches_the_session_path() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let session_id = Uuid::new_v4();
+        let session_tag = [5u8; 16];
+        let ready = encode_frame(&SignalEnvelope::PeerRelayReady {
+            session_id,
+            relay_addr: server_addr,
+            session_tag,
+            grant: SignedPeerRelayGrant {
+                payload: omnidesk_proto::PeerRelayGrantPayload {
+                    grant_id: Uuid::new_v4(),
+                    session_tag,
+                    max_kbps: 4_096,
+                    max_bytes: 1,
+                    expires_at_unix: 0,
+                },
+                signature: Vec::new(),
+            },
+        })
+        .unwrap();
+        let expected = P2pTransportPath::BlindRelay {
+            relay_addr: server_addr,
+            session_tag,
+            granted_kbps: Some(4_096),
+        };
+        let to = socket.local_addr().unwrap();
+        let announce = || server.send_to(&ready, to);
+
+        announce().await.unwrap();
+        let path = request_blind_relay_path(&socket, server_addr, session_id, "a", "b", None);
+        assert_eq!(path.await.unwrap(), expected);
+
+        announce().await.unwrap();
+        let path = wait_for_host_relay(&socket, server_addr, session_id);
+        assert_eq!(path.await.unwrap(), expected);
+
+        announce().await.unwrap();
+        let path = punch_or_accept_host_relay(
+            Arc::clone(&socket),
+            server_addr,
+            session_id,
+            "b".to_owned(),
+            vec!["127.0.0.1:9".parse().unwrap()],
+            Duration::from_secs(2),
+        );
+        assert_eq!(path.await.unwrap(), expected);
+
+        announce().await.unwrap();
+        let direct = P2pTransportPath::DirectUdp("127.0.0.1:9".parse().unwrap());
+        let step = recv_host_handshake_step(
+            &socket,
+            &direct,
+            server_addr,
+            session_id,
+            Duration::from_secs(2),
+        );
+        assert!(matches!(
+            step.await,
+            Ok(HostHandshakeStep::SwitchedToRelay(path)) if path == expected
+        ));
     }
 }
 
@@ -6814,10 +6899,12 @@ mod fec_tests {
         host.path = P2pTransportPath::BlindRelay {
             relay_addr,
             session_tag,
+            granted_kbps: None,
         };
         client.path = P2pTransportPath::BlindRelay {
             relay_addr,
             session_tag,
+            granted_kbps: None,
         };
         let prime = encode_blind_relay_packet(&session_tag, b"prime");
         send_to_compat(&host.socket, &prime, relay_addr)
@@ -7135,6 +7222,7 @@ mod fec_tests {
         let relay_path = P2pTransportPath::BlindRelay {
             relay_addr,
             session_tag,
+            granted_kbps: None,
         };
         let cert = QuicEphemeralCert::generate().expect("cert");
         let fp = cert.fingerprint();
@@ -7361,6 +7449,7 @@ mod fec_tests {
         let path_a = P2pTransportPath::BlindRelay {
             relay_addr: relay_a_addr,
             session_tag: old_tag,
+            granted_kbps: None,
         };
         let cert = QuicEphemeralCert::generate().unwrap();
         let fp = cert.fingerprint();

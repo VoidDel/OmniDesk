@@ -332,6 +332,7 @@ pub async fn open_remote_session(
             P2pTransportPath::BlindRelay {
                 relay_addr,
                 session_tag,
+                ..
             } => (None, None, Some((relay_addr, session_tag)), relay_addr),
         };
         if let Ok(lane) = BulkUdpLane::bind_for_peer(peer_hint, bulk_token, bulk_cipher, None).await

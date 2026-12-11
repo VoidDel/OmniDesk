@@ -6,16 +6,19 @@ use omnidesk_proto::SessionMessage;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 /// Most a direct path is given for files; its own delay and loss usually decide sooner.
 const DIRECT_KBPS: u64 = 120_000;
 
-/// What files and the screen stream may use of a relay together. The smallest paid relay grant is
-/// 24 Mbps for both directions; a relay drops everything above its grant, video included.
+/// What files and the screen stream may use together of a relay whose grant is not known.
 const RELAY_KBPS: u64 = 20_000;
+
+/// Largest grant given to a single session (the top relay ticket). A relay used without a ticket
+/// reports its whole capacity instead, 200 Mbps unless configured, which all its sessions share.
+const LARGEST_SESSION_GRANT_KBPS: u32 = 100_000;
 
 /// Most handed to the connection at once. A whole 256 KiB chunk would leave as one burst that
 /// fills the queue the screen stream shares, whatever the average rate.
@@ -51,7 +54,8 @@ pub struct SendPace {
 /// while they run on their own tasks.
 pub struct BulkLink {
     quic: Option<QuicPeerSession>,
-    relayed: AtomicBool,
+    /// See [`relay_budget_kbps`]; zero on a direct path.
+    relay_kbps: AtomicU64,
     video_kbps: AtomicU32,
     speed: Arc<RwLock<TransferSpeed>>,
     sending: AtomicU32,
@@ -69,7 +73,7 @@ impl BulkLink {
     ) -> Self {
         let link = Self {
             quic,
-            relayed: AtomicBool::new(false),
+            relay_kbps: AtomicU64::new(0),
             video_kbps: AtomicU32::new(video_kbps),
             speed,
             sending: AtomicU32::new(0),
@@ -83,10 +87,16 @@ impl BulkLink {
 
     /// A relayed session can move to a direct path at any time, also during a transfer.
     pub fn set_path(&self, path: &P2pTransportPath) {
-        self.relayed.store(
-            matches!(path, P2pTransportPath::BlindRelay { .. }),
-            Ordering::Relaxed,
-        );
+        let kbps = match path {
+            P2pTransportPath::BlindRelay { granted_kbps, .. } => relay_budget_kbps(*granted_kbps),
+            P2pTransportPath::DirectUdp(_) => 0,
+        };
+        self.relay_kbps.store(kbps, Ordering::Relaxed);
+    }
+
+    /// The relay's budget while the session is relayed.
+    fn relay_kbps(&self) -> Option<u64> {
+        Some(self.relay_kbps.load(Ordering::Relaxed)).filter(|kbps| *kbps > 0)
     }
 
     /// The bitrate the controller asks for; zero means that it did not ask.
@@ -116,15 +126,15 @@ impl BulkLink {
 
     /// Most one file may be sent at now; the files of a session share equally.
     fn ceiling_kbps(&self, measured: bool) -> u64 {
-        let relayed = self.relayed.load(Ordering::Relaxed);
+        let relay_kbps = self.relay_kbps();
         let total = session_ceiling_kbps(
-            relayed,
+            relay_kbps,
             measured,
             u64::from(self.video_kbps.load(Ordering::Relaxed)),
             *self.speed.read(),
         );
         let mut files = self.sending.load(Ordering::Relaxed);
-        if relayed {
+        if relay_kbps.is_some() {
             files += self.receiving.load(Ordering::Relaxed);
         }
         total / u64::from(files.max(1))
@@ -140,18 +150,29 @@ impl Drop for ReceivingFile {
     }
 }
 
-/// Most that all files of one session may use together.
+/// What files and the screen stream may use of a relay together. It drops everything above the
+/// grant, video included, counting whole packets of both directions second by second, so stay a
+/// sixth below.
+fn relay_budget_kbps(granted_kbps: Option<u32>) -> u64 {
+    match granted_kbps {
+        Some(kbps) if kbps <= LARGEST_SESSION_GRANT_KBPS => (u64::from(kbps) * 5 / 6).max(1),
+        _ => RELAY_KBPS,
+    }
+}
+
+/// Most that all files of one session may use together. `relay_kbps` is the relay's budget, if the
+/// session is relayed.
 fn session_ceiling_kbps(
-    relayed: bool,
+    relay_kbps: Option<u64>,
     measured: bool,
     video_kbps: u64,
     speed: TransferSpeed,
 ) -> u64 {
-    let budget = if relayed { RELAY_KBPS } else { DIRECT_KBPS };
+    let budget = relay_kbps.unwrap_or(DIRECT_KBPS);
     if speed == TransferSpeed::Unlimited {
         return budget;
     }
-    let left = if relayed || !measured {
+    let left = if relay_kbps.is_some() || !measured {
         // Nothing would tell in time that the screen is being squeezed, so set its share aside:
         // the target with headroom for keyframes, plus audio and control.
         let screen_kbps = video_kbps * 135 / 100 + 1_500;
@@ -202,7 +223,7 @@ impl BulkPacer {
         let kbps = self.governor.next_kbps(
             Instant::now(),
             link.ceiling_kbps(sample.is_some()),
-            link.relayed.load(Ordering::Relaxed),
+            link.relay_kbps().is_some(),
             sample,
         );
         if sample.is_some()
@@ -248,34 +269,65 @@ mod tests {
     #[test]
     fn the_ceiling_follows_the_path_the_screen_and_the_chosen_speed() {
         use TransferSpeed::{Auto, CapKbps, Unlimited};
-        assert_eq!(session_ceiling_kbps(true, true, 6_000, Auto), 10_400);
+        assert_eq!(
+            session_ceiling_kbps(Some(20_000), true, 6_000, Auto),
+            10_400
+        );
         // Even a 4K screen at full bitrate leaves a quarter of the relay.
-        assert_eq!(session_ceiling_kbps(true, true, 17_000, Auto), 5_000);
-        assert_eq!(session_ceiling_kbps(false, true, 45_000, Auto), 120_000);
+        assert_eq!(
+            session_ceiling_kbps(Some(20_000), true, 17_000, Auto),
+            5_000
+        );
+        assert_eq!(session_ceiling_kbps(None, true, 45_000, Auto), 120_000);
         // Without measurements (legacy UDP sessions) the screen's share is set aside.
-        assert_eq!(session_ceiling_kbps(false, false, 10_000, Auto), 105_000);
+        assert_eq!(session_ceiling_kbps(None, false, 10_000, Auto), 105_000);
 
         assert_eq!(
-            session_ceiling_kbps(false, true, 6_000, CapKbps(20_000)),
+            session_ceiling_kbps(None, true, 6_000, CapKbps(20_000)),
             20_000
         );
         // A cap above what the relay has left does not raise it.
         assert_eq!(
-            session_ceiling_kbps(true, true, 6_000, CapKbps(20_000)),
+            session_ceiling_kbps(Some(20_000), true, 6_000, CapKbps(20_000)),
             10_400
         );
-        assert_eq!(session_ceiling_kbps(true, false, 17_000, Unlimited), 20_000);
+        assert_eq!(
+            session_ceiling_kbps(Some(20_000), false, 17_000, Unlimited),
+            20_000
+        );
+    }
+
+    #[test]
+    fn a_relay_is_used_up_to_what_it_granted() {
+        for (granted, budget) in [
+            (Some(4_096), 3_413),
+            (Some(24_000), 20_000),
+            (Some(100_000), 83_333),
+            // The capacity of a whole relay node says nothing about this session.
+            (Some(200_000), 20_000),
+            (None, 20_000),
+            // Zero would be taken for a direct path.
+            (Some(0), 1),
+        ] {
+            assert_eq!(relay_budget_kbps(granted), budget, "{granted:?}");
+        }
     }
 
     #[tokio::test]
     async fn files_share_the_session_and_on_a_relay_both_directions_count() {
         let speed = Arc::new(RwLock::new(TransferSpeed::Auto));
-        let relay = P2pTransportPath::BlindRelay {
+        let relay = |granted_kbps| P2pTransportPath::BlindRelay {
             relay_addr: "127.0.0.1:1".parse().unwrap(),
             session_tag: [0; 16],
+            granted_kbps: Some(granted_kbps),
         };
         let direct = P2pTransportPath::DirectUdp("127.0.0.1:1".parse().unwrap());
-        let link = Arc::new(BulkLink::new(None, &relay, 6_000, Arc::clone(&speed)));
+        let link = Arc::new(BulkLink::new(
+            None,
+            &relay(24_000),
+            6_000,
+            Arc::clone(&speed),
+        ));
         assert_eq!(link.pace().kbps, 0);
 
         let mut first = BulkPacer::new(&link);
@@ -288,6 +340,11 @@ mod tests {
         let incoming = link.receiving();
         first.pace(1).await;
         assert_eq!(link.pace().kbps, 5_200);
+
+        // Another relay may have granted more or less.
+        link.set_path(&relay(60_000));
+        first.pace(1).await;
+        assert_eq!(link.pace().kbps, 20_200);
 
         // A direct path has its own capacity each way.
         link.set_path(&direct);

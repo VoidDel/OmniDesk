@@ -417,6 +417,7 @@ impl AsyncUdpSocket for OmniQuicSocket {
             P2pTransportPath::BlindRelay {
                 relay_addr,
                 session_tag,
+                ..
             } => {
                 let mut inner = Vec::with_capacity(1 + payload.len());
                 inner.push(QUIC_DIRECT_MAGIC);
@@ -1275,6 +1276,7 @@ mod tests {
             P2pTransportPath::BlindRelay {
                 relay_addr,
                 session_tag,
+                granted_kbps: None,
             },
         );
         let client_omni = OmniQuicSocket::new(
@@ -1282,6 +1284,7 @@ mod tests {
             P2pTransportPath::BlindRelay {
                 relay_addr,
                 session_tag,
+                granted_kbps: None,
             },
         );
 

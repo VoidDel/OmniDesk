@@ -4902,7 +4902,7 @@ mod file_transfer_tests {
 
     /// Stands in for a relay: adds `delay` each way and, like the real one, drops everything both
     /// directions send above `granted_kbps` within a second.
-    async fn spawn_relay(host: SocketAddr, delay: Duration, granted_kbps: u64) -> SocketAddr {
+    async fn spawn_relay(host: SocketAddr, delay: Duration, granted_kbps: u32) -> SocketAddr {
         let front = Arc::new(bind_tuned_udp_socket("127.0.0.1:0").unwrap());
         let back = Arc::new(bind_tuned_udp_socket("127.0.0.1:0").unwrap());
         back.connect(host).await.unwrap();
@@ -4948,7 +4948,7 @@ mod file_transfer_tests {
                         if window.0 != second {
                             *window = (second, 0);
                         }
-                        if window.1 + n as u64 > granted_kbps * 125 {
+                        if window.1 + n as u64 > u64::from(granted_kbps) * 125 {
                             continue;
                         }
                         window.1 += n as u64;
@@ -4965,7 +4965,7 @@ mod file_transfer_tests {
     async fn connect(
         runtime: &Arc<HostRuntimeState>,
         recv_dir: &std::path::Path,
-        relay: Option<(Duration, u64)>,
+        relay: Option<(Duration, u32)>,
     ) -> (QuicPeerSession, tokio::task::JoinHandle<()>) {
         // The same socket buffers as real sessions.
         let socket = || {
@@ -4981,6 +4981,7 @@ mod file_transfer_tests {
             path = P2pTransportPath::BlindRelay {
                 relay_addr: host_addr,
                 session_tag: [7; 16],
+                granted_kbps: Some(granted_kbps),
             };
         }
         let client =
@@ -5303,21 +5304,32 @@ mod file_transfer_tests {
     /// the screen stream along with the excess.
     #[tokio::test]
     async fn a_relayed_upload_is_fast_without_flooding_the_relay() {
-        const LEN: u32 = 6 * 1024 * 1024;
+        relayed_upload(24_000, 6_000, 6 * 1024 * 1024, 4_000.0).await;
+    }
+
+    /// Another account's device relays 1 to 4 Mbps. With one limit for all relays, half of
+    /// everything sent was dropped there.
+    #[tokio::test]
+    async fn an_upload_stays_within_a_small_relay_grant() {
+        relayed_upload(4_096, 2_000, 512 * 1024, 400.0).await;
+    }
+
+    async fn relayed_upload(granted_kbps: u32, video_kbps: u32, len: u32, at_least_kbps: f64) {
         let dir = tempfile::tempdir().unwrap();
-        let (src, data) = sample_file(dir.path(), "relayed.zip", LEN);
+        let (src, data) = sample_file(dir.path(), "relayed.zip", len);
         let inbox = dir.path().join("inbox");
         let runtime = test_runtime(dir.path());
-        let relay = Some((Duration::from_millis(40), 24_000));
+        let relay = Some((Duration::from_millis(40), granted_kbps));
         let (peer, acceptor) = connect(&runtime, &inbox, relay).await;
         let path = P2pTransportPath::BlindRelay {
             relay_addr: peer.remote_address(),
             session_tag: [7; 16],
+            granted_kbps: Some(granted_kbps),
         };
         let link = Arc::new(BulkLink::new(
             Some(peer.clone()),
             &path,
-            6_000,
+            video_kbps,
             Arc::default(),
         ));
         let file = StreamingFileSender::open("up-relayed", &src, "relayed.zip", 24 * 1024).unwrap();
@@ -5338,10 +5350,10 @@ mod file_transfer_tests {
         )
         .await
         .unwrap();
-        let kbps = f64::from(LEN) * 8.0 / 1000.0 / started.elapsed().as_secs_f64();
+        let kbps = f64::from(len) * 8.0 / 1000.0 / started.elapsed().as_secs_f64();
         let (packets, lost) = peer.packet_counts();
         println!(
-            "relayed upload: {kbps:.0} kbps, {} of {packets} packets lost",
+            "upload over {granted_kbps} kbps relay: {kbps:.0} kbps, {} of {packets} packets lost",
             lost - lost_before
         );
         assert!(matches!(
@@ -5349,10 +5361,10 @@ mod file_transfer_tests {
             QuicUpload::Answered { success: true, .. }
         ));
         assert!(verifying);
-        assert_eq!(sent, u64::from(LEN));
+        assert_eq!(sent, u64::from(len));
         assert_eq!(std::fs::read(inbox.join("relayed.zip")).unwrap(), data);
         assert_eq!(link.pace().kbps, 0);
-        assert!(kbps > 4_000.0, "{kbps:.0} kbps");
+        assert!(kbps > at_least_kbps, "{kbps:.0} kbps");
         assert!((lost - lost_before) * 20 < packets, "{lost} packets lost");
         acceptor.abort();
     }
