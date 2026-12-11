@@ -51,21 +51,27 @@ const MAX_QUIC_STREAM_FRAME: usize = 16 * 1024 * 1024;
 /// Grace window accepting in-flight packets from the old relay slot after upgrading to direct P2P.
 const QUIC_RELAY_DRAIN_GRACE: Duration = Duration::from_millis(2000);
 
+/// The bytes [`write_quic_stream_msg`] puts on the stream, for a sender that paces them itself.
+pub fn encode_quic_stream_msg(msg: &SessionMessage) -> Result<Vec<u8>, String> {
+    let framed = encode_frame(msg).map_err(|e| e.to_string())?;
+    let len_u32 = u32::try_from(framed.len())
+        .map_err(|_| "QUIC stream message exceeds u32 length".to_owned())?;
+    let mut wire = Vec::with_capacity(4 + framed.len());
+    wire.extend_from_slice(&len_u32.to_be_bytes());
+    wire.extend_from_slice(&framed);
+    Ok(wire)
+}
+
 /// Writes a length-prefixed `SessionMessage` onto a reliable QUIC `SendStream`.
 pub async fn write_quic_stream_msg(
     send: &mut SendStream,
     msg: &SessionMessage,
 ) -> Result<usize, String> {
-    let framed = encode_frame(msg).map_err(|e| e.to_string())?;
-    let len_u32 = u32::try_from(framed.len())
-        .map_err(|_| "QUIC stream message exceeds u32 length".to_owned())?;
-    send.write_all(&len_u32.to_be_bytes())
+    let wire = encode_quic_stream_msg(msg)?;
+    send.write_all(&wire)
         .await
-        .map_err(|e| format!("QUIC stream write len failed: {e}"))?;
-    send.write_all(&framed)
-        .await
-        .map_err(|e| format!("QUIC stream write payload failed: {e}"))?;
-    Ok(4 + framed.len())
+        .map_err(|e| format!("QUIC stream write failed: {e}"))?;
+    Ok(wire.len())
 }
 
 /// Reads the next length-prefixed `SessionMessage` from a reliable QUIC `RecvStream`.
@@ -815,6 +821,12 @@ impl QuicPeerSession {
 
     pub fn rtt(&self) -> Duration {
         self.conn.rtt()
+    }
+
+    /// Packets sent and lost since the connection started.
+    pub fn packet_counts(&self) -> (u64, u64) {
+        let path = self.conn.stats().path;
+        (path.sent_packets, path.lost_packets)
     }
 
     pub fn max_datagram_size(&self) -> usize {

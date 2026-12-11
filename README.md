@@ -38,7 +38,7 @@ cargo test --release -p omnidesk-core --lib m1_1080p60_udp_session_roundtrip -- 
   - **macOS and Linux:** the service belongs to the user who turned it on and shows only that user's desktop and the login screen. The login screen offers picture, mouse, and keyboard, but no files or terminals.
   - **Limits:** a login screen that runs on Wayland cannot be shown, and neither can a locked GNOME desktop on Wayland; X11 has no such limits. A Mac with FileVault has to be unlocked by hand after a restart.
   - **Status:** the macOS and Linux services compile and pass their unit tests but have not been tried on real machines yet.
-- **RDP, SSH, and file transfer.** Direct or P2P-tunneled `ironrdp` and `russh` sessions, a host PTY, and chunked file transfer that yields when the desktop is busy (`ScavengerPacer`) and can move bulk bytes on a separate UDP plane.
+- **RDP, SSH, and file transfer.** Direct or P2P-tunneled `ironrdp` and `russh` sessions, a host PTY, and chunked file transfer that yields when the desktop is busy (`BulkRateGovernor` for downloads, `ScavengerPacer` for uploads) and can move bulk bytes on a separate UDP plane.
 - **omni-ui shell.** Twelve built-in themes, Windows 11 Mica, macOS vibrancy, and catalogs for zh-CN, zh-TW, en-US, and ja-JP.
 
 ## Repository

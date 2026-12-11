@@ -77,8 +77,8 @@ pub use quic_transport::{
     CLOSE_REASON_HOST_DISCONNECTED, CLOSE_REASON_HOST_RESTARTING, OMNIDESK_QUIC_ALPN,
     OmniQuicDirectHit, OmniQuicSocket, QUIC_DIRECT_MAGIC, QUIC_HEARTBEAT_INTERVAL,
     QUIC_PEER_TIMEOUT, QUIC_STREAM_TAG_FILE, QuicDualPlaneEndpoint, QuicDualPlaneRuntime,
-    QuicEphemeralCert, QuicPeerSession, is_rt_datagram_message, read_quic_stream_msg,
-    write_quic_stream_msg,
+    QuicEphemeralCert, QuicPeerSession, encode_quic_stream_msg, is_rt_datagram_message,
+    read_quic_stream_msg, write_quic_stream_msg,
 };
 pub use scheduler::{
     ClientProbeSample, NodeScheduler, NodeSelection, SchedulerRole, estimate_packet_pair_mbps,

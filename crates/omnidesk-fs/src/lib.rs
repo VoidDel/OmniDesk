@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 pub use pacer::{
-    MIN_BULK_FLOOR_KBPS, PacerMode, PacerSnapshot, PacerTelemetryInput, SCAVENGER_TARGET_QUEUE_MS,
-    ScavengerPacer,
+    BulkLinkSample, BulkRateGovernor, MIN_BULK_FLOOR_KBPS, PacerMode, PacerSnapshot,
+    PacerTelemetryInput, SCAVENGER_TARGET_QUEUE_MS, ScavengerPacer,
 };
 pub use transfer::{
     ClipboardFileDescriptor, DEFAULT_CHUNK_SIZE, FILE_PREPARING_HEARTBEAT, FILE_PREPARING_MARKER,

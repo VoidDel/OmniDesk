@@ -148,10 +148,22 @@ impl BulkBurstPacer {
     pub fn set_target_kbps(&mut self, target_kbps: u64) {
         let clamped = target_kbps.max(512);
         if clamped != self.target_kbps {
+            // Carry over what was sent ahead of time. Dropping it would leave a caller that adjusts
+            // the rate on every small chunk without any pacing at all.
+            let ahead = self
+                .window_duration()
+                .saturating_sub(self.window_start.elapsed());
             self.target_kbps = clamped;
             self.window_start = Instant::now();
-            self.window_bytes = 0;
+            self.window_bytes = (ahead.as_secs_f64() * clamped as f64 * 125.0) as u64;
         }
+    }
+
+    /// Time the bytes of the current window take at the target rate.
+    fn window_duration(&self) -> Duration {
+        Duration::from_secs_f64(
+            self.window_bytes as f64 * 8.0 / (self.target_kbps as f64 * 1_000.0),
+        )
     }
 
     pub async fn pace_bytes(&mut self, bytes: usize) {
@@ -162,10 +174,9 @@ impl BulkBurstPacer {
             self.window_start = now;
         }
         self.window_bytes = self.window_bytes.saturating_add(bytes as u64);
-        let expected_secs = (self.window_bytes as f64 * 8.0) / (self.target_kbps as f64 * 1_000.0);
-        let expected = Duration::from_secs_f64(expected_secs);
-        let elapsed_now = self.window_start.elapsed();
-        if let Some(ahead) = expected.checked_sub(elapsed_now)
+        if let Some(ahead) = self
+            .window_duration()
+            .checked_sub(self.window_start.elapsed())
             && ahead >= Duration::from_millis(16)
         {
             tokio::time::sleep(ahead).await;
