@@ -164,8 +164,29 @@ export interface PendingAuthPrompt {
   busy?: boolean;
 }
 
+/** An RDP server certificate the user has to accept before the password is sent. */
+export interface RdpCertPrompt {
+  /** SHA-256 of the certificate the server showed, lowercase hex. */
+  presented: string;
+  /** The certificate this server used before, when it has changed. */
+  expected?: string;
+  /** `false`: the server has no NLA and would receive the password itself. */
+  nla: boolean;
+}
+
+/** Reads the backend's `RDP_CERT_UNTRUSTED:<presented>|<expected>|<nla or tls>` error. */
+export function parseRdpCertError(message: string): RdpCertPrompt | undefined {
+  const m = /RDP_CERT_UNTRUSTED:([0-9a-f]{64})\|([0-9a-f]{64})?\|(nla|tls)/.exec(message);
+  if (!m) return undefined;
+  return { presented: m[1], expected: m[2] || undefined, nla: m[3] === 'nla' };
+}
+
 export interface PendingRdpPrompt {
   target: string;
+  /** Waiting for the user to accept this certificate. */
+  cert?: RdpCertPrompt;
+  /** Accepted in this dialog; kept so that a mistyped password does not ask again. */
+  acceptedCertSha256?: string;
   accessCode?: string;
   connectionMode?: ConnectionMode;
   error?: string;
@@ -262,6 +283,8 @@ export interface AppStore {
     accessCode?: string;
     viaSessionId?: string;
     useNativeClient?: boolean;
+    /** The user accepted the certificate shown in `pendingRdp.cert`. */
+    trustCert?: boolean;
   }) => Promise<void>;
   endRemoteSession: () => Promise<void>;
   saveSettings: (mutator: (draft: Settings) => void) => Promise<void>;
@@ -1052,9 +1075,10 @@ export const useApp = create<AppStore>((set, get) => ({
 
   cancelRdpPrompt: () => set({ pendingRdp: null }),
 
-  submitRdpConnect: async (opts) => {
+  submitRdpConnect: async ({ trustCert, ...opts }) => {
     const cur = get().pendingRdp;
     if (!cur) return;
+    const acceptedCertSha256 = (trustCert && cur.cert?.presented) || cur.acceptedCertSha256;
     const effectiveCode = opts.accessCode?.trim() || cur.accessCode?.trim() || undefined;
     set({
       pendingRdp: {
@@ -1068,6 +1092,7 @@ export const useApp = create<AppStore>((set, get) => ({
       const { consoleUrl, accountToken, accountUser } = get();
       const res = await api.launchRdpSession(cur.target, {
         ...opts,
+        acceptedCertSha256,
         accessCode: effectiveCode,
         consoleUrl,
         accessToken: accountToken ?? undefined,
@@ -1089,13 +1114,16 @@ export const useApp = create<AppStore>((set, get) => ({
       const msg = rawMsg
         .replace(/^.*?(AUTH_REQUIRED:|AUTH_REJECTED:|CONTROL_DISABLED:)/, '')
         .trim();
+      const cert = parseRdpCertError(rawMsg);
       set({
         pendingRdp: {
           target: cur.target,
           accessCode: effectiveCode,
           connectionMode: cur.connectionMode,
           busy: false,
-          error: msg || rawMsg,
+          cert,
+          acceptedCertSha256,
+          error: cert ? undefined : msg || rawMsg,
         },
       });
     }

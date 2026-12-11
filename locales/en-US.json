@@ -836,7 +836,15 @@
     "domain": "Domain (optional)",
     "loginPassword": "Password (CredSSP / NTLMv2)",
     "loginPasswordShort": "Password",
-    "started": "RDP session started: {{info}}"
+    "started": "RDP session started: {{info}}",
+    "cert": {
+      "trust": "Trust and connect",
+      "changed": "This server's certificate has changed since you last connected. Windows renews it about every six months, but someone may also be intercepting the connection. Compare the fingerprint with the server before you go on.",
+      "unknown": "This server's certificate hasn't been confirmed yet. Compare the fingerprint with the server before you go on.",
+      "noNla": "The server doesn't support NLA, so it will receive your password directly.",
+      "presented": "SHA-256:",
+      "expected": "Previously:"
+    }
   },
   "account": {
     "idleSignedOut": "Signed out after 7 days without use",

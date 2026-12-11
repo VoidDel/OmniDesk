@@ -5192,9 +5192,12 @@ name = "omnidesk-rdp"
 version = "0.3.0"
 dependencies = [
  "dashmap",
+ "hex",
  "ironrdp",
  "ironrdp-tokio",
+ "rcgen",
  "serde",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",

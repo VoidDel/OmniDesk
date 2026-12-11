@@ -1,9 +1,8 @@
 //! Pure-Rust async RDP client (`ironrdp` + `ironrdp-tokio`) with RGBA framebuffer & FastPath input.
 
 use ironrdp::connector::{
-    self, ClientConnector, Credentials, DesktopSize, Sequence as _, ServerName,
+    self, ClientConnector, ConnectorErrorKind, Credentials, DesktopSize, ServerName,
 };
-use ironrdp::core::WriteBuf;
 use ironrdp::graphics::image_processing::PixelFormat;
 use ironrdp::input::{
     Database as InputDatabase, MouseButton as RdpMouseButton, MousePosition,
@@ -11,6 +10,7 @@ use ironrdp::input::{
 };
 use ironrdp::pdu::gcc::KeyboardType;
 use ironrdp::pdu::geometry::Rectangle as _;
+use ironrdp::pdu::nego::FailureCode;
 use ironrdp::pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp::pdu::rdp::client_info::{CompressionType, PerformanceFlags, TimezoneInfo};
 use ironrdp::session::image::DecodedImage;
@@ -18,7 +18,7 @@ use ironrdp::session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_tokio::reqwest::ReqwestNetworkClient;
 use ironrdp_tokio::{TokioFramed, connect_begin, connect_finalize, mark_as_upgraded};
 use serde::{Deserialize, Serialize};
-use std::net::SocketAddr;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
@@ -37,10 +37,40 @@ pub enum RdpClientError {
     Session(String),
     #[error("RDP certificate parsing error: {0}")]
     Certificate(String),
+    /// The password was not sent: the user has to accept `presented` first.
+    #[error("RDP server certificate {presented} is not trusted")]
+    CertificateUntrusted {
+        /// SHA-256 of the certificate the server showed, as lowercase hex.
+        presented: String,
+        /// The certificate pinned for this server, when it has changed.
+        expected: Option<String>,
+        /// `false` when the server does not support NLA and would be given the password itself.
+        nla: bool,
+    },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// How the server's certificate is checked before any credential is sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RdpCertPolicy {
+    /// The server is the loopback of a device already authenticated by the end-to-end encrypted
+    /// tunnel, so nobody can sit between the two.
+    AuthenticatedTunnel,
+    /// The SHA-256 (lowercase hex) pinned for this server, or `None` on first contact. With NLA a
+    /// first contact may go on, because CredSSP only completes with the holder of the
+    /// certificate's key and that holder must already know the password. Without NLA it may not.
+    Pinned(Option<String>),
+}
+
+/// How the password reaches the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RdpSecurity {
+    /// CredSSP only. `PROTOCOL_SSL` is not offered, so nobody on the path can downgrade to it.
+    Nla,
+    /// Plain TLS for servers without NLA (xrdp); the server receives the password.
+    TlsOnly,
+}
+
+#[derive(Debug, Clone)]
 pub struct IronRdpConnectOptions {
     pub host: String,
     pub port: u16,
@@ -51,7 +81,7 @@ pub struct IronRdpConnectOptions {
     pub domain: Option<String>,
     pub width: u16,
     pub height: u16,
-    pub enable_credssp: bool,
+    pub cert_policy: RdpCertPolicy,
 }
 
 impl IronRdpConnectOptions {
@@ -80,7 +110,10 @@ pub enum RdpFrameOutcome {
 }
 
 /// Builds a negotiated `ironrdp::connector::Config` for cross-platform desktop control.
-pub fn build_connector_config(opts: &IronRdpConnectOptions) -> connector::Config {
+fn build_connector_config(
+    opts: &IronRdpConnectOptions,
+    security: RdpSecurity,
+) -> connector::Config {
     let platform = if cfg!(windows) {
         MajorPlatformType::WINDOWS
     } else if cfg!(target_os = "macos") {
@@ -95,8 +128,8 @@ pub fn build_connector_config(opts: &IronRdpConnectOptions) -> connector::Config
             password: opts.password.clone(),
         },
         domain: opts.domain.clone().filter(|d| !d.trim().is_empty()),
-        enable_tls: true,
-        enable_credssp: opts.enable_credssp,
+        enable_tls: security == RdpSecurity::TlsOnly,
+        enable_credssp: security == RdpSecurity::Nla,
         keyboard_type: KeyboardType::IbmEnhanced,
         keyboard_subtype: 0,
         keyboard_layout: 0x0409,
@@ -127,20 +160,6 @@ pub fn build_connector_config(opts: &IronRdpConnectOptions) -> connector::Config
         alternate_shell: String::new(),
         work_dir: String::new(),
     }
-}
-
-/// Encodes the initial MS-RDPBCGR X.224 Connection Request TPKT PDU using `ClientConnector`.
-pub fn encode_initial_x224_connection_request(
-    opts: &IronRdpConnectOptions,
-    client_addr: SocketAddr,
-) -> Result<Vec<u8>, RdpClientError> {
-    let cfg = build_connector_config(opts);
-    let mut connector = ClientConnector::new(cfg, client_addr);
-    let mut buf = WriteBuf::new();
-    connector
-        .step_no_input(&mut buf)
-        .map_err(|e| RdpClientError::Connector(e.to_string()))?;
-    Ok(buf.into_inner())
 }
 
 /// Parses an ASN.1 DER TLV header and returns `(tag, value_slice, remainder)`.
@@ -225,8 +244,16 @@ pub fn extract_subject_public_key_from_der_cert(
     Ok(bit_str[1..].to_vec())
 }
 
+/// Accepts any certificate but proves that the server holds its private key.
+///
+/// RDP hosts present self-signed machine certificates, so there is no chain to check. Who the
+/// certificate belongs to is decided after the handshake by [`RdpCertPolicy`] and by CredSSP's
+/// public-key binding; both are worthless unless the handshake signature is really verified,
+/// because otherwise anybody could replay the genuine server's certificate.
 #[derive(Debug)]
-struct RdpTlsCertVerifier;
+struct RdpTlsCertVerifier {
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+}
 
 impl rustls::client::danger::ServerCertVerifier for RdpTlsCertVerifier {
     fn verify_server_cert(
@@ -237,45 +264,103 @@ impl rustls::client::danger::ServerCertVerifier for RdpTlsCertVerifier {
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        // RDP hosts routinely present self-signed machine certificates; CredSSP cryptographically
-        // binds the server public key inside NTLMv2/Kerberos `pubKeyAuth`.
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        vec![
-            rustls::SignatureScheme::RSA_PKCS1_SHA1,
-            rustls::SignatureScheme::ECDSA_SHA1_Legacy,
-            rustls::SignatureScheme::RSA_PKCS1_SHA256,
-            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-            rustls::SignatureScheme::RSA_PKCS1_SHA384,
-            rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
-            rustls::SignatureScheme::RSA_PKCS1_SHA512,
-            rustls::SignatureScheme::ECDSA_NISTP521_SHA512,
-            rustls::SignatureScheme::RSA_PSS_SHA256,
-            rustls::SignatureScheme::RSA_PSS_SHA384,
-            rustls::SignatureScheme::RSA_PSS_SHA512,
-            rustls::SignatureScheme::ED25519,
-            rustls::SignatureScheme::ED448,
-        ]
+        self.algorithms.supported_schemes()
+    }
+}
+
+async fn dial(opts: &IronRdpConnectOptions) -> Result<TcpStream, RdpClientError> {
+    let addr_str = format!("{}:{}", opts.host, opts.port);
+    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&addr_str))
+        .await
+        .map_err(|_| RdpClientError::Io(format!("RDP TCP connect timed out to {addr_str}")))?
+        .map_err(|e| RdpClientError::Io(format!("RDP TCP connect failed to {addr_str}: {e}")))?;
+    let _ = tcp.set_nodelay(true);
+    Ok(tcp)
+}
+
+async fn tls_handshake(
+    tcp: TcpStream,
+    logical_name: &str,
+) -> Result<TlsStream<TcpStream>, RdpClientError> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let algorithms = provider.signature_verification_algorithms;
+    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| RdpClientError::Io(format!("TLS config init failed: {e}")))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(RdpTlsCertVerifier { algorithms }))
+        .with_no_client_auth();
+    // MS-CSSP requires TLS session resumption to be disabled.
+    tls_cfg.resumption = rustls::client::Resumption::disabled();
+
+    let server_name = rustls::pki_types::ServerName::try_from(logical_name.to_owned())
+        .unwrap_or_else(|_| {
+            rustls::pki_types::ServerName::IpAddress(rustls::pki_types::IpAddr::V4(
+                rustls::pki_types::Ipv4Addr::from([127, 0, 0, 1]),
+            ))
+        });
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        TlsConnector::from(Arc::new(tls_cfg)).connect(server_name, tcp),
+    )
+    .await
+    .map_err(|_| RdpClientError::Io("RDP TLS handshake timed out".to_owned()))?
+    .map_err(|e| RdpClientError::Io(format!("RDP TLS handshake failed: {e}")))
+}
+
+/// Decides whether credentials may be sent to the holder of the certificate `presented`.
+fn check_certificate(
+    policy: &RdpCertPolicy,
+    security: RdpSecurity,
+    presented: &str,
+) -> Result<(), RdpClientError> {
+    let nla = security == RdpSecurity::Nla;
+    let expected = match policy {
+        RdpCertPolicy::AuthenticatedTunnel => return Ok(()),
+        RdpCertPolicy::Pinned(None) if nla => return Ok(()),
+        RdpCertPolicy::Pinned(expected) => expected,
+    };
+    if expected.as_deref() == Some(presented) {
+        return Ok(());
+    }
+    Err(RdpClientError::CertificateUntrusted {
+        presented: presented.to_owned(),
+        expected: expected.clone(),
+        nla,
+    })
+}
+
+/// Whether a refused NLA request means that the server has no NLA but may accept plain TLS:
+/// either it says so, or (xrdp) it answers with a protocol that was not offered.
+fn server_lacks_nla(err: &connector::ConnectorError) -> bool {
+    match err.kind() {
+        ConnectorErrorKind::Negotiation(failure) => {
+            failure.code() == FailureCode::SSL_REQUIRED_BY_SERVER
+        }
+        ConnectorErrorKind::Reason(_) => true,
+        _ => false,
     }
 }
 
@@ -285,60 +370,37 @@ pub struct IronRdpClientSession {
     active_stage: ActiveStage,
     image: DecodedImage,
     input_db: InputDatabase,
+    cert_sha256: String,
 }
 
 impl IronRdpClientSession {
     pub async fn connect(opts: IronRdpConnectOptions) -> Result<Self, RdpClientError> {
-        let addr_str = format!("{}:{}", opts.host, opts.port);
-        let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&addr_str))
-            .await
-            .map_err(|_| RdpClientError::Io(format!("RDP TCP connect timed out to {addr_str}")))?
-            .map_err(|e| {
-                RdpClientError::Io(format!("RDP TCP connect failed to {addr_str}: {e}"))
-            })?;
-        let _ = tcp.set_nodelay(true);
-        let client_addr = tcp
-            .local_addr()
-            .unwrap_or_else(|_| "127.0.0.1:0".parse().expect("static addr"));
-
-        let connector_cfg = build_connector_config(&opts);
-        let mut connector = ClientConnector::new(connector_cfg, client_addr);
-        let mut pre_tls_framed = TokioFramed::new(tcp);
-
-        let should_upgrade = connect_begin(&mut pre_tls_framed, &mut connector)
-            .await
-            .map_err(|e| RdpClientError::Connector(format!("connect_begin failed: {e}")))?;
-
-        let raw_tcp = pre_tls_framed.into_inner_no_leftover();
-
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| RdpClientError::Io(format!("TLS config init failed: {e}")))?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(RdpTlsCertVerifier))
-            .with_no_client_auth();
-        // MS-CSSP requires TLS session resumption to be disabled.
-        tls_cfg.resumption = rustls::client::Resumption::disabled();
-
         let logical_name = opts.logical_server_name().to_owned();
-        let pki_server_name = rustls::pki_types::ServerName::try_from(logical_name.clone())
-            .unwrap_or_else(|_| {
-                rustls::pki_types::ServerName::IpAddress(rustls::pki_types::IpAddr::V4(
-                    rustls::pki_types::Ipv4Addr::from([127, 0, 0, 1]),
-                ))
-            });
+        let mut security = RdpSecurity::Nla;
+        let (raw_tcp, mut connector, should_upgrade) = loop {
+            let tcp = dial(&opts).await?;
+            let client_addr = tcp
+                .local_addr()
+                .unwrap_or_else(|_| "127.0.0.1:0".parse().expect("static addr"));
+            let mut connector =
+                ClientConnector::new(build_connector_config(&opts, security), client_addr);
+            let mut pre_tls_framed = TokioFramed::new(tcp);
+            match connect_begin(&mut pre_tls_framed, &mut connector).await {
+                Ok(upgrade) => break (pre_tls_framed.into_inner_no_leftover(), connector, upgrade),
+                // Safe even when the refusal is forged: without NLA only a pinned or explicitly
+                // accepted certificate gets the password.
+                Err(e) if security == RdpSecurity::Nla && server_lacks_nla(&e) => {
+                    security = RdpSecurity::TlsOnly;
+                }
+                Err(e) => {
+                    return Err(RdpClientError::Connector(format!(
+                        "connect_begin failed: {e}"
+                    )));
+                }
+            }
+        };
 
-        let tls_connector = TlsConnector::from(Arc::new(tls_cfg));
-        let tls_stream = tokio::time::timeout(
-            Duration::from_secs(10),
-            tls_connector.connect(pki_server_name, raw_tcp),
-        )
-        .await
-        .map_err(|_| RdpClientError::Io("RDP TLS handshake timed out".to_owned()))?
-        .map_err(|e| RdpClientError::Io(format!("RDP TLS handshake failed: {e}")))?;
-
+        let tls_stream = tls_handshake(raw_tcp, &logical_name).await?;
         let cert_der = tls_stream
             .get_ref()
             .1
@@ -347,6 +409,8 @@ impl IronRdpClientSession {
             .ok_or_else(|| {
                 RdpClientError::Certificate("RDP server presented no TLS certificate".to_owned())
             })?;
+        let cert_sha256 = hex::encode(Sha256::digest(cert_der.as_ref()));
+        check_certificate(&opts.cert_policy, security, &cert_sha256)?;
         let server_public_key = extract_subject_public_key_from_der_cert(cert_der.as_ref())?;
 
         let upgraded = mark_as_upgraded(should_upgrade, &mut connector);
@@ -387,7 +451,13 @@ impl IronRdpClientSession {
             active_stage,
             image,
             input_db: InputDatabase::new(),
+            cert_sha256,
         })
+    }
+
+    /// SHA-256 (lowercase hex) of the server's certificate, to pin for the next connection.
+    pub fn cert_sha256(&self) -> &str {
+        &self.cert_sha256
     }
 
     pub fn dimensions(&self) -> (u16, u16) {
@@ -548,30 +618,210 @@ mod tests {
         out
     }
 
-    #[test]
-    fn encodes_valid_x224_tpkt_connection_request() {
-        let opts = IronRdpConnectOptions {
-            host: "10.20.4.18".to_owned(),
-            port: 3389,
+    const PASSWORD: &str = "Password123!";
+
+    fn options(host: &str, port: u16, cert_policy: RdpCertPolicy) -> IronRdpConnectOptions {
+        IronRdpConnectOptions {
+            host: host.to_owned(),
+            port,
             server_name_override: None,
             username: "Administrator".to_owned(),
-            password: "Password123!".to_owned(),
+            password: PASSWORD.to_owned(),
             domain: Some("CORP".to_owned()),
             width: 1920,
             height: 1080,
-            enable_credssp: true,
-        };
-        let pdu = encode_initial_x224_connection_request(
-            &opts,
-            "127.0.0.1:54321".parse().expect("socket addr"),
-        )
-        .expect("encode X.224");
-        // TPKT header starts with version 3, reserved 0, big-endian total length
-        assert!(pdu.len() > 16);
-        assert_eq!(pdu[0], 0x03);
-        assert_eq!(pdu[1], 0x00);
-        let tpkt_len = u16::from_be_bytes([pdu[2], pdu[3]]) as usize;
-        assert_eq!(tpkt_len, pdu.len());
+            cert_policy,
+        }
+    }
+
+    const PROTOCOL_RDP: u32 = 0;
+    const PROTOCOL_SSL: u32 = 1;
+    const PROTOCOL_HYBRID: u32 = 2;
+    const PROTOCOL_HYBRID_EX: u32 = 8;
+
+    /// What a [`FakeServer`] saw on one connection.
+    #[derive(Debug)]
+    struct Seen {
+        /// `requestedProtocols` of the X.224 connection request.
+        offered: u32,
+        /// Bytes the client sent inside TLS; credentials would be among them.
+        tls_bytes: usize,
+    }
+
+    /// Answers the RDP negotiation like `answer` says for the offered protocols, then completes
+    /// TLS with `cert` signed by `key` and records what the client sends next.
+    struct FakeServer {
+        port: u16,
+        cert_sha256: String,
+        seen: tokio::sync::mpsc::UnboundedReceiver<Seen>,
+    }
+
+    impl FakeServer {
+        async fn start(
+            cert: &rcgen::CertifiedKey,
+            key: &rcgen::KeyPair,
+            answer: fn(u32) -> u32,
+        ) -> Self {
+            #[derive(Debug)]
+            struct Fixed(Arc<rustls::sign::CertifiedKey>);
+            impl rustls::server::ResolvesServerCert for Fixed {
+                fn resolve(
+                    &self,
+                    _hello: rustls::server::ClientHello<'_>,
+                ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+                    Some(Arc::clone(&self.0))
+                }
+            }
+
+            let der = cert.cert.der().clone();
+            let cert_sha256 = hex::encode(Sha256::digest(der.as_ref()));
+            let key_der =
+                rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).expect("pkcs8 key");
+            let signer =
+                rustls::crypto::ring::sign::any_supported_type(&key_der).expect("signing key");
+            let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(Fixed(Arc::new(
+                rustls::sign::CertifiedKey::new(vec![der], signer),
+            ))));
+            cfg.send_tls13_tickets = 0;
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            let (tx, seen) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                while let Ok((mut tcp, _)) = listener.accept().await {
+                    let mut head = [0u8; 4];
+                    tcp.read_exact(&mut head).await.expect("tpkt header");
+                    let len = usize::from(u16::from_be_bytes([head[2], head[3]]));
+                    let mut body = vec![0u8; len - 4];
+                    tcp.read_exact(&mut body).await.expect("tpkt body");
+                    let tail: [u8; 4] = body[body.len() - 4..].try_into().expect("protocols");
+                    let offered = u32::from_le_bytes(tail);
+
+                    let mut confirm = vec![
+                        0x03, 0x00, 0x00, 0x13, 0x0E, 0xD0, 0x00, 0x00, 0x12, 0x34, 0x00, 0x02,
+                        0x00, 0x08, 0x00,
+                    ];
+                    confirm.extend_from_slice(&answer(offered).to_le_bytes());
+                    tcp.write_all(&confirm).await.expect("confirm");
+
+                    let mut tls_bytes = 0;
+                    if let Ok(mut tls) = acceptor.accept(tcp).await {
+                        let mut buf = [0u8; 4096];
+                        tls_bytes = tls.read(&mut buf).await.unwrap_or(0);
+                    }
+                    let _ = tx.send(Seen { offered, tls_bytes });
+                }
+            });
+            Self {
+                port,
+                cert_sha256,
+                seen,
+            }
+        }
+
+        async fn connect(&self, policy: RdpCertPolicy) -> RdpClientError {
+            IronRdpClientSession::connect(options("127.0.0.1", self.port, policy))
+                .await
+                .err()
+                .expect("the fake server never completes a session")
+        }
+    }
+
+    fn machine_cert() -> rcgen::CertifiedKey {
+        rcgen::generate_simple_self_signed(vec!["rdp-host".to_owned()]).expect("certificate")
+    }
+
+    #[tokio::test]
+    async fn nla_never_offers_plain_tls() {
+        let cert = machine_cert();
+        let mut server = FakeServer::start(&cert, &cert.key_pair, |_| PROTOCOL_HYBRID).await;
+        server.connect(RdpCertPolicy::Pinned(None)).await;
+        let seen = server.seen.recv().await.expect("connection");
+        assert_eq!(seen.offered, PROTOCOL_HYBRID | PROTOCOL_HYBRID_EX);
+        assert!(seen.tls_bytes > 0, "first contact goes on to CredSSP");
+    }
+
+    #[tokio::test]
+    async fn a_changed_certificate_stops_before_credentials() {
+        let cert = machine_cert();
+        let mut server = FakeServer::start(&cert, &cert.key_pair, |_| PROTOCOL_HYBRID).await;
+        let pinned = "00".repeat(32);
+        let err = server
+            .connect(RdpCertPolicy::Pinned(Some(pinned.clone())))
+            .await;
+        match err {
+            RdpClientError::CertificateUntrusted {
+                presented,
+                expected,
+                nla,
+            } => {
+                assert_eq!(presented, server.cert_sha256);
+                assert_eq!(expected, Some(pinned));
+                assert!(nla);
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+        assert_eq!(server.seen.recv().await.expect("connection").tls_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn a_replayed_certificate_fails_the_handshake() {
+        let genuine = machine_cert();
+        let attacker_key = rcgen::KeyPair::generate().expect("key");
+        let mut server = FakeServer::start(&genuine, &attacker_key, |_| PROTOCOL_HYBRID).await;
+        // Even the pin matches: only the handshake signature tells the two servers apart.
+        let err = server
+            .connect(RdpCertPolicy::Pinned(Some(server.cert_sha256.clone())))
+            .await;
+        assert!(
+            matches!(&err, RdpClientError::Io(m) if m.contains("TLS handshake failed")),
+            "unexpected error: {err}"
+        );
+        assert_eq!(server.seen.recv().await.expect("connection").tls_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn without_nla_the_password_needs_an_accepted_certificate() {
+        // xrdp: TLS when offered, otherwise an answer that was not offered.
+        fn xrdp(offered: u32) -> u32 {
+            if offered & PROTOCOL_SSL != 0 {
+                PROTOCOL_SSL
+            } else {
+                PROTOCOL_RDP
+            }
+        }
+        let cert = machine_cert();
+        let mut server = FakeServer::start(&cert, &cert.key_pair, xrdp).await;
+        let err = server.connect(RdpCertPolicy::Pinned(None)).await;
+        assert!(
+            matches!(
+                &err,
+                RdpClientError::CertificateUntrusted { presented, expected: None, nla: false }
+                    if *presented == server.cert_sha256
+            ),
+            "unexpected error: {err}"
+        );
+        let nla = server.seen.recv().await.expect("NLA attempt");
+        assert_eq!(nla.offered, PROTOCOL_HYBRID | PROTOCOL_HYBRID_EX);
+        let tls = server.seen.recv().await.expect("TLS attempt");
+        assert_eq!((tls.offered, tls.tls_bytes), (PROTOCOL_SSL, 0));
+
+        // Once accepted, the same server gets past the check.
+        server
+            .connect(RdpCertPolicy::Pinned(Some(server.cert_sha256.clone())))
+            .await;
+        server.seen.recv().await.expect("NLA attempt");
+        assert!(server.seen.recv().await.expect("TLS attempt").tls_bytes > 0);
     }
 
     #[test]

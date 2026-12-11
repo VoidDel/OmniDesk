@@ -335,11 +335,18 @@ export function App({ platform }: { platform: Platform }) {
                       accessCode: rdpAccessCode.trim() || undefined,
                       viaSessionId: activeSession?.sessionId,
                       useNativeClient: rdpEngine === 'native',
+                      trustCert: rdpEngine === 'ironrdp' && Boolean(pendingRdp.cert),
                     })
                   }
                 >
                   <Icon name="play" />
-                  <span>{pendingRdp.busy ? t('rdp.submitting') : t('rdp.submit')}</span>
+                  <span>
+                    {pendingRdp.busy
+                      ? t('rdp.submitting')
+                      : pendingRdp.cert && rdpEngine === 'ironrdp'
+                        ? t('rdp.cert.trust')
+                        : t('rdp.submit')}
+                  </span>
                 </button>
               </>
             }
@@ -416,6 +423,22 @@ export function App({ platform }: { platform: Platform }) {
                     }
                   />
                 </Field>
+              )}
+              {pendingRdp.cert && rdpEngine === 'ironrdp' && (
+                <div role="alert">
+                  <p className="err" style={{ margin: 0 }}>
+                    {pendingRdp.cert.expected ? t('rdp.cert.changed') : t('rdp.cert.unknown')}{' '}
+                    {!pendingRdp.cert.nla && t('rdp.cert.noNla')}
+                  </p>
+                  <p className="hint mono" style={{ margin: '8px 0 0', wordBreak: 'break-all' }}>
+                    {t('rdp.cert.presented')} {pendingRdp.cert.presented}
+                  </p>
+                  {pendingRdp.cert.expected && (
+                    <p className="hint mono" style={{ margin: '4px 0 0', wordBreak: 'break-all' }}>
+                      {t('rdp.cert.expected')} {pendingRdp.cert.expected}
+                    </p>
+                  )}
+                </div>
               )}
               {pendingRdp.error && (
                 <p className="err" role="alert" style={{ margin: 0 }}>

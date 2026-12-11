@@ -9,9 +9,8 @@ use serde::{Deserialize, Serialize};
 pub const MAX_MUX_CHANNELS: usize = 256;
 
 pub use client::{
-    IronRdpClientSession, IronRdpConnectOptions, RdpClientError, RdpDirtyRect, RdpFrameOutcome,
-    build_connector_config, encode_initial_x224_connection_request,
-    extract_subject_public_key_from_der_cert,
+    IronRdpClientSession, IronRdpConnectOptions, RdpCertPolicy, RdpClientError, RdpDirtyRect,
+    RdpFrameOutcome, extract_subject_public_key_from_der_cert,
 };
 pub use mux::{INITIAL_CHANNEL_CREDITS, MuxError, MuxFrame, PortForwardMux};
 

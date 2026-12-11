@@ -836,7 +836,15 @@
     "domain": "網域（選填）",
     "loginPassword": "登入密碼 (CredSSP / NTLMv2)",
     "loginPasswordShort": "登入密碼",
-    "started": "RDP 工作階段已啟動：{{info}}"
+    "started": "RDP 工作階段已啟動：{{info}}",
+    "cert": {
+      "trust": "信任並連線",
+      "changed": "伺服器的憑證與上次連線時不同。Windows 大約每半年會自動更換憑證，但也可能是有人在攔截連線。繼續前請與伺服器核對指紋。",
+      "unknown": "尚未確認過這台伺服器的憑證。繼續前請與伺服器核對指紋。",
+      "noNla": "該伺服器不支援 NLA，你的密碼會直接傳送給它。",
+      "presented": "SHA-256：",
+      "expected": "上次的指紋："
+    }
   },
   "account": {
     "idleSignedOut": "已連續 7 天未使用，帳號已自動登出",

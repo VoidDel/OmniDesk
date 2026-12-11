@@ -345,6 +345,7 @@ pub(crate) async fn launch_rdp_session(
     access_token: Option<String>,
     group_hash_hex: Option<String>,
     connection_mode: Option<omnidesk_proto::ConnectionMode>,
+    accepted_cert_sha256: Option<String>,
 ) -> Result<String, String> {
     match controller::launch_rdp_session(
         &state.controller,
@@ -359,6 +360,7 @@ pub(crate) async fn launch_rdp_session(
         access_token,
         group_hash_hex,
         connection_mode,
+        accepted_cert_sha256,
     )
     .await?
     {

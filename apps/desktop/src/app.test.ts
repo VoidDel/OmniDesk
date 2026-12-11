@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { api, decodeBinarySessionFrame } from './lib/api';
 import { accountServerApi, type AccountUserProfile } from './lib/consoleClient';
-import { SESSION_INACTIVITY_LIMIT_MS, useApp } from './store/app';
+import { parseRdpCertError, SESSION_INACTIVITY_LIMIT_MS, useApp } from './store/app';
 
 describe('desktop shell bootstrap & URI routing', () => {
   it('formats nine-digit IDs consistently', () => {
@@ -17,6 +17,41 @@ describe('desktop shell bootstrap & URI routing', () => {
 
     await useApp.getState().connectTo('ssh://bad;rm -rf /@192.168.1.10');
     expect(useApp.getState().consumePendingSshCommand()).toBeNull();
+  });
+
+  it('sends the RDP password again only after the changed certificate is accepted', async () => {
+    const presented = 'a'.repeat(64);
+    const expected = 'b'.repeat(64);
+    const launch = vi
+      .spyOn(api, 'launchRdpSession')
+      .mockRejectedValue(`RDP_CERT_UNTRUSTED:${presented}|${expected}|nla`);
+    useApp.setState({ pendingRdp: { target: 'srv.lan' } });
+    const opts = { username: 'admin', password: 'pw' };
+
+    await useApp.getState().submitRdpConnect(opts);
+    expect(useApp.getState().pendingRdp?.cert).toEqual({ presented, expected, nla: true });
+    expect(useApp.getState().pendingRdp?.error).toBeUndefined();
+
+    // Pressing Enter again does not accept it.
+    await useApp.getState().submitRdpConnect(opts);
+    expect(launch.mock.calls[1][1]?.acceptedCertSha256).toBeUndefined();
+
+    launch.mockRejectedValue(new Error('wrong password'));
+    await useApp.getState().submitRdpConnect({ ...opts, trustCert: true });
+    expect(launch.mock.calls[2][1]?.acceptedCertSha256).toBe(presented);
+    expect(useApp.getState().pendingRdp).toMatchObject({
+      error: 'wrong password',
+      acceptedCertSha256: presented,
+    });
+    useApp.setState({ pendingRdp: null });
+    launch.mockRestore();
+
+    expect(parseRdpCertError(`RDP_CERT_UNTRUSTED:${presented}||tls`)).toEqual({
+      presented,
+      expected: undefined,
+      nla: false,
+    });
+    expect(parseRdpCertError('IronRDP connection failed')).toBeUndefined();
   });
 
   it('rejects browser auth callbacks with an unrecognized state nonce', async () => {

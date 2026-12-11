@@ -836,7 +836,15 @@
     "domain": "域 (可选)",
     "loginPassword": "登录密码 (CredSSP / NTLMv2)",
     "loginPasswordShort": "登录密码",
-    "started": "RDP 会话已启动：{{info}}"
+    "started": "RDP 会话已启动：{{info}}",
+    "cert": {
+      "trust": "信任并连接",
+      "changed": "服务器的证书与上次连接时不同。Windows 大约每半年会自动更换证书，但也可能是有人在拦截连接。继续前请与服务器核对指纹。",
+      "unknown": "尚未确认过这台服务器的证书。继续前请与服务器核对指纹。",
+      "noNla": "该服务器不支持 NLA，你的密码会直接发送给它。",
+      "presented": "SHA-256：",
+      "expected": "上次的指纹："
+    }
   },
   "account": {
     "idleSignedOut": "已连续 7 天未使用，账号已自动退出登录",

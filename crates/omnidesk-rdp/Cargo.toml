@@ -10,9 +10,14 @@ publish.workspace = true
 
 [dependencies]
 dashmap.workspace = true
+hex.workspace = true
 ironrdp.workspace = true
 ironrdp-tokio.workspace = true
 serde.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
