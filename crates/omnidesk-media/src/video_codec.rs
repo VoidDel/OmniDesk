@@ -22,7 +22,7 @@ use openh264::OpenH264API;
 use openh264::decoder::Decoder as OpenH264Decoder;
 use openh264::encoder::{
     BitRate, Complexity, Encoder as OpenH264Encoder, EncoderConfig as OpenH264EncoderConfig,
-    FrameRate as OpenH264FrameRate, FrameType as OpenH264FrameType, IntraFramePeriod,
+    FrameRate as OpenH264FrameRate, FrameType as OpenH264FrameType, IntraFramePeriod, QpRange,
     RateControlMode, UsageType,
 };
 use openh264::formats::{YUVSlices, YUVSource};
@@ -785,8 +785,36 @@ fn sw_bitrate_drifted(encoder_kbps: u32, target_kbps: u32, factor_x10: u32) -> b
 
 /// Rebuild threshold for OpenH264, VP9 and software HEVC.
 const SW_REBUILD_FACTOR_X10: u32 = 15;
+/// OpenH264 uses several threads only when it may cut a frame into slices of limited size. This is
+/// far above what a usual frame needs, and the 35 slices it allows still hold any 4K keyframe.
+const OPENH264_SLICE_BYTES: u32 = 400_000;
+/// Finest quantizer for OpenH264. A window of 1080p text reaches a PSNR of 42 dB at it, and its first
+/// frame takes 0.8 MB rather than the 1.1 MB of the encoder's own limit of 12.
+const OPENH264_MIN_QP: u8 = 24;
+/// Coarsest quantizer for OpenH264. Text stays readable at it. The encoder's own limit of 42
+/// leaves text blurred after a scroll, for as long as it pays back the bits it overspent.
+const OPENH264_MAX_QP: u8 = 36;
 /// `rav1e` rebuilds also reallocate ~50 ms of buffers, so they wait for a larger shift.
 const AV1_REBUILD_FACTOR_X10: u32 = 22;
+
+/// A GPU encoder, or for H.264 the software encoder of Windows. On an error the caller uses its own
+/// software encoder.
+#[cfg(target_os = "windows")]
+fn new_mft_encoder(
+    codec: CodecFormat,
+    coded_w: u32,
+    coded_h: u32,
+    kbps: u32,
+    fps: u32,
+) -> Result<crate::win_mft::MftHardwareEncoder, String> {
+    use crate::win_mft::MftHardwareEncoder;
+    MftHardwareEncoder::try_new_with_fps(codec, coded_w, coded_h, kbps, fps).or_else(|e| {
+        if codec != CodecFormat::H264 {
+            return Err(e);
+        }
+        MftHardwareEncoder::try_new_software_h264(coded_w, coded_h, kbps, fps)
+    })
+}
 
 enum ActiveEncoder {
     #[cfg(target_os = "windows")]
@@ -1435,13 +1463,7 @@ impl UnifiedVideoEncoder {
                 };
                 let init_ok = if need_init {
                     self.hw_verified = false;
-                    match crate::win_mft::MftHardwareEncoder::try_new_with_fps(
-                        codec,
-                        tri_cw,
-                        tri_ch,
-                        hw_kbps,
-                        self.target_fps,
-                    ) {
+                    match new_mft_encoder(codec, tri_cw, tri_ch, hw_kbps, self.target_fps) {
                         Ok(hw) => {
                             self.inner = Some(ActiveEncoder::MftHw(hw));
                             true
@@ -1644,19 +1666,27 @@ impl UnifiedVideoEncoder {
         // 3. Dual-1x (`W x H`) Polyphase `OD42` Fast Path for 2K/4K H.264 & 4K-capped H.265 drivers
         //    (and software OpenH264 whenever `3 * orig_eh` exceeds OpenH264's `3840x2160` limit!).
         if matches!(self.codec, CodecFormat::H264 | CodecFormat::H265) {
-            if self.prefer_hardware
-                && !self.hw_disabled
-                && width <= 4096
-                && height <= 4096
-                && let Ok(pkt) = self.encode_polyphase_od42_hw::<BGRX>(
+            if self.prefer_hardware && !self.hw_disabled && width <= 4096 && height <= 4096 {
+                match self.encode_polyphase_od42_hw::<BGRX>(
                     pixels,
                     width,
                     height,
                     eff_kbps,
                     force_keyframe,
-                )
-            {
-                return Ok(pkt);
+                ) {
+                    Ok(pkt) => return Ok(pkt),
+                    Err(e) => {
+                        tracing::debug!(
+                            "OD42 hardware encoder unavailable, falling back to software: {e}"
+                        );
+                        // Otherwise every frame looks for one again.
+                        self.hw_gate.fail(
+                            &mut self.hw_disabled,
+                            self.hw_verified,
+                            std::time::Instant::now(),
+                        );
+                    }
+                }
             }
             if self.codec == CodecFormat::H264 && (stacked_h > 3840 || stacked_w > 2160) {
                 return self.encode_polyphase_od42_sw_h264::<BGRX>(
@@ -1752,13 +1782,7 @@ impl UnifiedVideoEncoder {
                         && !hw.is_d3d11_zero_copy()
             );
             if need_init_a {
-                let hw_a = crate::win_mft::MftHardwareEncoder::try_new_with_fps(
-                    codec,
-                    coded_w,
-                    coded_h,
-                    kbps_a,
-                    self.target_fps,
-                )?;
+                let hw_a = new_mft_encoder(codec, coded_w, coded_h, kbps_a, self.target_fps)?;
                 self.inner = Some(ActiveEncoder::MftHw(hw_a));
             } else if let Some(ActiveEncoder::MftHw(hw_a)) = &mut self.inner {
                 hw_a.set_bitrate(kbps_a);
@@ -1781,13 +1805,7 @@ impl UnifiedVideoEncoder {
                         && !hw.is_d3d11_zero_copy()
             );
             if need_init_b {
-                let hw_b = crate::win_mft::MftHardwareEncoder::try_new_with_fps(
-                    codec,
-                    coded_w,
-                    coded_h,
-                    kbps_b,
-                    self.target_fps,
-                )?;
+                let hw_b = new_mft_encoder(codec, coded_w, coded_h, kbps_b, self.target_fps)?;
                 aux.inner = Some(ActiveEncoder::MftHw(hw_b));
             } else if let Some(ActiveEncoder::MftHw(hw_b)) = &mut aux.inner {
                 hw_b.set_bitrate(kbps_b);
@@ -2419,11 +2437,12 @@ impl UnifiedVideoEncoder {
             };
             let init_ok = if need_init {
                 self.hw_verified = false;
-                match crate::win_mft::MftHardwareEncoder::try_new(
+                match new_mft_encoder(
                     CodecFormat::H264,
                     coded_w,
                     coded_h,
                     self.target_bitrate_kbps,
+                    60,
                 ) {
                     Ok(hw) => {
                         self.inner = Some(ActiveEncoder::MftHw(hw));
@@ -2455,7 +2474,12 @@ impl UnifiedVideoEncoder {
                         // hardware here forced a software 4K encode (hundreds of ms, and the delay
                         // was then read as congestion).
                         if !self.hw_verified {
-                            tracing::info!(width, height, "H.264 hardware encoder active");
+                            tracing::info!(
+                                width,
+                                height,
+                                gpu = hw.is_hardware(),
+                                "H.264 Media Foundation encoder active"
+                            );
                         }
                         self.hw_verified = true;
                         return Ok(EncodedVideoPacket {
@@ -2581,11 +2605,12 @@ impl UnifiedVideoEncoder {
             };
             let init_ok = if need_init {
                 self.hw_verified = false;
-                match crate::win_mft::MftHardwareEncoder::try_new(
+                match new_mft_encoder(
                     CodecFormat::H264,
                     coded_w,
                     coded_h,
                     self.target_bitrate_kbps,
+                    60,
                 ) {
                     Ok(hw) => {
                         self.inner = Some(ActiveEncoder::MftHw(hw));
@@ -2615,7 +2640,8 @@ impl UnifiedVideoEncoder {
                             tracing::info!(
                                 width,
                                 height,
-                                "H.264 hardware encoder active (single-pass BGRX->NV12)"
+                                gpu = hw.is_hardware(),
+                                "H.264 Media Foundation encoder active (single-pass BGRX->NV12)"
                             );
                         }
                         self.hw_verified = true;
@@ -2741,7 +2767,13 @@ impl UnifiedVideoEncoder {
         if need_init {
             let bps = eff_kbps.saturating_mul(1000);
             let cfg = OpenH264EncoderConfig::new()
-                .usage_type(UsageType::ScreenContentRealTime)
+                // The camera mode, as the screen mode runs on one thread and searches several
+                // times longer: 94 ms against 9 ms for a 1080p frame of scrolling text.
+                .usage_type(UsageType::CameraVideoRealTime)
+                // Reads scrolling text as a new scene every second or so and sends a keyframe.
+                .scene_change_detect(false)
+                .max_slice_len(OPENH264_SLICE_BYTES)
+                .qp(QpRange::new(OPENH264_MIN_QP, OPENH264_MAX_QP))
                 .rate_control_mode(RateControlMode::Bitrate)
                 .bitrate(BitRate::from_bps(bps))
                 .max_frame_rate(OpenH264FrameRate::from_hz(
@@ -5602,6 +5634,83 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Dark marks on white, like a page of text moved up by `scroll` pixels.
+    fn text_page(width: u32, height: u32, scroll: u32) -> Vec<u8> {
+        let mut px = vec![255u8; (width * height * 4) as usize];
+        for y in 0..height {
+            let row = y + scroll;
+            if row % 22 >= 14 {
+                continue;
+            }
+            for x in (0..width).filter(|x| x % 9 < 7) {
+                let letter = (row / 22 * 211 + x / 9).wrapping_mul(2_654_435_761);
+                if (letter >> (row % 22 / 2 * 3 + x % 9 / 2)) & 1 == 0 {
+                    let at = ((y * width + x) * 4) as usize;
+                    px[at..at + 3].fill(30);
+                }
+            }
+        }
+        px
+    }
+
+    /// Scrolls text for 1.5 s at 60 fps and checks what an H.264 encoder given 600 kbps makes of
+    /// it: `encode` takes a page and whether to make it a keyframe.
+    fn check_scrolling_text(
+        w: u32,
+        h: u32,
+        mut encode: impl FnMut(&[u8], bool) -> (Vec<u8>, bool),
+    ) {
+        let mut dec = UnifiedVideoDecoder::new().with_hardware_preference(false);
+        let mut moving = 0;
+        for i in 0..90 {
+            let page = text_page(w, h, i * 8);
+            let asked = i == 0 || i == 70;
+            let (bitstream, keyframe) = encode(&page, asked);
+            assert_eq!(keyframe, asked, "keyframe at frame {i}");
+            if (10..70).contains(&i) {
+                moving += bitstream.len();
+            }
+            let out = dec
+                .decode_to_rgba(CodecFormat::H264, w, h, keyframe, &bitstream)
+                .expect("decode");
+            if i == 69 {
+                let diff = mean_abs_diff(&out.rgba, &page);
+                assert!(diff < 8.0, "scrolled text is off by {diff:.1}");
+            }
+        }
+        // The frames counted last a second.
+        let kbps = moving * 8 / 1000;
+        assert!(kbps < 2_500, "scrolling text took {kbps} kbps");
+    }
+
+    #[test]
+    fn openh264_keeps_scrolling_text_small_and_readable() {
+        let (w, h) = (1280, 720);
+        let mut enc = UnifiedVideoEncoder::new(CodecFormat::H264, 600)
+            .with_hardware_preference(false)
+            .with_target_fps(60);
+        check_scrolling_text(w, h, |page, keyframe| {
+            let pkt = enc.encode_rgba(page, w, h, keyframe).expect("encode");
+            (pkt.bitstream, pkt.keyframe)
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_software_h264_keeps_scrolling_text_small_and_readable() {
+        use crate::win_mft::MftHardwareEncoder;
+        // Large enough for a first keyframe that overfills a buffer sized for 600 kbps.
+        let (w, h) = (1920, 1088);
+        // Windows N and some servers come without Media Foundation.
+        let Ok(enc) = MftHardwareEncoder::try_new_software_h264(w, h, 600, 60) else {
+            return;
+        };
+        assert!(!enc.is_hardware());
+        check_scrolling_text(w, h, |page, keyframe| {
+            enc.encode_rgba(page, w, h, keyframe).expect("encode")
+        });
     }
 
     #[test]

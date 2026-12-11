@@ -123,8 +123,8 @@ unsafe fn enum_mfts(
 /// the first frame or two with "no output yet".
 const TRIAL_FRAMES: usize = 5;
 
-/// Whether the GPU really encodes `codec`: a registered encoder may be a software one, or a
-/// hardware one whose driver refuses to run, so this encodes a frame on hardware to find out.
+/// Whether the GPU really encodes `codec`: a driver may register an encoder and then refuse to run
+/// it, so this encodes a frame to find out.
 fn hardware_encoder_works(codec: CodecFormat) -> bool {
     const W: u32 = 1280;
     const H: u32 = 720;
@@ -372,15 +372,25 @@ const CODECAPI_AV_ENC_MPV_GOP_SIZE: GUID = GUID::from_u128(0x95f31b26_95a4_41aa_
 /// GOP only spent bits on keyframes in the middle of motion.
 const MFT_GOP_FRAMES: u32 = 3600;
 const CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME: GUID =
-    GUID::from_u128(0x398c1b98_8353_475a_9ef2_8f265d263ee4);
+    GUID::from_u128(0x398c1b98_8353_475a_9ef2_8f265d260345);
 const CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE: GUID =
     GUID::from_u128(0xf7222374_2144_4815_b550_a37f8e12ee52);
 const CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE: GUID =
-    GUID::from_u128(0xee8c3745_f45b_42b3_a8cc_c7a396440955);
+    GUID::from_u128(0x1c0608e9_370c_4710_8a58_cb6181c42423);
 const CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED: GUID =
     GUID::from_u128(0x98332df8_03cd_476b_89fa_3f9e442dec9f);
 const CODECAPI_AV_ENC_H264_CABAC_ENABLE: GUID =
-    GUID::from_u128(0xee6cad62_d305_4248_a50e_e1b255f7caa8);
+    GUID::from_u128(0xee6cad62_d305_4248_a50e_e1b255f7caf8);
+const CODECAPI_AV_ENC_COMMON_BUFFER_SIZE: GUID =
+    GUID::from_u128(0x0db96574_b6a4_4c8b_8106_3773de0310cd);
+const CODECAPI_AV_ENC_VIDEO_MAX_QP: GUID = GUID::from_u128(0x3daf6f66_a6a7_45e0_a8e5_f2743f46a3a2);
+/// Rate control buffer of the software H.264 encoder, in bits: room for a 4K keyframe full of text
+/// (4 MB). Left alone, the encoder sizes it from the bitrate it starts with. One keyframe then
+/// overfills it, and from there on every frame is encoded almost from scratch: scrolling text took
+/// 68 Mbps at a target of 1 Mbps and did not recover when the target rose.
+const SOFTWARE_H264_BUFFER_BITS: u32 = 100_000_000;
+/// Coarsest quantizer of the software H.264 encoder: at its own limit of 51 text is unreadable.
+const SOFTWARE_H264_MAX_QP: u32 = 36;
 const IID_ICODEC_API: GUID = GUID::from_u128(0x901db4c7_31ce_41a2_85dc_8fa0bf41b8da);
 
 #[repr(C)]
@@ -445,6 +455,29 @@ unsafe fn codec_api_set_u32(mft: &IMFTransform, prop: &GUID, val: u32) -> bool {
         payload: [val as usize, 0],
     };
     unsafe { codec_api_set_variant(mft, prop, &var) }
+}
+
+/// Sets up the software H.264 encoder of Windows. It reads these only before its output type is set,
+/// and drops a longer keyframe interval without an error afterwards.
+unsafe fn configure_software_h264(mft: &IMFTransform) {
+    let values = [
+        // eAVEncCommonRateControlMode_CBR
+        (&CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, 0),
+        (
+            &CODECAPI_AV_ENC_COMMON_BUFFER_SIZE,
+            SOFTWARE_H264_BUFFER_BITS,
+        ),
+        (&CODECAPI_AV_ENC_VIDEO_MAX_QP, SOFTWARE_H264_MAX_QP),
+        (&CODECAPI_AV_ENC_MPV_GOP_SIZE, MFT_GOP_FRAMES),
+    ];
+    for (prop, value) in values {
+        if !unsafe { codec_api_set_u32(mft, prop, value) } {
+            tracing::warn!(?prop, value, "Software H.264 encoder refused a setting");
+        }
+    }
+    if !unsafe { codec_api_set_bool(mft, &CODECAPI_AV_ENC_H264_CABAC_ENABLE, true) } {
+        tracing::warn!("Software H.264 encoder refused CABAC");
+    }
 }
 
 unsafe fn codec_api_set_bool(mft: &IMFTransform, prop: &GUID, val: bool) -> bool {
@@ -671,19 +704,15 @@ unsafe fn activate_and_configure_hw_encoder(
     fps: u32,
     dxgi_mgr: Option<&IMFDXGIDeviceManager>,
     adapter_luid: Option<i64>,
-    hardware_only: bool,
+    hardware: bool,
 ) -> Result<ActivatedMft, String> {
     let eff_fps = fps.clamp(15, 144);
-    // Hardware first; a software transform only where the caller accepts one.
-    let list = |flags| unsafe { enum_mfts(MFT_CATEGORY_VIDEO_ENCODER, subtype, true, flags) };
-    let mut candidates: Vec<(IMFActivate, bool)> = list(MFT_ENUM_FLAG_HARDWARE)?
-        .into_iter()
-        .map(|act| (act, true))
-        .collect();
-    if !hardware_only {
-        let software = list(MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT)?;
-        candidates.extend(software.into_iter().map(|act| (act, false)));
-    }
+    let flags = if hardware {
+        MFT_ENUM_FLAG_HARDWARE
+    } else {
+        MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT
+    };
+    let candidates = unsafe { enum_mfts(MFT_CATEGORY_VIDEO_ENCODER, subtype, true, flags) }?;
     if candidates.is_empty() {
         return Err("no matching encoder MFT found".to_owned());
     }
@@ -701,7 +730,7 @@ unsafe fn activate_and_configure_hw_encoder(
         _ => &[None],
     };
 
-    for (act, hardware) in candidates {
+    for act in candidates {
         if chosen.is_some() {
             drop(act);
             continue;
@@ -758,8 +787,11 @@ unsafe fn activate_and_configure_hw_encoder(
             }
         }
 
+        if !hardware {
+            unsafe { configure_software_h264(&mft) };
+        }
+
         let mut out_ok = false;
-        let mut chosen_profile: Option<u32> = None;
         for &prof in profiles {
             let Ok(out_mt) = (unsafe { MFCreateMediaType() }) else {
                 break;
@@ -782,7 +814,6 @@ unsafe fn activate_and_configure_hw_encoder(
             match unsafe { mft.SetOutputType(0, &out_mt, 0) } {
                 Ok(()) => {
                     out_ok = true;
-                    chosen_profile = prof;
                     break;
                 }
                 Err(e) => {
@@ -844,17 +875,8 @@ unsafe fn activate_and_configure_hw_encoder(
             let _ = codec_api_set_u32(&mft, &CODECAPI_AV_ENC_MPV_GOP_SIZE, MFT_GOP_FRAMES);
             // Balanced-toward-quality hardware preset (reduces blockiness with negligible latency cost)
             let _ = codec_api_set_u32(&mft, &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, 60);
-            // eAVEncCommonRateControlMode_LowDelayVBR (3), falling back to CBR (1)
-            if !codec_api_set_u32(&mft, &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, 3) {
-                let _ = codec_api_set_u32(&mft, &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, 1);
-            }
-            if codec == CodecFormat::H264 {
-                let _ = codec_api_set_bool(
-                    &mft,
-                    &CODECAPI_AV_ENC_H264_CABAC_ENABLE,
-                    chosen_profile != Some(66),
-                );
-            }
+            // GPU encoders keep their own rate control mode and entropy coder: the settings above
+            // were never tried on one.
         }
 
         let _ = unsafe { mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) };
@@ -933,12 +955,11 @@ unsafe fn submit_mft_encoder_input(
     for attempt in 0..3u8 {
         let pts = *frame_idx * dur;
         *frame_idx += 1;
-        if force_keyframe {
+        // TODO: ask GPU encoders too. They are restarted below instead, which takes far longer,
+        // but asking has not been tried on one.
+        if force_keyframe && !active.hardware {
             unsafe {
                 let _ = codec_api_set_u32(&active.mft, &CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME, 1);
-                if let Ok(attrs) = active.mft.GetAttributes() {
-                    let _ = attrs.SetUINT32(&CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME, 1);
-                }
             }
         }
         let in_sample = match input {
@@ -1209,7 +1230,26 @@ impl MftHardwareEncoder {
         bitrate_kbps: u32,
         fps: u32,
     ) -> Result<Self, String> {
-        Self::try_new_internal(codec, coded_w, coded_h, bitrate_kbps, fps, None, false)
+        Self::try_new_internal(codec, coded_w, coded_h, bitrate_kbps, fps, None, true)
+    }
+
+    /// The H.264 encoder Windows runs on the CPU. It is faster than OpenH264, gives sharper text at
+    /// the same bitrate and takes larger pictures.
+    pub fn try_new_software_h264(
+        coded_w: u32,
+        coded_h: u32,
+        bitrate_kbps: u32,
+        fps: u32,
+    ) -> Result<Self, String> {
+        Self::try_new_internal(
+            CodecFormat::H264,
+            coded_w,
+            coded_h,
+            bitrate_kbps,
+            fps,
+            None,
+            false,
+        )
     }
 
     pub fn try_new_with_d3d11(
@@ -1247,7 +1287,7 @@ impl MftHardwareEncoder {
             bitrate_kbps,
             fps,
             Some((SendD3D11Device(d3d_device), adapter_luid)),
-            false,
+            true,
         )
     }
 
@@ -1259,7 +1299,7 @@ impl MftHardwareEncoder {
         self.d3d11_device_key != 0
     }
 
-    /// Whether a GPU encoder runs, rather than the software transform Windows ships for H.264.
+    /// Whether the GPU encodes, rather than [`Self::try_new_software_h264`].
     pub fn is_hardware(&self) -> bool {
         self.hardware
     }
@@ -1271,7 +1311,7 @@ impl MftHardwareEncoder {
         bitrate_kbps: u32,
         fps: u32,
         d3d_binding: Option<(SendD3D11Device, Option<i64>)>,
-        hardware_only: bool,
+        hardware: bool,
     ) -> Result<Self, String> {
         let init_fps = fps.clamp(15, 144);
         if coded_w < MIN_HW_MFT_DIM || coded_h < MIN_HW_MFT_DIM {
@@ -1285,7 +1325,7 @@ impl MftHardwareEncoder {
             .as_ref()
             .map_or(0, |(dev, _)| dev.0.as_raw() as usize);
         let (tx, rx) = mpsc::sync_channel::<MftEncCmd>(2);
-        let (init_tx, init_rx) = mpsc::sync_channel::<Result<bool, String>>(1);
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
 
         let join = std::thread::Builder::new()
             .name("omnidesk-mft-hw-enc".to_owned())
@@ -1350,13 +1390,13 @@ impl MftHardwareEncoder {
                         init_fps,
                         dxgi_mgr_ref,
                         adapter_luid,
-                        hardware_only,
+                        hardware,
                     )
                 };
 
                 let mut active = match setup {
                     Ok(a) => {
-                        let _ = init_tx.send(Ok(a.hardware));
+                        let _ = init_tx.send(Ok(()));
                         a
                     }
                     Err(err) => {
@@ -1492,7 +1532,7 @@ impl MftHardwareEncoder {
             .map_err(|e| format!("spawn MFT encoder thread: {e}"))?;
 
         match init_rx.recv() {
-            Ok(Ok(hardware)) => Ok(Self {
+            Ok(Ok(())) => Ok(Self {
                 codec,
                 coded_w,
                 coded_h,
