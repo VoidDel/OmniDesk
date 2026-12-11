@@ -193,7 +193,7 @@ export function ControlledMonitorView({ standalone = false }: { standalone?: boo
                         {t('monitor.current.input')}
                       </Pill>
                     )}
-                    {security.allowFileTransfer && (
+                    {(security.allowFileRead || security.allowFileWrite) && (
                       <Pill tone="accent" dot={false}>
                         {t('monitor.event.transfer')}
                       </Pill>

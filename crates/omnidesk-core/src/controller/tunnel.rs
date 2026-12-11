@@ -1,10 +1,10 @@
 //! Local TCP ports forwarded through a P2P session, and RDP on top of them.
 
 use super::connect::{open_remote_session, parse_nine_digit_device_id};
-use super::session::{ActiveRemoteSession, LiveRdpGuiSession};
+use super::session::{ActiveRemoteSession, LiveP2pGuiSession, LiveRdpGuiSession};
 use super::{Controller, SessionMonitorEntry, cleanup_session_resources, now_epoch_ms};
 use crate::AuditKind;
-use omnidesk_net::SessionLinkSummary as SessionLinkInfo;
+use omnidesk_net::{HOST_DENIED, SessionLinkSummary as SessionLinkInfo};
 use omnidesk_proto::SessionMessage;
 use omnidesk_rdp::{
     INITIAL_CHANNEL_CREDITS, IronRdpClientSession, IronRdpConnectOptions, MuxFrame, RdpCertPolicy,
@@ -38,6 +38,75 @@ fn parse_user_host_port(raw: &str, default_port: u16) -> (Option<String>, String
     (user_opt, host_port.to_owned(), default_port)
 }
 
+/// Opens one forwarded connection and returns its channel with what the other end sends.
+async fn open_channel(
+    state: &Controller,
+    session: &tokio::sync::Mutex<ActiveRemoteSession>,
+    session_id: &str,
+    target_host: &str,
+    target_port: u16,
+) -> Result<(u32, mpsc::UnboundedReceiver<Vec<u8>>), String> {
+    let (in_tx, in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (ack_tx, ack_rx) = oneshot::channel::<Result<(), String>>();
+    let channel_id = {
+        let mut guard = session.lock().await;
+        let ActiveRemoteSession::P2p(live) = &mut *guard else {
+            return Err("port forwarding needs a session with an OmniDesk device".to_owned());
+        };
+        let (cid, _) = live
+            .mux
+            .open_channel(target_host.to_owned(), target_port)
+            .map_err(|e| e.to_string())?;
+        live.tunnel_inbound.insert(cid, in_tx);
+        live.tunnel_open_acks.insert(cid, ack_tx);
+        let sent = live
+            .session
+            .send_message(&SessionMessage::TunnelOpenHost {
+                channel_id: cid,
+                target_host: target_host.to_owned(),
+                target_port,
+                initial_credits: INITIAL_CHANNEL_CREDITS,
+            })
+            .await;
+        if let Err(e) = sent {
+            forget_channel(live, cid);
+            return Err(e);
+        }
+        // Pump until TunnelOpenAck arrives if wgpu render pump isn't actively polling
+        if !state.frontend.drives_frames(session_id) {
+            let _ = live
+                .recv_matching(
+                    session_id,
+                    &state.session_chats,
+                    Duration::from_secs(6),
+                    |m| {
+                        matches!(m, SessionMessage::TunnelOpenAck { channel_id, .. }
+                            if *channel_id == cid)
+                    },
+                )
+                .await;
+        }
+        cid
+    };
+    let opened = match tokio::time::timeout(Duration::from_secs(7), ack_rx).await {
+        Ok(Ok(result)) => result,
+        _ => Err("the remote device did not answer the port forwarding request".to_owned()),
+    };
+    if let Err(e) = opened {
+        if let ActiveRemoteSession::P2p(live) = &mut *session.lock().await {
+            forget_channel(live, channel_id);
+        }
+        return Err(e);
+    }
+    Ok((channel_id, in_rx))
+}
+
+fn forget_channel(live: &mut LiveP2pGuiSession, channel_id: u32) {
+    live.mux.close_channel(channel_id);
+    live.tunnel_inbound.remove(&channel_id);
+    live.tunnel_open_acks.remove(&channel_id);
+}
+
 /// Binds a local `127.0.0.1:<port>` TCP listener multiplexed over `PortForwardMux` on an active E2EE P2P session.
 pub(super) async fn bind_local_p2p_tunnel_listener(
     state: &Arc<Controller>,
@@ -52,6 +121,30 @@ pub(super) async fn bind_local_p2p_tunnel_listener(
         .get(p2p_session_id)
         .cloned()
         .ok_or_else(|| "P2P session for port forwarding not found".to_owned())?;
+
+    // Asked once up front: the program that will connect to the local port could not tell why
+    // the host turns it away. A target that is merely down may still come up later.
+    match open_channel(
+        state,
+        &session_arc,
+        p2p_session_id,
+        &target_host,
+        target_port,
+    )
+    .await
+    {
+        Ok((channel_id, _)) => {
+            if let ActiveRemoteSession::P2p(live) = &mut *session_arc.lock().await {
+                forget_channel(live, channel_id);
+                let _ = live
+                    .session
+                    .send_message(&SessionMessage::TunnelClose { channel_id })
+                    .await;
+            }
+        }
+        Err(reason) if reason.starts_with(HOST_DENIED) => return Err(reason),
+        Err(reason) => tracing::info!(%reason, "The target of the tunnel does not answer yet"),
+    }
 
     let listener = TcpListener::bind(("127.0.0.1", local_port))
         .await
@@ -68,53 +161,11 @@ pub(super) async fn bind_local_p2p_tunnel_listener(
             let sid = sid_owned.clone();
             let thost = target_host.clone();
             tokio::spawn(async move {
-                let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-                let (ack_tx, ack_rx) = oneshot::channel::<Result<(), String>>();
-                let channel_id = {
-                    let mut guard = arc.lock().await;
-                    let ActiveRemoteSession::P2p(live) = &mut *guard else {
-                        return;
-                    };
-                    let Ok((cid, _)) = live.mux.open_channel(thost.clone(), target_port) else {
-                        return;
-                    };
-                    live.tunnel_inbound.insert(cid, in_tx);
-                    live.tunnel_open_acks.insert(cid, ack_tx);
-                    if live
-                        .session
-                        .send_message(&SessionMessage::TunnelOpenHost {
-                            channel_id: cid,
-                            target_host: thost,
-                            target_port,
-                            initial_credits: INITIAL_CHANNEL_CREDITS,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        live.mux.close_channel(cid);
-                        live.tunnel_inbound.remove(&cid);
-                        live.tunnel_open_acks.remove(&cid);
-                        return;
-                    }
-                    // Pump until TunnelOpenAck arrives if wgpu render pump isn't actively polling
-                    if !st.frontend.drives_frames(&sid) {
-                        let _ = live
-                            .recv_matching(&sid, &st.session_chats, Duration::from_secs(6), |m| {
-                                matches!(
-                                    m,
-                                    SessionMessage::TunnelOpenAck { channel_id, .. }
-                                        if *channel_id == cid
-                                )
-                            })
-                            .await;
-                    }
-                    cid
+                let Ok((channel_id, mut in_rx)) =
+                    open_channel(&st, &arc, &sid, &thost, target_port).await
+                else {
+                    return;
                 };
-
-                match tokio::time::timeout(Duration::from_secs(7), ack_rx).await {
-                    Ok(Ok(Ok(()))) => {}
-                    _ => return,
-                }
 
                 let (mut rd, mut wr) = tcp.into_split();
                 let writer_task = tokio::spawn(async move {
@@ -199,8 +250,7 @@ pub(super) async fn bind_local_p2p_tunnel_listener(
                 writer_task.abort();
                 let mut guard = arc.lock().await;
                 if let ActiveRemoteSession::P2p(live) = &mut *guard {
-                    live.mux.close_channel(channel_id);
-                    live.tunnel_inbound.remove(&channel_id);
+                    forget_channel(live, channel_id);
                     let _ = live
                         .session
                         .send_message(&SessionMessage::TunnelClose { channel_id })

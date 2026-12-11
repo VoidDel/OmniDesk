@@ -54,7 +54,8 @@ fn policy(state: &HostStateBundle) -> Option<HostRuntimePolicy> {
 }
 
 /// The part of the state a host at the login screen gets. One-time codes stay out of it: a code
-/// used there would otherwise be valid again once somebody has logged in.
+/// used there would otherwise be valid again once somebody has logged in. Files, terminals and
+/// forwarding stay out because that host runs as root.
 #[cfg(any(unix, test))]
 pub(crate) fn for_login_screen(mut state: HostStateBundle) -> HostStateBundle {
     let policy = policy(&state);
@@ -67,6 +68,7 @@ pub(crate) fn for_login_screen(mut state: HostStateBundle) -> HostStateBundle {
     state.access_code = None;
     state.policy_json = policy.and_then(|mut policy| {
         "fixed_only".clone_into(&mut policy.access_code_mode);
+        policy.features = omnidesk_net::HostFeatures::none();
         serde_json::to_string(&policy).ok()
     });
     state
@@ -84,14 +86,15 @@ mod tests {
         let policy = format!(
             r#"{{"allowIncomingControl":true,"allowSameAccountDirect":true,
                 "allowRemoteInput":true,"allowClipboardSync":true,
-                "allowFileTransfer":false,"accessCodeMode":"{mode}"}}"#
+                "allowFileTransfer":true,"terminalAccess":"everyone",
+                "localTunnelAccess":"everyone","accessCodeMode":"{mode}"}}"#
         );
         std::fs::write(dir.path().join("host_policy.json"), policy).unwrap();
         collect(dir.path(), HostAccount::default()).unwrap()
     }
 
     #[test]
-    fn the_login_screen_takes_no_one_time_code() {
+    fn the_login_screen_takes_no_one_time_code_and_offers_only_the_desktop() {
         for (mode, fixed) in [("temp_only", false), ("temp_and_fixed", true)] {
             let before = state(mode);
             assert_eq!(before.access_code.as_deref(), Some("135790"));
@@ -105,7 +108,7 @@ mod tests {
             assert_eq!(stored.identity_seed_hex, login.identity_seed_hex);
             let policy = policy(&stored).unwrap();
             assert_eq!(policy.access_code_mode, "fixed_only");
-            assert!(!policy.allow_file_transfer);
+            assert_eq!(policy.features, omnidesk_net::HostFeatures::none());
         }
     }
 }

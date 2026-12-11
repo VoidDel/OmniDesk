@@ -1,5 +1,6 @@
 //! User preferences and appearance settings persisted as TOML.
 
+use omnidesk_net::HostFeatures;
 use omnidesk_proto::ConnectionMode;
 use serde::{Deserialize, Serialize};
 
@@ -88,8 +89,8 @@ pub struct SecuritySettings {
     pub allow_remote_input: bool,
     #[serde(default = "default_true")]
     pub allow_clipboard_sync: bool,
-    #[serde(default = "default_true")]
-    pub allow_file_transfer: bool,
+    #[serde(flatten)]
+    pub features: HostFeatures,
     /// Verification code mode: `"temp_only"`, `"temp_and_fixed"`, or `"fixed_only"`.
     #[serde(default = "default_access_code_mode")]
     pub access_code_mode: String,
@@ -108,7 +109,7 @@ impl Default for SecuritySettings {
             require_2fa: false,
             allow_remote_input: true,
             allow_clipboard_sync: true,
-            allow_file_transfer: true,
+            features: HostFeatures::default(),
             access_code_mode: default_access_code_mode(),
             temp_code_rotation: default_temp_code_rotation(),
         }

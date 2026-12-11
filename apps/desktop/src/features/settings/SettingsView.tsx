@@ -12,6 +12,7 @@ import { api, type AuditEvent } from '../../lib/api';
 import { useApp } from '../../store/app';
 import { CapturePermissions } from './CapturePermissions';
 import { HostServiceSettings } from './HostServiceSettings';
+import { RemoteFeatures } from './RemoteFeatures';
 
 const ALL_THEMES = builtinThemes.map((th) => summarize(th, true));
 
@@ -310,13 +311,7 @@ function SecuritySettings() {
             onChange={(v) => void save((s) => (s.security.allowClipboardSync = v))}
           />
         </SettingRow>
-        <SettingRow title={t('settings.security.allowFiles')} desc={t('settings.security.allowFilesDesc')}>
-          <Switch
-            label={t('settings.security.allowFiles')}
-            checked={security.allowFileTransfer}
-            onChange={(v) => void save((s) => (s.security.allowFileTransfer = v))}
-          />
-        </SettingRow>
+        <RemoteFeatures />
       </SettingGroup>
 
       <SettingGroup title={t('settings.security.audit')}>

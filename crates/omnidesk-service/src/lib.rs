@@ -2,6 +2,7 @@
 
 mod agent_host;
 pub mod capture_access;
+mod host_access;
 pub mod host_runtime;
 pub mod host_state;
 mod indicator;

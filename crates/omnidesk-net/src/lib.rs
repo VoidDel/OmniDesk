@@ -3,6 +3,8 @@
 
 pub mod daemon_ipc;
 pub mod dual_plane;
+pub mod host_features;
+pub mod lan_targets;
 pub mod netmap;
 pub mod p2p_session;
 pub mod peer_relay;
@@ -31,6 +33,8 @@ pub use dual_plane::{
     BULK_UDP_MAGIC, BulkBurstPacer, BulkUdpLane, BulkUdpRouteKind, DualPlaneRoutes, RtRouteKind,
     local_ip_facing_peer, plan_dual_plane_routes, resolve_peer_bulk_addr,
 };
+pub use host_features::{FeatureAccess, HOST_DENIED, HostFeatures};
+pub use lan_targets::LanTarget;
 pub use netmap::{
     DnsBootstrapHint, NetMapError, NetMapStore, parse_dns_bootstrap_txt, query_dns_bootstrap_txt,
     sign_dns_bootstrap_hint, verify_dns_bootstrap_hint,

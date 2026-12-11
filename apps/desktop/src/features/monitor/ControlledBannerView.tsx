@@ -1,4 +1,4 @@
-import { formatBytes, formatDeviceId } from '@omnidesk/ui-shared';
+import { formatBytes, formatDeviceId, type FeatureAccess } from '@omnidesk/ui-shared';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import type { TFunction } from 'i18next';
 import { type ComponentProps, useCallback, useEffect, useRef, useState } from 'react';
@@ -216,10 +216,18 @@ export function ControlledBannerView() {
   };
 
   const tag = linkTag(first?.link, t);
+  const ownDevice = !!first?.transportPath.endsWith('(same_account)');
+  const reaches = (access?: FeatureAccess) => access === 'everyone' || (access === 'same_account' && ownDevice);
   const perms: { icon: IconName; label: string; on: boolean }[] = [
     { icon: 'keyboard', label: t('banner.permInput'), on: !!snap?.allowRemoteInput },
     { icon: 'clipboard', label: t('banner.permClipboard'), on: !!snap?.allowClipboardSync },
-    { icon: 'folderOpen', label: t('banner.permFiles'), on: !!snap?.allowFileTransfer },
+    { icon: 'folderOpen', label: t('banner.permFiles'), on: !!(snap?.allowFileRead || snap?.allowFileWrite) },
+    { icon: 'terminal', label: t('banner.permTerminal'), on: reaches(snap?.terminalAccess) },
+    {
+      icon: 'shareNodes',
+      label: t('banner.permTunnel'),
+      on: reaches(snap?.localTunnelAccess) || reaches(snap?.lanTunnelAccess),
+    },
   ];
 
   if (mode === 'mini') {
@@ -454,6 +462,8 @@ export function IncomingConsentView() {
   const [allowInput, setAllowInput] = useState(true);
   const [allowClipboard, setAllowClipboard] = useState(true);
   const [allowFiles, setAllowFiles] = useState(true);
+  const [allowTerminal, setAllowTerminal] = useState(false);
+  const [allowTunnel, setAllowTunnel] = useState(false);
 
   useEffect(() => {
     const refresh = () => {
@@ -465,6 +475,9 @@ export function IncomingConsentView() {
   }, []);
 
   const pending = snap?.pendingConsent;
+  // What is ticked only narrows the settings, so there is nothing to ask about the rest.
+  const terminalOffered = snap?.terminalAccess === 'everyone';
+  const tunnelOffered = snap?.localTunnelAccess === 'everyone' || snap?.lanTunnelAccess === 'everyone';
 
   const respond = async (accepted: boolean) => {
     if (!pending) return;
@@ -474,6 +487,8 @@ export function IncomingConsentView() {
       allowInput,
       allowClipboard,
       allowFileTransfer: allowFiles,
+      allowTerminal,
+      allowTunnel,
     });
     await getCurrentWindow().close().catch(() => {});
   };
@@ -507,6 +522,18 @@ export function IncomingConsentView() {
           <input type="checkbox" checked={allowFiles} onChange={(e) => setAllowFiles(e.target.checked)} />
           <span>{t('banner.allowFiles')}</span>
         </label>
+        {terminalOffered && (
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <input type="checkbox" checked={allowTerminal} onChange={(e) => setAllowTerminal(e.target.checked)} />
+            <span>{t('banner.allowTerminal')}</span>
+          </label>
+        )}
+        {tunnelOffered && (
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <input type="checkbox" checked={allowTunnel} onChange={(e) => setAllowTunnel(e.target.checked)} />
+            <span>{t('banner.allowTunnel')}</span>
+          </label>
+        )}
       </div>
       <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 'auto' }}>
         <button type="button" className="btn danger" onClick={() => void respond(false)}>

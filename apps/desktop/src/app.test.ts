@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { api, decodeBinarySessionFrame } from './lib/api';
 import { accountServerApi, type AccountUserProfile } from './lib/consoleClient';
+import { explainHostDenied } from './lib/hostDenied';
 import { parseRdpCertError, SESSION_INACTIVITY_LIMIT_MS, useApp } from './store/app';
 
 describe('desktop shell bootstrap & URI routing', () => {
@@ -280,11 +281,19 @@ describe('desktop shell bootstrap & URI routing', () => {
     regSpy.mockRestore();
   });
 
+  it('says which setting on the other device allows a refused feature', () => {
+    const known = String(explainHostDenied('HOST_DENIED:terminal: remote terminals are not allowed'));
+    expect(known).not.toContain('HOST_DENIED');
+    expect(known).not.toContain('session.denied');
+    expect(explainHostDenied('HOST_DENIED:new_feature: not allowed there')).toBe('not allowed there');
+    expect(explainHostDenied('RDP_CERT_UNTRUSTED:aa||tls')).toBe('RDP_CERT_UNTRUSTED:aa||tls');
+  });
+
   it('keeps the old settings when the administrator prompt is closed', async () => {
     const saveSpy = vi.spyOn(api, 'saveSettings').mockRejectedValue('ELEVATION_CANCELLED');
     const before = useApp.getState().settings;
     useApp.setState({ toasts: [] });
-    await useApp.getState().saveSettings((s) => (s.security.allowFileTransfer = false));
+    await useApp.getState().saveSettings((s) => (s.security.allowFileWrite = false));
     expect(useApp.getState().settings).toBe(before);
     const toast = useApp.getState().toasts[0];
     expect(toast?.tone).toBe('error');

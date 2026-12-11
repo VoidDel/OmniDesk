@@ -2,6 +2,7 @@
 //! and the omnidesk-desktop GUI (with automatic UDP-to-WebSocket /ws/session fallback and
 //! 30s RegisterPeer keepalive).
 
+use crate::host_access::{Feature, SessionAccess, SessionConsent};
 use omnidesk_core::{LanDiscovery, LanIdentity};
 use omnidesk_crypto::generate_one_time_code;
 use omnidesk_fs::{
@@ -26,8 +27,8 @@ use omnidesk_net::{
     DaemonIpcEnvelope, DaemonIpcRequest, DaemonIpcResponse, DaemonLanPeer, DaemonLanStatus,
     DaemonPendingConsent, DaemonServiceInfo, DaemonServicePolicy, DaemonStatusSnapshot,
     DaemonTransferInfo, EncryptedUdpPeerSession, FixedPassword, HostAccount, HostAuthPolicy,
-    HostStateBundle, IPC_ELEVATION_REQUIRED, NodeScheduler, P2pTransportPath, QUIC_STREAM_TAG_FILE,
-    QuicPeerSession, authenticate_host_session, encode_quic_stream_msg,
+    HostFeatures, HostStateBundle, IPC_ELEVATION_REQUIRED, NodeScheduler, P2pTransportPath,
+    QUIC_STREAM_TAG_FILE, QuicPeerSession, authenticate_host_session, encode_quic_stream_msg,
     load_or_generate_access_code, load_or_generate_device_identity, load_or_generate_ipc_token,
     local_ip_facing_peer, read_quic_stream_msg, resolve_peer_bulk_addr, verify_ipc_token,
     write_quic_stream_msg,
@@ -705,6 +706,59 @@ async fn send_file_plane_message(
     let _ = session.send_message(msg).await;
 }
 
+/// Decides which connections a session may have forwarded.
+#[derive(Clone)]
+struct TunnelGate {
+    runtime: Arc<HostRuntimeState>,
+    access: SessionAccess,
+    peer_device_id: String,
+}
+
+impl TunnelGate {
+    fn features(&self) -> HostFeatures {
+        self.runtime.policy.read().features.clone()
+    }
+
+    async fn connect(&self, host: &str, port: u16) -> Result<TcpStream, String> {
+        let connecting = async {
+            let addresses = self
+                .access
+                .resolve(|| self.features(), host, port)
+                .await
+                .inspect_err(|reason| {
+                    tracing::warn!(target: "omnidesk_service::audit", peer = %self.peer_device_id, target_host = %host, port, %reason, "Refused a tunnel");
+                })?;
+            TcpStream::connect(addresses.as_slice())
+                .await
+                .map_err(|e| format!("TCP connect to {host}:{port} failed: {e}"))
+        };
+        let stream = tokio::time::timeout(Duration::from_secs(6), connecting)
+            .await
+            .map_err(|_| format!("TCP connect to {host}:{port} timed out"))??;
+        tracing::info!(target: "omnidesk_service::audit", peer = %self.peer_device_id, target_host = %host, port, address = ?stream.peer_addr().ok(), "Opened a tunnel");
+        Ok(stream)
+    }
+
+    /// Returns once the settings no longer allow a connection to `address`.
+    async fn revoked(
+        &self,
+        mut changes: watch::Receiver<()>,
+        host: &str,
+        address: Option<SocketAddr>,
+    ) {
+        loop {
+            let allowed = address.is_some_and(|address| {
+                self.access
+                    .may_reach(&self.features(), host, address)
+                    .is_ok()
+            });
+            if !allowed || changes.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_host_mux_tunnel(
     channel_id: u32,
@@ -715,6 +769,7 @@ fn spawn_host_mux_tunnel(
     tunnel_writers: &mut HashMap<u32, mpsc::UnboundedSender<Vec<u8>>>,
     out_tx: mpsc::Sender<SessionMessage>,
     emit_open_ack: bool,
+    gate: TunnelGate,
 ) {
     let open_frame = MuxFrame::Open {
         channel_id,
@@ -726,80 +781,40 @@ fn spawn_host_mux_tunnel(
         mux.accept_remote_open(&open_frame),
         Ok(MuxFrame::OpenAck { accepted: true, .. })
     );
-    if !accepted {
-        tokio::spawn(async move {
-            if emit_open_ack {
-                let _ = out_tx
-                    .send(SessionMessage::TunnelOpenAck {
-                        channel_id,
-                        accepted: false,
-                        error: Some("PortForwardMux channel limit reached".to_owned()),
-                    })
-                    .await;
-            }
-            let _ = out_tx
-                .send(SessionMessage::TunnelClose { channel_id })
-                .await;
-        });
-        return;
+    let (wr_tx, mut wr_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    if accepted {
+        tunnel_writers.insert(channel_id, wr_tx);
     }
 
-    let (wr_tx, mut wr_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    tunnel_writers.insert(channel_id, wr_tx);
-
     tokio::spawn(async move {
-        let endpoint = format!("{target_host}:{target_port}");
-        let tcp = match tokio::time::timeout(
-            Duration::from_secs(6),
-            TcpStream::connect((target_host.as_str(), target_port)),
-        )
-        .await
-        {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(e)) => {
+        // Taken before the check, so no change is missed in between.
+        let changes = gate.runtime.policy_changed.subscribe();
+        let connected = if accepted {
+            let connected = gate.connect(&target_host, target_port).await;
+            if connected.is_err() {
                 mux.close_channel(channel_id);
-                if emit_open_ack {
-                    let _ = out_tx
-                        .send(SessionMessage::TunnelOpenAck {
-                            channel_id,
-                            accepted: false,
-                            error: Some(format!("TCP connect to {endpoint} failed: {e}")),
-                        })
-                        .await;
-                }
-                let _ = out_tx
-                    .send(SessionMessage::TunnelClose { channel_id })
-                    .await;
-                return;
             }
-            Err(_) => {
-                mux.close_channel(channel_id);
-                if emit_open_ack {
-                    let _ = out_tx
-                        .send(SessionMessage::TunnelOpenAck {
-                            channel_id,
-                            accepted: false,
-                            error: Some(format!("TCP connect to {endpoint} timed out")),
-                        })
-                        .await;
-                }
-                let _ = out_tx
-                    .send(SessionMessage::TunnelClose { channel_id })
-                    .await;
-                return;
-            }
+            connected
+        } else {
+            Err("PortForwardMux channel limit reached".to_owned())
         };
-
-        let _ = tcp.set_nodelay(true);
         if emit_open_ack {
             let _ = out_tx
                 .send(SessionMessage::TunnelOpenAck {
                     channel_id,
-                    accepted: true,
-                    error: None,
+                    accepted: connected.is_ok(),
+                    error: connected.as_ref().err().cloned(),
                 })
                 .await;
         }
+        let Ok(tcp) = connected else {
+            let _ = out_tx
+                .send(SessionMessage::TunnelClose { channel_id })
+                .await;
+            return;
+        };
+        let _ = tcp.set_nodelay(true);
+        let address = tcp.peer_addr().ok();
 
         let (mut rd, mut wr) = tcp.into_split();
         let mux_wr = Arc::clone(&mux);
@@ -824,25 +839,25 @@ fn spawn_host_mux_tunnel(
             let _ = wr.shutdown().await;
         });
 
-        let mut buf = vec![0u8; 8192];
-        let mut seq: u32 = 0;
-        loop {
-            match rd.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    seq = seq.wrapping_add(1);
-                    if out_tx
-                        .send(SessionMessage::TunnelData {
-                            channel_id,
-                            seq,
-                            payload: buf[..n].to_vec(),
-                        })
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
+        let to_controller = async {
+            let mut buf = vec![0u8; 8192];
+            let mut seq: u32 = 0;
+            while let Ok(n @ 1..) = rd.read(&mut buf).await {
+                seq = seq.wrapping_add(1);
+                let data = SessionMessage::TunnelData {
+                    channel_id,
+                    seq,
+                    payload: buf[..n].to_vec(),
+                };
+                if out_tx.send(data).await.is_err() {
+                    break;
                 }
+            }
+        };
+        tokio::select! {
+            () = to_controller => {}
+            () = gate.revoked(changes, &target_host, address) => {
+                tracing::info!(target: "omnidesk_service::audit", peer = %gate.peer_device_id, target_host = %target_host, port = target_port, "Closed a tunnel that is no longer allowed");
             }
         }
 
@@ -869,7 +884,8 @@ pub(crate) struct HostRuntimePolicy {
     same_account_only: bool,
     allow_remote_input: bool,
     allow_clipboard_sync: bool,
-    pub(crate) allow_file_transfer: bool,
+    #[serde(flatten)]
+    pub(crate) features: HostFeatures,
     #[serde(default)]
     auto_lock_on_disconnect: bool,
     #[serde(default)]
@@ -923,7 +939,7 @@ impl HostRuntimePolicy {
             same_account_only: false,
             allow_remote_input: true,
             allow_clipboard_sync: true,
-            allow_file_transfer: true,
+            features: HostFeatures::default(),
             auto_lock_on_disconnect: cfg.auto_lock_on_disconnect,
             require_2fa: false,
             require_manual_consent: false,
@@ -944,6 +960,12 @@ impl HostRuntimePolicy {
             allow_remote_input,
             allow_clipboard_sync,
             allow_file_transfer,
+            allow_file_read,
+            allow_file_write,
+            terminal_access,
+            local_tunnel_access,
+            lan_tunnel_access,
+            lan_tunnel_targets,
             auto_lock_on_disconnect,
             require_2fa,
             peer_relay_assist,
@@ -969,7 +991,17 @@ impl HostRuntimePolicy {
         );
         set(&mut self.allow_remote_input, allow_remote_input);
         set(&mut self.allow_clipboard_sync, allow_clipboard_sync);
-        set(&mut self.allow_file_transfer, allow_file_transfer);
+        let features = &mut self.features;
+        if allow_file_read.is_none() && allow_file_write.is_none() {
+            set(&mut features.allow_file_read, allow_file_transfer);
+            set(&mut features.allow_file_write, allow_file_transfer);
+        }
+        set(&mut features.allow_file_read, allow_file_read);
+        set(&mut features.allow_file_write, allow_file_write);
+        set(&mut features.terminal_access, terminal_access);
+        set(&mut features.local_tunnel_access, local_tunnel_access);
+        set(&mut features.lan_tunnel_access, lan_tunnel_access);
+        set(&mut features.lan_tunnel_targets, lan_tunnel_targets);
         set(&mut self.auto_lock_on_disconnect, auto_lock_on_disconnect);
         set(&mut self.require_2fa, require_2fa);
         set(&mut self.require_manual_consent, require_manual_consent);
@@ -998,13 +1030,6 @@ impl HostRuntimePolicy {
             let _ = std::fs::write(data_dir.join("host_policy.json"), json);
         }
     }
-}
-
-struct ConsentDecision {
-    accepted: bool,
-    allow_input: bool,
-    allow_clipboard: bool,
-    allow_file_transfer: bool,
 }
 
 fn decode_base32_rfc4648(input: &str) -> Option<Vec<u8>> {
@@ -1047,6 +1072,8 @@ pub(crate) struct HostRuntimeState {
     permanent_password: RwLock<Option<FixedPassword>>,
     totp_secret: RwLock<Option<Vec<u8>>>,
     policy: RwLock<HostRuntimePolicy>,
+    /// Signals every change of `policy`, so open tunnels end when they are no longer allowed.
+    policy_changed: watch::Sender<()>,
     controllers: RwLock<Vec<DaemonControllerInfo>>,
     transfers: RwLock<Vec<DaemonTransferInfo>>,
     /// Chat with connected controllers, oldest first, at most `MAX_HOST_CHAT_MESSAGES`.
@@ -1055,7 +1082,8 @@ pub(crate) struct HostRuntimeState {
     /// send to the controller.
     session_outbox: RwLock<HashMap<String, mpsc::Sender<SessionMessage>>>,
     pending_consent: RwLock<Option<DaemonPendingConsent>>,
-    consent_responder: RwLock<Option<(String, tokio::sync::oneshot::Sender<ConsentDecision>)>>,
+    consent_responder:
+        RwLock<Option<(String, tokio::sync::oneshot::Sender<Option<SessionConsent>>)>>,
     pty_manager: PersistentPtyManager,
     /// Ends all sessions on every change; `HOST_RESTARTING` says why.
     disconnect_tx: watch::Sender<u64>,
@@ -1127,6 +1155,25 @@ impl HostRuntimeState {
         self.set_host_account(&state.account)
     }
 
+    fn fail_transfer(&self, transfer_id: &str) {
+        if let Some(t) = self
+            .transfers
+            .write()
+            .iter_mut()
+            .find(|t| t.transfer_id == transfer_id)
+        {
+            "failed".clone_into(&mut t.status);
+        }
+    }
+
+    fn permit(&self, access: SessionAccess, feature: Feature) -> Result<(), String> {
+        if access.may(&self.policy.read().features, feature) {
+            Ok(())
+        } else {
+            Err(feature.denied())
+        }
+    }
+
     /// Whether there is something the person at this computer has to see.
     pub(crate) fn needs_attention(&self) -> bool {
         !self.controllers.read().is_empty() || self.pending_consent.read().is_some()
@@ -1141,7 +1188,7 @@ impl HostRuntimeState {
             allow_same_account_direct: policy.allow_same_account_direct,
             allow_remote_input: policy.allow_remote_input,
             allow_clipboard_sync: policy.allow_clipboard_sync,
-            allow_file_transfer: policy.allow_file_transfer,
+            features: policy.features.clone(),
             signal_server: self.signal_server.read().clone(),
             observed_public_addr: self.observed_public_addr.read().clone(),
             controllers: self.controllers.read().clone(),
@@ -1219,6 +1266,7 @@ impl HostRuntimeState {
                     policy.apply(&req);
                     if *policy != before {
                         policy.save(&self.data_dir);
+                        self.policy_changed.send_replace(());
                         tracing::info!(device_id = %self.device_id, "Updated host security policy via local IPC");
                     }
                     before.allow_incoming_control && !policy.allow_incoming_control
@@ -1247,17 +1295,20 @@ impl HostRuntimeState {
                 allow_input,
                 allow_clipboard,
                 allow_file_transfer,
+                allow_terminal,
+                allow_tunnel,
             } => {
                 *self.pending_consent.write() = None;
                 if let Some((pending_id, tx)) = self.consent_responder.write().take()
                     && pending_id == request_id
                 {
-                    let _ = tx.send(ConsentDecision {
-                        accepted,
-                        allow_input,
-                        allow_clipboard,
-                        allow_file_transfer,
-                    });
+                    let _ = tx.send(accepted.then_some(SessionConsent {
+                        input: allow_input,
+                        clipboard: allow_clipboard,
+                        files: allow_file_transfer,
+                        terminal: allow_terminal,
+                        tunnel: allow_tunnel,
+                    }));
                 }
                 DaemonIpcResponse::PolicyUpdated {
                     snapshot: self.snapshot(),
@@ -2468,6 +2519,7 @@ pub async fn run_host_daemon_with_reload(
         permanent_password: RwLock::new(persisted_perm_pw),
         totp_secret: RwLock::new(persisted_totp),
         policy: RwLock::new(initial_policy),
+        policy_changed: watch::Sender::new(()),
         controllers: RwLock::new(Vec::new()),
         transfers: RwLock::new(Vec::new()),
         chats: RwLock::new(Vec::new()),
@@ -2815,8 +2867,12 @@ pub async fn run_host_daemon_with_reload(
                     };
                 failed_auth.remove(&session.peer_device_id);
 
+                let mut access = SessionAccess {
+                    same_account: auth_method == "same_account",
+                    consent: None,
+                };
                 // Manual incoming consent gate (`.mini` popup on desktop, 30s auto-reject timeout)
-                if live_policy.require_manual_consent && auth_method != "same_account" {
+                if live_policy.require_manual_consent && !access.same_account {
                     let req_id = session.session_id.to_string();
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     *runtime.pending_consent.write() = Some(DaemonPendingConsent {
@@ -2829,17 +2885,13 @@ pub async fn run_host_daemon_with_reload(
                     let decision = tokio::time::timeout(Duration::from_secs(30), rx)
                         .await
                         .ok()
-                        .and_then(|r| r.ok());
+                        .and_then(|r| r.ok())
+                        .flatten();
                     *runtime.pending_consent.write() = None;
                     *runtime.consent_responder.write() = None;
                     match decision {
-                        Some(d) if d.accepted => {
-                            let mut p = runtime.policy.write();
-                            p.allow_remote_input = d.allow_input;
-                            p.allow_clipboard_sync = d.allow_clipboard;
-                            p.allow_file_transfer = d.allow_file_transfer;
-                        }
-                        _ => {
+                        Some(consent) => access.consent = Some(consent),
+                        None => {
                             session
                                 .send_final_and_close(
                                     &SessionMessage::SessionClose,
@@ -2960,6 +3012,11 @@ pub async fn run_host_daemon_with_reload(
                     HashMap::new();
                 let privacy_session_tag = (session.session_id.as_u128() as u64).max(1);
                 let mux = Arc::new(PortForwardMux::new());
+                let tunnel_gate = TunnelGate {
+                    runtime: Arc::clone(&runtime),
+                    access,
+                    peer_device_id: session.peer_device_id.clone(),
+                };
                 let mut tunnel_writers: HashMap<u32, mpsc::UnboundedSender<Vec<u8>>> =
                     HashMap::new();
                 let (session_out_tx, mut session_out_rx) = mpsc::channel::<SessionMessage>(256);
@@ -2977,6 +3034,7 @@ pub async fn run_host_daemon_with_reload(
                     spawn_quic_bulk_file_acceptor(
                         quic_peer,
                         Arc::clone(&runtime),
+                        access,
                         recv_dir.clone(),
                         session_id_str.clone(),
                         session.peer_device_id.clone(),
@@ -3309,7 +3367,7 @@ pub async fn run_host_daemon_with_reload(
                                 input_sink.set_capture_dimensions(dw, dh);
                             }
                             // Bidirectional clipboard sync (~1s interval)
-                            if runtime.policy.read().allow_clipboard_sync
+                            if access.may_use_clipboard(runtime.policy.read().allow_clipboard_sync)
                                 && last_clipboard_poll.elapsed() >= Duration::from_millis(1000)
                             {
                                 last_clipboard_poll = Instant::now();
@@ -3349,7 +3407,7 @@ pub async fn run_host_daemon_with_reload(
                             | SessionMessage::PointerWheel { .. }
                             | SessionMessage::KeyEvent { .. }),
                         ) => {
-                            if runtime.policy.read().allow_remote_input {
+                            if access.may_control(runtime.policy.read().allow_remote_input) {
                                 if let SessionMessage::KeyEvent {
                                     scancode, pressed, ..
                                 } = &ev
@@ -3377,17 +3435,6 @@ pub async fn run_host_daemon_with_reload(
                             channel_id,
                             remote_port,
                         }) => {
-                            if !runtime.policy.read().allow_remote_input {
-                                let _ = session
-                                    .send_message(&SessionMessage::TunnelClose { channel_id })
-                                    .await;
-                                continue;
-                            }
-                            tracing::info!(
-                                channel_id,
-                                remote_port,
-                                "Opening multiplexed localhost P2P TCP tunnel"
-                            );
                             spawn_host_mux_tunnel(
                                 channel_id,
                                 "127.0.0.1".to_owned(),
@@ -3397,6 +3444,7 @@ pub async fn run_host_daemon_with_reload(
                                 &mut tunnel_writers,
                                 session_out_tx.clone(),
                                 false,
+                                tunnel_gate.clone(),
                             );
                         }
                         Ok(SessionMessage::TunnelOpenHost {
@@ -3405,25 +3453,6 @@ pub async fn run_host_daemon_with_reload(
                             target_port,
                             initial_credits,
                         }) => {
-                            if !runtime.policy.read().allow_remote_input {
-                                let _ = session
-                                    .send_message(&SessionMessage::TunnelOpenAck {
-                                        channel_id,
-                                        accepted: false,
-                                        error: Some(
-                                            "Remote port forwarding disabled by host policy"
-                                                .to_owned(),
-                                        ),
-                                    })
-                                    .await;
-                                continue;
-                            }
-                            tracing::info!(
-                                channel_id,
-                                target_host = %target_host,
-                                target_port,
-                                "Opening multiplexed host/LAN P2P TCP tunnel"
-                            );
                             spawn_host_mux_tunnel(
                                 channel_id,
                                 target_host,
@@ -3433,6 +3462,7 @@ pub async fn run_host_daemon_with_reload(
                                 &mut tunnel_writers,
                                 session_out_tx.clone(),
                                 true,
+                                tunnel_gate.clone(),
                             );
                         }
                         Ok(SessionMessage::TunnelData {
@@ -3462,14 +3492,13 @@ pub async fn run_host_daemon_with_reload(
                             rows,
                             shell,
                         }) => {
-                            if !runtime.policy.read().allow_remote_input {
+                            if let Err(reason) = runtime.permit(access, Feature::Terminal) {
+                                tracing::warn!(target: "omnidesk_service::audit", peer = %session.peer_device_id, "Refused a terminal");
                                 let _ = session
                                     .send_message(&SessionMessage::PtyOpened {
                                         terminal_id,
                                         shell: String::new(),
-                                        error: Some(
-                                            "Remote terminal disabled by host policy".to_owned(),
-                                        ),
+                                        error: Some(reason),
                                     })
                                     .await;
                                 continue;
@@ -3485,7 +3514,8 @@ pub async fn run_host_daemon_with_reload(
                                 rows,
                                 custom,
                             ) {
-                                Ok((actual_id, shell_name, _reattached)) => {
+                                Ok((actual_id, shell_name, reattached)) => {
+                                    tracing::info!(target: "omnidesk_service::audit", peer = %session.peer_device_id, auth_method = %auth_method, shell = %shell_name, reattached, "Opened a terminal");
                                     let _ = session
                                         .send_message(&SessionMessage::PtyOpened {
                                             terminal_id: actual_id.clone(),
@@ -3520,14 +3550,19 @@ pub async fn run_host_daemon_with_reload(
                             }
                         }
                         Ok(SessionMessage::PtyInput { terminal_id, data }) => {
-                            if runtime.policy.read().allow_remote_input {
+                            if runtime.permit(access, Feature::Terminal).is_ok() {
                                 let _ = runtime.pty_manager.write_input(&terminal_id, &data);
                             }
                         }
                         Ok(SessionMessage::PtyRead {
                             terminal_id,
                             cursor,
-                        }) => match runtime.pty_manager.read_output(&terminal_id, cursor) {
+                        }) => match runtime.permit(access, Feature::Terminal).and_then(|()| {
+                            runtime
+                                .pty_manager
+                                .read_output(&terminal_id, cursor)
+                                .map_err(|e| e.to_string())
+                        }) {
                             Ok((data, next_cursor)) => {
                                 let active = runtime.pty_manager.is_active(&terminal_id);
                                 let _ = session
@@ -3555,10 +3590,13 @@ pub async fn run_host_daemon_with_reload(
                             cols,
                             rows,
                         }) => {
-                            let _ =
-                                runtime
-                                    .pty_manager
-                                    .resize_with_redraw(&terminal_id, cols, rows);
+                            if runtime.permit(access, Feature::Terminal).is_ok() {
+                                let _ = runtime.pty_manager.resize_with_redraw(
+                                    &terminal_id,
+                                    cols,
+                                    rows,
+                                );
+                            }
                         }
                         Ok(SessionMessage::PtyClose { terminal_id }) => {
                             runtime.pty_manager.close_session(&terminal_id);
@@ -3612,7 +3650,11 @@ pub async fn run_host_daemon_with_reload(
                             let target = path
                                 .filter(|p| !p.trim().is_empty())
                                 .unwrap_or_else(default_remote_browse_path);
-                            let resp = match list_directory_or_drives(&target) {
+                            let listing =
+                                runtime.permit(access, Feature::FileRead).and_then(|()| {
+                                    list_directory_or_drives(&target).map_err(|e| e.to_string())
+                                });
+                            let resp = match listing {
                                 Ok((current_path, entries)) => {
                                     SessionMessage::DirectoryListResponse {
                                         request_id,
@@ -3635,7 +3677,7 @@ pub async fn run_host_daemon_with_reload(
                                     request_id,
                                     current_path: target,
                                     entries: vec![],
-                                    error: Some(err.to_string()),
+                                    error: Some(err),
                                 },
                             };
                             if let Err(e) = session.send_message(&resp).await {
@@ -3680,7 +3722,8 @@ pub async fn run_host_daemon_with_reload(
                             let _ = session.send_message(&ack).await;
                         }
                         Ok(SessionMessage::ClipboardText { text }) => {
-                            if runtime.policy.read().allow_clipboard_sync {
+                            if access.may_use_clipboard(runtime.policy.read().allow_clipboard_sync)
+                            {
                                 last_host_clipboard = Some(text.clone());
                                 if let Err(err) = set_system_clipboard_text(&text) {
                                     #[cfg(target_os = "linux")]
@@ -3716,7 +3759,7 @@ pub async fn run_host_daemon_with_reload(
                             paste,
                         }) => {
                             let policy = runtime.policy.read().clone();
-                            if !policy.allow_file_transfer {
+                            if !access.may(&policy.features, Feature::FileWrite) {
                                 continue;
                             }
                             // Only files in this host's paste staging folder: the controller
@@ -3740,7 +3783,7 @@ pub async fn run_host_daemon_with_reload(
                                 paste,
                                 "Remote files placed on clipboard"
                             );
-                            if paste && policy.allow_remote_input {
+                            if paste && access.may_control(policy.allow_remote_input) {
                                 for (scancode, pressed) in paste_shortcut_keys() {
                                     let ev = SessionMessage::KeyEvent {
                                         scancode,
@@ -3809,16 +3852,14 @@ pub async fn run_host_daemon_with_reload(
                             file_blake3_hex,
                             compressed,
                         }) => {
-                            if !runtime.policy.read().allow_file_transfer {
+                            if let Err(reason) = runtime.permit(access, Feature::FileWrite) {
                                 send_file_plane_message(
                                     &mut session,
                                     bulk_lane.as_deref(),
                                     &SessionMessage::FileTransferComplete {
                                         transfer_id,
                                         success: false,
-                                        message: Some(
-                                            "File transfer disabled by host policy".into(),
-                                        ),
+                                        message: Some(reason),
                                     },
                                 )
                                 .await;
@@ -3885,6 +3926,23 @@ pub async fn run_host_daemon_with_reload(
                             compressed,
                             payload,
                         }) => {
+                            if active_receivers.contains_key(&transfer_id)
+                                && let Err(reason) = runtime.permit(access, Feature::FileWrite)
+                            {
+                                active_receivers.remove(&transfer_id);
+                                runtime.fail_transfer(&transfer_id);
+                                send_file_plane_message(
+                                    &mut session,
+                                    bulk_lane.as_deref(),
+                                    &SessionMessage::FileTransferComplete {
+                                        transfer_id,
+                                        success: false,
+                                        message: Some(reason),
+                                    },
+                                )
+                                .await;
+                                continue;
+                            }
                             if let Some(rx) = active_receivers.get_mut(&transfer_id) {
                                 let wire = TransferChunkWire {
                                     chunk_index,
@@ -3922,7 +3980,9 @@ pub async fn run_host_daemon_with_reload(
                                 && let Some(ref msg_str) = message
                                 && let Some(csv) = msg_str.strip_prefix("MISSING_CHUNKS:")
                             {
-                                if let Some(sender) = active_download_senders.get(&transfer_id) {
+                                if let Some(sender) = active_download_senders.get(&transfer_id)
+                                    && runtime.permit(access, Feature::FileRead).is_ok()
+                                {
                                     let mut pacer = DownloadPacer::new(&download_link);
                                     for part in csv.split(',') {
                                         if let Ok(idx) = part.trim().parse::<u32>()
@@ -4045,16 +4105,14 @@ pub async fn run_host_daemon_with_reload(
                             remote_path,
                         }) => {
                             let transfer_id = format!("dl-{request_id}");
-                            if !runtime.policy.read().allow_file_transfer {
+                            if let Err(reason) = runtime.permit(access, Feature::FileRead) {
                                 send_file_plane_message(
                                     &mut session,
                                     bulk_lane.as_deref(),
                                     &SessionMessage::FileTransferComplete {
                                         transfer_id,
                                         success: false,
-                                        message: Some(
-                                            "File transfer disabled by host policy".into(),
-                                        ),
+                                        message: Some(reason),
                                     },
                                 )
                                 .await;
@@ -4077,6 +4135,7 @@ pub async fn run_host_daemon_with_reload(
                                 // Hashing and streaming both run off the session loop.
                                 let tid = transfer_id.clone();
                                 let link = Arc::clone(&download_link);
+                                let rt = Arc::clone(&runtime);
                                 let task = tokio::spawn(async move {
                                     match open_download_with_lane_heartbeat(
                                         &lane, &tid, path, file_name,
@@ -4088,6 +4147,7 @@ pub async fn run_host_daemon_with_reload(
                                                 DownloadSink::Lane(lane),
                                                 &sender,
                                                 &link,
+                                                || rt.permit(access, Feature::FileRead),
                                             )
                                             .await;
                                         }
@@ -4122,6 +4182,7 @@ pub async fn run_host_daemon_with_reload(
                                         DownloadSink::Session(&mut session),
                                         &sender,
                                         &download_link,
+                                        || runtime.permit(access, Feature::FileRead),
                                     )
                                     .await;
                                 }
@@ -4420,6 +4481,7 @@ async fn stream_host_download(
     mut sink: DownloadSink<'_>,
     sender: &StreamingFileSender,
     link: &Arc<DownloadLink>,
+    permit: impl Fn() -> Result<(), String>,
 ) {
     let manifest = sender.manifest().clone();
     let offer = SessionMessage::FileTransferOffer {
@@ -4437,6 +4499,15 @@ async fn stream_host_download(
     }
     let mut pacer = DownloadPacer::new(link);
     for idx in 0..manifest.total_chunks {
+        if let Err(reason) = permit() {
+            sink.send(&SessionMessage::FileTransferComplete {
+                transfer_id: manifest.transfer_id,
+                success: false,
+                message: Some(reason),
+            })
+            .await;
+            return;
+        }
         let Ok(ch) = sender.read_chunk(idx) else {
             break;
         };
@@ -4478,6 +4549,7 @@ fn paste_shortcut_keys() -> [(u32, bool); 4] {
 fn spawn_quic_bulk_file_acceptor(
     quic_peer: QuicPeerSession,
     runtime: Arc<HostRuntimeState>,
+    access: SessionAccess,
     recv_dir: impl Fn() -> PathBuf + Clone + Send + 'static,
     session_id_str: String,
     peer_device_id: String,
@@ -4508,15 +4580,13 @@ fn spawn_quic_bulk_file_acceptor(
                             file_blake3_hex,
                             compressed,
                         } => {
-                            if !rt.policy.read().allow_file_transfer {
+                            if let Err(reason) = rt.permit(access, Feature::FileWrite) {
                                 let _ = write_quic_stream_msg(
                                     &mut send,
                                     &SessionMessage::FileTransferComplete {
                                         transfer_id,
                                         success: false,
-                                        message: Some(
-                                            "File transfer disabled by host policy".into(),
-                                        ),
+                                        message: Some(reason),
                                     },
                                 )
                                 .await;
@@ -4585,6 +4655,19 @@ fn spawn_quic_bulk_file_acceptor(
                             compressed,
                             payload,
                         } => {
+                            if active_rx.is_some()
+                                && let Err(reason) = rt.permit(access, Feature::FileWrite)
+                            {
+                                rt.fail_transfer(&transfer_id);
+                                let msg = SessionMessage::FileTransferComplete {
+                                    transfer_id,
+                                    success: false,
+                                    message: Some(reason),
+                                };
+                                let _ = write_quic_stream_msg(&mut send, &msg).await;
+                                let _ = send.finish();
+                                return;
+                            }
                             if let Some((ref active_id, ref mut rx)) = active_rx
                                 && active_id == &transfer_id
                             {
@@ -4676,8 +4759,8 @@ fn spawn_quic_bulk_file_acceptor(
                                 success: false,
                                 message: Some(message),
                             };
-                            if !rt.policy.read().allow_file_transfer {
-                                let msg = fail("File transfer disabled by host policy".into());
+                            if let Err(reason) = rt.permit(access, Feature::FileRead) {
+                                let msg = fail(reason);
                                 let _ = write_quic_stream_msg(&mut send, &msg).await;
                                 let _ = send.finish();
                                 break;
@@ -4764,6 +4847,12 @@ fn spawn_quic_bulk_file_acceptor(
                             let mut pacer = DownloadPacer::new(&link);
                             let mut idx = 0;
                             while ok && idx < manifest.total_chunks {
+                                if let Err(reason) = rt.permit(access, Feature::FileRead) {
+                                    let _ = write_quic_stream_msg(&mut send, &fail(reason)).await;
+                                    let _ = send.finish();
+                                    ok = false;
+                                    break;
+                                }
                                 let Ok(ch) = sender.read_chunk(idx) else {
                                     ok = false;
                                     break;
@@ -4887,6 +4976,11 @@ mod file_transfer_tests {
     use super::*;
     use omnidesk_net::{QuicDualPlaneEndpoint, bind_tuned_udp_socket};
 
+    const VISITOR: SessionAccess = SessionAccess {
+        same_account: false,
+        consent: None,
+    };
+
     fn test_runtime(data_dir: &std::path::Path) -> Arc<HostRuntimeState> {
         let policy: HostRuntimePolicy = serde_json::from_value(serde_json::json!({
             "allowIncomingControl": true,
@@ -4909,6 +5003,7 @@ mod file_transfer_tests {
             permanent_password: RwLock::new(None),
             totp_secret: RwLock::new(None),
             policy: RwLock::new(policy),
+            policy_changed: watch::Sender::new(()),
             controllers: RwLock::new(Vec::new()),
             transfers: RwLock::new(Vec::new()),
             chats: RwLock::new(Vec::new()),
@@ -5015,6 +5110,7 @@ mod file_transfer_tests {
         let acceptor = spawn_quic_bulk_file_acceptor(
             host_conn,
             Arc::clone(runtime),
+            VISITOR,
             {
                 let dir = recv_dir.to_path_buf();
                 move || dir.clone()
@@ -5024,6 +5120,244 @@ mod file_transfer_tests {
             link,
         );
         (client_conn.unwrap(), acceptor)
+    }
+
+    fn update(runtime: &HostRuntimeState, settings: serde_json::Value) {
+        let mut req = serde_json::json!({ "op": "update_policy" });
+        for (key, value) in settings.as_object().unwrap() {
+            req[key] = value.clone();
+        }
+        let req = serde_json::from_value(req).unwrap();
+        let resp = runtime.handle_ipc(req, true);
+        assert!(matches!(resp, DaemonIpcResponse::PolicyUpdated { .. }));
+    }
+
+    /// Sends a file request and returns why the host did not go through with it. `on_chunk` runs
+    /// for each part of the file received until then.
+    async fn refusal(
+        peer: &QuicPeerSession,
+        request: &SessionMessage,
+        on_chunk: impl Fn(),
+    ) -> String {
+        let (mut send, mut recv) = peer.open_bulk_stream().await.unwrap();
+        send.write_all(QUIC_STREAM_TAG_FILE).await.unwrap();
+        write_quic_stream_msg(&mut send, request).await.unwrap();
+        loop {
+            let msg =
+                tokio::time::timeout(Duration::from_secs(10), read_quic_stream_msg(&mut recv))
+                    .await
+                    .expect("no answer");
+            match msg.unwrap().unwrap() {
+                SessionMessage::FileTransferChunk { .. } => on_chunk(),
+                SessionMessage::FileTransferComplete {
+                    success: false,
+                    message,
+                    ..
+                } => return message.unwrap(),
+                SessionMessage::FileTransferComplete { message, .. } => {
+                    assert_eq!(message.as_deref(), Some(FILE_PREPARING_MARKER));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn downloads_and_uploads_are_refused_separately() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, _) = sample_file(dir.path(), "report.bin", 1000);
+        let runtime = test_runtime(dir.path());
+        let inbox = dir.path().join("inbox");
+        let (peer, acceptor) = connect(&runtime, &inbox, None).await;
+        let download = SessionMessage::FileDownloadRequest {
+            request_id: 1,
+            remote_path: src.display().to_string(),
+        };
+        let m = StreamingFileSender::open("up-1", &src, "report.bin", 24 * 1024)
+            .unwrap()
+            .manifest()
+            .clone();
+        let upload = SessionMessage::FileTransferOffer {
+            transfer_id: m.transfer_id,
+            relative_path: m.relative_path,
+            total_bytes: m.total_bytes,
+            chunk_size: m.chunk_size,
+            total_chunks: m.total_chunks,
+            mtime_unix: m.mtime_unix,
+            file_blake3_hex: m.file_blake3_hex,
+            compressed: m.compressed,
+        };
+        for (read, write, request, code) in [
+            (false, true, &download, "HOST_DENIED:file_read: "),
+            (true, false, &upload, "HOST_DENIED:file_write: "),
+        ] {
+            update(
+                &runtime,
+                serde_json::json!({ "allow_file_read": read, "allow_file_write": write }),
+            );
+            let reason = refusal(&peer, request, || panic!("data was sent")).await;
+            assert!(reason.starts_with(code), "{reason}");
+        }
+        assert!(!inbox.join("report.bin").exists());
+        assert!(runtime.transfers.read().is_empty());
+        acceptor.abort();
+    }
+
+    #[tokio::test]
+    async fn a_running_download_ends_when_reading_is_turned_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, _) = sample_file(dir.path(), "large.zip", 32 * 1024 * 1024);
+        let runtime = test_runtime(dir.path());
+        let relay = Some((Duration::from_millis(10), 24_000));
+        let (peer, acceptor) = connect(&runtime, dir.path(), relay).await;
+        let request = SessionMessage::FileDownloadRequest {
+            request_id: 1,
+            remote_path: src.display().to_string(),
+        };
+        let reason = refusal(&peer, &request, || {
+            update(&runtime, serde_json::json!({ "allow_file_read": false }));
+        })
+        .await;
+        assert!(reason.starts_with("HOST_DENIED:file_read: "), "{reason}");
+        acceptor.abort();
+    }
+
+    struct TunnelTest {
+        mux: Arc<PortForwardMux>,
+        writers: HashMap<u32, mpsc::UnboundedSender<Vec<u8>>>,
+        out: mpsc::Sender<SessionMessage>,
+        replies: mpsc::Receiver<SessionMessage>,
+        gate: TunnelGate,
+    }
+
+    impl TunnelTest {
+        fn new(runtime: &Arc<HostRuntimeState>) -> Self {
+            let (out, replies) = mpsc::channel(16);
+            Self {
+                mux: Arc::new(PortForwardMux::new()),
+                writers: HashMap::new(),
+                out,
+                replies,
+                gate: TunnelGate {
+                    runtime: Arc::clone(runtime),
+                    access: VISITOR,
+                    peer_device_id: "controller-test".to_owned(),
+                },
+            }
+        }
+
+        async fn open(&mut self, channel_id: u32, host: &str, port: u16) -> Result<(), String> {
+            spawn_host_mux_tunnel(
+                channel_id,
+                host.to_owned(),
+                port,
+                INITIAL_CHANNEL_CREDITS,
+                Arc::clone(&self.mux),
+                &mut self.writers,
+                self.out.clone(),
+                true,
+                self.gate.clone(),
+            );
+            loop {
+                match self.reply().await {
+                    SessionMessage::TunnelOpenAck {
+                        accepted, error, ..
+                    } => {
+                        assert_eq!(accepted, error.is_none());
+                        return error.map_or(Ok(()), Err);
+                    }
+                    SessionMessage::TunnelClose { .. } => {}
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+        }
+
+        async fn reply(&mut self) -> SessionMessage {
+            tokio::time::timeout(Duration::from_secs(8), self.replies.recv())
+                .await
+                .expect("no answer")
+                .unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn tunnels_open_only_where_allowed_and_end_when_that_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = test_runtime(dir.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut tunnels = TunnelTest::new(&runtime);
+
+        // Controlling the desktop is allowed, and says nothing about the network.
+        let refused = tunnels.open(1, "127.0.0.1", port).await.unwrap_err();
+        assert!(
+            refused.starts_with("HOST_DENIED:local_tunnel: "),
+            "{refused}"
+        );
+        let refused = tunnels.open(2, "192.0.2.1", 22).await.unwrap_err();
+        assert!(refused.starts_with("HOST_DENIED:lan_tunnel: "), "{refused}");
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .expect_err("a refused tunnel must not reach the port");
+
+        update(
+            &runtime,
+            serde_json::json!({ "local_tunnel_access": "everyone" }),
+        );
+        tunnels.open(3, "localhost", port).await.unwrap();
+        let (mut service, _) = listener.accept().await.unwrap();
+        tunnels.writers[&3].send(b"ping".to_vec()).unwrap();
+        let mut buf = [0u8; 4];
+        service.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        service.write_all(b"pong").await.unwrap();
+        loop {
+            match tunnels.reply().await {
+                SessionMessage::TunnelData { payload, .. } => {
+                    assert_eq!(payload, b"pong");
+                    break;
+                }
+                SessionMessage::TunnelAck { .. } | SessionMessage::TunnelClose { .. } => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+
+        // An unrelated change leaves the tunnel alone; taking the permission back ends it.
+        update(
+            &runtime,
+            serde_json::json!({ "allow_clipboard_sync": false }),
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!tunnels.writers[&3].is_closed());
+        update(
+            &runtime,
+            serde_json::json!({ "local_tunnel_access": "same_account" }),
+        );
+        while !matches!(
+            tunnels.reply().await,
+            SessionMessage::TunnelClose { channel_id: 3 }
+        ) {}
+        assert_eq!(service.read(&mut buf).await.unwrap_or(0), 0);
+    }
+
+    #[test]
+    fn an_app_from_before_the_split_still_switches_files_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = test_runtime(dir.path());
+        update(
+            &runtime,
+            serde_json::json!({ "allow_file_transfer": false }),
+        );
+        let features = runtime.policy.read().features.clone();
+        assert!(!features.allow_file_read && !features.allow_file_write);
+        // A newer app sends both; the separate values count.
+        update(
+            &runtime,
+            serde_json::json!({ "allow_file_transfer": false, "allow_file_read": true }),
+        );
+        let saved = std::fs::read_to_string(dir.path().join("host_policy.json")).unwrap();
+        let saved: HostRuntimePolicy = serde_json::from_str(&saved).unwrap();
+        assert!(saved.features.allow_file_read && !saved.features.allow_file_write);
     }
 
     fn sample_file(dir: &std::path::Path, name: &str, len: u32) -> (PathBuf, Vec<u8>) {
@@ -5403,6 +5737,31 @@ mod lan_smoke {
     #[tokio::test]
     #[ignore = "binds UDP 36587/36588 and the local IPC port"]
     async fn offline_host_accepts_lan_controller() {
+        let (mut p2p, daemon, _dir) = connected_controller().await;
+        assert!(p2p.is_lan_path());
+
+        let resp = send_daemon_ipc(DaemonIpcRequest::ListLanPeers { probe: true }).await;
+        match resp {
+            DaemonIpcResponse::LanPeers {
+                discovery: Some(st),
+                ..
+            } => {
+                assert_eq!(st.direct_port, LAN_DIRECT_PORT);
+                assert!(st.direct_port_ok);
+                assert!(st.discovery_port_ok, "{st:?}");
+            }
+            other => panic!("unexpected IPC answer {other:?}"),
+        }
+        let _ = p2p.send_message(&SessionMessage::SessionClose).await;
+        daemon.abort();
+    }
+
+    /// A visitor with the access code in a session with a freshly installed host.
+    async fn connected_controller() -> (
+        EncryptedUdpPeerSession,
+        tokio::task::JoinHandle<Result<(), String>>,
+        tempfile::TempDir,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let cfg = HostDaemonConfig {
             console_url: "http://127.0.0.1:9".to_owned(),
@@ -5420,15 +5779,25 @@ mod lan_smoke {
         };
         let (_, _, host_id) = load_or_generate_device_identity(&cfg.data_dir).unwrap();
         let (_tx, rx) = watch::channel(0u64);
-        let daemon = tokio::spawn({
-            let cfg = cfg.clone();
-            async move { run_host_daemon_with_reload(&cfg, rx).await }
-        });
+        let daemon = tokio::spawn(async move { run_host_daemon_with_reload(&cfg, rx).await });
         tokio::time::sleep(Duration::from_millis(800)).await;
+        // An OmniDesk in use on this computer must not get the requests of these tests. Set
+        // `OMNIDESK_IPC_ADDR` and `OMNIDESK_IPC_TOKEN_FILE` to run them beside it.
+        match send_daemon_ipc(DaemonIpcRequest::GetStatus).await {
+            DaemonIpcResponse::Status { snapshot } => assert_eq!(snapshot.device_id, host_id),
+            other => panic!("unexpected IPC answer {other:?}"),
+        }
+        let port = match send_daemon_ipc(DaemonIpcRequest::ListLanPeers { probe: false }).await {
+            DaemonIpcResponse::LanPeers {
+                discovery: Some(status),
+                ..
+            } => status.direct_port,
+            other => panic!("unexpected IPC answer {other:?}"),
+        };
 
         let (client_sk, _) = omnidesk_crypto::generate_identity_keypair();
         let mut p2p = omnidesk_net::connect_lan_direct(
-            SocketAddr::from(([127, 0, 0, 1], LAN_DIRECT_PORT)),
+            SocketAddr::from(([127, 0, 0, 1], port)),
             &client_sk,
             &host_id,
             Duration::from_secs(2),
@@ -5439,20 +5808,105 @@ mod lan_smoke {
             .await
             .expect("access code accepted over the LAN");
         assert!(!displays.is_empty());
-        assert!(p2p.is_lan_path());
+        (p2p, daemon, dir)
+    }
 
-        let resp = send_daemon_ipc(DaemonIpcRequest::ListLanPeers { probe: true }).await;
-        match resp {
-            DaemonIpcResponse::LanPeers {
-                discovery: Some(st),
-                ..
-            } => {
-                assert_eq!(st.direct_port, LAN_DIRECT_PORT);
-                assert!(st.direct_port_ok);
-                assert!(st.discovery_port_ok, "{st:?}");
+    /// Sends `request` and returns the error in the answer `error_of` recognizes.
+    async fn ask(
+        session: &mut EncryptedUdpPeerSession,
+        request: SessionMessage,
+        error_of: impl Fn(&SessionMessage) -> Option<Option<String>>,
+    ) -> Option<String> {
+        session.send_message(&request).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(msg) = session.recv_message(Duration::from_secs(5)).await
+                && let Some(error) = error_of(&msg)
+            {
+                return error;
             }
-            other => panic!("unexpected IPC answer {other:?}"),
         }
+        panic!("no answer to {request:?}");
+    }
+
+    /// The session loop asks for each permission: a fresh host gives a visitor files, but
+    /// neither a terminal nor the network, until the settings say so.
+    #[tokio::test]
+    #[ignore = "announces a host on the LAN, binds the local IPC port, opens a shell"]
+    async fn a_visitor_gets_only_the_features_turned_on() {
+        let (mut p2p, daemon, dir) = connected_controller().await;
+        let open_terminal = || SessionMessage::PtyOpen {
+            terminal_id: "term-test".to_owned(),
+            cols: 80,
+            rows: 24,
+            shell: None,
+        };
+        let terminal = |msg: &SessionMessage| match msg {
+            SessionMessage::PtyOpened { error, .. } => Some(error.clone()),
+            _ => None,
+        };
+        let list = || SessionMessage::DirectoryListRequest {
+            request_id: 1,
+            path: Some(dir.path().display().to_string()),
+        };
+        let listing = |msg: &SessionMessage| match msg {
+            SessionMessage::DirectoryListResponse { error, .. } => Some(error.clone()),
+            _ => None,
+        };
+        let tunnel = SessionMessage::TunnelOpenHost {
+            channel_id: 1,
+            target_host: "127.0.0.1".to_owned(),
+            target_port: 9,
+            initial_credits: 65_536,
+        };
+        let opened = |msg: &SessionMessage| match msg {
+            SessionMessage::TunnelOpenAck { error, .. } => Some(error.clone()),
+            _ => None,
+        };
+        let denied = |error: Option<String>, feature: &str| {
+            let error = error.expect("refused");
+            assert!(
+                error.starts_with(&format!("HOST_DENIED:{feature}: ")),
+                "{error}"
+            );
+        };
+
+        denied(ask(&mut p2p, open_terminal(), terminal).await, "terminal");
+        denied(ask(&mut p2p, tunnel, opened).await, "local_tunnel");
+        assert_eq!(ask(&mut p2p, list(), listing).await, None);
+
+        let policy = serde_json::from_value(serde_json::json!({
+            "op": "update_policy",
+            "allow_file_read": false,
+            "terminal_access": "everyone",
+        }))
+        .unwrap();
+        send_daemon_ipc(policy).await;
+        denied(ask(&mut p2p, list(), listing).await, "file_read");
+        assert_eq!(ask(&mut p2p, open_terminal(), terminal).await, None);
+
+        // Taking it back also cuts off the open terminal.
+        let read = || SessionMessage::PtyRead {
+            terminal_id: "term-test".to_owned(),
+            cursor: 0,
+        };
+        let policy = serde_json::from_value(serde_json::json!({
+            "op": "update_policy",
+            "terminal_access": "same_account",
+        }))
+        .unwrap();
+        send_daemon_ipc(policy).await;
+        let ended = ask(&mut p2p, read(), |msg| match msg {
+            SessionMessage::PtyOutput { active: false, .. } => Some(None),
+            _ => None,
+        });
+        assert_eq!(ended.await, None);
+        denied(ask(&mut p2p, open_terminal(), terminal).await, "terminal");
+
+        let close = SessionMessage::PtyClose {
+            terminal_id: "term-test".to_owned(),
+        };
+        let _ = p2p.send_message(&close).await;
         let _ = p2p.send_message(&SessionMessage::SessionClose).await;
         daemon.abort();
     }

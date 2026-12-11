@@ -47,7 +47,8 @@ pub struct ControlledMonitorSnapshot {
     pub allow_same_account_direct: bool,
     pub allow_remote_input: bool,
     pub allow_clipboard_sync: bool,
-    pub allow_file_transfer: bool,
+    #[serde(flatten)]
+    pub features: omnidesk_net::HostFeatures,
     pub controllers: Vec<SessionMonitorEntry>,
     pub transfers: Vec<TransferMonitorEntry>,
     pub ssh_sessions: Vec<SshMonitorEntry>,
@@ -317,7 +318,7 @@ async fn bootstrap(state: State<'_, Arc<AppState>>) -> Result<BootstrapPayload, 
         settings.security.allow_same_account_direct = snapshot.allow_same_account_direct;
         settings.security.allow_remote_input = snapshot.allow_remote_input;
         settings.security.allow_clipboard_sync = snapshot.allow_clipboard_sync;
-        settings.security.allow_file_transfer = snapshot.allow_file_transfer;
+        settings.security.features = snapshot.features;
         if let Some(service) = snapshot.service {
             let policy = service.policy;
             settings.security.auto_lock_on_disconnect = policy.auto_lock_on_disconnect;
@@ -1120,7 +1121,7 @@ async fn get_controlled_monitor_snapshot(
         settings.security.allow_same_account_direct = snapshot.allow_same_account_direct;
         settings.security.allow_remote_input = snapshot.allow_remote_input;
         settings.security.allow_clipboard_sync = snapshot.allow_clipboard_sync;
-        settings.security.allow_file_transfer = snapshot.allow_file_transfer;
+        settings.security.features = snapshot.features;
 
         for c in snapshot.controllers {
             controllers.push(SessionMonitorEntry {
@@ -1189,7 +1190,7 @@ async fn get_controlled_monitor_snapshot(
         allow_same_account_direct: settings.security.allow_same_account_direct,
         allow_remote_input: settings.security.allow_remote_input,
         allow_clipboard_sync: settings.security.allow_clipboard_sync,
-        allow_file_transfer: settings.security.allow_file_transfer,
+        features: settings.security.features,
         controllers,
         transfers,
         ssh_sessions,
@@ -1218,6 +1219,8 @@ async fn respond_incoming_consent(
     allow_input: bool,
     allow_clipboard: bool,
     allow_file_transfer: bool,
+    allow_terminal: bool,
+    allow_tunnel: bool,
 ) -> Result<bool, String> {
     send_daemon_ipc_request(&DaemonIpcRequest::RespondConsent {
         request_id,
@@ -1225,9 +1228,20 @@ async fn respond_incoming_consent(
         allow_input,
         allow_clipboard,
         allow_file_transfer,
+        allow_terminal,
+        allow_tunnel,
     })
     .await
     .map(|_| true)
+}
+
+/// Those of `targets` that are no valid destination for port forwarding.
+#[tauri::command]
+fn invalid_lan_targets(targets: Vec<String>) -> Vec<String> {
+    targets
+        .into_iter()
+        .filter(|target| target.parse::<omnidesk_net::LanTarget>().is_err())
+        .collect()
 }
 
 #[tauri::command]
@@ -1670,7 +1684,7 @@ fn spawn_controlled_guard_watcher(app: AppHandle) {
                         WebviewUrl::App("index.html?windowMode=consent".into()),
                     )
                     .title("OmniDesk — 远程连接请求")
-                    .inner_size(420.0, 280.0)
+                    .inner_size(420.0, 330.0)
                     .resizable(false)
                     .always_on_top(true)
                     .decorations(true)
@@ -2310,6 +2324,7 @@ pub fn run() {
             bootstrap,
             detect_tun_proxy,
             save_settings,
+            invalid_lan_targets,
             host_service::host_service_status,
             host_service::enable_host_service,
             host_service::disable_host_service,

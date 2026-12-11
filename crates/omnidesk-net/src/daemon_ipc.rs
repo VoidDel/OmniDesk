@@ -81,7 +81,8 @@ pub struct DaemonStatusSnapshot {
     pub allow_same_account_direct: bool,
     pub allow_remote_input: bool,
     pub allow_clipboard_sync: bool,
-    pub allow_file_transfer: bool,
+    #[serde(flatten)]
+    pub features: crate::HostFeatures,
     pub signal_server: String,
     pub observed_public_addr: Option<String>,
     pub controllers: Vec<DaemonControllerInfo>,
@@ -178,7 +179,21 @@ pub enum DaemonIpcRequest {
         allow_same_account_direct: Option<bool>,
         allow_remote_input: Option<bool>,
         allow_clipboard_sync: Option<bool>,
+        /// Both file permissions at once, for versions from before they were separate.
+        /// Ignored when one of those is given.
         allow_file_transfer: Option<bool>,
+        #[serde(default)]
+        allow_file_read: Option<bool>,
+        #[serde(default)]
+        allow_file_write: Option<bool>,
+        #[serde(default)]
+        terminal_access: Option<crate::FeatureAccess>,
+        #[serde(default)]
+        local_tunnel_access: Option<crate::FeatureAccess>,
+        #[serde(default)]
+        lan_tunnel_access: Option<crate::FeatureAccess>,
+        #[serde(default)]
+        lan_tunnel_targets: Option<Vec<String>>,
         #[serde(default)]
         auto_lock_on_disconnect: Option<bool>,
         #[serde(default)]
@@ -198,6 +213,8 @@ pub enum DaemonIpcRequest {
         #[serde(default)]
         enable_upnp: Option<bool>,
     },
+    /// Answers a connection request. The permissions hold for that session and only narrow the
+    /// host's settings.
     RespondConsent {
         request_id: String,
         accepted: bool,
@@ -207,6 +224,10 @@ pub enum DaemonIpcRequest {
         allow_clipboard: bool,
         #[serde(default = "default_true_ipc")]
         allow_file_transfer: bool,
+        #[serde(default)]
+        allow_terminal: bool,
+        #[serde(default)]
+        allow_tunnel: bool,
     },
     SetPermanentPassword {
         password: Option<String>,
@@ -607,6 +628,12 @@ mod tests {
             allow_remote_input: None,
             allow_clipboard_sync: None,
             allow_file_transfer: None,
+            allow_file_read: None,
+            allow_file_write: None,
+            terminal_access: Some(crate::FeatureAccess::SameAccount),
+            local_tunnel_access: None,
+            lan_tunnel_access: None,
+            lan_tunnel_targets: None,
             auto_lock_on_disconnect: Some(true),
             require_2fa: None,
             peer_relay_assist: Some(true),

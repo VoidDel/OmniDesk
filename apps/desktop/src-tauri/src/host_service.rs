@@ -167,22 +167,36 @@ pub async fn send_privileged(req: &DaemonIpcRequest) -> Result<DaemonIpcResponse
 pub fn policy_update(before: Option<&Settings>, now: &Settings) -> Option<DaemonIpcRequest> {
     let mut changed = false;
     macro_rules! field {
-        ($group:ident . $name:ident) => {
+        ($($name:ident).+) => {
             match before {
-                Some(before) if before.$group.$name == now.$group.$name => None,
+                Some(before) if before.$($name).+ == now.$($name).+ => None,
                 _ => {
                     changed = true;
-                    Some(now.$group.$name.clone())
+                    Some(now.$($name).+.clone())
                 }
             }
         };
     }
+    let allow_file_read = field!(security.features.allow_file_read);
+    let allow_file_write = field!(security.features.allow_file_write);
+    // A service from before the two were separate knows only this one.
+    let allow_file_transfer =
+        (allow_file_read.is_some() || allow_file_write.is_some()).then(|| {
+            let features = &now.security.features;
+            features.allow_file_read && features.allow_file_write
+        });
     let req = DaemonIpcRequest::UpdatePolicy {
         allow_incoming_control: field!(security.allow_incoming_control),
         allow_same_account_direct: field!(security.allow_same_account_direct),
         allow_remote_input: field!(security.allow_remote_input),
         allow_clipboard_sync: field!(security.allow_clipboard_sync),
-        allow_file_transfer: field!(security.allow_file_transfer),
+        allow_file_transfer,
+        allow_file_read,
+        allow_file_write,
+        terminal_access: field!(security.features.terminal_access),
+        local_tunnel_access: field!(security.features.local_tunnel_access),
+        lan_tunnel_access: field!(security.features.lan_tunnel_access),
+        lan_tunnel_targets: field!(security.features.lan_tunnel_targets),
         auto_lock_on_disconnect: field!(security.auto_lock_on_disconnect),
         require_2fa: field!(security.require_2fa),
         peer_relay_assist: field!(network.peer_relay_assist),
@@ -408,9 +422,12 @@ mod tests {
         now.language = "ja-JP".to_owned();
         assert!(policy_update(Some(&before), &now).is_none());
 
-        now.security.allow_file_transfer = !before.security.allow_file_transfer;
+        now.security.features.allow_file_write = false;
         let Some(DaemonIpcRequest::UpdatePolicy {
             allow_file_transfer,
+            allow_file_read,
+            allow_file_write,
+            terminal_access,
             allow_remote_input,
             access_code_mode,
             ..
@@ -418,7 +435,10 @@ mod tests {
         else {
             panic!("a security setting changed");
         };
-        assert_eq!(allow_file_transfer, Some(now.security.allow_file_transfer));
+        assert_eq!(allow_file_transfer, Some(false));
+        assert_eq!(allow_file_read, None);
+        assert_eq!(allow_file_write, Some(false));
+        assert_eq!(terminal_access, None);
         assert_eq!(allow_remote_input, None);
         assert_eq!(access_code_mode, None);
 

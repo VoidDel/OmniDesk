@@ -1,6 +1,13 @@
-import type { ConnectionMode, Settings, SignalNodeMetrics } from '@omnidesk/ui-shared';
-import { invoke, isTauri } from '@tauri-apps/api/core';
+import type { ConnectionMode, FeatureAccess, Settings, SignalNodeMetrics } from '@omnidesk/ui-shared';
+import { invoke as invokeBackend, isTauri, type InvokeArgs } from '@tauri-apps/api/core';
 import type { Platform } from 'omni-ui';
+
+import { explainHostDenied } from './hostDenied';
+
+const invoke = <T>(command: string, args?: InvokeArgs): Promise<T> =>
+  invokeBackend<T>(command, args).catch((err: unknown) => {
+    throw explainHostDenied(err);
+  });
 
 export type CodecFormat = 'h265' | 'av1' | 'h264' | 'vp9' | 'tilelz4';
 export type ChromaSubsampling = 'yuv420' | 'yuv444';
@@ -285,7 +292,11 @@ export interface ControlledMonitorSnapshot {
   allowSameAccountDirect: boolean;
   allowRemoteInput: boolean;
   allowClipboardSync: boolean;
-  allowFileTransfer: boolean;
+  allowFileRead: boolean;
+  allowFileWrite: boolean;
+  terminalAccess: FeatureAccess;
+  localTunnelAccess: FeatureAccess;
+  lanTunnelAccess: FeatureAccess;
   controllers: SessionMonitorEntry[];
   transfers: TransferMonitorEntry[];
   sshSessions: SshMonitorEntry[];
@@ -362,7 +373,12 @@ const FALLBACK_SETTINGS: Settings = {
     require2fa: false,
     allowRemoteInput: true,
     allowClipboardSync: true,
-    allowFileTransfer: true,
+    allowFileRead: true,
+    allowFileWrite: true,
+    terminalAccess: 'off',
+    localTunnelAccess: 'off',
+    lanTunnelAccess: 'off',
+    lanTunnelTargets: [],
     accessCodeMode: 'temp_only',
     tempCodeRotation: 'after_session',
   },
@@ -593,7 +609,11 @@ export const api = {
         allowSameAccountDirect: true,
         allowRemoteInput: true,
         allowClipboardSync: true,
-        allowFileTransfer: true,
+        allowFileRead: true,
+        allowFileWrite: true,
+        terminalAccess: 'off',
+        localTunnelAccess: 'off',
+        lanTunnelAccess: 'off',
         controllers: [],
         transfers: [],
         sshSessions: [],
@@ -675,9 +695,17 @@ export const api = {
     allowInput: boolean;
     allowClipboard: boolean;
     allowFileTransfer: boolean;
+    allowTerminal: boolean;
+    allowTunnel: boolean;
   }): Promise<boolean> {
     if (!isTauri()) return false;
     return invoke<boolean>('respond_incoming_consent', params);
+  },
+
+  /** Those of `targets` that are no valid destination for `lanTunnelTargets`. */
+  async invalidLanTargets(targets: string[]): Promise<string[]> {
+    if (!isTauri()) return [];
+    return invoke<string[]>('invalid_lan_targets', { targets });
   },
 
   async setHostPermanentPassword(password: string | null): Promise<boolean> {

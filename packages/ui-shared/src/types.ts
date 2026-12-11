@@ -24,6 +24,9 @@ export interface NetworkSettings {
   maxPeerRelayMbps: number;
 }
 
+/** Who may use a feature that reaches beyond the desktop picture. */
+export type FeatureAccess = 'off' | 'same_account' | 'everyone';
+
 export interface SecuritySettings {
   allowIncomingControl: boolean;
   allowSameAccountDirect: boolean;
@@ -32,7 +35,17 @@ export interface SecuritySettings {
   require2fa: boolean;
   allowRemoteInput: boolean;
   allowClipboardSync: boolean;
-  allowFileTransfer: boolean;
+  /** Browse folders and download. */
+  allowFileRead: boolean;
+  /** Upload and paste files. */
+  allowFileWrite: boolean;
+  terminalAccess: FeatureAccess;
+  /** Forward to this computer's own ports. */
+  localTunnelAccess: FeatureAccess;
+  /** Forward to other computers, limited to `lanTunnelTargets`. */
+  lanTunnelAccess: FeatureAccess;
+  /** `host`, `host:port` or `host:first-last`; the host may be a network such as `10.0.0.0/8`. */
+  lanTunnelTargets: string[];
   accessCodeMode?: AccessCodeMode;
   tempCodeRotation?: TempCodeRotation;
 }
