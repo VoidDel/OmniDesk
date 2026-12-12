@@ -2321,6 +2321,42 @@ mod tests {
         assert_eq!(&rgba[12..16], &[0, 0, 0, 0]);
     }
 
+    /// A colour cursor without alpha whose stem inverts the screen (mask 1, colour white): the
+    /// text cursor Windows renders at scales it has no bitmap for, such as 175 %. Read as the
+    /// mask alone, it came out fully transparent.
+    #[test]
+    fn colour_cursor_that_inverts_the_screen_shows() {
+        use windows::Win32::Graphics::Gdi::CreateBitmap;
+        use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, DestroyIcon};
+        const W: usize = 16;
+        let mut color = vec![0u32; W * W];
+        for y in 2..14 {
+            color[y * W + 7] = 0x00FF_FFFF;
+        }
+        let mask = [0xFFu8; W * W / 8];
+        let shape = unsafe {
+            let hbm_color = CreateBitmap(W as i32, W as i32, 1, 32, Some(color.as_ptr().cast()));
+            let hbm_mask = CreateBitmap(W as i32, W as i32, 1, 1, Some(mask.as_ptr().cast()));
+            let icon = CreateIconIndirect(&ICONINFO {
+                fIcon: false.into(),
+                xHotspot: 7,
+                yHotspot: 8,
+                hbmMask: hbm_mask,
+                hbmColor: hbm_color,
+            })
+            .expect("create cursor");
+            let _ = DeleteObject(hbm_color.into());
+            let _ = DeleteObject(hbm_mask.into());
+            let shape = extract_win32_cursor_shape(HCURSOR(icon.0));
+            let _ = DestroyIcon(icon);
+            shape.expect("cursor shape")
+        };
+        let px = shape.rgba.as_chunks::<4>().0;
+        assert_eq!(px[5 * W + 7], [0, 0, 0, 255], "stem");
+        assert_eq!(px[5 * W + 6], [255, 255, 255, 255], "outline");
+        assert_eq!(px[5 * W + 2], [0, 0, 0, 0], "screen");
+    }
+
     #[test]
     fn system_ibeam_shows_on_light_and_dark_backgrounds() {
         use windows::Win32::UI::WindowsAndMessaging::{IDC_IBEAM, LoadCursorW};
