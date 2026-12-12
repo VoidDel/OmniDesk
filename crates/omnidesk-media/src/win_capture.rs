@@ -2059,6 +2059,46 @@ impl FrameSource for WindowsFrameSource {
     }
 }
 
+/// RGBA for a monochrome cursor from its AND and XOR masks, `w` x `h`.
+fn monochrome_cursor_rgba(and: &[bool], xor: &[bool], w: usize, h: usize) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    let mut invert = vec![false; w * h];
+    for i in 0..w * h {
+        let px = match (and[i], xor[i]) {
+            (false, false) => [0, 0, 0, 255],
+            (false, true) => [255, 255, 255, 255],
+            (true, true) => {
+                invert[i] = true;
+                [0, 0, 0, 255]
+            }
+            (true, false) => [0, 0, 0, 0],
+        };
+        rgba.extend_from_slice(&px);
+    }
+    outline_inverted(&mut rgba, w, h, &invert);
+    rgba
+}
+
+/// Windows draws "invert" pixels by inverting the screen under them, which a cursor picture
+/// cannot do; the text I-beam is made only of them. Drawn as black (by the caller), they vanish
+/// on dark backgrounds, so each transparent pixel touching one turns white: a black cursor with
+/// a white outline, as macOS draws its I-beam, which shows on any background.
+fn outline_inverted(rgba: &mut [u8], w: usize, h: usize, invert: &[bool]) {
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            if rgba[i * 4 + 3] != 0 {
+                continue;
+            }
+            let touches = (y.saturating_sub(1)..=(y + 1).min(h - 1))
+                .any(|ny| (x.saturating_sub(1)..=(x + 1).min(w - 1)).any(|nx| invert[ny * w + nx]));
+            if touches {
+                rgba[i * 4..i * 4 + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+    }
+}
+
 fn extract_win32_cursor_shape(hcursor: HCURSOR) -> Option<CapturedCursorShape> {
     let mut ii = ICONINFO::default();
     if unsafe { GetIconInfo(hcursor.into(), &mut ii) }.is_err() {
@@ -2128,21 +2168,27 @@ fn extract_win32_cursor_shape(hcursor: HCURSOR) -> Option<CapturedCursorShape> {
                         };
                     }
                     let mut rgba = Vec::with_capacity(bgra.len());
-                    for (px, m) in bgra
+                    let mut invert = vec![false; (w * h) as usize];
+                    for (i, (px, m)) in bgra
                         .as_chunks::<4>()
                         .0
                         .iter()
                         .zip(mask_bgra.as_chunks::<4>().0.iter())
+                        .enumerate()
                     {
-                        let a = if has_alpha {
-                            px[3]
+                        if has_alpha {
+                            rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
                         } else if m[0] == 0 {
-                            255
+                            rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                        } else if px[..3] != [0, 0, 0] {
+                            // Mask set and a colour: Windows XORs the screen with it.
+                            invert[i] = true;
+                            rgba.extend_from_slice(&[0, 0, 0, 255]);
                         } else {
-                            0
-                        };
-                        rgba.extend_from_slice(&[px[2], px[1], px[0], a]);
+                            rgba.extend_from_slice(&[0, 0, 0, 0]);
+                        }
                     }
+                    outline_inverted(&mut rgba, w as usize, h as usize, &invert);
                     Some(CapturedCursorShape {
                         hot_x: (ii.xHotspot as u16).min((w as u16).saturating_sub(1)),
                         hot_y: (ii.yHotspot as u16).min((h as u16).saturating_sub(1)),
@@ -2197,18 +2243,10 @@ fn extract_win32_cursor_shape(hcursor: HCURSOR) -> Option<CapturedCursorShape> {
                 } else {
                     let half_px = (w * h) as usize;
                     let all_px = mask_buf.as_chunks::<4>().0;
-                    let mut rgba = Vec::with_capacity(half_px * 4);
-                    for i in 0..half_px {
-                        let and_bit = all_px[i][0] != 0;
-                        let xor_bit = all_px[i + half_px][0] != 0;
-                        let out_px = match (and_bit, xor_bit) {
-                            (false, false) => [0, 0, 0, 255],
-                            (false, true) => [255, 255, 255, 255],
-                            (true, true) => [240, 240, 240, 210],
-                            (true, false) => [0, 0, 0, 0],
-                        };
-                        rgba.extend_from_slice(&out_px);
-                    }
+                    let and: Vec<bool> = (0..half_px).map(|i| all_px[i][0] != 0).collect();
+                    let xor: Vec<bool> =
+                        (0..half_px).map(|i| all_px[i + half_px][0] != 0).collect();
+                    let rgba = monochrome_cursor_rgba(&and, &xor, w as usize, h as usize);
                     Some(CapturedCursorShape {
                         hot_x: (ii.xHotspot as u16).min((w as u16).saturating_sub(1)),
                         hot_y: (ii.yHotspot as u16).min((h as u16).saturating_sub(1)),
@@ -2258,6 +2296,51 @@ mod tests {
             }
             let _cursor = src.capture_cursor(0);
         }
+    }
+
+    #[test]
+    fn inverted_cursor_pixels_turn_black_with_a_white_outline() {
+        // A 1-pixel vertical bar of invert pixels in the middle of 3 x 3, as in the I-beam.
+        let and = [true; 9];
+        let xor = [false, true, false, false, true, false, false, true, false];
+        let rgba = monochrome_cursor_rgba(&and, &xor, 3, 3);
+        let px: Vec<[u8; 4]> = rgba.as_chunks::<4>().0.to_vec();
+        for row in 0..3 {
+            assert_eq!(px[row * 3 + 1], [0, 0, 0, 255], "bar, row {row}");
+            assert_eq!(px[row * 3], [255, 255, 255, 255], "outline left, row {row}");
+            assert_eq!(
+                px[row * 3 + 2],
+                [255, 255, 255, 255],
+                "outline right, row {row}"
+            );
+        }
+        // Screen pixels (AND 1, XOR 0) far from the bar stay transparent.
+        let and = [true; 4];
+        let xor = [true, false, false, false];
+        let rgba = monochrome_cursor_rgba(&and, &xor, 4, 1);
+        assert_eq!(&rgba[12..16], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn system_ibeam_shows_on_light_and_dark_backgrounds() {
+        use windows::Win32::UI::WindowsAndMessaging::{IDC_IBEAM, LoadCursorW};
+        let h = unsafe { LoadCursorW(None, IDC_IBEAM) }.expect("load I-beam");
+        let shape = extract_win32_cursor_shape(h).expect("I-beam shape");
+        let px = shape.rgba.as_chunks::<4>().0;
+        let dark = px
+            .iter()
+            .filter(|p| p[3] == 255 && p[..3] == [0, 0, 0])
+            .count();
+        let light = px
+            .iter()
+            .filter(|p| p[3] == 255 && p[..3] == [255, 255, 255])
+            .count();
+        assert!(dark > 0, "no dark pixels to show on light backgrounds");
+        assert!(light > 0, "no light pixels to show on dark backgrounds");
+        assert!(
+            px.iter().all(|p| p[3] == 0 || p[3] == 255),
+            "half-transparent pixels"
+        );
     }
 
     #[test]
