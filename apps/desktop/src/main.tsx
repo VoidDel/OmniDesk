@@ -186,7 +186,7 @@ async function init() {
   }
 
   if (windowMode === 'banner') {
-    // The card window is transparent around the rounded, shadowed card.
+    // public/window-mode.js marks the card window before the first paint; this is the fallback.
     document.documentElement.classList.add('cc-window');
     createRoot(document.getElementById('root')!).render(
       <StrictMode>
