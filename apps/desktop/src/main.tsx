@@ -9,6 +9,7 @@ import { App } from './App';
 import { Toasts } from './components/ui';
 import { ControlledBannerView, IncomingConsentView } from './features/monitor/ControlledBannerView';
 import { ControlledMonitorView } from './features/monitor/ControlledMonitorView';
+import { SessionLauncher } from './features/session/SessionLauncher';
 import { SessionView } from './features/session/SessionView';
 import { TerminalView } from './features/terminals/TerminalView';
 import { FileTransferView } from './features/transfers/FileTransferView';
@@ -231,6 +232,21 @@ async function init() {
           <div className="standalone-tool-root">
             <ControlledMonitorView standalone />
             <StandaloneToastHost />
+          </div>
+        </WindowErrorBoundary>
+        <RevealWindow />
+      </StrictMode>,
+    );
+    return;
+  }
+
+  const connectingId = params.get('connectingId');
+  if (connectingId && popupTargetId) {
+    createRoot(document.getElementById('root')!).render(
+      <StrictMode>
+        <WindowErrorBoundary>
+          <div className="standalone-session-root">
+            <SessionLauncher connectingId={connectingId} targetId={popupTargetId} />
           </div>
         </WindowErrorBoundary>
         <RevealWindow />

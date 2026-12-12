@@ -153,6 +153,12 @@ export interface AuditEvent {
   summary: string;
 }
 
+/** Where the connection of a session window opened before its session stands. */
+export type ConnectingState =
+  | { kind: 'connecting' }
+  | { kind: 'connected'; sessionId: string }
+  | { kind: 'failed'; message: string };
+
 export interface VaultEntry {
   id: string;
   alias: string;
@@ -559,6 +565,44 @@ export const api = {
   async openSessionWindow(sessionId: string, targetId: string): Promise<void> {
     if (!isTauri()) return;
     return invoke<void>('open_session_window', { sessionId, targetId });
+  },
+
+  /**
+   * Opens a session window at once, showing the connection under way; returns its connecting id
+   * for {@link attachSessionWindow} or {@link failSessionWindow} (`null` outside the app).
+   */
+  async openConnectingWindow(targetId: string): Promise<string | null> {
+    if (!isTauri()) return null;
+    return invoke<string>('open_connecting_window', { targetId });
+  },
+
+  /** Hands a connecting window its session; rejects with `WINDOW_CLOSED` if it was closed. */
+  async attachSessionWindow(connectingId: string, sessionId: string): Promise<void> {
+    if (!isTauri()) return;
+    return invoke<void>('attach_session_window', { connectingId, sessionId });
+  },
+
+  /** Shows `message` in a connecting window, or closes it without one. */
+  async failSessionWindow(connectingId: string, message: string | null): Promise<void> {
+    if (!isTauri()) return;
+    return invoke<void>('fail_session_window', { connectingId, message });
+  },
+
+  async connectingWindowState(connectingId: string): Promise<ConnectingState | null> {
+    if (!isTauri()) return null;
+    return invoke<ConnectingState | null>('connecting_window_state', { connectingId });
+  },
+
+  /** Fires when this connecting window's connection succeeds or fails. */
+  async onConnectingWindow(
+    handler: (ev: { connectingId: string; state: ConnectingState }) => void,
+  ): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    const { getCurrentWebviewWindow } = await import('@tauri-apps/api/webviewWindow');
+    return getCurrentWebviewWindow().listen<{ connectingId: string; state: ConnectingState }>(
+      'connecting-window',
+      (ev) => handler(ev.payload),
+    );
   },
 
   async setWindowFullscreen(fullscreen: boolean): Promise<boolean> {

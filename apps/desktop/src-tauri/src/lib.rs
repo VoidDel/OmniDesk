@@ -78,6 +78,8 @@ pub struct AppState {
     pub host_reload_tx: tokio::sync::watch::Sender<u64>,
     pub active_account_identity: RwLock<Option<(String, String)>>,
     pub live_console_token: Arc<RwLock<String>>,
+    /// Session windows opened before their session, by connecting id.
+    connecting_windows: ConnectingWindows,
 }
 
 impl std::ops::Deref for AppState {
@@ -258,6 +260,7 @@ impl AppState {
             host_reload_tx: tokio::sync::watch::channel(0u64).0,
             active_account_identity: RwLock::new(None),
             live_console_token: Arc::new(RwLock::new(String::new())),
+            connecting_windows: ConnectingWindows::default(),
         }
     }
 }
@@ -798,41 +801,47 @@ fn end_content_at_title_bar(win: &WebviewWindow) {
     }
 }
 
-#[tauri::command]
-async fn open_session_window(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    session_id: String,
-    target_id: String,
-) -> Result<(), String> {
-    // Follow the remote host's native resolution by default (clamped to comfortable desktop bounds).
-    let handle = state.sessions.lock().get(&session_id).cloned();
-    let (remote_w, remote_h) = if let Some(handle) = handle {
-        let guard = handle.lock().await;
-        match &*guard {
-            ActiveRemoteSession::P2p(live) => (live.width, live.height),
-            ActiveRemoteSession::Rdp(rdp) => (rdp.width, rdp.height),
-            ActiveRemoteSession::Loopback(_) => (1280, 720),
-        }
-    } else {
-        (1280, 720)
+/// The remote screen size of a session, for sizing its window.
+async fn session_remote_size(state: &AppState, session_id: &str) -> (u32, u32) {
+    let handle = state.sessions.lock().get(session_id).cloned();
+    let Some(handle) = handle else {
+        return (1280, 720);
     };
-    // Size the window to the controller's screen: the monitor the user is working on, not the
-    // primary one. The window is created hidden, then moved and sized in physical pixels so a
-    // monitor with a different DPI than the primary still gets an exact fit.
-    let geometry = controller_monitor(&app).map(|m| {
-        let wa = m.work_area();
-        session_window_geometry(
-            m.scale_factor(),
-            (wa.position.x, wa.position.y, wa.size.width, wa.size.height),
-            (remote_w, remote_h),
-        )
-    });
+    let guard = handle.lock().await;
+    match &*guard {
+        ActiveRemoteSession::P2p(live) => (live.width, live.height),
+        ActiveRemoteSession::Rdp(rdp) => (rdp.width, rdp.height),
+        ActiveRemoteSession::Loopback(_) => (1280, 720),
+    }
+}
 
-    let label = format!("session-{}", session_id.replace('-', ""));
-    let url = format!("index.html?sessionId={session_id}&targetId={target_id}");
-    let title = format!("OmniDesk — {target_id} ({remote_w}×{remote_h})");
-    let win = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
+/// Moves and sizes a session window to fit `remote` on the monitor it is on (on the
+/// controller's monitor when `monitor` is `None`), in physical pixels so a monitor with another
+/// DPI than the primary still gets an exact fit.
+fn fit_session_window(win: &WebviewWindow, monitor: Option<tauri::Monitor>, remote: (u32, u32)) {
+    let Some(m) = monitor else { return };
+    let wa = m.work_area();
+    let g = session_window_geometry(
+        m.scale_factor(),
+        (wa.position.x, wa.position.y, wa.size.width, wa.size.height),
+        remote,
+    );
+    // Position first: crossing onto a monitor with another DPI rescales the window, and the
+    // exact size set afterwards must win.
+    let _ = win.set_position(tauri::PhysicalPosition::new(g.x, g.y));
+    let _ = win.set_size(tauri::PhysicalSize::new(g.width, g.height));
+}
+
+/// Creates a session window, hidden until its page has drawn, sized for `remote` (a 1920x1080
+/// guess when it is not known yet).
+fn build_session_window(
+    app: &AppHandle,
+    label: &str,
+    url: String,
+    title: &str,
+    remote: (u32, u32),
+) -> Result<WebviewWindow, String> {
+    let win = WebviewWindowBuilder::new(app, label, WebviewUrl::App(url.into()))
         .title(title)
         .inner_size(1280.0, 764.0)
         .min_inner_size(SESSION_MIN_W, SESSION_MIN_H)
@@ -848,18 +857,33 @@ async fn open_session_window(
     #[cfg(target_os = "macos")]
     end_content_at_title_bar(&win);
 
-    if let Some(g) = geometry {
-        // Position first: crossing onto a monitor with another DPI rescales the window, and the
-        // exact size set afterwards must win.
-        let _ = win.set_position(tauri::PhysicalPosition::new(g.x, g.y));
-        let _ = win.set_size(tauri::PhysicalSize::new(g.width, g.height));
-    }
+    // The monitor the user is working on, not the primary one.
+    fit_session_window(&win, controller_monitor(app), remote);
     reveal_fallback(&win);
 
     #[cfg(target_os = "windows")]
     if let Ok(hwnd) = win.hwnd() {
         win_dpi_icons::apply_to_hwnd(hwnd);
     }
+    Ok(win)
+}
+
+#[tauri::command]
+async fn open_session_window(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    target_id: String,
+) -> Result<(), String> {
+    // Follow the remote host's native resolution by default (clamped to comfortable desktop bounds).
+    let (remote_w, remote_h) = session_remote_size(&state, &session_id).await;
+    let label = format!("session-{}", session_id.replace('-', ""));
+    let url = format!(
+        "index.html?sessionId={session_id}&targetId={}",
+        encode_query_component(&target_id)
+    );
+    let title = format!("OmniDesk — {target_id} ({remote_w}×{remote_h})");
+    let win = build_session_window(&app, &label, url, &title, (remote_w, remote_h))?;
 
     let state_clone = Arc::clone(state.inner());
     let sid_clone = session_id.clone();
@@ -869,6 +893,172 @@ async fn open_session_window(
         }
     });
     Ok(())
+}
+
+/// Where the connection of a window opened before its session stands.
+#[derive(Debug, Clone, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum ConnectingState {
+    Connecting,
+    Connected { session_id: String },
+    Failed { message: String },
+}
+
+/// A session window opened as soon as Connect is clicked, showing the connection under way.
+struct ConnectingWindow {
+    label: String,
+    target_id: String,
+    state: ConnectingState,
+}
+
+type ConnectingWindows = Arc<Mutex<HashMap<String, ConnectingWindow>>>;
+
+/// Event `connecting-window` tells the window that its connection changed.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectingWindowEvent {
+    connecting_id: String,
+    state: ConnectingState,
+}
+
+/// Opens a session window at once, before the session: it shows the connection under way
+/// while the caller connects, then [`attach_session_window`] hands it the session. Before,
+/// nothing appeared until the connection was up, which can take seconds. Returns its id.
+#[tauri::command]
+async fn open_connecting_window(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    target_id: String,
+) -> Result<String, String> {
+    let id = Uuid::new_v4().simple().to_string();
+    let label = format!("connect-{id}");
+    let url = format!(
+        "index.html?connectingId={id}&targetId={}",
+        encode_query_component(&target_id)
+    );
+    let title = format!("OmniDesk — {target_id}");
+    let win = build_session_window(&app, &label, url, &title, (0, 0))?;
+    state.connecting_windows.lock().insert(
+        id.clone(),
+        ConnectingWindow {
+            label,
+            target_id,
+            state: ConnectingState::Connecting,
+        },
+    );
+    let windows = Arc::clone(&state.connecting_windows);
+    let controller = Arc::clone(&state.controller);
+    let id_clone = id.clone();
+    win.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed)
+            && let Some(closed) = windows.lock().remove(&id_clone)
+            && let ConnectingState::Connected { session_id } = closed.state
+        {
+            cleanup_session_resources(&controller, &session_id);
+        }
+    });
+    Ok(id)
+}
+
+/// Hands a connecting window its session: it shows the session and fits the remote screen.
+/// Fails with `WINDOW_CLOSED` when the user closed the window meanwhile; the caller then closes
+/// the session nobody is looking at.
+#[tauri::command]
+async fn attach_session_window(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    connecting_id: String,
+    session_id: String,
+) -> Result<(), String> {
+    const CLOSED: &str = "WINDOW_CLOSED";
+    let (label, target_id) = {
+        let mut windows = state.connecting_windows.lock();
+        let w = windows.get_mut(&connecting_id).ok_or(CLOSED)?;
+        // Set first: from here on, closing the window closes the session.
+        w.state = ConnectingState::Connected {
+            session_id: session_id.clone(),
+        };
+        (w.label.clone(), w.target_id.clone())
+    };
+    let win = app.get_webview_window(&label).ok_or(CLOSED)?;
+    let (remote_w, remote_h) = session_remote_size(&state, &session_id).await;
+    if !win.is_maximized().unwrap_or(false) && !win.is_fullscreen().unwrap_or(false) {
+        fit_session_window(
+            &win,
+            win.current_monitor().ok().flatten(),
+            (remote_w, remote_h),
+        );
+    }
+    let _ = win.set_title(&format!("OmniDesk — {target_id} ({remote_w}×{remote_h})"));
+    let _ = app.emit_to(
+        &label,
+        "connecting-window",
+        ConnectingWindowEvent {
+            connecting_id,
+            state: ConnectingState::Connected { session_id },
+        },
+    );
+    Ok(())
+}
+
+/// Tells a connecting window its connection failed, with `message` to show; without one it
+/// closes, as when the main window asks for a password instead.
+#[tauri::command]
+async fn fail_session_window(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    connecting_id: String,
+    message: Option<String>,
+) -> Result<(), String> {
+    let label = {
+        let mut windows = state.connecting_windows.lock();
+        let Some(w) = windows.get_mut(&connecting_id) else {
+            return Ok(());
+        };
+        if let Some(message) = &message {
+            w.state = ConnectingState::Failed {
+                message: message.clone(),
+            };
+        }
+        w.label.clone()
+    };
+    let Some(win) = app.get_webview_window(&label) else {
+        return Ok(());
+    };
+    match message {
+        None => {
+            let _ = win.destroy();
+        }
+        Some(message) => {
+            let _ = app.emit_to(
+                &label,
+                "connecting-window",
+                ConnectingWindowEvent {
+                    connecting_id,
+                    state: ConnectingState::Failed { message },
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Where a connecting window's connection stands, for its page to catch up on load: the
+/// connection can finish before the page listens.
+#[tauri::command]
+fn connecting_window_state(
+    state: State<'_, Arc<AppState>>,
+    connecting_id: String,
+) -> Option<ConnectingState> {
+    state
+        .connecting_windows
+        .lock()
+        .get(&connecting_id)
+        .map(|w| w.state.clone())
 }
 
 /// Height of the session toolbar in logical pixels; keep in step with `--hud-h` in app.css.
@@ -2397,6 +2587,10 @@ pub fn run() {
             open_logs_dir,
             session_commands::open_remote_session,
             open_session_window,
+            open_connecting_window,
+            attach_session_window,
+            fail_session_window,
+            connecting_window_state,
             set_window_fullscreen,
             open_transfer_window,
             open_ssh_window,

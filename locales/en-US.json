@@ -455,6 +455,13 @@
       "local_tunnel": "The other device doesn't let this one connect to its ports (Remote Desktop, SSH, and others). Turn this on there in Settings › Security & Privacy › Connect to this computer's ports.",
       "lan_tunnel": "The other device doesn't let this one reach its local network. Turn this on there in Settings › Security & Privacy › Reach the local network through this computer.",
       "lan_target": "This address or port isn't on the other device's list. Add it there in Settings › Security & Privacy › Allowed addresses."
+    },
+    "connecting": {
+      "title": "Connecting to {{id}}",
+      "hint": "Setting up an end-to-end encrypted connection…",
+      "slow": "Still connecting: the other side may need to accept, or the connection is going through a relay.",
+      "elapsed": "{{s}} s",
+      "failed": "Connection failed"
     }
   },
   "terminal": {
@@ -847,7 +854,8 @@
     "codeLabel": "Code / access password",
     "emptyCode": "Enter the other device's code or access password",
     "wrongCode": "Wrong code or access password",
-    "controlDisabled": "The other device does not allow remote control"
+    "controlDisabled": "The other device does not allow remote control",
+    "savedRejected": "The saved password no longer works. Enter it again."
   },
   "rdp": {
     "title": "RDP connection (IronRDP / P2P tunnel)",

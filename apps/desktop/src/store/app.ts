@@ -1,4 +1,5 @@
 import {
+  formatDeviceId,
   parseConnectTarget,
   type ConnectionMode,
   type PeerBookEntry,
@@ -294,6 +295,55 @@ export interface AppStore {
 }
 
 /** The name the Console uses for a platform. */
+function deskKey(target: string): string {
+  return target.trim().replace(/\s+/g, '');
+}
+
+/** The password saved in the address book for a device, if any. */
+async function findSavedDeskPassword(target: string): Promise<string | undefined> {
+  const key = deskKey(target);
+  const entries = await api.listVaultEntries().catch(() => [] as VaultEntry[]);
+  const saved = entries.find((e) => e.protocol === 'desk' && deskKey(e.target) === key);
+  return saved?.password?.trim() || undefined;
+}
+
+/**
+ * Remembers the password a connection succeeded with, in the device's address book entry (made
+ * if there is none), so the next connection needs no typing. A one-time 2FA code typed after
+ * `::` is not kept.
+ */
+async function rememberDeskPassword(target: string, accessCode: string): Promise<void> {
+  const password = accessCode.split('::')[0].trim();
+  const key = deskKey(target);
+  if (!password || !key) return;
+  try {
+    const entries = await api.listVaultEntries();
+    const existing = entries.find((e) => e.protocol === 'desk' && deskKey(e.target) === key);
+    if (existing?.password === password) return;
+    await api.upsertVaultEntry(
+      existing
+        ? { ...existing, password }
+        : {
+            id: `desk-${Date.now()}`,
+            alias: formatDeviceId(key),
+            protocol: 'desk',
+            target: key,
+            port: 36588,
+            username: '',
+            password,
+            privateKey: '',
+            tags: ['desk'],
+            favorite: false,
+          },
+    );
+    if (useApp.getState().accountToken) {
+      void useApp.getState().syncCloudVault({ silent: true, pushLocal: true });
+    }
+  } catch {
+    // The connection works either way; it is asked for again next time.
+  }
+}
+
 function consolePlatform(platform: Platform): string {
   return platform === 'win' ? 'windows' : platform === 'mac' ? 'macos' : platform;
 }
@@ -919,13 +969,29 @@ export const useApp = create<AppStore>((set, get) => ({
     const matchedDevice = accountDevices.find(
       (d) => d.deviceId.replace(/\s+/g, '') === cleanId && !d.revoked,
     );
-    const sessionId = await api.openRemoteSession(targetId, accessCode, {
-      consoleUrl,
-      accessToken: accountToken ?? undefined,
-      groupHashHex: accountUser?.groupHashHex ?? undefined,
-      connectionMode,
-      preferredNodeId: matchedDevice?.connectedNodeId ?? undefined,
-    });
+    // The window opens at once and shows the connection under way: connecting can take seconds
+    // (hole punching, a relay, the remote user's consent), and nothing appeared until it was up.
+    const connectingId = await api.openConnectingWindow(cleanId).catch(() => null);
+    let sessionId: string;
+    try {
+      sessionId = await api.openRemoteSession(targetId, accessCode, {
+        consoleUrl,
+        accessToken: accountToken ?? undefined,
+        groupHashHex: accountUser?.groupHashHex ?? undefined,
+        connectionMode,
+        preferredNodeId: matchedDevice?.connectedNodeId ?? undefined,
+      });
+    } catch (err) {
+      if (connectingId) {
+        const msg = err instanceof Error ? err.message : String(err);
+        // A password prompt in the main window takes over; any other failure shows here too.
+        const reason = /AUTH_REQUIRED:|AUTH_REJECTED:/.test(msg)
+          ? null
+          : msg.replace(/^.*?CONTROL_DISABLED:/, '').trim() || msg;
+        void api.failSessionWindow(connectingId, reason).catch(() => {});
+      }
+      throw err;
+    }
     get().recordRecentConnection({
       alias: cleanId,
       protocol: 'desk',
@@ -933,7 +999,18 @@ export const useApp = create<AppStore>((set, get) => ({
       port: 36588,
       username: '',
     });
-    await api.openSessionWindow(sessionId, targetId);
+    if (accessCode?.trim()) void rememberDeskPassword(cleanId, accessCode);
+    if (connectingId) {
+      try {
+        await api.attachSessionWindow(connectingId, sessionId);
+      } catch {
+        // Closed while connecting: nobody wants this session any more.
+        await api.closeRemoteSession(sessionId).catch(() => {});
+        return;
+      }
+    } else {
+      await api.openSessionWindow(sessionId, targetId);
+    }
     const modeTag =
       connectionMode === 'force_direct'
         ? ` · ${i18n.t('connect.route.directOnly')}`
@@ -1012,10 +1089,14 @@ export const useApp = create<AppStore>((set, get) => ({
     }
 
     const isDemo = target.toLowerCase() === 'demo' || target.toLowerCase() === 'loopback';
-    const trimmedCode = accessCode?.trim();
+    const typedCode = accessCode?.trim();
+    // Without a password given, the one remembered from the last successful connection. Sent
+    // with the same-account proof too: the host checks that first, the password only after.
+    const savedCode = !isDemo && !typedCode ? await findSavedDeskPassword(target) : undefined;
+    const trimmedCode = typedCode || savedCode;
     const hasAccount = Boolean(get().accountToken && get().accountUser?.groupHashHex);
 
-    // If not signed in and no access code was typed, prompt immediately;
+    // If not signed in and no access code was typed or saved, prompt immediately;
     // if signed in, attempt same-account passwordless direct connect first!
     if (!isDemo && !trimmedCode && !hasAccount) {
       set({ pendingAuth: { targetId: target, connectionMode } });
@@ -1026,7 +1107,12 @@ export const useApp = create<AppStore>((set, get) => ({
       await get().startRemoteSession(target, trimmedCode, connectionMode);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('CONTROL_DISABLED:')) {
+      if (savedCode && msg.includes('AUTH_REJECTED:')) {
+        // The remembered password no longer works (changed, or a one-time code that rotated).
+        set({
+          pendingAuth: { targetId: target, connectionMode, error: i18n.t('auth.savedRejected') },
+        });
+      } else if (msg.includes('CONTROL_DISABLED:')) {
         const clean = msg.replace(/^.*?CONTROL_DISABLED:/, '').trim();
         get().notify(clean || i18n.t('auth.controlDisabled'), 'error');
       } else if (msg.includes('AUTH_REQUIRED:') || msg.includes('AUTH_REJECTED:')) {
