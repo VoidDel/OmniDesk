@@ -473,14 +473,6 @@ export function IncomingConsentView() {
     const t = window.setInterval(refresh, 1000);
     return () => window.clearInterval(t);
   }, []);
-  // The window opens hidden so it does not flash white before this page is drawn (lib.rs).
-  useEffect(() => {
-    const win = getCurrentWindow();
-    void win
-      .show()
-      .then(() => win.setFocus())
-      .catch(() => {});
-  }, []);
 
   const pending = snap?.pendingConsent;
   // What is ticked only narrows the settings, so there is nothing to ask about the rest.

@@ -840,7 +840,7 @@ async fn open_session_window(
         .resizable(true)
         .transparent(true)
         .background_color(tauri::window::Color(0, 0, 0, 0))
-        .visible(geometry.is_none())
+        .visible(false)
         .build()
         .map_err(|e| format!("failed to open standalone session window: {e}"))?;
 
@@ -853,9 +853,8 @@ async fn open_session_window(
         // exact size set afterwards must win.
         let _ = win.set_position(tauri::PhysicalPosition::new(g.x, g.y));
         let _ = win.set_size(tauri::PhysicalSize::new(g.width, g.height));
-        let _ = win.show();
-        let _ = win.set_focus();
     }
+    reveal_fallback(&win);
 
     #[cfg(target_os = "windows")]
     if let Ok(hwnd) = win.hwnd() {
@@ -1018,15 +1017,16 @@ async fn open_transfer_window(
         Some(tid) => format!("OmniDesk 文件传输 — {tid}"),
         None => "OmniDesk 文件传输".to_owned(),
     };
-    WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
+    let win = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
         .title(title)
         .inner_size(1120.0, 720.0)
         .min_inner_size(760.0, 500.0)
         .decorations(true)
         .resizable(true)
-        .visible(true)
+        .visible(false)
         .build()
         .map_err(|e| format!("failed to open standalone transfer window: {e}"))?;
+    reveal_fallback(&win);
     Ok(())
 }
 
@@ -1055,15 +1055,16 @@ async fn open_ssh_window(
         Some(t) => format!("OmniDesk SSH 终端 — {t}"),
         None => "OmniDesk SSH 终端".to_owned(),
     };
-    WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
+    let win = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
         .title(title)
         .inner_size(1000.0, 640.0)
         .min_inner_size(640.0, 420.0)
         .decorations(true)
         .resizable(true)
-        .visible(true)
+        .visible(false)
         .build()
         .map_err(|e| format!("failed to open standalone SSH window: {e}"))?;
+    reveal_fallback(&win);
     Ok(())
 }
 
@@ -1074,7 +1075,7 @@ async fn open_connection_manager_window(app: AppHandle) -> Result<(), String> {
         let _ = existing.set_focus();
         return Ok(());
     }
-    WebviewWindowBuilder::new(
+    let win = WebviewWindowBuilder::new(
         &app,
         "cm-monitor",
         WebviewUrl::App("index.html?windowMode=cm".into()),
@@ -1084,9 +1085,10 @@ async fn open_connection_manager_window(app: AppHandle) -> Result<(), String> {
     .min_inner_size(720.0, 500.0)
     .decorations(true)
     .resizable(true)
-    .visible(true)
+    .visible(false)
     .build()
     .map_err(|e| format!("failed to open connection manager window: {e}"))?;
+    reveal_fallback(&win);
     Ok(())
 }
 
@@ -1600,12 +1602,43 @@ fn starts_in_background(args: &[String]) -> bool {
     args.iter().any(|arg| arg == "--background")
 }
 
+/// How long a window may stay hidden while its page loads before it is shown anyway.
+const REVEAL_FALLBACK: Duration = Duration::from_secs(3);
+
+/// Windows are built hidden and their page shows them once drawn ([`reveal_window`]). Shown at
+/// once, a window is white, then the page background before the theme, and only then the
+/// theme: in dark mode, a light flash of about half a second. This shows the window anyway if
+/// its page never does.
+fn reveal_fallback(win: &WebviewWindow) {
+    let win = win.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(REVEAL_FALLBACK).await;
+        if !win.is_visible().unwrap_or(true) {
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+    });
+}
+
+/// Shows the calling window once its page has drawn (see [`reveal_fallback`]). The main window
+/// stays hidden when the app was started in the background.
+#[tauri::command]
+fn reveal_window(window: WebviewWindow) {
+    if window.label() == "main" && starts_in_background(&std::env::args().collect::<Vec<_>>()) {
+        return;
+    }
+    if !window.is_visible().unwrap_or(false) {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
 fn create_main_window(app: &AppHandle, settings: &Settings) -> tauri::Result<()> {
     let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("OmniDesk")
         .inner_size(1200.0, 760.0)
         .min_inner_size(900.0, 600.0)
-        .visible(!starts_in_background(&std::env::args().collect::<Vec<_>>()));
+        .visible(false);
 
     #[cfg(target_os = "macos")]
     let builder = builder
@@ -1616,7 +1649,10 @@ fn create_main_window(app: &AppHandle, settings: &Settings) -> tauri::Result<()>
     let builder = builder.decorations(false);
 
     let builder = material::prepare(builder, settings);
-    builder.build()?;
+    let win = builder.build()?;
+    if !starts_in_background(&std::env::args().collect::<Vec<_>>()) {
+        reveal_fallback(&win);
+    }
     Ok(())
 }
 
@@ -1659,14 +1695,9 @@ fn open_controlled_card(app: &AppHandle) {
     let _ = win.show();
 }
 
-/// How long the consent window may stay hidden while its page loads before it is shown anyway.
-const CONSENT_SHOW_FALLBACK: Duration = Duration::from_secs(3);
-
-/// Opens the incoming-connection consent window hidden. Its page shows it once drawn: shown
-/// at once, it is white, then the unthemed page background, and only then the theme, which in
-/// dark mode flashes for about a second.
+/// Opens the incoming-connection consent window, hidden until its page has drawn.
 fn open_consent_window(app: &AppHandle) {
-    let _ = WebviewWindowBuilder::new(
+    let built = WebviewWindowBuilder::new(
         app,
         "cm-consent",
         WebviewUrl::App("index.html?windowMode=consent".into()),
@@ -1678,6 +1709,9 @@ fn open_consent_window(app: &AppHandle) {
     .decorations(true)
     .visible(false)
     .build();
+    if let Ok(win) = built {
+        reveal_fallback(&win);
+    }
 }
 
 /// Watches the local `omnidesk-service` daemon via IPC and enforces anti-silent control
@@ -1689,7 +1723,6 @@ fn spawn_controlled_guard_watcher(app: AppHandle) {
         let mut tick = tokio::time::interval(Duration::from_millis(1500));
         let mut seen_chats = 0usize;
         let mut seen_transfers: HashSet<String> = HashSet::new();
-        let mut consent_opened = Instant::now();
         loop {
             tick.tick().await;
             let Ok(DaemonIpcResponse::Status { snapshot }) =
@@ -1699,20 +1732,8 @@ fn spawn_controlled_guard_watcher(app: AppHandle) {
             };
 
             if snapshot.pending_consent.is_some() {
-                match app.get_webview_window("cm-consent") {
-                    None => {
-                        open_consent_window(&app);
-                        consent_opened = Instant::now();
-                    }
-                    // The page shows the window once it has drawn; this is in case it never does.
-                    Some(win)
-                        if consent_opened.elapsed() >= CONSENT_SHOW_FALLBACK
-                            && !win.is_visible().unwrap_or(true) =>
-                    {
-                        let _ = win.show();
-                        let _ = win.set_focus();
-                    }
-                    Some(_) => {}
+                if app.get_webview_window("cm-consent").is_none() {
+                    open_consent_window(&app);
                 }
             } else if let Some(win) = app.get_webview_window("cm-consent") {
                 let _ = win.close();
@@ -2373,6 +2394,7 @@ pub fn run() {
             get_controlled_monitor_snapshot,
             show_controlled_card,
             fit_controlled_card,
+            reveal_window,
             read_local_clipboard_files,
             session_commands::send_session_clipboard_files,
             respond_incoming_consent,

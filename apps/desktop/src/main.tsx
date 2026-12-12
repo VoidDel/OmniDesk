@@ -1,5 +1,5 @@
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { Component, StrictMode, type ErrorInfo, type ReactNode } from 'react';
+import { Component, StrictMode, useEffect, type ErrorInfo, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 
 import 'omni-ui/styles.css';
@@ -21,6 +21,18 @@ import {
   useApp,
   type PersistedAccountSession,
 } from './store/app';
+
+/**
+ * Shows this window once its page has drawn. Windows open hidden (`reveal_window` in lib.rs):
+ * shown at once, they are white, then the page background before the theme, then the theme.
+ * Outside the error boundary, so a window whose page fails still appears.
+ */
+function RevealWindow() {
+  useEffect(() => {
+    void api.revealWindow().catch(() => {});
+  }, []);
+  return null;
+}
 
 class WindowErrorBoundary extends Component<
   { children: ReactNode },
@@ -161,6 +173,7 @@ async function init() {
             <StandaloneToastHost />
           </div>
         </WindowErrorBoundary>
+        <RevealWindow />
       </StrictMode>,
     );
     return;
@@ -180,6 +193,7 @@ async function init() {
             <StandaloneToastHost />
           </div>
         </WindowErrorBoundary>
+        <RevealWindow />
       </StrictMode>,
     );
     return;
@@ -204,6 +218,7 @@ async function init() {
         <WindowErrorBoundary>
           <IncomingConsentView />
         </WindowErrorBoundary>
+        <RevealWindow />
       </StrictMode>,
     );
     return;
@@ -218,6 +233,7 @@ async function init() {
             <StandaloneToastHost />
           </div>
         </WindowErrorBoundary>
+        <RevealWindow />
       </StrictMode>,
     );
     return;
@@ -240,6 +256,7 @@ async function init() {
             />
           </div>
         </WindowErrorBoundary>
+        <RevealWindow />
       </StrictMode>,
     );
     return;
@@ -250,6 +267,7 @@ async function init() {
       <WindowErrorBoundary>
         <App platform={boot.platform} />
       </WindowErrorBoundary>
+      <RevealWindow />
     </StrictMode>,
   );
 }
@@ -279,6 +297,7 @@ void init().catch((err) => {
             </button>
           </div>
         </div>
+        <RevealWindow />
       </div>,
     );
   }

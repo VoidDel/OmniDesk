@@ -624,6 +624,12 @@ export const api = {
     return invoke<void>('send_controlled_chat', { sessionId, text });
   },
 
+  /** Shows the calling window: windows open hidden until their page has drawn. */
+  async revealWindow(): Promise<void> {
+    if (!isTauri()) return;
+    await invoke('reveal_window');
+  },
+
   /** Sizes the controlled-side card window to its content, keeping its right edge in place. */
   async fitControlledCard(width: number, height: number): Promise<void> {
     if (!isTauri()) return;
