@@ -446,6 +446,28 @@ unsafe fn codec_api_set_variant(mft: &IMFTransform, prop: &GUID, var: &RawVarian
     hr.is_ok()
 }
 
+unsafe fn codec_api_get_u32(mft: &IMFTransform, prop: &GUID) -> Option<u32> {
+    let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+    if unsafe { mft.query(&IID_ICODEC_API, &mut ptr) }.is_err() || ptr.is_null() {
+        return None;
+    }
+    let mut var = RawVariant {
+        vt: 0,
+        w_reserved1: 0,
+        w_reserved2: 0,
+        w_reserved3: 0,
+        payload: [0; 2],
+    };
+    let obj = ptr.cast::<RawCodecApiObj>();
+    let hr = unsafe { ((*(*obj).vtbl).get_value)(ptr, prop, &mut var) };
+    unsafe { ((*(*obj).vtbl).release)(ptr) };
+    match var.vt {
+        _ if hr.is_err() => None,
+        11 => Some(u32::from(var.payload[0] as u16 != 0)),
+        _ => Some(var.payload[0] as u32),
+    }
+}
+
 unsafe fn codec_api_set_u32(mft: &IMFTransform, prop: &GUID, val: u32) -> bool {
     let var = RawVariant {
         vt: 19, // VT_UI4
@@ -477,6 +499,33 @@ unsafe fn configure_software_h264(mft: &IMFTransform) {
     }
     if !unsafe { codec_api_set_bool(mft, &CODECAPI_AV_ENC_H264_CABAC_ENABLE, true) } {
         tracing::warn!("Software H.264 encoder refused CABAC");
+    }
+}
+
+/// Coarsest quantizer a GPU encoder may use, given the coarsest it reports (if it does). Without
+/// a limit NVIDIA encoders made text unreadable below 2 Mbps (15-17 dB), and AV1 sent 14-19 Mbps of
+/// it without getting sharper. With these, text scrolled at 600 kbps reaches 30-36 dB at about
+/// 1.1-1.4 Mbps: the trade of [`SOFTWARE_H264_MAX_QP`]. H.264 and H.265 share one scale; an AV1
+/// encoder may count up to 255 instead of 63, which was never measured, so it keeps its own.
+fn gpu_max_qp(codec: CodecFormat, coarsest: Option<u32>) -> Option<u32> {
+    match (codec, coarsest) {
+        (CodecFormat::H264 | CodecFormat::H265, _) => Some(36),
+        (CodecFormat::Av1, None | Some(63)) => Some(40),
+        _ => None,
+    }
+}
+
+/// Sets up a GPU encoder. Like the software encoder it reads these only before its output type is
+/// set: NVIDIA encoders dropped a keyframe interval set afterwards and kept their own of 60 frames.
+unsafe fn configure_gpu_encoder(mft: &IMFTransform, codec: CodecFormat) {
+    if !unsafe { codec_api_set_u32(mft, &CODECAPI_AV_ENC_MPV_GOP_SIZE, MFT_GOP_FRAMES) } {
+        tracing::debug!(?codec, "GPU encoder refused the keyframe interval");
+    }
+    let coarsest = unsafe { codec_api_get_u32(mft, &CODECAPI_AV_ENC_VIDEO_MAX_QP) };
+    match gpu_max_qp(codec, coarsest) {
+        Some(qp) if unsafe { codec_api_set_u32(mft, &CODECAPI_AV_ENC_VIDEO_MAX_QP, qp) } => {}
+        Some(qp) => tracing::debug!(?codec, qp, "GPU encoder refused a quantizer limit"),
+        None => tracing::debug!(?codec, ?coarsest, "GPU encoder keeps its quantizer limit"),
     }
 }
 
@@ -789,9 +838,8 @@ unsafe fn activate_and_configure_hw_encoder(
 
         if !hardware {
             unsafe { configure_software_h264(&mft) };
-        } else if !unsafe { codec_api_set_u32(&mft, &CODECAPI_AV_ENC_MPV_GOP_SIZE, MFT_GOP_FRAMES) }
-        {
-            tracing::debug!(?codec, "GPU encoder refused the keyframe interval");
+        } else {
+            unsafe { configure_gpu_encoder(&mft, codec) };
         }
         #[cfg(test)]
         unsafe {
@@ -882,10 +930,9 @@ unsafe fn activate_and_configure_hw_encoder(
             let _ = codec_api_set_u32(&mft, &CODECAPI_AV_ENC_MPV_GOP_SIZE, MFT_GOP_FRAMES);
             // Balanced-toward-quality hardware preset (reduces blockiness with negligible latency cost)
             let _ = codec_api_set_u32(&mft, &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, 60);
-            // The keyframe interval set here is dropped without an error: NVIDIA encoders then made
-            // a keyframe every second and sent 2-3 times their target bitrate below 2 Mbps. It is
-            // set before the output type above. Their rate control mode is already CBR, and
-            // setting it or a buffer size changed nothing (`tests::gpu_encoder_bitrate_bench`).
+            // A GPU encoder drops the keyframe interval set here; `configure_gpu_encoder` sets it in
+            // time. Their rate control mode is already CBR, and setting it or a buffer size changed
+            // nothing (`tests::gpu_encoder_bitrate_bench`).
         }
 
         #[cfg(test)]
@@ -2485,32 +2532,10 @@ mod trial {
             ("GOP", CODECAPI_AV_ENC_MPV_GOP_SIZE),
             ("low latency", CODECAPI_AV_LOW_LATENCY_MODE),
         ] {
-            let value = unsafe { get_u32(mft, &prop) };
+            let value = unsafe { codec_api_get_u32(mft, &prop) };
             text += &format!(", {label} {}", value.map_or("?".into(), |v| v.to_string()));
         }
         REPORT.lock().unwrap().1 = text;
-    }
-
-    unsafe fn get_u32(mft: &IMFTransform, prop: &GUID) -> Option<u32> {
-        let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-        if unsafe { mft.query(&IID_ICODEC_API, &mut ptr) }.is_err() || ptr.is_null() {
-            return None;
-        }
-        let mut var = RawVariant {
-            vt: 0,
-            w_reserved1: 0,
-            w_reserved2: 0,
-            w_reserved3: 0,
-            payload: [0; 2],
-        };
-        let obj = ptr.cast::<RawCodecApiObj>();
-        let hr = unsafe { ((*(*obj).vtbl).get_value)(ptr, prop, &mut var) };
-        unsafe { ((*(*obj).vtbl).release)(ptr) };
-        match var.vt {
-            _ if hr.is_err() => None,
-            11 => Some(u32::from(var.payload[0] as u16 != 0)),
-            _ => Some(var.payload[0] as u32),
-        }
     }
 }
 
@@ -2694,18 +2719,7 @@ mod tests {
             (CodecFormat::H264, false),
         ] {
             // Settings to try go here, with a name for each set.
-            let mut trials: Vec<(&str, Vec<trial::Setting>)> = vec![("as set up", vec![])];
-            // NVIDIA AV1 reports 63 as its coarsest quantizer, H.264 and H.265 51.
-            let max_qp = |qp| vec![("max QP", CODECAPI_AV_ENC_VIDEO_MAX_QP, qp)];
-            if hardware {
-                if codec == CodecFormat::Av1 {
-                    trials.push(("max QP 50", max_qp(50)));
-                    trials.push(("max QP 40", max_qp(40)));
-                } else {
-                    trials.push(("max QP 42", max_qp(42)));
-                    trials.push(("max QP 36", max_qp(36)));
-                }
-            }
+            let trials: Vec<(&str, Vec<trial::Setting>)> = vec![("as set up", vec![])];
             for (rate_control, settings) in &trials {
                 let start = |kbps: u32| {
                     trial::SETTINGS.lock().unwrap().clone_from(settings);
@@ -2798,6 +2812,17 @@ mod tests {
                 println!("6000, 600, 600, 6000, 6000 kbps, a second each: {seconds:?} kbps");
             }
         }
+    }
+
+    #[test]
+    fn gpu_quantizer_limits_follow_the_encoder_scale() {
+        assert_eq!(gpu_max_qp(CodecFormat::H264, Some(51)), Some(36));
+        assert_eq!(gpu_max_qp(CodecFormat::H265, None), Some(36));
+        assert_eq!(gpu_max_qp(CodecFormat::Av1, Some(63)), Some(40));
+        assert_eq!(gpu_max_qp(CodecFormat::Av1, None), Some(40));
+        // Scales never measured keep the encoder's own limit.
+        assert_eq!(gpu_max_qp(CodecFormat::Av1, Some(255)), None);
+        assert_eq!(gpu_max_qp(CodecFormat::Vp9, Some(63)), None);
     }
 
     #[test]
