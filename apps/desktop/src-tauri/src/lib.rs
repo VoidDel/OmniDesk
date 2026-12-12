@@ -2258,7 +2258,17 @@ fn setup_tray_icon(app: &AppHandle) -> tauri::Result<()> {
     } else if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }
-    #[cfg(not(target_os = "windows"))]
+    // macOS menu bar icons are template images: a black shape that macOS tints for light and dark
+    // menu bars and for the pressed state, where the full-colour app icon stood out.
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder
+            .icon(tauri::image::Image::from_bytes(include_bytes!(
+                "../icons/tray-template.png"
+            ))?)
+            .icon_as_template(true);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }

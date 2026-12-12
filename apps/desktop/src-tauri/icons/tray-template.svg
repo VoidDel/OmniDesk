@@ -1,0 +1,9 @@
+<!-- macOS menu bar icon: the app's two chevrons as a template image (black on transparent;
+     macOS tints it for light and dark menu bars). 36 px = 18 pt at 2x, the height the tray
+     shows it at. Rendered to tray-template.png. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36">
+  <g transform="translate(18 18) scale(0.0668) translate(-512 -512)" fill="none" stroke="#000" stroke-width="52.4" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M317 419 L472 574 L317 729"/>
+    <path d="M707 295 L552 450 L707 605"/>
+  </g>
+</svg>
