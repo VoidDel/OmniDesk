@@ -1765,8 +1765,12 @@ impl Settle {
     /// A frame smaller than this changed nothing visible.
     const EMPTY_BYTES: usize = 1024;
     /// Empty frames in a row that mean the picture is as good as it gets. An encoder refines in
-    /// bursts: at low bitrates it sends up to 11 empty frames while it saves up bits.
+    /// bursts: at low bitrates the software encoders send up to 11 empty frames while they save up
+    /// bits.
     const EMPTY_RUN: u8 = 12;
+    /// The same for GPU encoders, which paused for up to 47 frames (NVIDIA, 1080p, 2 Mbps). Their
+    /// frames cost little to encode.
+    const GPU_EMPTY_RUN: u8 = 50;
 
     fn reset(&mut self) {
         *self = Self::default();
@@ -1800,8 +1804,8 @@ impl Settle {
             && u128::from(self.refined_bytes) * 8 <= u128::from(target_kbps) * still.as_millis()
     }
 
-    /// A refinement frame of `bytes` was sent.
-    fn on_refined(&mut self, now: Instant, bytes: usize) {
+    /// A refinement frame of `bytes` was sent, by a GPU encoder if `gpu`.
+    fn on_refined(&mut self, now: Instant, bytes: usize, gpu: bool) {
         self.refined_at = Some(now);
         self.refined_bytes += bytes as u64;
         self.empty_run = if bytes < Self::EMPTY_BYTES {
@@ -1812,7 +1816,12 @@ impl Settle {
         let expired = self
             .changed_at
             .is_some_and(|t| now.saturating_duration_since(t) >= Self::MAX_TIME);
-        if expired || self.empty_run >= Self::EMPTY_RUN {
+        let empty_run = if gpu {
+            Self::GPU_EMPTY_RUN
+        } else {
+            Self::EMPTY_RUN
+        };
+        if expired || self.empty_run >= empty_run {
             self.reset();
         }
     }
@@ -2185,6 +2194,7 @@ fn spawn_host_video_worker(
                                                 settle.on_refined(
                                                     Instant::now(),
                                                     pkt.bitstream.len(),
+                                                    video_encoder.is_hardware_active(),
                                                 );
                                                 settled_pkt = Some((pkt, pts_us));
                                             }
@@ -4828,9 +4838,20 @@ mod settle_tests {
     use super::Settle;
     use std::time::{Duration, Instant};
 
-    /// Refinement frames sent within `ms` of a change at `start`, polling every 10 ms. `bytes`
-    /// gives the size of each.
+    /// Refinement frames a software encoder sends within `ms` of a change at `start`, polling
+    /// every 10 ms. `bytes` gives the size of each.
     fn refine(
+        settle: &mut Settle,
+        start: Instant,
+        ms: u64,
+        kbps: u32,
+        bytes: impl Fn(u32) -> usize,
+    ) -> u32 {
+        refine_on(false, settle, start, ms, kbps, bytes)
+    }
+
+    fn refine_on(
+        gpu: bool,
         settle: &mut Settle,
         start: Instant,
         ms: u64,
@@ -4841,7 +4862,7 @@ mod settle_tests {
         for i in 0..ms / 10 {
             let now = start + Duration::from_millis(i * 10);
             if settle.due(now, kbps) {
-                settle.on_refined(now, bytes(sent));
+                settle.on_refined(now, bytes(sent), gpu);
                 sent += 1;
             }
         }
@@ -4883,6 +4904,23 @@ mod settle_tests {
         settle.on_change(start, 0);
         let bursts = |i| if i % 12 == 11 { 30_000 } else { 40 };
         assert!(refine(&mut settle, start, 5_000, 1_000, bursts) > 90);
+    }
+
+    #[test]
+    fn waits_longer_for_gpu_encoders() {
+        let start = Instant::now();
+        let mut settle = Settle::default();
+        settle.on_change(start, 0);
+        assert_eq!(
+            refine_on(true, &mut settle, start, 9_000, 4_000, |_| 40),
+            50
+        );
+        assert!(!settle.active());
+
+        // A pause of 47 frames, as NVIDIA AV1 made at 2 Mbps, does not end refinement.
+        settle.on_change(start, 0);
+        let pause = |i| if i == 48 { 30_000 } else { 40 };
+        assert_eq!(refine_on(true, &mut settle, start, 9_000, 4_000, pause), 99);
     }
 
     #[test]
