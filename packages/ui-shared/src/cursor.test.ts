@@ -32,6 +32,23 @@ describe('remoteCursorBox', () => {
     expect(box.smooth).toBe(true);
   });
 
+  it('stops shrinking at a standard cursor size, so the I-beam stays visible', () => {
+    // Browser at ratio 1, 1920-wide remote at 100 % shown 1152 pixels wide: 0.6.
+    const small = remoteCursorBox(ibeam100, 0, 0, 1152, 1920, 1)!;
+    expect(small.width).toBe(32);
+    expect(small.smooth).toBe(false);
+    // Browser at ratio 1, 3840-wide remote at 200 % shown 1728 pixels wide: 0.45.
+    const big = remoteCursorBox(ibeam200, 0, 0, 1728, 3840, 1)!;
+    expect(big.width).toBe(32);
+    expect(big.smooth).toBe(true);
+  });
+
+  it('lands on whole device pixels', () => {
+    const box = remoteCursorBox(ibeam200, 100.3, 50.8, 3840, 3840, 1)!;
+    expect(box.x).toBe(81);
+    expect(box.y).toBe(31);
+  });
+
   it('draws nothing without a picture or a frame size', () => {
     expect(remoteCursorBox({ ...ibeam100, width: 0 }, 0, 0, 960, 1920, 2)).toBeNull();
     expect(remoteCursorBox(ibeam100, 0, 0, 960, 0, 2)).toBeNull();
