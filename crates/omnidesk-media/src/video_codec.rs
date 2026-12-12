@@ -3765,7 +3765,7 @@ fn odhv_to_annexb_hevc(
     Ok(annexb)
 }
 
-fn parse_av1_leb128(bytes: &[u8]) -> Option<(usize, usize)> {
+pub(crate) fn parse_av1_leb128(bytes: &[u8]) -> Option<(usize, usize)> {
     let mut val = 0u64;
     for (i, &b) in bytes.iter().take(8).enumerate() {
         val |= u64::from(b & 0x7F) << (i * 7);

@@ -2646,6 +2646,32 @@ mod tests {
         /// Keyframes the encoder made on its own.
         own_keyframes: u32,
         ms: Vec<f64>,
+        /// AV1 only: quality of each frame through the software decoder, and how many frames of
+        /// each type (key, inter, intra-only, switch) arrived.
+        av1_check: Option<(UnifiedVideoDecoder, Vec<f64>, [u32; 4])>,
+    }
+
+    /// Counts the frames of each AV1 type in `data`.
+    fn count_av1_frame_types(data: &[u8], types: &mut [u32; 4]) {
+        let mut pos = 0;
+        while let Some(&first) = data.get(pos) {
+            let obu_type = (first >> 3) & 0x0F;
+            let header = 1 + usize::from(first & 0x04 != 0);
+            let Some((len, used)) = data
+                .get(pos + header..)
+                .and_then(crate::video_codec::parse_av1_leb128)
+            else {
+                return;
+            };
+            let start = pos + header + used;
+            if matches!(obu_type, 3 | 6)
+                && let Some(&b0) = data.get(start)
+                && b0 & 0x80 == 0
+            {
+                types[usize::from((b0 >> 5) & 3)] += 1;
+            }
+            pos = start + len;
+        }
     }
 
     impl Bench {
@@ -2658,6 +2684,10 @@ mod tests {
                     lost: 0,
                     own_keyframes: 0,
                     ms: Vec::new(),
+                    av1_check: (codec == CodecFormat::Av1).then(|| {
+                        let dec = UnifiedVideoDecoder::new().with_hardware_preference(false);
+                        (dec, Vec::new(), [0; 4])
+                    }),
                 })
         }
 
@@ -2671,12 +2701,34 @@ mod tests {
                 return (0, f64::NAN);
             };
             self.own_keyframes += u32::from(keyframe && !asked);
+            if let Some((dec, qualities, types)) = &mut self.av1_check {
+                count_av1_frame_types(&bitstream, types);
+                qualities.push(
+                    dec.decode_to_rgba(CodecFormat::Av1, BENCH_W, BENCH_H, keyframe, &bitstream)
+                        .map_or(f64::NAN, |out| psnr_db(&out.rgba, page)),
+                );
+            }
             let quality = self
                 .dec
                 .decode_to_rgba(self.enc.codec, BENCH_W, BENCH_H, keyframe, &bitstream)
                 .map_or(f64::NAN, |out| psnr_db(&out.rgba, page));
             (bitstream.len(), quality)
         }
+    }
+
+    #[test]
+    fn counts_av1_frame_types() {
+        let (w, h) = (640, 360);
+        let mut enc = UnifiedVideoEncoder::new(CodecFormat::Av1, 1_000)
+            .with_hardware_preference(false)
+            .with_target_fps(30);
+        let mut types = [0; 4];
+        for i in 0..6u8 {
+            let page = vec![i.wrapping_mul(40); (w * h * 4) as usize];
+            let pkt = enc.encode_rgba(&page, w, h, i == 0).expect("encode");
+            count_av1_frame_types(&pkt.bitstream, &mut types);
+        }
+        assert_eq!(types, [1, 5, 0, 0]);
     }
 
     /// What encoders make of a low bitrate. For a GPU;
@@ -2694,7 +2746,12 @@ mod tests {
             (CodecFormat::H264, false),
         ] {
             // Settings to try go here, with a name for each set.
-            let trials: [(&str, Vec<trial::Setting>); 1] = [("as set up", vec![])];
+            let mut trials: Vec<(&str, Vec<trial::Setting>)> = vec![("as set up", vec![])];
+            if codec == CodecFormat::Av1 {
+                // CODECAPI_AVScenarioInfo = eAVScenarioInfo_DisplayRemoting
+                let scenario = GUID::from_u128(0xb28a6e64_3ff9_446a_8a4b_0d7a53413236);
+                trials.push(("display remoting", vec![("scenario", scenario, 1)]));
+            }
             for (rate_control, settings) in &trials {
                 let start = |kbps: u32| {
                     trial::SETTINGS.lock().unwrap().clone_from(settings);
@@ -2767,6 +2824,15 @@ mod tests {
                             bench.ms.iter().sum::<f64>() / bench.ms.len() as f64,
                             bench.lost,
                         );
+                        if let Some((_, qualities, types)) = &bench.av1_check {
+                            println!(
+                                "{:30}software decoder {:.0} dB moving, {:.0} dB still; frames \
+                                 key/inter/intra-only/switch {types:?}",
+                                "",
+                                qualities.get(89).copied().unwrap_or(f64::NAN),
+                                qualities.last().copied().unwrap_or(f64::NAN),
+                            );
+                        }
                     }
                 }
 
