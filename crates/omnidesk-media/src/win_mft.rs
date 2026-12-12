@@ -790,6 +790,10 @@ unsafe fn activate_and_configure_hw_encoder(
         if !hardware {
             unsafe { configure_software_h264(&mft) };
         }
+        #[cfg(test)]
+        unsafe {
+            trial::apply(&mft);
+        }
 
         let mut out_ok = false;
         for &prof in profiles {
@@ -877,6 +881,11 @@ unsafe fn activate_and_configure_hw_encoder(
             let _ = codec_api_set_u32(&mft, &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, 60);
             // GPU encoders keep their own rate control mode and entropy coder: the settings above
             // were never tried on one.
+        }
+
+        #[cfg(test)]
+        unsafe {
+            trial::describe(&act, &mft);
         }
 
         let _ = unsafe { mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) };
@@ -2430,6 +2439,71 @@ impl Drop for MftHardwareDecoder {
     }
 }
 
+/// Lets `tests::gpu_encoder_bitrate_bench` try rate control settings on the encoders it creates.
+#[cfg(test)]
+mod trial {
+    use super::*;
+    use windows::Win32::Media::MediaFoundation::MFT_FRIENDLY_NAME_Attribute;
+
+    pub(super) type Setting = (&'static str, GUID, u32);
+
+    pub(super) static SETTINGS: Mutex<Vec<Setting>> = Mutex::new(Vec::new());
+    /// What the encoder created last refused and how it describes itself.
+    pub(super) static REPORT: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
+
+    pub(super) unsafe fn apply(mft: &IMFTransform) {
+        let refused: Vec<&str> = SETTINGS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, prop, value)| !unsafe { codec_api_set_u32(mft, prop, *value) })
+            .map(|(name, ..)| *name)
+            .collect();
+        REPORT.lock().unwrap().0 = refused.join(", ");
+    }
+
+    pub(super) unsafe fn describe(act: &IMFActivate, mft: &IMFTransform) {
+        let mut name = [0u16; 128];
+        let mut len = 0;
+        let _ = unsafe { act.GetString(&MFT_FRIENDLY_NAME_Attribute, &mut name, Some(&mut len)) };
+        let mut text = String::from_utf16_lossy(&name[..len as usize]);
+        for (label, prop) in [
+            ("rate mode", CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE),
+            ("buffer", CODECAPI_AV_ENC_COMMON_BUFFER_SIZE),
+            ("bitrate", CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE),
+            ("max QP", CODECAPI_AV_ENC_VIDEO_MAX_QP),
+            ("GOP", CODECAPI_AV_ENC_MPV_GOP_SIZE),
+            ("low latency", CODECAPI_AV_LOW_LATENCY_MODE),
+        ] {
+            let value = unsafe { get_u32(mft, &prop) };
+            text += &format!(", {label} {}", value.map_or("?".into(), |v| v.to_string()));
+        }
+        REPORT.lock().unwrap().1 = text;
+    }
+
+    unsafe fn get_u32(mft: &IMFTransform, prop: &GUID) -> Option<u32> {
+        let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        if unsafe { mft.query(&IID_ICODEC_API, &mut ptr) }.is_err() || ptr.is_null() {
+            return None;
+        }
+        let mut var = RawVariant {
+            vt: 0,
+            w_reserved1: 0,
+            w_reserved2: 0,
+            w_reserved3: 0,
+            payload: [0; 2],
+        };
+        let obj = ptr.cast::<RawCodecApiObj>();
+        let hr = unsafe { ((*(*obj).vtbl).get_value)(ptr, prop, &mut var) };
+        unsafe { ((*(*obj).vtbl).release)(ptr) };
+        match var.vt {
+            _ if hr.is_err() => None,
+            11 => Some(u32::from(var.payload[0] as u16 != 0)),
+            _ => Some(var.payload[0] as u32),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2514,6 +2588,188 @@ mod tests {
             println!(
                 "{codec:?}: {average:.1} ms a frame, requested keyframes {requested_ms:.1?} ms"
             );
+        }
+    }
+
+    const BENCH_W: u32 = 1920;
+    const BENCH_H: u32 = 1088;
+
+    /// A picture three screens high to cut pages from: lines of text, or small coloured squares.
+    fn bench_sheet(text: bool) -> Vec<u8> {
+        let height = BENCH_H * 3;
+        if text {
+            return crate::video_codec::tests::text_page(BENCH_W, height, 0);
+        }
+        (0..BENCH_W * height)
+            .flat_map(|p| {
+                let square = (p / BENCH_W / 4 * 487 + p % BENCH_W / 4).wrapping_mul(2_654_435_761);
+                let [r, g, b, pick] = (square ^ (square >> 15)).to_le_bytes();
+                if pick % 8 < 5 {
+                    [240, 240, 240, 255]
+                } else {
+                    [r, g, b, 255]
+                }
+            })
+            .collect()
+    }
+
+    fn bench_page(sheet: &[u8], row: u32) -> &[u8] {
+        let stride = BENCH_W as usize * 4;
+        &sheet[row as usize * stride..(row + BENCH_H) as usize * stride]
+    }
+
+    fn psnr_db(a: &[u8], b: &[u8]) -> f64 {
+        let sum: f64 = a
+            .iter()
+            .zip(b)
+            .skip(1)
+            .step_by(4)
+            .map(|(x, y)| f64::from(x.abs_diff(*y)).powi(2))
+            .sum();
+        10.0 * (255.0 * 255.0 * (a.len() / 4) as f64 / sum.max(1.0)).log10()
+    }
+
+    struct Bench {
+        enc: MftHardwareEncoder,
+        dec: UnifiedVideoDecoder,
+        lost: u32,
+        ms: Vec<f64>,
+    }
+
+    impl Bench {
+        fn new(codec: CodecFormat, hardware: bool, kbps: u32) -> Result<Self, String> {
+            MftHardwareEncoder::try_new_internal(codec, BENCH_W, BENCH_H, kbps, 60, None, hardware)
+                .map(|enc| Self {
+                    enc,
+                    dec: UnifiedVideoDecoder::new(),
+                    lost: 0,
+                    ms: Vec::new(),
+                })
+        }
+
+        /// Encodes and decodes a page. Returns its size in bytes and its quality.
+        fn frame(&mut self, page: &[u8], keyframe: bool) -> (usize, f64) {
+            let started = std::time::Instant::now();
+            let res = self.enc.encode_bgrx(page, BENCH_W, BENCH_H, keyframe);
+            self.ms.push(started.elapsed().as_secs_f64() * 1000.0);
+            let Ok((bitstream, keyframe)) = res else {
+                self.lost += 1;
+                return (0, f64::NAN);
+            };
+            let quality = self
+                .dec
+                .decode_to_rgba(self.enc.codec, BENCH_W, BENCH_H, keyframe, &bitstream)
+                .map_or(f64::NAN, |out| psnr_db(&out.rgba, page));
+            (bitstream.len(), quality)
+        }
+    }
+
+    /// What encoders make of a low bitrate, with their own rate control and with ours. For a GPU;
+    /// takes some minutes (run: cargo test --release -p omnidesk-media gpu_encoder_bitrate_bench
+    /// -- --ignored --nocapture). The software encoder comes last, for comparison.
+    #[test]
+    #[ignore]
+    fn gpu_encoder_bitrate_bench() {
+        const CBR: trial::Setting = ("CBR", CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, 0);
+        let buffer = |bits| ("buffer size", CODECAPI_AV_ENC_COMMON_BUFFER_SIZE, bits);
+        let sheets = [bench_sheet(true), bench_sheet(false)];
+        println!("scroll: 60 fps; switch: a new page twice a second; still: refinement afterwards");
+        for (codec, hardware) in [
+            (CodecFormat::H264, true),
+            (CodecFormat::H265, true),
+            (CodecFormat::Av1, true),
+            (CodecFormat::H264, false),
+        ] {
+            let rate_controls = ["own", "CBR", "CBR + 1 s", "CBR + 1/4 s"];
+            for rate_control in &rate_controls[..if hardware { 4 } else { 1 }] {
+                let start = |kbps: u32| {
+                    *trial::SETTINGS.lock().unwrap() = match *rate_control {
+                        "own" => vec![],
+                        "CBR" => vec![CBR],
+                        "CBR + 1 s" => vec![CBR, buffer(kbps * 1000)],
+                        _ => vec![CBR, buffer(kbps * 250)],
+                    };
+                    let bench = Bench::new(codec, hardware, kbps);
+                    trial::SETTINGS.lock().unwrap().clear();
+                    bench
+                };
+                if let Err(e) = start(2_000) {
+                    println!("\n{codec:?}: no encoder ({e})");
+                    break;
+                }
+                let (refused, encoder) = trial::REPORT.lock().unwrap().clone();
+                println!("\n{codec:?} | {rate_control} | refused: [{refused}] | {encoder}");
+
+                for kbps in [600, 2_000, 6_000] {
+                    for (i, content) in ["text scroll", "detail scroll", "text switch"]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let mut bench = start(kbps).expect("encoder");
+                        let sheet = &sheets[i % 2];
+                        let row = |f: u32| if i == 2 { f / 30 * 701 } else { f * 8 };
+                        let (key, _) = bench.frame(bench_page(sheet, 0), true);
+                        let moving: Vec<(usize, f64)> = (1..90)
+                            .map(|f| bench.frame(bench_page(sheet, row(f)), false))
+                            .collect();
+                        // The last second, without the keyframe and what it costs to make up for it.
+                        let second: usize = moving[29..].iter().map(|f| f.0).sum();
+                        let largest = moving.iter().map(|f| f.0).max().unwrap_or(0);
+
+                        // As the host does it: see `Settle` there.
+                        bench.enc.set_bitrate(kbps * 3);
+                        let still: Vec<(usize, f64)> = (0..99)
+                            .map(|_| bench.frame(bench_page(sheet, row(89)), false))
+                            .collect();
+                        let mut empty = 0;
+                        let (mut frames, mut pause) = (still.len(), 0);
+                        for (n, f) in still.iter().enumerate() {
+                            if f.0 < 1024 {
+                                empty += 1;
+                                if empty == 12 {
+                                    frames = frames.min(n + 1);
+                                }
+                            } else {
+                                if f.0 > 8_000 {
+                                    pause = pause.max(empty);
+                                }
+                                empty = 0;
+                            }
+                        }
+                        let sent: usize = still[..frames].iter().map(|f| f.0).sum();
+                        println!(
+                            "{kbps:5} kbps, {content:13}: {:6} kbps, keyframe {:4} kB, largest \
+                             {:4} kB, {:.0} dB | still {:.0} dB after {frames:2} frames, {:5} kB \
+                             (all 99: {:.0} dB, longest pause {pause}) | {:.1} ms, {} lost",
+                            second * 8 / 1000,
+                            key / 1000,
+                            largest / 1000,
+                            moving[88].1,
+                            still[frames - 1].1,
+                            sent / 1000,
+                            still[98].1,
+                            bench.ms.iter().sum::<f64>() / bench.ms.len() as f64,
+                            bench.lost,
+                        );
+                    }
+                }
+
+                // Whether a running encoder follows a new bitrate, as when a relay grants less.
+                let mut bench = start(6_000).expect("encoder");
+                let mut f = 0;
+                let seconds = [6_000, 600, 600, 6_000, 6_000].map(|kbps: u32| {
+                    bench.enc.set_bitrate(kbps);
+                    let bytes: usize = (0..60)
+                        .map(|_| {
+                            f += 1;
+                            let row = (f * 8) % (BENCH_H * 2);
+                            bench.frame(bench_page(&sheets[1], row), f == 1).0
+                        })
+                        .sum();
+                    bytes * 8 / 1000
+                });
+                println!("6000, 600, 600, 6000, 6000 kbps, a second each: {seconds:?} kbps");
+            }
         }
     }
 

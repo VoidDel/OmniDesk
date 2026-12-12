@@ -5193,7 +5193,7 @@ fn unpack_and_crop_rgba(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn synthetic_test_rgba(width: u32, height: u32, shift: u32) -> Vec<u8> {
@@ -5637,7 +5637,7 @@ mod tests {
     }
 
     /// Dark marks on white, like a page of text moved up by `scroll` pixels.
-    fn text_page(width: u32, height: u32, scroll: u32) -> Vec<u8> {
+    pub(crate) fn text_page(width: u32, height: u32, scroll: u32) -> Vec<u8> {
         let mut px = vec![255u8; (width * height * 4) as usize];
         for y in 0..height {
             let row = y + scroll;
