@@ -2633,6 +2633,8 @@ mod tests {
         enc: MftHardwareEncoder,
         dec: UnifiedVideoDecoder,
         lost: u32,
+        /// Keyframes the encoder made on its own.
+        own_keyframes: u32,
         ms: Vec<f64>,
     }
 
@@ -2643,19 +2645,21 @@ mod tests {
                     enc,
                     dec: UnifiedVideoDecoder::new(),
                     lost: 0,
+                    own_keyframes: 0,
                     ms: Vec::new(),
                 })
         }
 
         /// Encodes and decodes a page. Returns its size in bytes and its quality.
-        fn frame(&mut self, page: &[u8], keyframe: bool) -> (usize, f64) {
+        fn frame(&mut self, page: &[u8], asked: bool) -> (usize, f64) {
             let started = std::time::Instant::now();
-            let res = self.enc.encode_bgrx(page, BENCH_W, BENCH_H, keyframe);
+            let res = self.enc.encode_bgrx(page, BENCH_W, BENCH_H, asked);
             self.ms.push(started.elapsed().as_secs_f64() * 1000.0);
             let Ok((bitstream, keyframe)) = res else {
                 self.lost += 1;
                 return (0, f64::NAN);
             };
+            self.own_keyframes += u32::from(keyframe && !asked);
             let quality = self
                 .dec
                 .decode_to_rgba(self.enc.codec, BENCH_W, BENCH_H, keyframe, &bitstream)
@@ -2664,14 +2668,14 @@ mod tests {
         }
     }
 
-    /// What encoders make of a low bitrate, with their own rate control and with ours. For a GPU;
+    /// What encoders make of a low bitrate, with the keyframe interval set after the output type
+    /// (as the encoders are set up now) and before it (as the software encoder needs). For a GPU;
     /// takes some minutes (run: cargo test --release -p omnidesk-media gpu_encoder_bitrate_bench
     /// -- --ignored --nocapture). The software encoder comes last, for comparison.
     #[test]
     #[ignore]
     fn gpu_encoder_bitrate_bench() {
-        const CBR: trial::Setting = ("CBR", CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, 0);
-        let buffer = |bits| ("buffer size", CODECAPI_AV_ENC_COMMON_BUFFER_SIZE, bits);
+        const GOP: trial::Setting = ("GOP", CODECAPI_AV_ENC_MPV_GOP_SIZE, MFT_GOP_FRAMES);
         let sheets = [bench_sheet(true), bench_sheet(false)];
         println!("scroll: 60 fps; switch: a new page twice a second; still: refinement afterwards");
         for (codec, hardware) in [
@@ -2680,14 +2684,12 @@ mod tests {
             (CodecFormat::Av1, true),
             (CodecFormat::H264, false),
         ] {
-            let rate_controls = ["own", "CBR", "CBR + 1 s", "CBR + 1/4 s"];
-            for rate_control in &rate_controls[..if hardware { 4 } else { 1 }] {
+            let rate_controls = ["now", "GOP first"];
+            for rate_control in &rate_controls[..if hardware { 2 } else { 1 }] {
                 let start = |kbps: u32| {
                     *trial::SETTINGS.lock().unwrap() = match *rate_control {
-                        "own" => vec![],
-                        "CBR" => vec![CBR],
-                        "CBR + 1 s" => vec![CBR, buffer(kbps * 1000)],
-                        _ => vec![CBR, buffer(kbps * 250)],
+                        "now" => vec![],
+                        _ => vec![GOP],
                     };
                     let bench = Bench::new(codec, hardware, kbps);
                     trial::SETTINGS.lock().unwrap().clear();
@@ -2740,7 +2742,8 @@ mod tests {
                         println!(
                             "{kbps:5} kbps, {content:13}: {:6} kbps, keyframe {:4} kB, largest \
                              {:4} kB, {:.0} dB | still {:.0} dB after {frames:2} frames, {:5} kB \
-                             (all 99: {:.0} dB, longest pause {pause}) | {:.1} ms, {} lost",
+                             (all 99: {:.0} dB, longest pause {pause}) | {} own keyframes | \
+                             {:.1} ms, {} lost",
                             second * 8 / 1000,
                             key / 1000,
                             largest / 1000,
@@ -2748,6 +2751,7 @@ mod tests {
                             still[frames - 1].1,
                             sent / 1000,
                             still[98].1,
+                            bench.own_keyframes,
                             bench.ms.iter().sum::<f64>() / bench.ms.len() as f64,
                             bench.lost,
                         );
