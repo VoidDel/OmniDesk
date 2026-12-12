@@ -1,9 +1,12 @@
 //! Opens and closes remote sessions: over the LAN first, then through the signal server.
 
+use super::clipboard::spawn_clipboard_watch;
 use super::lan::lan_peer_addr;
 use super::session::{ActiveRemoteSession, LiveP2pGuiSession, p2p_link_info, spawn_p2p_keepalive};
 use super::video_order::VideoSeqTracker;
-use super::{Controller, SessionMonitorEntry, cleanup_session_resources, now_epoch_ms};
+use super::{
+    ClipboardSync, Controller, SessionMonitorEntry, cleanup_session_resources, now_epoch_ms,
+};
 use crate::bulk_link::{BulkLink, relay_screen_kbps};
 use crate::{AuditKind, EncryptedSessionPipeline};
 use omnidesk_input::KeyboardMode;
@@ -432,6 +435,11 @@ pub async fn open_remote_session(
         .session_kb_modes
         .lock()
         .insert(session_id.clone(), KeyboardMode::Auto);
+    let clipboard = Arc::new(ClipboardSync::default());
+    state
+        .clipboard_syncs
+        .lock()
+        .insert(session_id.clone(), Arc::clone(&clipboard));
     let bulk_link = Arc::new(BulkLink::new(
         p2p.quic_peer(),
         &p2p.path,
@@ -501,6 +509,7 @@ pub async fn open_remote_session(
                 windows_session_id: 0,
                 windows_session_ok: true,
                 windows_session_detail: None,
+                clipboard: Arc::clone(&clipboard),
                 recorder: None,
             },
         )))),
@@ -528,6 +537,7 @@ pub async fn open_remote_session(
         format!("Established real E2EE P2P session ({session_id}) via {path_desc}"),
     );
     spawn_p2p_keepalive(Arc::clone(state), session_id.clone());
+    spawn_clipboard_watch(Arc::clone(state), session_id.clone(), clipboard);
     Ok(session_id)
 }
 

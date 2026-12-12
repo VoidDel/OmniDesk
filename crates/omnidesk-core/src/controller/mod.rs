@@ -5,6 +5,7 @@
 //! [`Frontend`], and calls the functions of this module. The desktop app is such an application;
 //! nothing here knows about windows or Tauri.
 
+mod clipboard;
 mod connect;
 mod frames;
 mod input;
@@ -17,6 +18,7 @@ mod transfer;
 mod tunnel;
 mod video_order;
 
+pub use clipboard::{ClipboardSync, sync_session_clipboard_now};
 pub use connect::*;
 pub use frames::*;
 pub use input::*;
@@ -113,6 +115,8 @@ pub struct Controller {
     session_cmd_tx: Mutex<HashMap<String, mpsc::UnboundedSender<SessionMessage>>>,
     /// Cached keyboard mode per P2P session so `send_session_key` never blocks on the frame poller lock.
     session_kb_modes: Mutex<HashMap<String, KeyboardMode>>,
+    /// Clipboard state of each P2P session, readable while the frame pump holds the session.
+    clipboard_syncs: Mutex<HashMap<String, Arc<ClipboardSync>>>,
     ssh_tunnel_leases: Mutex<HashMap<String, SshTunnelLease>>,
     /// P2P sessions opened only to carry SSH. Closed when the last SSH lease
     /// using them ends. Remote-control sessions are not in this set.
@@ -156,6 +160,7 @@ impl Controller {
             remote_pty_rings: Mutex::new(HashMap::new()),
             session_cmd_tx: Mutex::new(HashMap::new()),
             session_kb_modes: Mutex::new(HashMap::new()),
+            clipboard_syncs: Mutex::default(),
             ssh_tunnel_leases: Mutex::new(HashMap::new()),
             ssh_created_p2p: Mutex::new(HashSet::new()),
             ssh_dial: tokio::sync::Mutex::new(()),
@@ -186,6 +191,7 @@ impl Controller {
         self.session_chats.lock().remove(session_id);
         self.session_cmd_tx.lock().remove(session_id);
         self.session_kb_modes.lock().remove(session_id);
+        self.clipboard_syncs.lock().remove(session_id);
         self.session_meta.lock().remove(session_id)
     }
 }
@@ -336,6 +342,7 @@ pub fn cleanup_session_resources(state: &Arc<Controller>, session_id: &str) {
     state.hud_snapshots.lock().remove(session_id);
     state.session_cmd_tx.lock().remove(session_id);
     state.session_kb_modes.lock().remove(session_id);
+    state.clipboard_syncs.lock().remove(session_id);
     let stale_ptys: Vec<String> = state
         .remote_pty_map
         .lock()

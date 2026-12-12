@@ -1,7 +1,7 @@
 //! The live sessions a controller holds, why they end, and their keep-alive.
 
 use super::video_order::{RemoteCursorSnapshot, VideoSeqTracker, encode_cursor_png_data_url};
-use super::{Controller, SharedPtyBuffer, now_epoch_ms};
+use super::{ClipboardSync, Controller, SharedPtyBuffer, now_epoch_ms};
 use crate::bulk_link::BulkLink;
 use crate::{ChatMessage, EncryptedSessionPipeline};
 use omnidesk_input::KeyboardMode;
@@ -91,6 +91,8 @@ pub struct LiveP2pGuiSession {
     pub windows_session_id: u32,
     pub windows_session_ok: bool,
     pub windows_session_detail: Option<String>,
+    /// Shared with the watcher that sends the local clipboard to the host.
+    pub clipboard: Arc<ClipboardSync>,
     pub recorder: Option<(
         crate::SessionRecorder<std::fs::File>,
         Instant,
@@ -454,6 +456,8 @@ impl LiveP2pGuiSession {
                     }
                 }
                 SessionMessage::ClipboardText { text } => {
+                    // Noted first, so the watcher never takes it for a local copy.
+                    self.clipboard.note_remote(text);
                     let _ = omnidesk_fs::set_system_clipboard_text(text);
                 }
                 SessionMessage::ChatMessage {

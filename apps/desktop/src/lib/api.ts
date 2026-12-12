@@ -686,6 +686,15 @@ export const api = {
     return invoke<void>('send_session_clipboard', { sessionId, text });
   },
 
+  /**
+   * Sends the local clipboard text to the host now if it changed since it was last sent; the
+   * session also does this on its own every half second. Resolves whether it sent.
+   */
+  async syncSessionClipboard(sessionId: string): Promise<boolean> {
+    if (!isTauri()) return false;
+    return invoke<boolean>('sync_session_clipboard', { sessionId });
+  },
+
   async respondIncomingConsent(params: {
     requestId: string;
     accepted: boolean;

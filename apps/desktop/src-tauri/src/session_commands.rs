@@ -115,6 +115,14 @@ pub(crate) async fn send_session_clipboard(
 }
 
 #[tauri::command]
+pub(crate) async fn sync_session_clipboard(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+) -> Result<bool, String> {
+    controller::sync_session_clipboard_now(&state.controller, session_id).await
+}
+
+#[tauri::command]
 pub(crate) async fn send_session_clipboard_files(
     state: State<'_, Arc<AppState>>,
     session_id: String,

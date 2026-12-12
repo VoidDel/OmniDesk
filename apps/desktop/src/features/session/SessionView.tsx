@@ -167,7 +167,10 @@ function sameRemoteCursor(prev: RemoteCursorSnapshot | null, next: RemoteCursorS
 
 // Best first, as the backend ranks them; the session narrows this to codecs with hardware on
 // both sides (H.264 and TileLZ4 always stay).
-const ALL_CODECS: CodecFormat[] = ['h265', 'av1', 'h264', 'vp9', 'tilelz4'];
+/** How long Ctrl+V waits after sending fresh clipboard text, before pressing the keys. */
+const CLIPBOARD_SETTLE_MS = 120;
+
+const ALL_CODECS: CodecFormat[] =['h265', 'av1', 'h264', 'vp9', 'tilelz4'];
 const CODEC_LABELS: Record<CodecFormat, string> = {
   h265: 'H.265 / HEVC',
   av1: 'AV1',
@@ -1132,21 +1135,25 @@ export function SessionView({
     const scancode = DOM_CODE_TO_SCANCODE[e.code] ?? 0;
     const keysym = e.keyCode > 0 ? e.keyCode : null;
     // Ctrl+V with files copied locally pastes those files on the remote side; with anything else
-    // it is an ordinary key press. The V key events wait for that check so they stay in order.
+    // it is an ordinary key press, after local text copied a moment ago (before the session's
+    // own clipboard check) is sent. The V key events wait for that so they stay in order.
     if (e.code === 'KeyV' && (e.ctrlKey || e.metaKey) && !e.altKey) {
       if (pressed) {
         if (e.repeat) return;
-        pasteKeyRef.current = api
-          .readLocalClipboardFiles()
-          .catch(() => [] as string[])
-          .then((paths) => {
-            if (paths.length > 0) {
-              void sendLocalFilesRef.current(paths, { paste: true });
-              return true;
-            }
-            void api.sendSessionKey(sessionId, { scancode, keysym, text: null, pressed: true });
-            return false;
-          });
+        pasteKeyRef.current = (async () => {
+          const paths = await api.readLocalClipboardFiles().catch(() => [] as string[]);
+          if (paths.length > 0) {
+            void sendLocalFilesRef.current(paths, { paste: true });
+            return true;
+          }
+          if (await api.syncSessionClipboard(sessionId).catch(() => false)) {
+            // The text and the key travel apart (a reliable stream and datagrams): let the text
+            // land on the remote clipboard first.
+            await new Promise((resolve) => window.setTimeout(resolve, CLIPBOARD_SETTLE_MS));
+          }
+          void api.sendSessionKey(sessionId, { scancode, keysym, text: null, pressed: true });
+          return false;
+        })();
       } else {
         const pending = pasteKeyRef.current ?? Promise.resolve(false);
         pasteKeyRef.current = null;

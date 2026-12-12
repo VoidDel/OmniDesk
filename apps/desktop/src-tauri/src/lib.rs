@@ -2408,6 +2408,7 @@ pub fn run() {
             session_commands::set_session_resolution,
             session_commands::request_session_keyframe,
             session_commands::send_session_clipboard,
+            session_commands::sync_session_clipboard,
             session_commands::select_windows_session,
             attach_session_wgpu,
             set_session_viewport,
