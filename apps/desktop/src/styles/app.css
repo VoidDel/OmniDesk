@@ -874,7 +874,8 @@ html.cc-window, html.cc-window body, html.cc-window #root {
  * clips into a grey box around the card. */
 html.cc-window #root { height: auto; }
 .cc-root { width: 360px; box-sizing: border-box; }
-.cc-root.mini { width: max-content; }
+/* Not `.mini`: omni-ui gives that class the page background, which filled the pill's corners. */
+.cc-root.cc-mini { width: max-content; }
 .cc-card {
   background: var(--bg-elevated, var(--bg-surface));
   border: 1px solid var(--border-strong, var(--border-default));

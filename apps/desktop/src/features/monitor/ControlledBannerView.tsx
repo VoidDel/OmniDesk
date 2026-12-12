@@ -236,7 +236,7 @@ export function ControlledBannerView() {
     const runDone = running.reduce((acc, tr) => acc + tr.bytesTransferred, 0);
     const runPct = runTotal > 0 ? Math.floor((runDone / runTotal) * 100) : 0;
     return (
-      <div className="cc-root mini" ref={rootRef}>
+      <div className="cc-root cc-mini" ref={rootRef}>
         <div className="cc-pill" data-tauri-drag-region>
           <span className="cc-live" aria-hidden="true" />
           <span className="cc-pill-text" data-tauri-drag-region>
