@@ -111,6 +111,25 @@ function mapDomButton(button: number): WireMouseButton | null {
   return null;
 }
 
+/** How long Ctrl+V waits for the paste event it raises, before pressing the keys without it. */
+const PASTE_EVENT_WAIT_MS = 150;
+/** How long Ctrl+V waits after sending fresh clipboard text, so it lands before the keys. */
+const CLIPBOARD_SETTLE_MS = 120;
+/** Longest clipboard text sent, as from the host and the desktop app. */
+const MAX_CLIPBOARD_BYTES = 64 * 1024;
+
+/** Puts host text waiting in `pending` on the local clipboard; it stays there if refused. */
+function writePendingClipboard(pending: { current: string | null }) {
+  const text = pending.current;
+  if (text === null || !navigator.clipboard?.writeText) return;
+  navigator.clipboard.writeText(text).then(
+    () => {
+      if (pending.current === text) pending.current = null;
+    },
+    () => {},
+  );
+}
+
 /** A remote cursor shape as a picture, in the remote screen's pixels. */
 interface RemoteCursorPicture {
   hotX: number;
@@ -422,6 +441,14 @@ function WebRemoteCanvasStage({
   const [remoteCursor, setRemoteCursor] = useState<RemoteCursorPicture | 'hidden' | null>(null);
   const cursorImgRef = useRef<HTMLImageElement>(null);
   const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
+  /** The clipboard text last passed either way, so Ctrl+V does not send the same text again. */
+  const clipboardSeenRef = useRef<string | null>(null);
+  /** Host text the browser refused to put on the clipboard yet (no focus or user gesture). */
+  const clipboardPendingRef = useRef<string | null>(null);
+  /** Resolves with the text of the paste event a Ctrl+V raises, or `null` without one. */
+  const pasteWaitRef = useRef<((text: string | null) => void) | null>(null);
+  /** Ctrl+V in progress: resolves once its key press went out, so the release follows it. */
+  const pasteKeyRef = useRef<Promise<void> | null>(null);
   const [encryptedBytes, setEncryptedBytes] = useState(0);
   const [rttMs, setRttMs] = useState(0);
   const [frameSize, setFrameSize] = useState({ w: 1280, h: 720 });
@@ -457,6 +484,7 @@ function WebRemoteCanvasStage({
           }) => void;
           onCursorMove?: (m: { cursorId: bigint }) => void;
           onPrivacyStatus?: (enabled: boolean) => void;
+          onClipboardText?: (text: string) => void;
         };
       }
     ).callbacks;
@@ -504,6 +532,17 @@ function WebRemoteCanvasStage({
       }
     };
     cbs.onPrivacyStatus = (enabled) => setPrivacyOn(enabled);
+    cbs.onClipboardText = (text) => {
+      clipboardSeenRef.current = text;
+      clipboardPendingRef.current = text;
+      writePendingClipboard(clipboardPendingRef);
+    };
+    // Browsers write the clipboard only with the page focused, some only during a user gesture:
+    // text refused on arrival goes on at the next click, key or return to the page.
+    const retryClipboard = () => writePendingClipboard(clipboardPendingRef);
+    window.addEventListener('pointerdown', retryClipboard, true);
+    window.addEventListener('keydown', retryClipboard, true);
+    window.addEventListener('focus', retryClipboard);
 
     let tickCount = 0;
     const pump = window.setInterval(() => {
@@ -526,6 +565,10 @@ function WebRemoteCanvasStage({
       cbs.onCursorShape = undefined;
       cbs.onCursorMove = undefined;
       cbs.onPrivacyStatus = undefined;
+      cbs.onClipboardText = undefined;
+      window.removeEventListener('pointerdown', retryClipboard, true);
+      window.removeEventListener('keydown', retryClipboard, true);
+      window.removeEventListener('focus', retryClipboard);
       player.close();
     };
   }, [session]);
@@ -569,10 +612,45 @@ function WebRemoteCanvasStage({
   }, [placeRemoteCursor]);
 
   const forwardKey = (e: React.KeyboardEvent<HTMLCanvasElement>, pressed: boolean) => {
-    e.preventDefault();
     e.stopPropagation();
     const scancode = DOM_CODE_TO_SCANCODE[e.code] ?? 0;
     const keysym = e.keyCode > 0 ? e.keyCode : null;
+    // Ctrl+V first sends the local clipboard text, when it is new, then presses the keys. The
+    // key press is left to the browser for that: it raises a paste event carrying the text,
+    // which reading the clipboard directly would ask permission for.
+    if (e.code === 'KeyV' && (e.ctrlKey || e.metaKey) && !e.altKey) {
+      if (!pressed) {
+        e.preventDefault();
+        const pending = pasteKeyRef.current ?? Promise.resolve();
+        pasteKeyRef.current = null;
+        void pending.then(() => session.sendKeyEvent(scancode, keysym, null, false));
+        return;
+      }
+      if (e.repeat) {
+        e.preventDefault();
+        return;
+      }
+      const pasted = new Promise<string | null>((resolve) => {
+        pasteWaitRef.current = resolve;
+        window.setTimeout(() => resolve(null), PASTE_EVENT_WAIT_MS);
+      });
+      pasteKeyRef.current = (async () => {
+        const text = await pasted;
+        pasteWaitRef.current = null;
+        if (
+          text &&
+          text !== clipboardSeenRef.current &&
+          new TextEncoder().encode(text).length <= MAX_CLIPBOARD_BYTES
+        ) {
+          clipboardSeenRef.current = text;
+          session.sendClipboardText(text);
+          await new Promise((resolve) => window.setTimeout(resolve, CLIPBOARD_SETTLE_MS));
+        }
+        session.sendKeyEvent(scancode, keysym, null, true);
+      })();
+      return;
+    }
+    e.preventDefault();
     const text =
       pressed && e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey ? e.key : null;
     session.sendKeyEvent(scancode, keysym, text, pressed);
@@ -674,6 +752,10 @@ function WebRemoteCanvasStage({
             const dx = e.deltaX === 0 ? 0 : Math.sign(e.deltaX);
             const dy = e.deltaY === 0 ? 0 : Math.sign(e.deltaY);
             if (dx !== 0 || dy !== 0) session.sendPointerWheel(dx, dy);
+          }}
+          onPaste={(e) => {
+            e.preventDefault();
+            pasteWaitRef.current?.(e.clipboardData.getData('text/plain'));
           }}
           onKeyDown={(e) => forwardKey(e, true)}
           onKeyUp={(e) => forwardKey(e, false)}

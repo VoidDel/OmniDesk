@@ -25,6 +25,10 @@ describe('OmniDesk Bincode Wire Codec, Argon2id Proof & LZ4/ODHV Helpers', () =>
       sentAtMs: 1_750_000_123,
     });
 
+    // ClipboardText (variant 18) goes both ways.
+    const clip = encodeSessionMessageFrame({ type: 'ClipboardText', text: '复制 ✓' });
+    expect(decodeSessionMessageFrame(clip)).toEqual({ type: 'ClipboardText', text: '复制 ✓' });
+
     // Simulate incoming PtyOutput (variant 39)
     const w = new BincodeWriter();
     w.u32(39);

@@ -718,6 +718,7 @@ export type IncomingSessionMessage =
   | { type: 'CursorMove'; cursorId: bigint; x: number; y: number }
   | { type: 'PrivacyModeStatus'; enabled: boolean; backend: string; detail?: string }
   | { type: 'ChatMessage'; sender: string; text: string; sentAtMs: number }
+  | { type: 'ClipboardText'; text: string }
   | {
       type: 'DirectoryListResponse';
       requestId: number;
@@ -882,6 +883,8 @@ export function decodeSessionMessageFrame(frame: Uint8Array): IncomingSessionMes
         text: r.str(),
         sentAtMs: Number(r.i64()),
       };
+    case 18:
+      return { type: 'ClipboardText', text: r.str() };
     case 20: {
       const requestId = Number(r.u64());
       const currentPath = r.str();

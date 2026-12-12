@@ -200,6 +200,8 @@ export interface BrowserSessionCallbacks {
   onCursorMove?: (move: Extract<IncomingSessionMessage, { type: 'CursorMove' }>) => void;
   onPrivacyStatus?: (enabled: boolean, detail?: string) => void;
   onChatMessage?: (sender: string, text: string, sentAtMs: number) => void;
+  /** Text copied on the host, sent as its clipboard changes. */
+  onClipboardText?: (text: string) => void;
   onPtyOpened?: (terminalId: string, shell: string, error?: string) => void;
   onPtyOutput?: (terminalId: string, data: Uint8Array, nextCursor: number, active: boolean) => void;
   onWindowsSessions?: (
@@ -616,6 +618,9 @@ export class BrowserRemoteSessionClient {
       case 'ChatMessage':
         this.callbacks.onChatMessage?.(msg.sender, msg.text, msg.sentAtMs);
         break;
+      case 'ClipboardText':
+        this.callbacks.onClipboardText?.(msg.text);
+        break;
       case 'DirectoryListResponse': {
         const waiter = this.dirWaiters.get(msg.requestId);
         if (waiter) {
@@ -797,6 +802,11 @@ export class BrowserRemoteSessionClient {
       text,
       sentAtMs: Date.now(),
     });
+  }
+
+  /** Puts text on the host's clipboard (ignored there when clipboard sync is off). */
+  sendClipboardText(text: string): void {
+    this.sendSessionMessage({ type: 'ClipboardText', text });
   }
 
   openPty(terminalId: string, cols: number, rows: number, shell?: string): void {
