@@ -789,6 +789,9 @@ unsafe fn activate_and_configure_hw_encoder(
 
         if !hardware {
             unsafe { configure_software_h264(&mft) };
+        } else if !unsafe { codec_api_set_u32(&mft, &CODECAPI_AV_ENC_MPV_GOP_SIZE, MFT_GOP_FRAMES) }
+        {
+            tracing::debug!(?codec, "GPU encoder refused the keyframe interval");
         }
         #[cfg(test)]
         unsafe {
@@ -879,8 +882,10 @@ unsafe fn activate_and_configure_hw_encoder(
             let _ = codec_api_set_u32(&mft, &CODECAPI_AV_ENC_MPV_GOP_SIZE, MFT_GOP_FRAMES);
             // Balanced-toward-quality hardware preset (reduces blockiness with negligible latency cost)
             let _ = codec_api_set_u32(&mft, &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, 60);
-            // GPU encoders keep their own rate control mode and entropy coder: the settings above
-            // were never tried on one.
+            // The keyframe interval set here is dropped without an error: NVIDIA encoders then made
+            // a keyframe every second and sent 2-3 times their target bitrate below 2 Mbps. It is
+            // set before the output type above. Their rate control mode is already CBR, and
+            // setting it or a buffer size changed nothing (`tests::gpu_encoder_bitrate_bench`).
         }
 
         #[cfg(test)]
@@ -1036,6 +1041,8 @@ unsafe fn submit_mft_encoder_input(
                     {
                         if submit_started.elapsed() >= std::time::Duration::from_millis(45) {
                             *encoder_requires_drain = true;
+                            #[cfg(test)]
+                            trial::DRAIN_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
                             let _ =
                                 unsafe { active.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) };
                             drain_requested = true;
@@ -2448,6 +2455,9 @@ mod trial {
     pub(super) type Setting = (&'static str, GUID, u32);
 
     pub(super) static SETTINGS: Mutex<Vec<Setting>> = Mutex::new(Vec::new());
+    /// Set once an encoder stalled and is drained after every frame from then on.
+    pub(super) static DRAIN_MODE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
     /// What the encoder created last refused and how it describes itself.
     pub(super) static REPORT: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
 
@@ -2640,6 +2650,7 @@ mod tests {
 
     impl Bench {
         fn new(codec: CodecFormat, hardware: bool, kbps: u32) -> Result<Self, String> {
+            trial::DRAIN_MODE.store(false, std::sync::atomic::Ordering::Relaxed);
             MftHardwareEncoder::try_new_internal(codec, BENCH_W, BENCH_H, kbps, 60, None, hardware)
                 .map(|enc| Self {
                     enc,
@@ -2668,14 +2679,12 @@ mod tests {
         }
     }
 
-    /// What encoders make of a low bitrate, with the keyframe interval set after the output type
-    /// (as the encoders are set up now) and before it (as the software encoder needs). For a GPU;
+    /// What encoders make of a low bitrate. For a GPU;
     /// takes some minutes (run: cargo test --release -p omnidesk-media gpu_encoder_bitrate_bench
     /// -- --ignored --nocapture). The software encoder comes last, for comparison.
     #[test]
     #[ignore]
     fn gpu_encoder_bitrate_bench() {
-        const GOP: trial::Setting = ("GOP", CODECAPI_AV_ENC_MPV_GOP_SIZE, MFT_GOP_FRAMES);
         let sheets = [bench_sheet(true), bench_sheet(false)];
         println!("scroll: 60 fps; switch: a new page twice a second; still: refinement afterwards");
         for (codec, hardware) in [
@@ -2684,13 +2693,11 @@ mod tests {
             (CodecFormat::Av1, true),
             (CodecFormat::H264, false),
         ] {
-            let rate_controls = ["now", "GOP first"];
-            for rate_control in &rate_controls[..if hardware { 2 } else { 1 }] {
+            // Settings to try go here, with a name for each set.
+            let trials: [(&str, Vec<trial::Setting>); 1] = [("as set up", vec![])];
+            for (rate_control, settings) in &trials {
                 let start = |kbps: u32| {
-                    *trial::SETTINGS.lock().unwrap() = match *rate_control {
-                        "now" => vec![],
-                        _ => vec![GOP],
-                    };
+                    trial::SETTINGS.lock().unwrap().clone_from(settings);
                     let bench = Bench::new(codec, hardware, kbps);
                     trial::SETTINGS.lock().unwrap().clear();
                     bench
@@ -2742,7 +2749,7 @@ mod tests {
                         println!(
                             "{kbps:5} kbps, {content:13}: {:6} kbps, keyframe {:4} kB, largest \
                              {:4} kB, {:.0} dB | still {:.0} dB after {frames:2} frames, {:5} kB \
-                             (all 99: {:.0} dB, longest pause {pause}) | {} own keyframes | \
+                             (all 99: {:.0} dB, longest pause {pause}) | {} own keyframes{} | \
                              {:.1} ms, {} lost",
                             second * 8 / 1000,
                             key / 1000,
@@ -2752,6 +2759,11 @@ mod tests {
                             sent / 1000,
                             still[98].1,
                             bench.own_keyframes,
+                            if trial::DRAIN_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+                                ", drained every frame"
+                            } else {
+                                ""
+                            },
                             bench.ms.iter().sum::<f64>() / bench.ms.len() as f64,
                             bench.lost,
                         );
