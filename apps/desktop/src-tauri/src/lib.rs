@@ -1659,6 +1659,27 @@ fn open_controlled_card(app: &AppHandle) {
     let _ = win.show();
 }
 
+/// How long the consent window may stay hidden while its page loads before it is shown anyway.
+const CONSENT_SHOW_FALLBACK: Duration = Duration::from_secs(3);
+
+/// Opens the incoming-connection consent window hidden. Its page shows it once drawn: shown
+/// at once, it is white, then the unthemed page background, and only then the theme, which in
+/// dark mode flashes for about a second.
+fn open_consent_window(app: &AppHandle) {
+    let _ = WebviewWindowBuilder::new(
+        app,
+        "cm-consent",
+        WebviewUrl::App("index.html?windowMode=consent".into()),
+    )
+    .title("OmniDesk — 远程连接请求")
+    .inner_size(420.0, 330.0)
+    .resizable(false)
+    .always_on_top(true)
+    .decorations(true)
+    .visible(false)
+    .build();
+}
+
 /// Watches the local `omnidesk-service` daemon via IPC and enforces anti-silent control
 /// compliance (`doc/07 §3.2`): automatically displays an always-on-top `.mini` consent window
 /// when manual approval is pending and an always-on-top floating status banner whenever a
@@ -1668,6 +1689,7 @@ fn spawn_controlled_guard_watcher(app: AppHandle) {
         let mut tick = tokio::time::interval(Duration::from_millis(1500));
         let mut seen_chats = 0usize;
         let mut seen_transfers: HashSet<String> = HashSet::new();
+        let mut consent_opened = Instant::now();
         loop {
             tick.tick().await;
             let Ok(DaemonIpcResponse::Status { snapshot }) =
@@ -1677,19 +1699,20 @@ fn spawn_controlled_guard_watcher(app: AppHandle) {
             };
 
             if snapshot.pending_consent.is_some() {
-                if app.get_webview_window("cm-consent").is_none() {
-                    let _ = WebviewWindowBuilder::new(
-                        &app,
-                        "cm-consent",
-                        WebviewUrl::App("index.html?windowMode=consent".into()),
-                    )
-                    .title("OmniDesk — 远程连接请求")
-                    .inner_size(420.0, 330.0)
-                    .resizable(false)
-                    .always_on_top(true)
-                    .decorations(true)
-                    .visible(true)
-                    .build();
+                match app.get_webview_window("cm-consent") {
+                    None => {
+                        open_consent_window(&app);
+                        consent_opened = Instant::now();
+                    }
+                    // The page shows the window once it has drawn; this is in case it never does.
+                    Some(win)
+                        if consent_opened.elapsed() >= CONSENT_SHOW_FALLBACK
+                            && !win.is_visible().unwrap_or(true) =>
+                    {
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
+                    Some(_) => {}
                 }
             } else if let Some(win) = app.get_webview_window("cm-consent") {
                 let _ = win.close();
