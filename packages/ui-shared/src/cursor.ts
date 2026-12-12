@@ -11,8 +11,8 @@ export interface CursorBox {
 /**
  * Places the remote cursor picture at the pointer. The picture is in remote screen pixels, so
  * it is scaled as the remote screen is shown: `shownWidth` CSS pixels for `frameWidth` remote
- * pixels. Sized for this screen's pixel ratio instead, it was right only at 1:1; in Fit on a
- * Mac it was a third too small.
+ * pixels. Sized any other way, such as by this screen's pixel ratio or as a CSS cursor, it is
+ * right only when the remote screen is shown at 1:1.
  */
 export function remoteCursorBox(
   cursor: { width: number; height: number; hotX: number; hotY: number },

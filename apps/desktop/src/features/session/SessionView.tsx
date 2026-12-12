@@ -1,4 +1,4 @@
-import { formatBytes, formatDeviceId } from '@omnidesk/ui-shared';
+import { formatBytes, formatDeviceId, remoteCursorBox } from '@omnidesk/ui-shared';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -34,7 +34,6 @@ import {
   MenuToggle,
   SignalBars,
 } from './SessionToolbar';
-import { remoteCursorBox } from './remoteCursor';
 import { WebGlTileRenderer } from './WebGlCanvasRenderer';
 import { WheelAxis } from './wheel';
 

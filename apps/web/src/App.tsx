@@ -8,6 +8,7 @@ import {
   formatDeviceId,
   parseConnectTarget,
   probeSupportedWebCodecs,
+  remoteCursorBox,
   resolveNodeWsSessionUrl,
   type DiscoveredWebNode,
   type DisplayInfoWireDto,
@@ -29,7 +30,8 @@ import {
   summarize,
   writeTheme,
 } from 'omni-ui';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 
 type WebSection = 'remote' | 'terminal' | 'files' | 'nodes';
 
@@ -107,6 +109,15 @@ function mapDomButton(button: number): WireMouseButton | null {
   if (button === 3) return 'back';
   if (button === 4) return 'forward';
   return null;
+}
+
+/** A remote cursor shape as a picture, in the remote screen's pixels. */
+interface RemoteCursorPicture {
+  hotX: number;
+  hotY: number;
+  width: number;
+  height: number;
+  url: string;
 }
 
 function rgbaToCursorDataUrl(width: number, height: number, rgba: Uint8Array): string | null {
@@ -402,8 +413,15 @@ function WebRemoteCanvasStage({
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const lastMoveRef = useRef(0);
-  const cursorMapRef = useRef<Map<bigint, { hotX: number; hotY: number; url: string }>>(new Map());
-  const [cursorCss, setCursorCss] = useState<string | undefined>(undefined);
+  const cursorMapRef = useRef<Map<bigint, RemoteCursorPicture>>(new Map());
+  /**
+   * The remote cursor, drawn as a picture at the pointer rather than as a CSS cursor: browsers
+   * draw a CSS cursor at one picture pixel per CSS pixel, whatever the remote screen's scale,
+   * and Chrome hides ones over 32 pixels near its own UI. `hidden` when the remote hides it.
+   */
+  const [remoteCursor, setRemoteCursor] = useState<RemoteCursorPicture | 'hidden' | null>(null);
+  const cursorImgRef = useRef<HTMLImageElement>(null);
+  const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
   const [encryptedBytes, setEncryptedBytes] = useState(0);
   const [rttMs, setRttMs] = useState(0);
   const [frameSize, setFrameSize] = useState({ w: 1280, h: 720 });
@@ -472,18 +490,17 @@ function WebRemoteCanvasStage({
     cbs.onCursorShape = (s) => {
       const url = rgbaToCursorDataUrl(s.width, s.height, s.rgba);
       if (url) {
-        cursorMapRef.current.set(s.cursorId, { hotX: s.hotX, hotY: s.hotY, url });
-        setCursorCss(`url("${url}") ${s.hotX} ${s.hotY}, auto`);
+        const picture = { hotX: s.hotX, hotY: s.hotY, width: s.width, height: s.height, url };
+        cursorMapRef.current.set(s.cursorId, picture);
+        setRemoteCursor(picture);
       }
     };
     cbs.onCursorMove = (m) => {
       if (m.cursorId === 0n) {
-        setCursorCss('none');
+        setRemoteCursor('hidden');
       } else {
-        const shape = cursorMapRef.current.get(m.cursorId);
-        if (shape) {
-          setCursorCss(`url("${shape.url}") ${shape.hotX} ${shape.hotY}, auto`);
-        }
+        const picture = cursorMapRef.current.get(m.cursorId);
+        if (picture) setRemoteCursor(picture);
       }
     };
     cbs.onPrivacyStatus = (enabled) => setPrivacyOn(enabled);
@@ -512,6 +529,44 @@ function WebRemoteCanvasStage({
       player.close();
     };
   }, [session]);
+
+  /**
+   * Puts the remote cursor picture at the pointer, scaled as the remote screen is shown, or hides
+   * it when the pointer is off the picture or the remote has no cursor to show.
+   */
+  const placeRemoteCursor = useCallback(() => {
+    const img = cursorImgRef.current;
+    const canvas = canvasRef.current;
+    if (!img) return;
+    const pointer = lastPointerRef.current;
+    const box =
+      pointer && canvas && remoteCursor && remoteCursor !== 'hidden'
+        ? remoteCursorBox(
+            remoteCursor,
+            pointer.x,
+            pointer.y,
+            canvas.getBoundingClientRect().width,
+            frameSize.w,
+            window.devicePixelRatio || 1,
+          )
+        : null;
+    if (!box || !remoteCursor || remoteCursor === 'hidden') {
+      img.style.display = 'none';
+      return;
+    }
+    if (img.getAttribute('src') !== remoteCursor.url) img.src = remoteCursor.url;
+    img.style.left = `${box.x}px`;
+    img.style.top = `${box.y}px`;
+    img.style.width = `${box.width}px`;
+    img.style.height = `${box.height}px`;
+    img.style.imageRendering = box.smooth ? 'auto' : 'pixelated';
+    img.style.display = 'block';
+  }, [remoteCursor, frameSize.w]);
+
+  // A new shape, or a new remote screen size, redraws the cursor where the pointer already is.
+  useEffect(() => {
+    placeRemoteCursor();
+  }, [placeRemoteCursor]);
 
   const forwardKey = (e: React.KeyboardEvent<HTMLCanvasElement>, pressed: boolean) => {
     e.preventDefault();
@@ -584,9 +639,16 @@ function WebRemoteCanvasStage({
           height={720}
           tabIndex={0}
           className="web-canvas"
-          style={{ cursor: cursorCss, outline: 'none' }}
+          // Until the remote sends a cursor, the browser's own one shows where the pointer is.
+          style={{ cursor: remoteCursor ? 'none' : 'default', outline: 'none' }}
           onContextMenu={(e) => e.preventDefault()}
+          onPointerLeave={() => {
+            lastPointerRef.current = null;
+            placeRemoteCursor();
+          }}
           onPointerMove={(e) => {
+            lastPointerRef.current = { x: e.clientX, y: e.clientY };
+            placeRemoteCursor();
             const now = performance.now();
             if (now - lastMoveRef.current < 16) return;
             lastMoveRef.current = now;
@@ -617,6 +679,11 @@ function WebRemoteCanvasStage({
           onKeyUp={(e) => forwardKey(e, false)}
         />
       </div>
+      {/* On the page itself, so no ancestor's filter or transform can move a fixed position. */}
+      {createPortal(
+        <img ref={cursorImgRef} className="web-remote-cursor" alt="" aria-hidden="true" />,
+        document.body,
+      )}
     </div>
   );
 }

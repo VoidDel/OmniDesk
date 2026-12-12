@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { remoteCursorBox } from './remoteCursor';
+import { remoteCursorBox } from './cursor';
 
 // A Windows host at 100 % sends 32-pixel cursors; at 200 %, 64-pixel ones.
 const ibeam100 = { width: 32, height: 32, hotX: 8, hotY: 9 };

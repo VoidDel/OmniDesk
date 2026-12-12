@@ -85,3 +85,12 @@
   border-radius: var(--radius-md);
   border: 1px solid var(--border-default);
 }
+
+/* The remote cursor, placed at the pointer by the session view. */
+.web-remote-cursor {
+  position: fixed;
+  display: none;
+  pointer-events: none;
+  user-select: none;
+  z-index: 2147483647;
+}

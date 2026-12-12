@@ -1,4 +1,5 @@
 export * from './types';
+export * from './cursor';
 export * from './format';
 export * from './crypto';
 export * from './webcodecs';
