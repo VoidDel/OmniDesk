@@ -52,7 +52,8 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CURSOR_SHOWING, CURSORINFO, GetCursorInfo, GetIconInfo, HCURSOR, ICONINFO,
+    CURSOR_SHOWING, CURSORINFO, GetCursorInfo, GetIconInfo, GetSystemMetrics, HCURSOR, ICONINFO,
+    SM_CXCURSOR,
 };
 use windows::core::{BOOL, Interface, PCWSTR};
 
@@ -1405,6 +1406,8 @@ pub struct WindowsFrameSource {
     original_mode: Option<(Vec<u16>, DEVMODEW)>,
     last_hcursor: isize,
     cached_cursor_shape: Option<CapturedCursorShape>,
+    /// Cursors whose format was logged, so each is logged once.
+    logged_cursors: std::collections::HashSet<isize>,
 }
 
 /// Full-pixel zero-blind-spot 64-bit RGB fingerprint to detect unchanged GDI fallback desktops
@@ -1562,6 +1565,7 @@ impl WindowsFrameSource {
             original_mode: None,
             last_hcursor: 0,
             cached_cursor_shape: None,
+            logged_cursors: std::collections::HashSet::new(),
         })
     }
 
@@ -2043,11 +2047,33 @@ impl FrameSource for WindowsFrameSource {
         }
 
         let raw_handle = ci.hCursor.0 as isize;
-        if (raw_handle != self.last_hcursor || self.cached_cursor_shape.is_none())
-            && let Some(shape) = extract_win32_cursor_shape(ci.hCursor)
-        {
-            self.last_hcursor = raw_handle;
-            self.cached_cursor_shape = Some(shape);
+        if raw_handle != self.last_hcursor || self.cached_cursor_shape.is_none() {
+            let extracted = extract_win32_cursor(ci.hCursor);
+            if self.logged_cursors.insert(raw_handle) {
+                let system_size = unsafe { GetSystemMetrics(SM_CXCURSOR) };
+                match &extracted {
+                    Some((_, f)) => tracing::info!(
+                        cursor = format_args!("{raw_handle:#x}"),
+                        kind = ?f.kind,
+                        bits = f.bits,
+                        width = f.width,
+                        height = f.height,
+                        inverted = f.inverted,
+                        visible = f.visible,
+                        system_size,
+                        "Cursor format"
+                    ),
+                    None => tracing::warn!(
+                        cursor = format_args!("{raw_handle:#x}"),
+                        system_size,
+                        "Cursor picture could not be read"
+                    ),
+                }
+            }
+            if let Some((shape, _)) = extracted {
+                self.last_hcursor = raw_handle;
+                self.cached_cursor_shape = Some(shape);
+            }
         }
 
         Some(CapturedCursor {
@@ -2099,13 +2125,42 @@ fn outline_inverted(rgba: &mut [u8], w: usize, h: usize, invert: &[bool]) {
     }
 }
 
-fn extract_win32_cursor_shape(hcursor: HCURSOR) -> Option<CapturedCursorShape> {
+/// What a Windows cursor picture is made of: logged once per cursor, to tell why one does not
+/// show on the controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CursorFormat {
+    kind: CursorKind,
+    /// Bits per pixel of the colour bitmap; 1 for a monochrome cursor.
+    bits: u16,
+    width: u32,
+    height: u32,
+    /// Pixels Windows draws by inverting the screen under them.
+    inverted: usize,
+    /// Pixels not fully transparent in the picture sent to the controller.
+    visible: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CursorKind {
+    /// AND and XOR masks only, such as the classic text I-beam.
+    Monochrome,
+    /// A colour bitmap with its own alpha channel.
+    ColourAlpha,
+    /// A colour bitmap without alpha, shaped by an AND mask.
+    ColourMask,
+}
+
+fn visible_pixels(rgba: &[u8]) -> usize {
+    rgba.as_chunks::<4>().0.iter().filter(|p| p[3] != 0).count()
+}
+
+fn extract_win32_cursor(hcursor: HCURSOR) -> Option<(CapturedCursorShape, CursorFormat)> {
     let mut ii = ICONINFO::default();
     if unsafe { GetIconInfo(hcursor.into(), &mut ii) }.is_err() {
         return None;
     }
 
-    let result = (|| -> Option<CapturedCursorShape> {
+    let result = (|| -> Option<(CapturedCursorShape, CursorFormat)> {
         let hdc = unsafe { GetDC(None) };
         if hdc.is_invalid() {
             return None;
@@ -2189,13 +2244,26 @@ fn extract_win32_cursor_shape(hcursor: HCURSOR) -> Option<CapturedCursorShape> {
                         }
                     }
                     outline_inverted(&mut rgba, w as usize, h as usize, &invert);
-                    Some(CapturedCursorShape {
+                    let format = CursorFormat {
+                        kind: if has_alpha {
+                            CursorKind::ColourAlpha
+                        } else {
+                            CursorKind::ColourMask
+                        },
+                        bits: bm.bmBitsPixel,
+                        width: w,
+                        height: h,
+                        inverted: invert.iter().filter(|&&b| b).count(),
+                        visible: visible_pixels(&rgba),
+                    };
+                    let shape = CapturedCursorShape {
                         hot_x: (ii.xHotspot as u16).min((w as u16).saturating_sub(1)),
                         hot_y: (ii.yHotspot as u16).min((h as u16).saturating_sub(1)),
                         width: w as u16,
                         height: h as u16,
                         rgba,
-                    })
+                    };
+                    Some((shape, format))
                 }
             }
         } else if !ii.hbmMask.is_invalid() {
@@ -2247,13 +2315,22 @@ fn extract_win32_cursor_shape(hcursor: HCURSOR) -> Option<CapturedCursorShape> {
                     let xor: Vec<bool> =
                         (0..half_px).map(|i| all_px[i + half_px][0] != 0).collect();
                     let rgba = monochrome_cursor_rgba(&and, &xor, w as usize, h as usize);
-                    Some(CapturedCursorShape {
+                    let format = CursorFormat {
+                        kind: CursorKind::Monochrome,
+                        bits: 1,
+                        width: w,
+                        height: h,
+                        inverted: and.iter().zip(&xor).filter(|&(&a, &x)| a && x).count(),
+                        visible: visible_pixels(&rgba),
+                    };
+                    let shape = CapturedCursorShape {
                         hot_x: (ii.xHotspot as u16).min((w as u16).saturating_sub(1)),
                         hot_y: (ii.yHotspot as u16).min((h as u16).saturating_sub(1)),
                         width: w as u16,
                         height: h as u16,
                         rgba,
-                    })
+                    };
+                    Some((shape, format))
                 }
             }
         } else {
@@ -2322,8 +2399,9 @@ mod tests {
     }
 
     /// A colour cursor without alpha whose stem inverts the screen (mask 1, colour white): the
-    /// text cursor Windows renders at scales it has no bitmap for, such as 175 %. Read as the
-    /// mask alone, it came out fully transparent.
+    /// text cursor as `GetCursorInfo` returns it with display scaling (32 bits, 64 x 64 at
+    /// 200 %), not the monochrome one `LoadCursorW` gives. Read as the mask alone, it came out
+    /// fully transparent.
     #[test]
     fn colour_cursor_that_inverts_the_screen_shows() {
         use windows::Win32::Graphics::Gdi::CreateBitmap;
@@ -2334,7 +2412,7 @@ mod tests {
             color[y * W + 7] = 0x00FF_FFFF;
         }
         let mask = [0xFFu8; W * W / 8];
-        let shape = unsafe {
+        let (shape, format) = unsafe {
             let hbm_color = CreateBitmap(W as i32, W as i32, 1, 32, Some(color.as_ptr().cast()));
             let hbm_mask = CreateBitmap(W as i32, W as i32, 1, 1, Some(mask.as_ptr().cast()));
             let icon = CreateIconIndirect(&ICONINFO {
@@ -2347,21 +2425,28 @@ mod tests {
             .expect("create cursor");
             let _ = DeleteObject(hbm_color.into());
             let _ = DeleteObject(hbm_mask.into());
-            let shape = extract_win32_cursor_shape(HCURSOR(icon.0));
+            let extracted = extract_win32_cursor(HCURSOR(icon.0));
             let _ = DestroyIcon(icon);
-            shape.expect("cursor shape")
+            extracted.expect("cursor shape")
         };
         let px = shape.rgba.as_chunks::<4>().0;
         assert_eq!(px[5 * W + 7], [0, 0, 0, 255], "stem");
         assert_eq!(px[5 * W + 6], [255, 255, 255, 255], "outline");
         assert_eq!(px[5 * W + 2], [0, 0, 0, 0], "screen");
+        // What the log reports: 12 stem pixels, each with an outline pixel on both sides.
+        assert_eq!(format.kind, CursorKind::ColourMask);
+        assert_eq!((format.bits, format.width, format.height), (32, 16, 16));
+        assert_eq!(format.inverted, 12);
+        assert!(format.visible > 12);
     }
 
     #[test]
     fn system_ibeam_shows_on_light_and_dark_backgrounds() {
         use windows::Win32::UI::WindowsAndMessaging::{IDC_IBEAM, LoadCursorW};
         let h = unsafe { LoadCursorW(None, IDC_IBEAM) }.expect("load I-beam");
-        let shape = extract_win32_cursor_shape(h).expect("I-beam shape");
+        let (shape, format) = extract_win32_cursor(h).expect("I-beam shape");
+        assert_eq!(format.kind, CursorKind::Monochrome);
+        assert!(format.inverted > 0, "the I-beam inverts the screen");
         let px = shape.rgba.as_chunks::<4>().0;
         let dark = px
             .iter()
