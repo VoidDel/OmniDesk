@@ -606,7 +606,7 @@ body.xfer-dragging, body.xfer-dragging * { cursor: copy !important; }
   display: grid;
   place-items: center;
 }
-.connecting-mark .logo {
+.connecting-logo {
   position: relative;
   border-radius: 15px;
   animation: connecting-breathe 1.8s ease-in-out infinite;
@@ -619,7 +619,7 @@ body.xfer-dragging, body.xfer-dragging * { cursor: copy !important; }
   animation: connecting-ring 1.8s ease-out infinite;
 }
 .connecting-ring.delay { animation-delay: 0.9s; }
-.connecting-screen.failed .connecting-mark .logo {
+.connecting-screen.failed .connecting-logo {
   animation: none;
   filter: grayscale(1);
   opacity: 0.6;
@@ -651,7 +651,7 @@ body.xfer-dragging, body.xfer-dragging * { cursor: copy !important; }
 }
 @media (prefers-reduced-motion: reduce) {
   .connecting-ring { display: none; }
-  .connecting-mark .logo { animation: none; }
+  .connecting-logo { animation: none; }
 }
 
 /* Edge to edge: the window is sized to the remote screen plus the toolbar, so no padding here. */

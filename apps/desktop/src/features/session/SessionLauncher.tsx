@@ -1,9 +1,9 @@
+import appIcon from '@icons/app-icon.svg';
 import { formatDeviceId } from '@omnidesk/ui-shared';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { Logo } from '../../components/Icon';
 import { api, type ConnectingState } from '../../lib/api';
 import { SessionView } from './SessionView';
 
@@ -42,15 +42,23 @@ export function SessionLauncher({
         if (disposed) off();
         else unlisten = off;
       });
-    // The connection may have finished before this page listened.
-    void api
-      .connectingWindowState(connectingId)
-      .then((s) => {
-        if (!disposed && s && s.kind !== 'connecting') setState(s);
-      })
-      .catch(() => {});
+    // The connection may have finished before this page listened; checked again every second
+    // after that, so a missed event cannot leave the window connecting forever.
+    let poll = 0;
+    const check = () =>
+      void api
+        .connectingWindowState(connectingId)
+        .then((s) => {
+          if (disposed || !s || s.kind === 'connecting') return;
+          window.clearInterval(poll);
+          setState(s);
+        })
+        .catch(() => {});
+    check();
+    poll = window.setInterval(check, 1000);
     return () => {
       disposed = true;
+      window.clearInterval(poll);
       unlisten?.();
     };
   }, [connectingId]);
@@ -89,7 +97,8 @@ export function SessionLauncher({
       <div className="connecting-mark" aria-hidden="true">
         {!failed && <span className="connecting-ring" />}
         {!failed && <span className="connecting-ring delay" />}
-        <Logo size={64} />
+        {/* Not <Logo>: its `.logo` styles size it for the title bar. */}
+        <img className="connecting-logo" src={appIcon} width={64} height={64} alt="" draggable={false} />
       </div>
       <h1 className="connecting-title">
         {failed

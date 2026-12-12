@@ -935,7 +935,9 @@ async fn open_connecting_window(
     target_id: String,
 ) -> Result<String, String> {
     let id = Uuid::new_v4().simple().to_string();
-    let label = format!("connect-{id}");
+    // Under `session-*`, so it has the session windows' capability (capabilities/session.json):
+    // without it, it could neither hear that it is connected nor close itself.
+    let label = format!("session-connect-{id}");
     let url = format!(
         "index.html?connectingId={id}&targetId={}",
         encode_query_component(&target_id)
