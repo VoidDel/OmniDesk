@@ -34,6 +34,7 @@ import {
   MenuToggle,
   SignalBars,
 } from './SessionToolbar';
+import { remoteCursorBox } from './remoteCursor';
 import { WebGlTileRenderer } from './WebGlCanvasRenderer';
 import { WheelAxis } from './wheel';
 
@@ -128,19 +129,29 @@ function placeLocalCursor(
   clientX: number,
   clientY: number,
   rect: DOMRect,
+  frameWidth: number,
 ) {
   if (!img) return;
-  if (!cur?.visible || !cur.pngDataUrl || cur.width <= 0 || cur.height <= 0) {
+  const box =
+    cur?.visible && cur.pngDataUrl
+      ? remoteCursorBox(
+          cur,
+          clientX - rect.left,
+          clientY - rect.top,
+          rect.width,
+          frameWidth,
+          window.devicePixelRatio || 1,
+        )
+      : null;
+  if (!box) {
     img.style.display = 'none';
     return;
   }
-  const dpr = window.devicePixelRatio || 1;
-  const x = clientX - rect.left - cur.hotX / dpr;
-  const y = clientY - rect.top - cur.hotY / dpr;
   img.style.display = 'block';
-  img.style.width = `${cur.width / dpr}px`;
-  img.style.height = `${cur.height / dpr}px`;
-  img.style.transform = `translate(${x}px, ${y}px)`;
+  img.style.width = `${box.width}px`;
+  img.style.height = `${box.height}px`;
+  img.style.imageRendering = box.smooth ? 'auto' : 'pixelated';
+  img.style.transform = `translate(${box.x}px, ${box.y}px)`;
 }
 
 function sameRemoteCursor(prev: RemoteCursorSnapshot | null, next: RemoteCursorSnapshot | null): boolean {
@@ -1180,6 +1191,24 @@ export function SessionView({
   const cursorImgRef = useRef<HTMLImageElement>(null);
   const remoteCursorRef = useRef(remoteCursor);
   remoteCursorRef.current = remoteCursor;
+  const frameWidthRef = useRef(0);
+  frameWidthRef.current = telemetry?.width ?? 0;
+  /** Last pointer position over the viewport, or null once it has left. */
+  const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
+  // A new cursor picture has its own size and hotspot: place it now, not at the next move.
+  useEffect(() => {
+    const p = lastPointerRef.current;
+    const vp = viewportRef.current;
+    if (!p || !vp) return;
+    placeLocalCursor(
+      cursorImgRef.current,
+      remoteCursor,
+      p.x,
+      p.y,
+      vp.getBoundingClientRect(),
+      frameWidthRef.current,
+    );
+  }, [remoteCursor, telemetry?.width]);
   const localCursor =
     remoteCursor?.visible === false || (remoteCursor?.visible && remoteCursor.pngDataUrl)
       ? 'none'
@@ -1709,12 +1738,14 @@ export function SessionView({
             aria-label={t('session.screen', { id: formatDeviceId(targetId) })}
             onContextMenu={(e) => e.preventDefault()}
             onPointerMove={(e) => {
+              lastPointerRef.current = { x: e.clientX, y: e.clientY };
               placeLocalCursor(
                 cursorImgRef.current,
                 remoteCursorRef.current,
                 e.clientX,
                 e.clientY,
                 e.currentTarget.getBoundingClientRect(),
+                frameWidthRef.current,
               );
               if (whiteboardOn) {
                 if (!wbDrawingRef.current) return;
@@ -1767,6 +1798,7 @@ export function SessionView({
               }
             }}
             onPointerLeave={() => {
+              lastPointerRef.current = null;
               if (cursorImgRef.current) cursorImgRef.current.style.display = 'none';
             }}
             onPointerDown={(e) => {
