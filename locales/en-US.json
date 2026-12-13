@@ -457,6 +457,7 @@
       "lan_target": "This address or port isn't on the other device's list. Add it there in Settings › Security & Privacy › Allowed addresses."
     },
     "connecting": {
+      "reconnecting": "Connection lost. Reconnecting to {{id}}",
       "title": "Connecting to {{id}}",
       "hint": "Setting up an end-to-end encrypted connection…",
       "slow": "Still connecting: the other side may need to accept, or the connection is going through a relay.",

@@ -576,6 +576,10 @@ export const api = {
     return invoke<string>('open_connecting_window', { targetId });
   },
 
+  async beginReconnect(connectingId: string, sessionId: string): Promise<boolean> {
+    return invoke<boolean>('begin_reconnect', { connectingId, sessionId });
+  },
+
   /** Hands a connecting window its session; rejects with `WINDOW_CLOSED` if it was closed. */
   async attachSessionWindow(connectingId: string, sessionId: string): Promise<void> {
     if (!isTauri()) return;
@@ -1196,11 +1200,11 @@ export const api = {
 
   /** Fires when a session's peer is gone (closed, or 10 s without a heartbeat). */
   async onSessionClosed(
-    handler: (ev: { sessionId: string; reason: string }) => void,
+    handler: (ev: { sessionId: string; reason: string; retryable: boolean }) => void,
   ): Promise<() => void> {
     if (!isTauri()) return () => {};
     const { listen } = await import('@tauri-apps/api/event');
-    return listen<{ sessionId: string; reason: string }>('session-closed', (ev) =>
+    return listen<{ sessionId: string; reason: string; retryable: boolean }>('session-closed', (ev) =>
       handler(ev.payload),
     );
   },

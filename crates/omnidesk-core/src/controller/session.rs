@@ -100,6 +100,8 @@ pub struct LiveP2pGuiSession {
     )>,
 }
 
+pub(super) const MESSAGE_TIMEOUT: &str = "timed out waiting for expected P2P session message";
+
 impl LiveP2pGuiSession {
     /// Records why the session ended and returns the `SESSION_CLOSED:` error for the UI.
     pub fn mark_closed(&mut self, reason: String) -> String {
@@ -247,7 +249,7 @@ impl LiveP2pGuiSession {
             self.flush_cmd_queue(None).await;
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
-                return Err("timed out waiting for expected P2P session message".to_owned());
+                return Err(MESSAGE_TIMEOUT.to_owned());
             }
             // Instantaneous zero-latency wakeup for outbound mouse/keyboard/PTY commands while
             // keeping `recv_message` uninterrupted so 20ms tail-stall NACK sweeps fire reliably!
@@ -545,16 +547,23 @@ const NETWORK_LOST_HEARTBEAT: &str = "网络已断开（10 秒没有收到被控
 /// Shown when the host process is being replaced; it is back within seconds.
 const HOST_RESTARTING: &str = "被控端正在切换登录用户或重启服务，请稍后重新连接";
 
+/// Only transport loss and an announced service restart allow a fresh connection.
+pub fn reconnectable_session_end(reason: &str) -> bool {
+    reason == NETWORK_LOST_HEARTBEAT
+        || reason == HOST_RESTARTING
+        || reason.starts_with("网络已断开：")
+}
+
 /// Turns a closed connection's reason into the message the user sees.
 fn describe_peer_close(reason: &str) -> String {
     if reason.contains(omnidesk_net::CLOSE_REASON_HOST_DISCONNECTED) {
         HOST_ENDED_SESSION.to_owned()
     } else if reason.contains(omnidesk_net::CLOSE_REASON_HOST_RESTARTING) {
         HOST_RESTARTING.to_owned()
-    } else if reason.contains("timed out") {
-        NETWORK_LOST_HEARTBEAT.to_owned()
     } else if reason.starts_with("application_closed") {
         PEER_ENDED_SESSION.to_owned()
+    } else if reason.contains("timed out") {
+        NETWORK_LOST_HEARTBEAT.to_owned()
     } else {
         format!("网络已断开：{reason}")
     }
@@ -626,6 +635,19 @@ mod tests {
             "application_closed:{}",
             omnidesk_net::CLOSE_REASON_HOST_DISCONNECTED
         );
+        assert!(!reconnectable_session_end(&describe_peer_close(&host)));
+        assert!(!reconnectable_session_end(PEER_ENDED_SESSION));
+        assert!(!reconnectable_session_end(&describe_peer_close(
+            "application_closed:timed out"
+        )));
+        assert!(!reconnectable_session_end("session not found"));
+        for reason in [
+            "timed out",
+            "connection reset",
+            omnidesk_net::CLOSE_REASON_HOST_RESTARTING,
+        ] {
+            assert!(reconnectable_session_end(&describe_peer_close(reason)));
+        }
         assert_eq!(describe_peer_close(&host), HOST_ENDED_SESSION);
         assert_eq!(
             describe_peer_close(omnidesk_net::CLOSE_REASON_HOST_RESTARTING),

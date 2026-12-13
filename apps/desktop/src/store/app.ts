@@ -22,6 +22,7 @@ import {
   type PrivateRelayServer,
   type UpdateDevicePatch,
 } from '../lib/consoleClient';
+import { watchReconnect } from '../lib/reconnect';
 import { hostErrorText } from '../lib/hostError';
 import { applyTheme } from '../lib/theme';
 
@@ -1001,9 +1002,35 @@ export const useApp = create<AppStore>((set, get) => ({
     });
     if (accessCode?.trim()) void rememberDeskPassword(cleanId, accessCode);
     if (connectingId) {
+      const accountId = accountUser?.id;
+      const usePassword = Boolean(accessCode?.trim());
+      const sameAccount = () =>
+        get().accountUser?.id === accountId && get().consoleUrl === consoleUrl;
+      const unwatch = await watchReconnect(connectingId, sessionId, async () => {
+        const code = usePassword ? await findSavedDeskPassword(cleanId) : undefined;
+        const current = get();
+        if (!sameAccount() || (usePassword && !code)) {
+          throw new Error(i18n.t('session.ended'));
+        }
+        const next = await api.openRemoteSession(cleanId, code, {
+          consoleUrl,
+          accessToken: current.accountToken ?? undefined,
+          groupHashHex: current.accountUser?.groupHashHex ?? undefined,
+          connectionMode,
+          preferredNodeId: current.accountDevices.find(
+            (d) => deskKey(d.deviceId) === cleanId && !d.revoked,
+          )?.connectedNodeId ?? undefined,
+        });
+        if (!sameAccount()) {
+          await api.closeRemoteSession(next).catch(() => {});
+          throw new Error(i18n.t('session.ended'));
+        }
+        return next;
+      }).catch(() => undefined);
       try {
         await api.attachSessionWindow(connectingId, sessionId);
       } catch {
+        unwatch?.();
         // Closed while connecting: nobody wants this session any more.
         await api.closeRemoteSession(sessionId).catch(() => {});
         return;

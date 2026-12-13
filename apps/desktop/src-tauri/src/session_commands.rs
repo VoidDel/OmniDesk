@@ -154,8 +154,13 @@ pub(crate) async fn poll_session_frame_binary(
     state: State<'_, Arc<AppState>>,
     session_id: String,
 ) -> Result<tauri::ipc::Response, String> {
-    controller::poll_session_frame_binary(&state.controller, session_id)
+    controller::poll_session_frame_binary(&state.controller, session_id.clone())
         .await
+        .inspect_err(|err| {
+            if let Some(reason) = err.strip_prefix("SESSION_CLOSED:") {
+                state.frontend().session_closed(&session_id, reason);
+            }
+        })
         .map(tauri::ipc::Response::new)
 }
 

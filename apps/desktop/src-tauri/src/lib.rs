@@ -122,6 +122,7 @@ impl Frontend for DesktopFrontend {
                 SessionClosedEvent {
                     session_id: session_id.to_owned(),
                     reason: reason.to_owned(),
+                    retryable: omnidesk_core::controller::reconnectable_session_end(reason),
                 },
             );
         }
@@ -768,6 +769,7 @@ static APP_HANDLE: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SessionClosedEvent {
+    retryable: bool,
     session_id: String,
     reason: String,
 }
@@ -961,9 +963,60 @@ async fn open_connecting_window(
             && let ConnectingState::Connected { session_id } = closed.state
         {
             cleanup_session_resources(&controller, &session_id);
+            controller
+                .frontend()
+                .session_closed(&session_id, "WINDOW_CLOSED");
         }
     });
     Ok(id)
+}
+
+/// Claim a disconnected session once. A stale event must not replace a newer session.
+#[tauri::command]
+async fn begin_reconnect(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    connecting_id: String,
+    session_id: String,
+) -> Result<bool, String> {
+    let Some(handle) = state.sessions.lock().get(&session_id).cloned() else {
+        return Ok(false);
+    };
+    {
+        let guard = handle.lock().await;
+        let ActiveRemoteSession::P2p(live) = &*guard else {
+            return Ok(false);
+        };
+        if !live.remote_closed
+            || !live
+                .end_reason
+                .as_deref()
+                .is_some_and(omnidesk_core::controller::reconnectable_session_end)
+        {
+            return Ok(false);
+        }
+    }
+    let label = {
+        let mut windows = state.connecting_windows.lock();
+        let Some(w) = windows.get_mut(&connecting_id) else {
+            return Ok(false);
+        };
+        if !matches!(&w.state, ConnectingState::Connected { session_id: id } if id == &session_id) {
+            return Ok(false);
+        }
+        w.state = ConnectingState::Connecting;
+        w.label.clone()
+    };
+    cleanup_session_resources(&state.controller, &session_id);
+    let _ = app.emit_to(
+        &label,
+        "connecting-window",
+        ConnectingWindowEvent {
+            connecting_id,
+            state: ConnectingState::Connecting,
+        },
+    );
+    Ok(true)
 }
 
 /// Hands a connecting window its session: it shows the session and fits the remote screen.
@@ -2590,6 +2643,7 @@ pub fn run() {
             session_commands::open_remote_session,
             open_session_window,
             open_connecting_window,
+            begin_reconnect,
             attach_session_window,
             fail_session_window,
             connecting_window_state,

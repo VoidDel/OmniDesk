@@ -29,6 +29,7 @@ export function SessionLauncher({
 }) {
   const { t } = useTranslation();
   const [state, setState] = useState<ConnectingState>({ kind: 'connecting' });
+  const [reconnecting, setReconnecting] = useState(false);
   const [elapsed, setElapsed] = useState(0);
 
   useEffect(() => {
@@ -36,14 +37,28 @@ export function SessionLauncher({
     let unlisten: (() => void) | undefined;
     void api
       .onConnectingWindow((ev) => {
-        if (ev.connectingId === connectingId) setState(ev.state);
+        if (disposed || ev.connectingId !== connectingId) return;
+        if (ev.state.kind === 'connecting') {
+          setReconnecting(true);
+          setElapsed(0);
+        }
+        setState(ev.state);
       })
       .then((off) => {
         if (disposed) off();
         else unlisten = off;
       });
-    // The connection may have finished before this page listened; checked again every second
-    // after that, so a missed event cannot leave the window connecting forever.
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [connectingId]);
+
+  const connecting = state.kind === 'connecting';
+  useEffect(() => {
+    if (!connecting) return;
+    let disposed = false;
+    // Poll again on every reconnect, including when the attach event is missed.
     let poll = 0;
     const check = () =>
       void api
@@ -59,11 +74,9 @@ export function SessionLauncher({
     return () => {
       disposed = true;
       window.clearInterval(poll);
-      unlisten?.();
     };
-  }, [connectingId]);
+  }, [connectingId, connecting]);
 
-  const connecting = state.kind === 'connecting';
   useEffect(() => {
     if (!connecting) return;
     const started = Date.now();
@@ -78,6 +91,7 @@ export function SessionLauncher({
     const sessionId = state.sessionId;
     return (
       <SessionView
+        key={sessionId}
         sessionId={sessionId}
         targetId={targetId}
         standalone
@@ -103,7 +117,7 @@ export function SessionLauncher({
       <h1 className="connecting-title">
         {failed
           ? t('session.connecting.failed')
-          : t('session.connecting.title', { id: formatDeviceId(targetId) })}
+          : t(reconnecting ? 'session.connecting.reconnecting' : 'session.connecting.title', { id: formatDeviceId(targetId) })}
       </h1>
       <p className="connecting-detail">
         {failed

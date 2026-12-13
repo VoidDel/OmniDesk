@@ -183,6 +183,11 @@ pub async fn poll_session_frame_native(
     }
 }
 
+fn frame_retry_delay(rtt_ms: f64, keyframe: bool) -> Duration {
+    let floor = if keyframe { 350.0 } else { 700.0 };
+    Duration::from_millis((rtt_ms * 3.0).clamp(floor, 1200.0) as u64)
+}
+
 async fn poll_session_frame_native_inner(
     state: &Arc<Controller>,
     session_id: &str,
@@ -402,8 +407,7 @@ async fn poll_session_frame_native_inner(
             if is_kf {
                 // RTT-adaptive keyframe retry throttle: heals lost recovery keyframes quickly on
                 // LAN/WAN (350 ms floor) without flooding high-latency relays with back-to-back IDRs.
-                let kf_retry_interval =
-                    Duration::from_millis((live.net_rtt_ms * 3.0).clamp(350.0, 1200.0) as u64);
+                let kf_retry_interval = frame_retry_delay(live.net_rtt_ms, true);
                 if live
                     .keyframe_requested_at
                     .is_none_or(|t| t.elapsed() >= kf_retry_interval)
@@ -429,12 +433,40 @@ async fn poll_session_frame_native_inner(
             } else {
                 Duration::from_secs(3)
             };
-            let next_video = live
-                .recv_matching(session_id, &state.session_chats, frame_timeout, |m| {
-                    matches!(m, SessionMessage::VideoFrame { .. })
-                })
-                .await
-                .ok();
+            // A lost request should not stall the entire 3–5 s receive budget. Retry
+            // once inside that budget, keeping the original credit and latency sample.
+            let deadline = Instant::now() + frame_timeout;
+            let retry_after = frame_retry_delay(live.net_rtt_ms, is_kf);
+            let video = |m: &SessionMessage| matches!(m, SessionMessage::VideoFrame { .. });
+            let first = live
+                .recv_matching(session_id, &state.session_chats, retry_after, video)
+                .await;
+            let next_video = match first {
+                Err(err)
+                    if err == super::session::MESSAGE_TIMEOUT
+                        && !live.remote_closed
+                        && Instant::now() < deadline =>
+                {
+                    if let Some(closed) = live.peer_gone() {
+                        return Err(closed);
+                    }
+                    live.session
+                        .send_message(&SessionMessage::RequestFrame { keyframe: is_kf })
+                        .await?;
+                    if is_kf {
+                        live.keyframe_requested_at = Some(Instant::now());
+                    }
+                    live.recv_matching(
+                        session_id,
+                        &state.session_chats,
+                        deadline.saturating_duration_since(Instant::now()),
+                        video,
+                    )
+                    .await
+                    .ok()
+                }
+                other => other.ok(),
+            };
             match next_video {
                 Some(SessionMessage::VideoFrame {
                     seq: wire_seq,
@@ -884,8 +916,8 @@ async fn poll_session_frame_native_inner(
                     let partial = live.session.take_partial_reassembly_diagnostic();
                     let next_bitrate = match live.consecutive_frame_timeouts {
                         1 => live.last_target_bitrate_kbps.min(1_200),
-                        2 => 600,
-                        _ => 350,
+                        2 => live.last_target_bitrate_kbps.min(600),
+                        _ => live.last_target_bitrate_kbps.min(350),
                     };
                     live.last_target_bitrate_kbps = next_bitrate;
                     live.keyframe_requested_at = None;
@@ -1169,6 +1201,17 @@ pub async fn poll_session_frame_binary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_retry_adapts_to_rtt_and_leaves_time_for_a_reply() {
+        assert_eq!(frame_retry_delay(10.0, true), Duration::from_millis(350));
+        assert_eq!(frame_retry_delay(10.0, false), Duration::from_millis(700));
+        assert_eq!(frame_retry_delay(300.0, true), Duration::from_millis(900));
+        assert_eq!(
+            frame_retry_delay(1500.0, false),
+            Duration::from_millis(1200)
+        );
+    }
 
     #[test]
     fn pack_strided_plane_strips_row_padding_for_webgl_upload() {
