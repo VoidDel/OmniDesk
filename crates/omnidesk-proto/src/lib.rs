@@ -721,6 +721,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clipboard_wire_matches_browser_fixture() {
+        let msg = SessionMessage::ClipboardText { text: "A".into() };
+        let frame = encode_frame(&msg).unwrap();
+        assert_eq!(&frame[..], b"OD\x01\0\0\0\x0d\x12\0\0\0\x01\0\0\0\0\0\0\0A");
+    }
+
+    #[test]
     fn frame_roundtrip_and_corruption_detection() {
         let msg = DiscoPacket::Ping {
             tx_id: [7u8; 12],

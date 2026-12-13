@@ -312,6 +312,65 @@ mod tests {
         samples[samples.len() / 2]
     }
 
+    #[tokio::test]
+    async fn repeated_udp_sessions_deliver_clipboard_both_ways() {
+        use omnidesk_net::EncryptedUdpPeerSession;
+        use std::time::Duration;
+
+        for round in 0..100 {
+            let (mut host, mut client) = EncryptedUdpPeerSession::establish_loopback_pair()
+                .await
+                .expect("udp handshake");
+            for direction in ["host", "client"] {
+                let (sender, receiver) = if direction == "host" {
+                    (&mut host, &mut client)
+                } else {
+                    (&mut client, &mut host)
+                };
+                let message = SessionMessage::ClipboardText {
+                    text: format!("{direction} 复制 ✓ {round}"),
+                };
+                sender.send_message(&message).await.expect("send clipboard");
+                let received = receiver.recv_message(Duration::from_secs(3)).await;
+                assert_eq!(received.unwrap(), message, "round {round} from {direction}");
+            }
+        }
+    }
+
+    // Keep one session open across many frames. Override the duration for soak runs.
+    #[tokio::test]
+    async fn sustained_udp_session() {
+        use omnidesk_net::EncryptedUdpPeerSession;
+        use std::time::{Duration, Instant};
+
+        let seconds = std::env::var("OMNIDESK_SOAK_SECONDS")
+            .map(|value| value.parse::<u64>().expect("invalid soak duration"))
+            .unwrap_or(2);
+        assert!(seconds > 0);
+        let (mut host, mut client) = EncryptedUdpPeerSession::establish_loopback_pair()
+            .await
+            .expect("udp handshake");
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let start = Instant::now();
+        let mut count = 0_u64;
+        while start.elapsed() < Duration::from_secs(seconds) {
+            tick.tick().await;
+            let msg = SessionMessage::ClipboardText {
+                text: format!("{count}:{}", "a".repeat(4096)),
+            };
+            let (sent, received) = tokio::join!(
+                host.send_message(&msg),
+                client.recv_message(Duration::from_secs(3)),
+            );
+            sent.expect("send multi-packet text");
+            assert_eq!(received.unwrap(), msg, "message {count}");
+            count += 1;
+        }
+        eprintln!("Delivered {count} messages in {:?}", start.elapsed());
+        assert!(count >= seconds * 5, "session stalled: {count} messages");
+    }
+
     /// M1 gate: 1080p H.264 over the real UDP E2EE session, then key / pointer / clipboard back.
     /// Steady P-frames are encode + encrypted UDP + `decode_native` (the I420 path the renderer
     /// uploads). CPU YUV→RGBA is not in the budget; wgpu present was measured separately in M0.

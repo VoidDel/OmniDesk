@@ -26,6 +26,12 @@ cargo test -p omnidesk-desktop --lib m0_4k_present_under_2ms_on_real_gpu
 cargo test --release -p omnidesk-core --lib m1_1080p60_udp_session_roundtrip -- --nocapture
 ```
 
+The core tests also open 100 fresh loopback sessions and check bidirectional clipboard delivery. A separate test keeps one UDP session open for two seconds by default. It sends synthetic 4 KiB text messages at a target of 20 per second and checks ordering, content, and a minimum average of five deliveries per second. For a 24-hour transport run use the following command. It does not exercise capture, the OS clipboard, NAT, or rendering.
+
+```bash
+OMNIDESK_SOAK_SECONDS=86400 cargo test --release -p omnidesk-core --lib sustained_udp_session -- --nocapture
+```
+
 ## Features
 
 - **Desktop and browser clients.** Windows, macOS, and Linux (X11 and Wayland) via Tauri. `apps/web` reaches a host through the server's WebSocket blind relay and decodes with WebCodecs. Direct browser connections (WebRTC) are not implemented.

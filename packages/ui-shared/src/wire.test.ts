@@ -25,6 +25,11 @@ describe('OmniDesk Bincode Wire Codec, Argon2id Proof & LZ4/ODHV Helpers', () =>
       sentAtMs: 1_750_000_123,
     });
 
+    // Same fixed frame as omnidesk-proto::clipboard_wire_matches_browser_fixture.
+    const frame = Uint8Array.of(79, 68, 1, 0, 0, 0, 13, 18, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 65);
+    expect(encodeSessionMessageFrame({ type: 'ClipboardText', text: 'A' })).toEqual(frame);
+    expect(decodeSessionMessageFrame(frame)).toEqual({ type: 'ClipboardText', text: 'A' });
+
     // ClipboardText (variant 18) goes both ways.
     const clip = encodeSessionMessageFrame({ type: 'ClipboardText', text: '复制 ✓' });
     expect(decodeSessionMessageFrame(clip)).toEqual({ type: 'ClipboardText', text: '复制 ✓' });

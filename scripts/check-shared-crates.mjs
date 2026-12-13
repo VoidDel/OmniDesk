@@ -29,6 +29,11 @@ function verifySync(relFiles, targetRepos) {
     const hashes = new Map();
     for (const repo of targetRepos) {
       const abs = resolve(root, repo, rel);
+      if (!existsSync(abs) && existsSync(resolve(root, repo, 'packages/ui-shared'))) {
+        failed = true;
+        console.error(`[MISSING] ${repo}/${rel}`);
+        continue;
+      }
       if (!existsSync(abs)) {
         console.log(`[skip] ${repo}/${rel} (sibling repo or file not present)`);
         continue;
