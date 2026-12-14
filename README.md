@@ -128,6 +128,7 @@ pnpm build:desktop
 | [07](doc/07-missing-features-and-security.md) | Gaps and security model |
 | [08](doc/08-development-plan.md) | M0–M6 plan and acceptance bars |
 | [09](doc/09-web-console-plan.md) | Web console |
+| [10](doc/10-gap-assessment.md) | Current status and gaps (checked against the code) |
 
 Those documents describe the target. Where they disagree with this file or with a test, the test is what the tree actually checks.
 
