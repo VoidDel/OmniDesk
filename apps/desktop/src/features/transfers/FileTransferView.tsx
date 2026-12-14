@@ -143,16 +143,27 @@ export function FileTransferView({
   const [sftpConnecting, setSftpConnecting] = useState(false);
   const [sftpHostKey, setSftpHostKey] = useState<SshHostKeyPrompt | null>(null);
 
+  // Follow only a replacement of this window's exact session, never another open device.
+  const [boundSession, setBoundSession] = useState(propSessionId);
+  useEffect(() => {
+    setBoundSession(propSessionId);
+    if (!propSessionId || !propTargetId) return;
+    const listener = api.onTransferSessionReplaced((previous, next, target) => {
+      if (target === propTargetId) setBoundSession((id) => id === previous ? next : id);
+    });
+    return () => { void listener.then((off) => off()); };
+  }, [propSessionId, propTargetId]);
+
   // Memoized on the ids: a fresh object every render made `loadRemote` change every render, so
   // the initial-listing effect re-listed the default folder after each render. That overrode
   // every click (drive, folder, up) and flooded the host and the session lock with listings.
   const activeSession = useMemo(
     () =>
       sftpSession ??
-      (propSessionId && propTargetId
-        ? { sessionId: propSessionId, targetId: propTargetId }
+      (boundSession && propTargetId
+        ? { sessionId: boundSession, targetId: propTargetId }
         : storeSession ?? discoveredSession),
-    [sftpSession, propSessionId, propTargetId, storeSession, discoveredSession],
+    [sftpSession, boundSession, propTargetId, storeSession, discoveredSession],
   );
   const activeSessionId = activeSession?.sessionId;
   const isSftpMode = Boolean(activeSession?.sessionId.startsWith('ssh-'));
@@ -191,6 +202,13 @@ export function FileTransferView({
   const [remoteEntries, setRemoteEntries] = useState<DirectoryEntryInfo[]>([]);
   /** Transfers started from this view, newest first, updated from `transfer-progress` events. */
   const [transfers, setTransfers] = useState<TransferMonitorEntry[]>([]);
+  const retryJobs = useRef(new Map<string, {
+    peer: string;
+    direction: 'upload' | 'download';
+    item: DirectoryEntryInfo;
+    dir?: string;
+    relDir?: string;
+  }>());
   const ownIdsRef = useRef(new Set<string>());
   // Listings can resolve out of order (fast clicks, a slow drive); only the latest one may land.
   const localSeqRef = useRef(0);
@@ -362,8 +380,8 @@ export function FileTransferView({
   const runTransfer = async (
     direction: 'upload' | 'download',
     item: DirectoryEntryInfo,
-    start: (transferId: string) => Promise<string>,
-    after: () => Promise<void>,
+    dir?: string,
+    relDir?: string,
     quiet = false,
   ): Promise<boolean> => {
     if (!activeSession) return false;
@@ -380,7 +398,11 @@ export function FileTransferView({
       ...list,
     ]);
     try {
-      await start(transferId);
+      if (direction === 'upload') {
+        await api.sendFileToRemote(activeSession.sessionId, item.path, dir, transferId, relDir);
+      } else {
+        await api.pullFileFromRemote(activeSession.sessionId, item.path, dir, transferId);
+      }
       patchTransfer(transferId, { status: 'completed', rateBps: 0 });
       if (!quiet) {
         notify(
@@ -390,10 +412,13 @@ export function FileTransferView({
           'success',
         );
       }
-      await after();
+
       return true;
     } catch (err) {
       const reason = String(err);
+      if (!isSftpMode && ownIdsRef.current.has(transferId)) {
+        retryJobs.current.set(transferId, { peer: activeSession.targetId, direction, item, dir, relDir });
+      }
       if (reason.includes(TRANSFER_CANCELLED)) {
         patchTransfer(transferId, { status: 'cancelled', rateBps: 0 });
         if (!quiet) notify(t('transfers.toast.cancelled', { name: item.name }), 'info');
@@ -447,7 +472,6 @@ export function FileTransferView({
 
   const uploadItems = async (items: DirectoryEntryInfo[], dir = destDir(remotePath)) => {
     if (!activeSession || items.length === 0) return;
-    const sessionId = activeSession.sessionId;
     const jobs: { file: DirectoryEntryInfo; relDir?: string }[] = [];
     for (const item of items) {
       if (!item.isDir) {
@@ -470,8 +494,8 @@ export function FileTransferView({
       const done = await runTransfer(
         'upload',
         file,
-        (id) => api.sendFileToRemote(sessionId, file.path, dir, id, relDir),
-        async () => {},
+        dir,
+        relDir,
         quiet,
       );
       if (done) ok += 1;
@@ -504,8 +528,8 @@ export function FileTransferView({
       const done = await runTransfer(
         'download',
         file,
-        (id) => api.pullFileFromRemote(sessionId, file.path, dest, id),
-        async () => {},
+        dest,
+        undefined,
         quiet,
       );
       if (done) ok += 1;
@@ -690,11 +714,23 @@ export function FileTransferView({
   };
 
   const dismissTransfer = (transferId: string) => {
+    retryJobs.current.delete(transferId);
     ownIdsRef.current.delete(transferId);
     setTransfers((list) => list.filter((x) => x.transferId !== transferId));
   };
 
+  const retryTransfer = async (id: string) => {
+    const job = retryJobs.current.get(id);
+    if (!job || isSftpMode || job.peer !== activeSession?.targetId) return;
+    dismissTransfer(id);
+    if (await runTransfer(job.direction, job.item, job.dir, job.relDir)) {
+      if (job.direction === 'upload') await loadRemote(remotePath || undefined);
+      else await loadLocal(localPath || undefined);
+    }
+  };
+
   const clearFinished = () => {
+    retryJobs.current.clear();
     setTransfers((list) => {
       const keep = list.filter((x) => ACTIVE_STATUSES.has(x.status));
       ownIdsRef.current = new Set(keep.map((x) => x.transferId));
@@ -1108,6 +1144,7 @@ export function FileTransferView({
           <div className="xfer-queue">
             {transfers.map((x) => {
               const active = ACTIVE_STATUSES.has(x.status);
+              const retry = retryJobs.current.get(x.transferId);
               const fraction =
                 x.status === 'completed'
                   ? 1
@@ -1126,6 +1163,16 @@ export function FileTransferView({
                       <span className="ellipsis" title={x.sourcePath}>
                         {x.fileName}
                       </span>
+                      {!active && retry && !isSftpMode && retry.peer === activeSession?.targetId && (
+                        <button
+                          type="button"
+                          className="btn sm"
+                          onClick={() => void retryTransfer(x.transferId)}
+                        >
+                          <Icon name="refresh" />
+                          {t('common.retry')}
+                        </button>
+                      )}
                       <Pill tone={statusTone(x.status)} dot={active}>
                         {t(`transfers.status.${x.status}`, { defaultValue: x.status })}
                       </Pill>

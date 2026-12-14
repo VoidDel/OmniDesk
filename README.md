@@ -32,6 +32,16 @@ The core tests also open 100 fresh loopback sessions and check bidirectional cli
 OMNIDESK_SOAK_SECONDS=86400 cargo test --release -p omnidesk-core --lib sustained_udp_session -- --nocapture
 ```
 
+## Resuming a file transfer
+
+On two updated desktop peers, choose **Retry** on a failed or cancelled transfer, or send the same file to the same folder again after reconnecting. QUIC uploads and downloads negotiate the first missing 256 KiB chunk. Keep the `.omnipart` and `.omnipart.digest` files together. A changed file digest or chunk layout starts a fresh transfer. Each chunk and the final file are verified with BLAKE3 before publication. Legacy peers can still transfer files but may resend all bytes. SSH/SFTP uses a separate transfer path.
+
+To exercise a checkpoint beyond 4 GiB, run the following loopback test with space for a 10 GiB destination and a sparse source. It seeds a partial file locally, sends the remainder over QUIC and independently hashes the result.
+
+```bash
+OMNIDESK_TEST_10G=1 cargo test --release -p omnidesk-service --lib quic_resume_upload_sends_only_remaining_bytes -- --nocapture
+```
+
 ## Features
 
 - **Desktop and browser clients.** Windows, macOS, and Linux (X11 and Wayland) via Tauri. `apps/web` reaches a host through the server's WebSocket blind relay and decodes with WebCodecs. Direct browser connections (WebRTC) are not implemented.

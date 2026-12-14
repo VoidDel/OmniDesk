@@ -912,6 +912,7 @@ enum ConnectingState {
 
 /// A session window opened as soon as Connect is clicked, showing the connection under way.
 struct ConnectingWindow {
+    reconnect_from: Option<String>,
     label: String,
     target_id: String,
     state: ConnectingState,
@@ -949,6 +950,7 @@ async fn open_connecting_window(
     state.connecting_windows.lock().insert(
         id.clone(),
         ConnectingWindow {
+            reconnect_from: None,
             label,
             target_id,
             state: ConnectingState::Connecting,
@@ -1004,6 +1006,7 @@ async fn begin_reconnect(
         if !matches!(&w.state, ConnectingState::Connected { session_id: id } if id == &session_id) {
             return Ok(false);
         }
+        w.reconnect_from = Some(session_id.clone());
         w.state = ConnectingState::Connecting;
         w.label.clone()
     };
@@ -1030,14 +1033,18 @@ async fn attach_session_window(
     session_id: String,
 ) -> Result<(), String> {
     const CLOSED: &str = "WINDOW_CLOSED";
-    let (label, target_id) = {
+    let (label, target_id, previous) = {
         let mut windows = state.connecting_windows.lock();
         let w = windows.get_mut(&connecting_id).ok_or(CLOSED)?;
         // Set first: from here on, closing the window closes the session.
         w.state = ConnectingState::Connected {
             session_id: session_id.clone(),
         };
-        (w.label.clone(), w.target_id.clone())
+        (
+            w.label.clone(),
+            w.target_id.clone(),
+            w.reconnect_from.take(),
+        )
     };
     let win = app.get_webview_window(&label).ok_or(CLOSED)?;
     let (remote_w, remote_h) = session_remote_size(&state, &session_id).await;
@@ -1049,6 +1056,10 @@ async fn attach_session_window(
         );
     }
     let _ = win.set_title(&format!("OmniDesk — {target_id} ({remote_w}×{remote_h})"));
+    // Transfer windows keep their queue across a reconnect. Never replay a job here.
+    if let Some(old) = previous {
+        let _ = app.emit("transfer-session-replaced", (&old, &session_id, &target_id));
+    }
     let _ = app.emit_to(
         &label,
         "connecting-window",

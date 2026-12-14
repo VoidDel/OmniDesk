@@ -46,6 +46,8 @@ pub const OMNIDESK_QUIC_ALPN: &[u8] = b"omnidesk-quic-v1";
 pub const QUIC_DIRECT_MAGIC: u8 = 0x51;
 /// 4-byte preamble identifying a dedicated Bulk-Plane file transfer bidirectional QUIC stream.
 pub const QUIC_STREAM_TAG_FILE: &[u8; 4] = b"FILE";
+/// The receiver echoes this before either side sends a file request or offer.
+pub const QUIC_STREAM_TAG_RESUME: &[u8; 4] = b"FR01";
 /// Maximum reliable control/bulk frame size over a QUIC stream (16 MiB).
 const MAX_QUIC_STREAM_FRAME: usize = 16 * 1024 * 1024;
 /// Grace window accepting in-flight packets from the old relay slot after upgrading to direct P2P.
@@ -862,6 +864,28 @@ impl QuicPeerSession {
         self.conn.open_bi().await.map_err(|e| e.to_string())
     }
 
+    /// Probe without sending any file data. Old hosts close unknown streams, so
+    /// retry the original FILE protocol on a fresh stream only before the offer.
+    pub async fn open_file_stream(&self) -> Result<(SendStream, RecvStream, bool), String> {
+        let (mut send, mut recv) = self.open_bulk_stream().await?;
+        let mut echo = [0; 4];
+        if send.write_all(QUIC_STREAM_TAG_RESUME).await.is_ok()
+            && matches!(
+                tokio::time::timeout(Duration::from_secs(3), recv.read_exact(&mut echo)).await,
+                Ok(Ok(_))
+            )
+            && &echo == QUIC_STREAM_TAG_RESUME
+        {
+            return Ok((send, recv, true));
+        }
+        drop((send, recv));
+        let (mut send, recv) = self.open_bulk_stream().await?;
+        send.write_all(QUIC_STREAM_TAG_FILE)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((send, recv, false))
+    }
+
     /// Accepts an incoming reliable bidirectional QUIC stream.
     pub async fn accept_bulk_stream(&self) -> Result<(SendStream, RecvStream), String> {
         self.conn.accept_bi().await.map_err(|e| e.to_string())
@@ -1161,6 +1185,43 @@ impl QuicDualPlaneRuntime {
 mod tests {
     use super::*;
     use crate::punch::bind_dual_stack_udp_socket;
+
+    #[tokio::test]
+    async fn legacy_file_host_receives_only_one_offer_after_unknown_tag() {
+        let host = QuicDualPlaneEndpoint::bind_host("127.0.0.1:0".parse().unwrap()).unwrap();
+        let client = QuicDualPlaneEndpoint::bind_client(
+            "127.0.0.1:0".parse().unwrap(),
+            Some(host.cert_fingerprint()),
+        )
+        .unwrap();
+        let (server, peer) =
+            tokio::join!(host.accept(), client.connect(host.local_addr().unwrap()));
+        let server = server.unwrap();
+        let peer = peer.unwrap();
+        let legacy = async {
+            let mut tag = [0; 4];
+            {
+                let (_send, mut recv) = server.accept_bulk_stream().await.unwrap();
+                recv.read_exact(&mut tag).await.unwrap();
+                assert_eq!(&tag, QUIC_STREAM_TAG_RESUME);
+            }
+            let (_send, mut recv) = server.accept_bulk_stream().await.unwrap();
+            recv.read_exact(&mut tag).await.unwrap();
+            assert_eq!(&tag, QUIC_STREAM_TAG_FILE);
+            assert_eq!(recv.read_to_end(32).await.unwrap(), b"offer");
+        };
+        let modern = async {
+            let (mut send, _recv, resume) = peer.open_file_stream().await.unwrap();
+            assert!(!resume);
+            send.write_all(b"offer").await.unwrap();
+            send.finish().unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::join!(legacy, modern);
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn quic_dual_plane_datagrams_streams_and_rebind_migration_succeed() {

@@ -1209,6 +1209,16 @@ export const api = {
     );
   },
 
+  async onTransferSessionReplaced(
+    handler: (previous: string, next: string, target: string) => void,
+  ): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    const { listen } = await import('@tauri-apps/api/event');
+    return listen<[string, string, string]>('transfer-session-replaced', (event) =>
+      handler(...event.payload),
+    );
+  },
+
   /** Subscribes to throttled `transfer-progress` events; returns the unsubscribe function. */
   async onTransferProgress(
     handler: (entry: TransferMonitorEntry) => void,

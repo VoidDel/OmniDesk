@@ -693,6 +693,11 @@ pub enum SessionMessage {
     HostVideoCaps {
         hardware_encoders: Vec<CodecFormat>,
     },
+    /// Receiver's contiguous checkpoint, only on negotiated FR01 file streams.
+    FileResume {
+        transfer_id: String,
+        next_chunk: u32,
+    },
 }
 
 /// Short-lived VIP relay admission ticket claims issued by the Control Plane (`doc/03 §4.2`).

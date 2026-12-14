@@ -290,6 +290,9 @@ struct PartSidecar {
     /// vs. UDP lane) must start over. Sidecars written before this field read as 0 and restart.
     #[serde(default)]
     chunk_size: u32,
+    // Ordered streams keep a constant-size checkpoint even for multi-GB files.
+    #[serde(default)]
+    prefix: u32,
     completed_chunks: BTreeSet<u32>,
 }
 
@@ -432,7 +435,11 @@ impl StreamingFileSender {
         let remaining = self.manifest.total_bytes.saturating_sub(offset);
         let mut slice = vec![0u8; step.min(remaining) as usize];
         let read_len = read_full_at(&self.file, &mut slice, offset)?;
-        slice.truncate(read_len);
+        if read_len != slice.len() {
+            return Err(FsError::Manifest(
+                "source file truncated during transfer".into(),
+            ));
+        }
         let digest = *blake3::hash(&slice).as_bytes();
         let (payload, used_lz4) = if self.compress && !slice.is_empty() {
             let c = compress_prepend_size(&slice);
@@ -478,48 +485,58 @@ impl ResumableReceiver {
         let part_path = PathBuf::from(format!("{}.omnipart", final_path.display()));
         let digest_path = PathBuf::from(format!("{}.omnipart.digest", final_path.display()));
 
-        let (sidecar, part_file) = if digest_path.exists() && part_path.exists() {
-            let raw = fs::read(&digest_path)?;
-            let parsed: PartSidecar =
-                serde_json::from_slice(&raw).unwrap_or_else(|_| PartSidecar::default());
-            if parsed.file_blake3_hex == manifest.file_blake3_hex
-                && parsed.chunk_size == manifest.chunk_size
-            {
-                let f = OpenOptions::new().read(true).write(true).open(&part_path)?;
-                (parsed, f)
-            } else {
-                let f = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(&part_path)?;
-                f.set_len(manifest.total_bytes)?;
-                (
-                    PartSidecar {
-                        file_blake3_hex: manifest.file_blake3_hex.clone(),
-                        chunk_size: manifest.chunk_size,
-                        completed_chunks: BTreeSet::new(),
-                    },
-                    f,
-                )
-            }
+        if manifest.chunk_size == 0
+            || (manifest.total_bytes != 0
+                && manifest
+                    .total_bytes
+                    .div_ceil(u64::from(manifest.chunk_size))
+                    != u64::from(manifest.total_chunks))
+            || (manifest.total_bytes == 0 && manifest.total_chunks > 1)
+            || blake3::Hash::from_hex(&manifest.file_blake3_hex).is_err()
+        {
+            return Err(FsError::Manifest(
+                "invalid file size, chunk count or digest".into(),
+            ));
+        }
+        let part_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&part_path)?;
+        part_file.try_lock().map_err(std::io::Error::from)?;
+        let saved = if part_file.metadata()?.len() == manifest.total_bytes && digest_path.exists() {
+            serde_json::from_slice::<PartSidecar>(&fs::read(&digest_path)?)
+                .ok()
+                .filter(|saved| {
+                    saved.file_blake3_hex == manifest.file_blake3_hex
+                        && saved.chunk_size == manifest.chunk_size
+                        && saved.prefix <= manifest.total_chunks
+                        && saved
+                            .completed_chunks
+                            .iter()
+                            .all(|&i| i < manifest.total_chunks)
+                })
         } else {
-            let f = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&part_path)?;
-            f.set_len(manifest.total_bytes)?;
-            (
-                PartSidecar {
-                    file_blake3_hex: manifest.file_blake3_hex.clone(),
-                    chunk_size: manifest.chunk_size,
-                    completed_chunks: BTreeSet::new(),
-                },
-                f,
-            )
+            None
+        };
+        let sidecar = if let Some(mut saved) = saved {
+            // Fold older checkpoints that listed every completed index.
+            while saved.completed_chunks.remove(&saved.prefix) {
+                saved.prefix += 1;
+            }
+            saved
+        } else {
+            if digest_path.exists() {
+                fs::remove_file(&digest_path)?;
+            }
+            part_file.set_len(0)?;
+            part_file.set_len(manifest.total_bytes)?;
+            PartSidecar {
+                file_blake3_hex: manifest.file_blake3_hex.clone(),
+                chunk_size: manifest.chunk_size,
+                ..Default::default()
+            }
         };
 
         Ok(Self {
@@ -534,8 +551,18 @@ impl ResumableReceiver {
         })
     }
 
+    /// First missing chunk on a reliable, ordered stream.
+    pub fn resume_index(&self) -> u32 {
+        self.sidecar.prefix
+    }
+
+    pub fn resumed_bytes(&self) -> u64 {
+        (u64::from(self.resume_index()) * u64::from(self.manifest.chunk_size))
+            .min(self.manifest.total_bytes)
+    }
+
     pub fn missing_chunks(&self) -> Vec<u32> {
-        (0..self.manifest.total_chunks)
+        (self.sidecar.prefix..self.manifest.total_chunks)
             .filter(|idx| !self.sidecar.completed_chunks.contains(idx))
             .collect()
     }
@@ -547,14 +574,31 @@ impl ResumableReceiver {
         let sidecar_bytes =
             serde_json::to_vec(&self.sidecar).map_err(|e| FsError::Manifest(e.to_string()))?;
         let _scope = crate::access_scope()?;
-        fs::write(&self.digest_path, sidecar_bytes)?;
+        let mut tmp =
+            tempfile::NamedTempFile::new_in(self.digest_path.parent().unwrap_or(Path::new(".")))?;
+        tmp.write_all(&sidecar_bytes)?;
+        tmp.persist(&self.digest_path).map_err(|e| e.error)?;
         self.sidecar_dirty = false;
         self.chunks_since_checkpoint = 0;
         Ok(())
     }
 
     pub fn write_chunk(&mut self, chunk: &TransferChunkWire) -> Result<(), FsError> {
-        if self.sidecar.completed_chunks.contains(&chunk.chunk_index) {
+        let offset = u64::from(chunk.chunk_index) * u64::from(self.manifest.chunk_size);
+        let expected = self
+            .manifest
+            .total_bytes
+            .saturating_sub(offset)
+            .min(u64::from(self.manifest.chunk_size)) as u32;
+        if chunk.chunk_index >= self.manifest.total_chunks
+            || chunk.uncompressed_len != expected
+            || (chunk.compressed && chunk.payload.get(..4) != Some(&expected.to_le_bytes()[..]))
+        {
+            return Err(FsError::ChunkHashMismatch(chunk.chunk_index));
+        }
+        if chunk.chunk_index < self.sidecar.prefix
+            || self.sidecar.completed_chunks.contains(&chunk.chunk_index)
+        {
             return Ok(());
         }
         let decompressed;
@@ -565,11 +609,10 @@ impl ResumableReceiver {
         } else {
             &chunk.payload
         };
-        if blake3::hash(raw).as_bytes() != &chunk.chunk_blake3 {
+        if raw.len() != expected as usize || blake3::hash(raw).as_bytes() != &chunk.chunk_blake3 {
             return Err(FsError::ChunkHashMismatch(chunk.chunk_index));
         }
 
-        let offset = u64::from(chunk.chunk_index) * u64::from(self.manifest.chunk_size);
         let f = self
             .part_file
             .as_mut()
@@ -577,7 +620,14 @@ impl ResumableReceiver {
         f.seek(SeekFrom::Start(offset))?;
         f.write_all(raw)?;
 
-        self.sidecar.completed_chunks.insert(chunk.chunk_index);
+        if chunk.chunk_index == self.sidecar.prefix {
+            self.sidecar.prefix += 1;
+            while self.sidecar.completed_chunks.remove(&self.sidecar.prefix) {
+                self.sidecar.prefix += 1;
+            }
+        } else {
+            self.sidecar.completed_chunks.insert(chunk.chunk_index);
+        }
         self.sidecar_dirty = true;
         self.chunks_since_checkpoint += 1;
         // Batch sidecar disk checkpoints every 32 chunks (~768 KiB) to avoid per-chunk NTFS open/close overhead
@@ -588,19 +638,30 @@ impl ResumableReceiver {
     }
 
     pub fn finalize(mut self) -> Result<PathBuf, FsError> {
-        if let Some(mut f) = self.part_file.take() {
-            f.flush()?;
+        if self.resume_index() != self.manifest.total_chunks {
+            return Err(FsError::Manifest("missing file chunks".into()));
         }
-        self.sidecar_dirty = false;
+        let f = self
+            .part_file
+            .as_mut()
+            .expect("receiver owns its part file");
+        f.sync_all()?;
+        f.seek(SeekFrom::Start(0))?;
         let _scope = crate::access_scope()?;
         // Streamed: the old `fs::read` held the whole file in RAM (multi-GB downloads ran out).
-        let actual_hex = blake3_file_hex(&self.part_path)?;
+        let actual_hex = blake3_reader_hex(f)?;
         if actual_hex != self.manifest.file_blake3_hex {
+            // Never let a corrupted completed checkpoint poison all subsequent retries.
+            self.sidecar.prefix = 0;
+            self.sidecar.completed_chunks.clear();
+            self.sidecar_dirty = true;
+            self.persist_sidecar()?;
             return Err(FsError::FileDigestMismatch);
         }
         // Never replace a file that is already there: keep both, like a file manager.
         self.final_path = unique_destination(&self.final_path);
         fs::rename(&self.part_path, &self.final_path)?;
+        self.sidecar_dirty = false;
         let _ = fs::remove_file(&self.digest_path);
         if let Ok(secs) = u64::try_from(self.manifest.mtime_unix)
             && let Ok(f) = OpenOptions::new().write(true).open(&self.final_path)
@@ -614,7 +675,7 @@ impl ResumableReceiver {
 
 impl Drop for ResumableReceiver {
     fn drop(&mut self) {
-        if let Some(mut f) = self.part_file.take() {
+        if let Some(f) = self.part_file.as_mut() {
             let _ = f.flush();
         }
         if self.sidecar_dirty {
@@ -771,6 +832,64 @@ mod tests {
         }
         let final_file = rx2.finalize().expect("finalize");
         assert_eq!(fs::read(final_file).unwrap(), payload);
+    }
+
+    #[test]
+    fn corrupt_checkpoint_data_never_publishes_a_file_or_poisons_the_next_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = vec![42; 2049];
+        let (m, chunks) = build_chunks_for_bytes("a", "data.bin", &data, 0, 1024).unwrap();
+        {
+            let mut rx = ResumableReceiver::open(dir.path(), m.clone()).unwrap();
+            assert!(ResumableReceiver::open(dir.path(), m.clone()).is_err());
+            rx.write_chunk(&chunks[0]).unwrap();
+            rx.write_chunk(&chunks[2]).unwrap();
+            assert_eq!(rx.resume_index(), 1);
+            assert!(rx.finalize().is_err());
+        }
+        let path = dir.path().join("data.bin");
+        assert!(!path.exists());
+        let part = dir.path().join("data.bin.omnipart");
+        OpenOptions::new()
+            .write(true)
+            .open(&part)
+            .unwrap()
+            .write_all(&[99])
+            .unwrap();
+        let mut rx = ResumableReceiver::open(dir.path(), m.clone()).unwrap();
+        assert_eq!(rx.missing_chunks(), vec![1]);
+        rx.write_chunk(&chunks[1]).unwrap();
+        assert_eq!(rx.resumed_bytes(), 2049);
+        assert!(matches!(rx.finalize(), Err(FsError::FileDigestMismatch)));
+        assert!(!path.exists());
+        let mut rx = ResumableReceiver::open(dir.path(), m).unwrap();
+        assert_eq!(rx.resume_index(), 0);
+        for chunk in &chunks {
+            rx.write_chunk(chunk).unwrap();
+        }
+        assert_eq!(fs::read(rx.finalize().unwrap()).unwrap(), data);
+    }
+
+    #[test]
+    fn invalid_chunks_and_truncated_parts_cannot_advance_the_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let (m, chunks) = build_chunks_for_bytes("a", "data.bin", &[42; 2049], 0, 1024).unwrap();
+        let mut rx = ResumableReceiver::open(dir.path(), m.clone()).unwrap();
+        let mut wire = chunks[0].clone();
+        wire.chunk_blake3[0] ^= 1;
+        assert!(rx.write_chunk(&wire).is_err());
+        wire = chunks[0].clone();
+        wire.uncompressed_len += 1;
+        assert!(rx.write_chunk(&wire).is_err());
+        wire = chunks[0].clone();
+        wire.chunk_index = m.total_chunks;
+        assert!(rx.write_chunk(&wire).is_err());
+        assert_eq!(rx.resume_index(), 0);
+        rx.write_chunk(&chunks[0]).unwrap();
+        drop(rx);
+        fs::write(dir.path().join("data.bin.omnipart"), [0]).unwrap();
+        let rx = ResumableReceiver::open(dir.path(), m).unwrap();
+        assert_eq!(rx.resume_index(), 0);
     }
 
     #[test]

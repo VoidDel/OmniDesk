@@ -8,9 +8,7 @@ use omnidesk_fs::{
     DirectoryEntryInfo, FILE_PREPARING_MARKER, FileTransferManifest, QUIC_STREAM_CHUNK_SIZE,
     ResumableReceiver, StreamingFileSender, TransferChunkWire, list_directory_or_drives,
 };
-use omnidesk_net::{
-    QUIC_STREAM_TAG_FILE, QuicPeerSession, read_quic_stream_msg, write_quic_stream_msg,
-};
+use omnidesk_net::{QuicPeerSession, read_quic_stream_msg, write_quic_stream_msg};
 use omnidesk_proto::SessionMessage;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -218,6 +216,12 @@ impl TransferTracker {
     fn restart(&mut self) {
         self.entry.bytes_transferred = 0;
         self.rate_mark = (Instant::now(), 0);
+    }
+
+    fn resume_at(&mut self, bytes: u64) {
+        self.entry.bytes_transferred = bytes;
+        self.rate_mark = (Instant::now(), bytes);
+        self.publish();
     }
 
     fn add_bytes(&mut self, bytes: u64) {
@@ -463,6 +467,7 @@ pub fn cancel_file_transfer(state: &Arc<Controller>, transfer_id: String) -> boo
 
 /// Progress of [`send_file_over_quic`].
 pub enum UploadStep {
+    Resumed(u64),
     /// This many more bytes of the file are on their way.
     Sent(u64),
     /// Everything is sent; the other side is checking the file.
@@ -492,7 +497,7 @@ pub async fn send_file_over_quic(
     cancel: &AtomicBool,
     mut on_step: impl FnMut(UploadStep),
 ) -> Result<QuicUpload, String> {
-    let Ok((mut send, mut recv)) = peer.open_bulk_stream().await else {
+    let Ok((mut send, mut recv, resume)) = peer.open_file_stream().await else {
         return Ok(QuicUpload::Unavailable);
     };
     // A reliable stream carries 256 KiB chunks: ten times fewer frames and chunk hashes than the
@@ -514,14 +519,55 @@ pub async fn send_file_over_quic(
         success,
         message,
     };
-    if send.write_all(QUIC_STREAM_TAG_FILE).await.is_err()
-        || write_quic_stream_msg(&mut send, &offer).await.is_err()
-    {
+    if write_quic_stream_msg(&mut send, &offer).await.is_err() {
         return Ok(QuicUpload::Unavailable);
     }
 
+    // Falling back to a different chunk size mid-stream would truncate the checkpoint.
+    let interrupted = || {
+        if resume {
+            Err("Upload interrupted. Retry the same file to resume.".to_owned())
+        } else {
+            Ok(QuicUpload::Unavailable)
+        }
+    };
+    let start = if resume {
+        match wait_cancellable(
+            read_quic_stream_msg(&mut recv),
+            TRANSFER_IDLE_TIMEOUT,
+            cancel,
+        )
+        .await
+        {
+            WaitOutcome::Ready(Ok(Some(SessionMessage::FileResume {
+                transfer_id,
+                next_chunk,
+            }))) if transfer_id == manifest.transfer_id && next_chunk <= manifest.total_chunks => {
+                next_chunk
+            }
+            WaitOutcome::Ready(Ok(Some(SessionMessage::FileTransferComplete {
+                transfer_id,
+                success: false,
+                message,
+            }))) if transfer_id == manifest.transfer_id => {
+                return Ok(QuicUpload::Answered {
+                    success: false,
+                    message,
+                });
+            }
+            WaitOutcome::Cancelled => return Ok(QuicUpload::Cancelled),
+            _ => return Err("Upload interrupted before resume acknowledgement".into()),
+        }
+    } else {
+        0
+    };
+    if start > 0 {
+        on_step(UploadStep::Resumed(
+            (u64::from(start) * u64::from(manifest.chunk_size)).min(manifest.total_bytes),
+        ));
+    }
     let mut pacer = BulkPacer::new(link);
-    for idx in 0..manifest.total_chunks {
+    for idx in start..manifest.total_chunks {
         if cancel.load(Ordering::Relaxed) {
             let message = Some("Cancelled by sender".to_owned());
             let _ = write_quic_stream_msg(&mut send, &complete(false, message)).await;
@@ -541,7 +587,7 @@ pub async fn send_file_over_quic(
             payload: chunk.payload,
         };
         if pacer.write_msg(&mut send, &msg).await.is_err() {
-            return Ok(QuicUpload::Unavailable);
+            return interrupted();
         }
         on_step(UploadStep::Sent(bytes));
     }
@@ -550,7 +596,7 @@ pub async fn send_file_over_quic(
         .await
         .is_err()
     {
-        return Ok(QuicUpload::Unavailable);
+        return interrupted();
     }
     let _ = send.finish();
     on_step(UploadStep::Verifying);
@@ -565,7 +611,7 @@ pub async fn send_file_over_quic(
                 QuicUpload::Answered { success, message }
             }
             WaitOutcome::Cancelled => QuicUpload::Cancelled,
-            _ => QuicUpload::Unavailable,
+            _ => return interrupted(),
         },
     )
 }
@@ -768,6 +814,7 @@ pub async fn send_file_to_remote(
                     &offer_path,
                     &cancel,
                     |step| match step {
+                        UploadStep::Resumed(bytes) => tracker.resume_at(bytes),
                         UploadStep::Sent(bytes) => tracker.add_bytes(bytes),
                         UploadStep::Verifying => tracker.set_status(TRANSFER_VERIFYING),
                     },
@@ -1197,8 +1244,7 @@ pub async fn pull_file_from_remote(
     // 1. QUIC bulk stream: the host serves it on its own task in 256 KiB chunks. An older host
     //    ignores the request, which shows as no reply within `QUIC_DOWNLOAD_FIRST_REPLY`.
     if let Some(qp) = quic_peer
-        && let Ok((mut q_send, mut q_recv)) = qp.open_bulk_stream().await
-        && q_send.write_all(QUIC_STREAM_TAG_FILE).await.is_ok()
+        && let Ok((mut q_send, mut q_recv, resume)) = qp.open_file_stream().await
         && write_quic_stream_msg(&mut q_send, &request).await.is_ok()
     {
         let mut rx = DownloadReceiver::new(&dest, req_id);
@@ -1210,17 +1256,36 @@ pub async fn pull_file_from_remote(
             };
             match wait_cancellable(read_quic_stream_msg(&mut q_recv), limit, &cancel).await {
                 WaitOutcome::Ready(Ok(Some(msg))) => {
+                    let offer = resume && matches!(msg, SessionMessage::FileTransferOffer { .. });
                     if let DownloadStep::Done(res) = rx.handle(msg, &mut tracker).await {
                         outcome = Some(res);
                         break;
+                    }
+                    if offer && let Some(file) = &rx.rx {
+                        let checkpoint = SessionMessage::FileResume {
+                            transfer_id: rx.active_tid.clone(),
+                            next_chunk: file.resume_index(),
+                        };
+                        tracker.resume_at(file.resumed_bytes());
+                        if write_quic_stream_msg(&mut q_send, &checkpoint)
+                            .await
+                            .is_err()
+                        {
+                            outcome = Some(Err("Download interrupted. Retry to resume.".into()));
+                            break;
+                        }
                     }
                 }
                 WaitOutcome::Cancelled => {
                     outcome = Some(Err(TRANSFER_CANCELLED.to_owned()));
                     break;
                 }
-                // Stalled or closed mid-file: the lane / session paths below resume the
-                // `.omnipart` (same digest) instead of starting over.
+                _ if resume && rx.rx.is_some() => {
+                    outcome = Some(Err(
+                        "Download interrupted. Retry the same file to resume.".into()
+                    ));
+                    break;
+                }
                 _ => break,
             }
         }

@@ -4483,7 +4483,15 @@ fn spawn_quic_bulk_file_acceptor(
             let link = Arc::clone(&bulk_link);
             tokio::spawn(async move {
                 let mut tag = [0u8; 4];
-                if recv.read_exact(&mut tag).await.is_err() || &tag != QUIC_STREAM_TAG_FILE {
+                if recv.read_exact(&mut tag).await.is_err() {
+                    return;
+                }
+                let resume = &tag == omnidesk_net::quic_transport::QUIC_STREAM_TAG_RESUME;
+                if resume {
+                    if send.write_all(&tag).await.is_err() {
+                        return;
+                    }
+                } else if &tag != QUIC_STREAM_TAG_FILE {
                     return;
                 }
                 let mut active_rx: Option<(String, ResumableReceiver)> = None;
@@ -4526,6 +4534,18 @@ fn spawn_quic_bulk_file_acceptor(
                             let dir = recv_dir();
                             match ResumableReceiver::open(&dir, manifest) {
                                 Ok(rx) => {
+                                    let resumed = if resume {
+                                        let reply = SessionMessage::FileResume {
+                                            transfer_id: transfer_id.clone(),
+                                            next_chunk: rx.resume_index(),
+                                        };
+                                        if write_quic_stream_msg(&mut send, &reply).await.is_err() {
+                                            return;
+                                        }
+                                        rx.resumed_bytes()
+                                    } else {
+                                        0
+                                    };
                                     active_rx = Some((transfer_id.clone(), rx));
                                     _receiving = Some(link.receiving());
                                     let mut transfers = rt.transfers.write();
@@ -4546,7 +4566,7 @@ fn spawn_quic_bulk_file_acceptor(
                                             .display()
                                             .to_string(),
                                             bytes_total: total_bytes,
-                                            bytes_transferred: 0,
+                                            bytes_transferred: resumed,
                                             status: "in_progress".to_owned(),
                                             started_at_ms: now_epoch_ms(),
                                         },
@@ -4619,6 +4639,15 @@ fn spawn_quic_bulk_file_acceptor(
                                             error = %err,
                                             "Failed writing QUIC bulk stream file chunk"
                                         );
+                                        rt.fail_transfer(&transfer_id);
+                                        let reply = SessionMessage::FileTransferComplete {
+                                            transfer_id,
+                                            success: false,
+                                            message: Some(err.to_string()),
+                                        };
+                                        let _ = write_quic_stream_msg(&mut send, &reply).await;
+                                        let _ = send.finish();
+                                        return;
                                     }
                                 }
                             }
@@ -4632,10 +4661,11 @@ fn spawn_quic_bulk_file_acceptor(
                                 && active_id == transfer_id
                             {
                                 let (ok, msg) = if success {
-                                    match rx.finalize() {
-                                        Ok(final_path) => {
+                                    match tokio::task::spawn_blocking(move || rx.finalize()).await {
+                                        Ok(Ok(final_path)) => {
                                             (true, Some(final_path.display().to_string()))
                                         }
+                                        Ok(Err(err)) => (false, Some(err.to_string())),
                                         Err(err) => (false, Some(err.to_string())),
                                     }
                                 } else {
@@ -4767,6 +4797,34 @@ fn spawn_quic_bulk_file_acceptor(
                             let mut ok = write_quic_stream_msg(&mut send, &offer).await.is_ok();
                             let mut pacer = BulkPacer::new(&link);
                             let mut idx = 0;
+                            if ok && resume {
+                                match tokio::time::timeout(
+                                    Duration::from_secs(20),
+                                    read_quic_stream_msg(&mut recv),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(Some(SessionMessage::FileResume {
+                                        transfer_id: id,
+                                        next_chunk,
+                                    }))) if id == transfer_id
+                                        && next_chunk <= manifest.total_chunks =>
+                                    {
+                                        idx = next_chunk;
+                                        if let Some(t) = rt
+                                            .transfers
+                                            .write()
+                                            .iter_mut()
+                                            .find(|t| t.transfer_id == transfer_id)
+                                        {
+                                            t.bytes_transferred = (u64::from(idx)
+                                                * u64::from(manifest.chunk_size))
+                                            .min(t.bytes_total);
+                                        }
+                                    }
+                                    _ => ok = false,
+                                }
+                            }
                             while ok && idx < manifest.total_chunks {
                                 if let Err(reason) = rt.permit(access, Feature::FileRead) {
                                     let _ = write_quic_stream_msg(&mut send, &fail(reason)).await;
@@ -4827,6 +4885,9 @@ fn spawn_quic_bulk_file_acceptor(
                         }
                         _ => {}
                     }
+                }
+                if let Some((id, _)) = active_rx {
+                    rt.fail_transfer(&id);
                 }
             });
         }
@@ -5427,6 +5488,7 @@ mod file_transfer_tests {
             "relayed.zip",
             &AtomicBool::new(false),
             |step| match step {
+                UploadStep::Resumed(_) => panic!("unexpected checkpoint"),
                 UploadStep::Sent(bytes) => sent += bytes,
                 UploadStep::Verifying => verifying = true,
             },
@@ -5452,18 +5514,107 @@ mod file_transfer_tests {
         acceptor.abort();
     }
 
+    #[tokio::test]
+    async fn quic_resume_upload_sends_only_remaining_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = dir.path().join("inbox");
+        let src = dir.path().join("large.bin");
+        // Sparse source with a short, nonzero tail. The optional large run crosses 4 GiB.
+        let blocks = if std::env::var_os("OMNIDESK_TEST_10G").is_some() {
+            40960
+        } else {
+            40
+        };
+        let len = blocks * QUIC_STREAM_CHUNK_SIZE as u64 + 17;
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = std::fs::File::create(&src).unwrap();
+            f.seek(SeekFrom::Start(len - 17)).unwrap();
+            f.write_all(b"end of large file").unwrap();
+        }
+        let file =
+            StreamingFileSender::open("new", &src, "large.bin", QUIC_STREAM_CHUNK_SIZE).unwrap();
+        let prefix = (blocks / 2 + 1) as u32;
+        {
+            let mut old = file.manifest().clone();
+            old.transfer_id = "interrupted".into();
+            let mut partial = ResumableReceiver::open(&inbox, old).unwrap();
+            for idx in 0..prefix {
+                partial.write_chunk(&file.read_chunk(idx).unwrap()).unwrap();
+            }
+        }
+        let runtime = test_runtime(dir.path());
+        let (peer, acceptor) = connect(&runtime, &inbox, None).await;
+        let path = P2pTransportPath::DirectUdp(peer.remote_address());
+        let link = Arc::new(BulkLink::new(
+            Some(peer.clone()),
+            &path,
+            6000,
+            Arc::default(),
+        ));
+        let (mut skipped, mut sent) = (0, 0);
+        let result = send_file_over_quic(
+            &peer,
+            &link,
+            &file,
+            "large.bin",
+            &AtomicBool::new(false),
+            |step| match step {
+                UploadStep::Resumed(n) => skipped = n,
+                UploadStep::Sent(n) => sent += n,
+                UploadStep::Verifying => {}
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, QuicUpload::Answered { success: true, .. }),
+            "{result:?}"
+        );
+        assert_eq!(skipped, u64::from(prefix) * QUIC_STREAM_CHUNK_SIZE as u64);
+        assert_eq!(sent + skipped, len);
+        let saved = inbox.join("large.bin");
+        assert_eq!(std::fs::metadata(&saved).unwrap().len(), len);
+        assert_eq!(
+            omnidesk_fs::transfer::blake3_file_hex(&saved).unwrap(),
+            file.manifest().file_blake3_hex
+        );
+        eprintln!("verified {len} bytes: skipped {skipped}, sent {sent}");
+        acceptor.abort();
+    }
+
     /// A download requested on a QUIC bulk stream is served by the acceptor task (not the session
     /// loop) in 256 KiB chunks, after an early heartbeat, and verifies end to end.
     #[tokio::test]
     async fn quic_stream_download_is_served_off_the_session_loop() {
+        download_with_checkpoint(false).await;
+        download_with_checkpoint(true).await;
+    }
+
+    async fn download_with_checkpoint(resume: bool) {
         let host_dir = tempfile::tempdir().unwrap();
         let ctl_dir = tempfile::tempdir().unwrap();
         let (src, data) = sample_file(host_dir.path(), "report.bin", 3 * 1024 * 1024 + 777);
         let runtime = test_runtime(host_dir.path());
         let (peer, acceptor) = connect(&runtime, host_dir.path(), None).await;
 
-        let (mut send, mut recv) = peer.open_bulk_stream().await.unwrap();
-        send.write_all(QUIC_STREAM_TAG_FILE).await.unwrap();
+        let (mut send, mut recv) = if resume {
+            let file = StreamingFileSender::open("old", &src, "report.bin", QUIC_STREAM_CHUNK_SIZE)
+                .unwrap();
+            let mut partial =
+                ResumableReceiver::open(ctl_dir.path(), file.manifest().clone()).unwrap();
+            for i in 0..5 {
+                partial.write_chunk(&file.read_chunk(i).unwrap()).unwrap();
+            }
+            drop(partial);
+            let (send, recv, enabled) = peer.open_file_stream().await.unwrap();
+            assert!(enabled);
+            (send, recv)
+        } else {
+            let (mut send, recv) = peer.open_bulk_stream().await.unwrap();
+            send.write_all(QUIC_STREAM_TAG_FILE).await.unwrap();
+            (send, recv)
+        };
         write_quic_stream_msg(
             &mut send,
             &SessionMessage::FileDownloadRequest {
@@ -5512,6 +5663,19 @@ mod file_transfer_tests {
                         )
                         .unwrap(),
                     );
+                    if resume {
+                        let next_chunk = rx.as_ref().unwrap().resume_index();
+                        assert_eq!(next_chunk, 5);
+                        write_quic_stream_msg(
+                            &mut send,
+                            &SessionMessage::FileResume {
+                                transfer_id: "dl-7".into(),
+                                next_chunk,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    }
                 }
                 SessionMessage::FileTransferChunk {
                     chunk_index,
@@ -5521,6 +5685,7 @@ mod file_transfer_tests {
                     payload,
                     ..
                 } => {
+                    assert_eq!(chunk_index, chunks + if resume { 5 } else { 0 });
                     chunks += 1;
                     rx.as_mut()
                         .unwrap()
@@ -5545,7 +5710,7 @@ mod file_transfer_tests {
                 other => panic!("unexpected {other:?}"),
             }
         };
-        assert_eq!(chunks, 13);
+        assert_eq!(chunks, if resume { 8 } else { 13 });
         assert_eq!(std::fs::read(saved).unwrap(), data);
         let transfers = runtime.transfers.read();
         assert_eq!(transfers[0].direction, "download");
